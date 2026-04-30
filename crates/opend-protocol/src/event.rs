@@ -1,0 +1,231 @@
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    CheckpointId, EventId, FileChange, Message, PermissionDecision, PermissionRequest,
+    ProtocolError, ProtocolResult, RequestId, RunId, SessionId, TokenUsage, ToolCall, ToolCallId,
+    ToolResult,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeEventType {
+    RunStarted,
+    TextDelta,
+    AssistantMessageCompleted,
+    ToolCallStart,
+    PermissionRequest,
+    PermissionResolved,
+    ToolResult,
+    FileChange,
+    CheckpointCreated,
+    UsageUpdated,
+    Done,
+    Cancelled,
+    Interrupted,
+    Error,
+}
+
+impl RuntimeEventType {
+    pub fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            RuntimeEventType::Done
+                | RuntimeEventType::Cancelled
+                | RuntimeEventType::Interrupted
+                | RuntimeEventType::Error
+        )
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RuntimeEvent {
+    pub id: EventId,
+    pub run_id: RunId,
+    pub session_id: SessionId,
+    pub sequence: u64,
+    pub timestamp: DateTime<Utc>,
+    #[serde(rename = "type")]
+    pub event_type: RuntimeEventType,
+    pub payload: EventPayload,
+}
+
+impl RuntimeEvent {
+    pub fn new(run_id: RunId, session_id: SessionId, sequence: u64, payload: EventPayload) -> Self {
+        Self {
+            id: EventId::new(),
+            run_id,
+            session_id,
+            sequence,
+            timestamp: Utc::now(),
+            event_type: payload.event_type(),
+            payload,
+        }
+    }
+
+    pub fn validate(&self) -> ProtocolResult<()> {
+        let payload_type = self.payload.event_type();
+        if self.event_type != payload_type {
+            return Err(ProtocolError::EventPayloadMismatch {
+                event_type: self.event_type,
+                payload_name: self.payload.name(),
+            });
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum EventPayload {
+    RunStarted(RunStartedPayload),
+    TextDelta(TextDeltaPayload),
+    AssistantMessageCompleted(AssistantMessageCompletedPayload),
+    ToolCallStart(ToolCallStartPayload),
+    PermissionRequest(PermissionRequestPayload),
+    PermissionResolved(PermissionResolvedPayload),
+    ToolResult(ToolResultPayload),
+    FileChange(FileChangePayload),
+    CheckpointCreated(CheckpointCreatedPayload),
+    UsageUpdated(UsageUpdatedPayload),
+    Done(DonePayload),
+    Cancelled(CancelledPayload),
+    Interrupted(InterruptedPayload),
+    Error(ErrorPayload),
+}
+
+impl EventPayload {
+    pub fn event_type(&self) -> RuntimeEventType {
+        match self {
+            EventPayload::RunStarted(_) => RuntimeEventType::RunStarted,
+            EventPayload::TextDelta(_) => RuntimeEventType::TextDelta,
+            EventPayload::AssistantMessageCompleted(_) => {
+                RuntimeEventType::AssistantMessageCompleted
+            }
+            EventPayload::ToolCallStart(_) => RuntimeEventType::ToolCallStart,
+            EventPayload::PermissionRequest(_) => RuntimeEventType::PermissionRequest,
+            EventPayload::PermissionResolved(_) => RuntimeEventType::PermissionResolved,
+            EventPayload::ToolResult(_) => RuntimeEventType::ToolResult,
+            EventPayload::FileChange(_) => RuntimeEventType::FileChange,
+            EventPayload::CheckpointCreated(_) => RuntimeEventType::CheckpointCreated,
+            EventPayload::UsageUpdated(_) => RuntimeEventType::UsageUpdated,
+            EventPayload::Done(_) => RuntimeEventType::Done,
+            EventPayload::Cancelled(_) => RuntimeEventType::Cancelled,
+            EventPayload::Interrupted(_) => RuntimeEventType::Interrupted,
+            EventPayload::Error(_) => RuntimeEventType::Error,
+        }
+    }
+
+    pub fn name(&self) -> &'static str {
+        match self {
+            EventPayload::RunStarted(_) => "RunStartedPayload",
+            EventPayload::TextDelta(_) => "TextDeltaPayload",
+            EventPayload::AssistantMessageCompleted(_) => "AssistantMessageCompletedPayload",
+            EventPayload::ToolCallStart(_) => "ToolCallStartPayload",
+            EventPayload::PermissionRequest(_) => "PermissionRequestPayload",
+            EventPayload::PermissionResolved(_) => "PermissionResolvedPayload",
+            EventPayload::ToolResult(_) => "ToolResultPayload",
+            EventPayload::FileChange(_) => "FileChangePayload",
+            EventPayload::CheckpointCreated(_) => "CheckpointCreatedPayload",
+            EventPayload::UsageUpdated(_) => "UsageUpdatedPayload",
+            EventPayload::Done(_) => "DonePayload",
+            EventPayload::Cancelled(_) => "CancelledPayload",
+            EventPayload::Interrupted(_) => "InterruptedPayload",
+            EventPayload::Error(_) => "ErrorPayload",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunStartedPayload {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TextDeltaPayload {
+    pub text: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AssistantMessageCompletedPayload {
+    pub message: Message,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finish_reason: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ToolCallStartPayload {
+    pub tool_call: ToolCall,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PermissionResolvedPayload {
+    pub request_id: RequestId,
+    pub decision: PermissionDecision,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ToolResultPayload {
+    pub tool_call_id: ToolCallId,
+    pub result: ToolResult,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileChangePayload {
+    pub change: FileChange,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CheckpointCreatedPayload {
+    pub checkpoint_id: CheckpointId,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UsageUpdatedPayload {
+    pub usage: TokenUsage,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DonePayload {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<Message>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<TokenUsage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finish_reason: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CancelledPayload {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InterruptedPayload {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ErrorPayload {
+    pub error: String,
+}
+
+pub type PermissionRequestPayload = PermissionRequest;

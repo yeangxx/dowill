@@ -1,0 +1,11 @@
+{
+  "id": "event-1",
+  "run_id": "run-1",
+  "session_id": "session-1",
+  "sequence": 1,
+  "timestamp": "2026-04-30T00:00:00Z",
+  "type": "text_delta",
+  "payload": {
+    "text": "hello"
+  }
+}

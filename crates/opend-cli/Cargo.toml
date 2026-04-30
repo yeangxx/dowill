@@ -1,0 +1,30 @@
+[package]
+name = "opend-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "opend"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+async-trait.workspace = true
+clap.workspace = true
+opend-config = { path = "../opend-config" }
+opend-core = { path = "../opend-core" }
+opend-credentials = { path = "../opend-credentials" }
+opend-model = { path = "../opend-model" }
+opend-protocol = { path = "../opend-protocol" }
+opend-session = { path = "../opend-session" }
+opend-tools = { path = "../opend-tools" }
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,36 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "OpenD",
+  "version": "0.1.0",
+  "identifier": "dev.opend.desktop",
+  "mainBinaryName": "opend-desktop",
+  "build": {
+    "beforeDevCommand": "npm run dev --prefix ../apps/desktop-ui",
+    "beforeBuildCommand": "npm run build --prefix ../apps/desktop-ui",
+    "devUrl": "http://127.0.0.1:1420",
+    "frontendDist": "../../apps/desktop-ui/dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "OpenD",
+        "width": 1280,
+        "height": 820,
+        "minWidth": 960,
+        "minHeight": 640
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "category": "DeveloperTool",
+    "copyright": "Copyright (c) 2026 OpenD Contributors",
+    "shortDescription": "Local-first coding agent runtime",
+    "longDescription": "OpenD packages the local-first coding agent runtime with a Rust CLI and Tauri desktop shell.",
+    "icon": []
+  }
+}

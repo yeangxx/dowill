@@ -1,0 +1,150 @@
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::BTreeMap;
+
+use crate::{PermissionLevel, ProtocolError, ProtocolResult};
+
+pub const PLUGIN_SCHEMA_VERSION: &str = "opend.plugin.v1";
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PluginManifest {
+    pub schema_version: String,
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    pub entrypoint: PluginEntrypoint,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<PluginToolManifest>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub permissions: Vec<PluginPermission>,
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub metadata: Value,
+}
+
+impl PluginManifest {
+    pub fn validate(&self) -> ProtocolResult<()> {
+        if self.schema_version != PLUGIN_SCHEMA_VERSION {
+            return Err(ProtocolError::InvalidJson(format!(
+                "unsupported plugin schema version: {}",
+                self.schema_version
+            )));
+        }
+        if self.id.trim().is_empty() {
+            return Err(ProtocolError::InvalidJson(
+                "plugin id is required".to_owned(),
+            ));
+        }
+        if self.name.trim().is_empty() {
+            return Err(ProtocolError::InvalidJson(
+                "plugin name is required".to_owned(),
+            ));
+        }
+        if self.version.trim().is_empty() {
+            return Err(ProtocolError::InvalidJson(
+                "plugin version is required".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PluginEntrypoint {
+    Command {
+        command: Vec<String>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        env: BTreeMap<String, String>,
+    },
+    Http {
+        url: String,
+    },
+    Wasm {
+        module: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PluginToolManifest {
+    pub name: String,
+    pub description: String,
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub parameters_schema: Value,
+    pub permission_level: PermissionLevel,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginPermission {
+    pub name: String,
+    pub level: PermissionLevel,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolProviderKind {
+    BuiltIn,
+    Plugin,
+    Mcp,
+    Remote,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn plugin_manifest_round_trips_and_validates() {
+        let manifest = PluginManifest {
+            schema_version: PLUGIN_SCHEMA_VERSION.to_owned(),
+            id: "example.plugin".to_owned(),
+            name: "Example".to_owned(),
+            version: "0.1.0".to_owned(),
+            description: None,
+            author: None,
+            entrypoint: PluginEntrypoint::Command {
+                command: vec!["example".to_owned()],
+                env: BTreeMap::new(),
+            },
+            tools: vec![PluginToolManifest {
+                name: "example.echo".to_owned(),
+                description: "Echo input".to_owned(),
+                parameters_schema: json!({"type": "object"}),
+                permission_level: PermissionLevel::Read,
+            }],
+            permissions: Vec::new(),
+            metadata: Value::Null,
+        };
+
+        manifest.validate().unwrap();
+        let encoded = serde_json::to_string(&manifest).unwrap();
+        let decoded = serde_json::from_str::<PluginManifest>(&encoded).unwrap();
+        assert_eq!(decoded, manifest);
+    }
+
+    #[test]
+    fn plugin_manifest_rejects_unknown_schema() {
+        let manifest = PluginManifest {
+            schema_version: "unknown".to_owned(),
+            id: "example.plugin".to_owned(),
+            name: "Example".to_owned(),
+            version: "0.1.0".to_owned(),
+            description: None,
+            author: None,
+            entrypoint: PluginEntrypoint::Http {
+                url: "http://127.0.0.1".to_owned(),
+            },
+            tools: Vec::new(),
+            permissions: Vec::new(),
+            metadata: Value::Null,
+        };
+
+        assert!(manifest.validate().is_err());
+    }
+}

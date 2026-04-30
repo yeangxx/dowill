@@ -1,0 +1,14 @@
+target/
+node_modules/
+dist/
+
+.opend/
+.env
+.env.*
+
+*.log
+*.tmp
+*.bak
+
+.DS_Store
+Thumbs.db
