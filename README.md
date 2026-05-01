@@ -1,30 +1,90 @@
-# doWill
+# OpenD / doWill
 
-doWill is the new Rust rewrite workspace for OpenD.
+`doWill` is the Rust rewrite workspace for OpenD, a local-first coding agent with a shared Rust runtime, Rust CLI, Tauri desktop backend, and React/TypeScript desktop UI.
 
-后续迁移开发只以这一份文档为准：
+## Current Execution Entry
 
-- [OpenD Rust 迁移开发文档](MIGRATION_DEVELOPMENT_PLAN.zh-CN.md)
+The implementation source of truth is the code, tests, smoke scripts, and release checklist in this workspace.
 
-目标技术栈：
+- [Release checklist](docs/release-checklist.md)
+- [Desktop smoke checklist](docs/desktop-smoke-checklist.zh-CN.md)
+- [Development plan](DEVELOPMENT_PLAN.zh-CN.md)
+- [Deep research report](deep-research-report.md)
+
+## Stack
 
 ```text
-Rust Core + Rust CLI + Tauri Desktop + TypeScript UI + future Rust/Go Cloud
+Rust Core Runtime
+Rust CLI
+Tauri Desktop Backend
+React + TypeScript Desktop UI
+Future local plugin / MCP extension boundary
+Future Rust or Go cloud boundary
 ```
 
-旧 Python OpenD 只作为功能基线、行为参考和测试参考。新项目源码后续直接在 `doWill` 下创建。
+The old Python OpenD implementation is only a behavior and migration reference. New development should happen directly in this workspace.
 
-## 当前进度
+## Repository Layout
 
-- M1 已启动：Cargo workspace 与第一批 Rust crates 已创建。
-- `opend-protocol` 已包含事件、工具、权限、session、usage 等共享协议类型。
-- `opend-cli` 已有最小 CLI 入口，可用于版本输出和基础命令占位。
-- M2 已启动：配置加载、环境变量覆盖、credential store 和 tracing 初始化已接入。
-- M3 已启动：`opend-tools` crate 已创建，8 个核心本地工具已有第一版实现和测试。
-- M4 已启动：`opend-session` crate 已创建，本地 session、checkpoint、restore、undo 和旧 Python session 迁移已有第一版实现和测试。
-- M5 已启动：`opend-model` 已接入 OpenAI-compatible provider、streaming 和 token/cost 统计。
-- M6 已启动：`opend-core` 已接入 agent runtime、tool loop、permission gate、event transport 和 cancellation。
-- M7 已启动：`opend-cli` 已接入交互循环、slash commands、session resume、checkpoint/undo 和 runtime event 渲染。
-- M8 已启动：`opend-desktop` 与 TypeScript UI 已接入 Tauri backend、session/file/diff/settings/permission 基础能力。
-- M9 已启动：desktop app metadata、runtime logs、crash logs、release scripts、signing hooks 和 packaging workflow 已接入。
-- M10 已启动：plugin manifest、tool provider、MCP adapter 位置、remote session/event trait 和 team permission context 已预留。
+```text
+crates/
+  opend-protocol      Shared event, tool, permission, session, error, plugin/MCP types
+  opend-core          Agent runtime, event emission, tool orchestration, permission integration
+  opend-model         OpenAI-compatible model provider
+  opend-tools         Built-in local tools, patch/diff, command execution, MCP boundary
+  opend-session       Local sessions, events, checkpoints, restore, undo, bundles
+  opend-config        Global/project/env configuration and diagnostics
+  opend-context       OPEND.md, project map, compact runtime context
+  opend-credentials   Credential resolution and redaction
+  opend-cli           CLI entry point and product commands
+  opend-desktop       Tauri backend and desktop IPC
+apps/
+  desktop-ui          React + Vite desktop UI
+scripts/
+  build-release.*     Release build scripts
+  smoke-cli.*         CLI smoke verification scripts
+docs/
+  adr/                Architecture decision records
+  *.md                v1 planning, release, security, and smoke documentation
+```
+
+## Verification
+
+Run the baseline checks before and after changes:
+
+```powershell
+cargo test --workspace
+cargo check -p opend-desktop
+npm run test --prefix apps/desktop-ui
+npm run build --prefix apps/desktop-ui
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\smoke-cli.ps1
+```
+
+CLI smoke also verifies machine-readable output for non-interactive commands. Use `--json` when CI or automation needs stable structured data:
+
+```powershell
+target\debug\opend.exe --json --project . doctor
+target\debug\opend.exe --json --project . sessions --limit 20
+target\debug\opend.exe --json --project . credentials status openai-compatible
+```
+
+For Bash environments:
+
+```bash
+bash scripts/smoke-cli.sh
+```
+
+For a lightweight release check without building the desktop bundle:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-release.ps1 -SkipInstall -SkipDesktop
+```
+
+## Development Rules
+
+- Keep `opend-core` as the runtime source of truth.
+- CLI and Desktop must reuse the same core, tools, session, permission, and config semantics.
+- Desktop UI must not directly write project files or execute commands.
+- File mutations must stay hash-, diff-, checkpoint-, and permission-aware.
+- Secrets must not appear in debug output, logs, events, UI, or test fixtures.
+- Update the v1 plan or the relevant ADR when changing architecture, release behavior, protocol shape, security policy, or workflow acceptance criteria.

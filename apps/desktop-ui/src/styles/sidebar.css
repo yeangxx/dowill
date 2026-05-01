@@ -1,0 +1,306 @@
+/* ====== OpenD sidebar ====== */
+.app-sidebar .sidebar-session-item {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-height: 34px;
+    padding: 7px 9px;
+    color: var(--muted);
+    font-size: 12px;
+    border: 1px solid transparent;
+    border-radius: var(--radius-sm);
+    background: transparent;
+    width: 100%;
+    text-align: left;
+}
+
+.app-sidebar .sidebar-session-item:hover,
+.app-sidebar .sidebar-session-item.active {
+    background: var(--panel);
+    border-color: var(--border);
+    color: var(--text);
+}
+
+.app-sidebar .session-label,
+.app-sidebar .session-meta {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.app-sidebar .session-label {
+    font-size: 13px;
+    font-weight: 600;
+}
+
+.app-sidebar .session-meta {
+    color: var(--muted);
+    font-size: 11px;
+}
+
+.sidebar-project-group {
+    margin: 0;
+    display: flex;
+    flex-direction: column;
+}
+
+.sidebar-project-group + .sidebar-project-group {
+    border-top: 1px solid var(--border);
+    margin-top: 4px;
+    padding-top: 4px;
+}
+
+.sidebar-project-tree {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 0;
+    align-content: start;
+    margin-top: 4px;
+    padding-right: 2px;
+}
+
+.sidebar-project-header {
+    position: sticky;
+    top: 0;
+    z-index: 2;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-height: 34px;
+    padding: 5px 8px;
+    color: var(--muted);
+    font-size: 12px;
+    font-weight: 600;
+    letter-spacing: 0;
+    cursor: pointer;
+    border: 1px solid transparent;
+    border-radius: 4px;
+    background: color-mix(in srgb, var(--panel) 96%, var(--bg));
+    backdrop-filter: blur(8px);
+    width: 100%;
+    flex-shrink: 0;
+    transition:
+        border-color 320ms ease,
+        background 320ms ease,
+        box-shadow 320ms ease;
+}
+
+.sidebar-project-toggle {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    flex: 1;
+    border: 0;
+    background: transparent;
+    color: inherit;
+    padding: 0;
+    text-align: left;
+}
+
+.sidebar-project-header.active {
+    border-color: var(--accent);
+    background: color-mix(in srgb, var(--accent) 6%, var(--panel));
+    box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 16%, transparent);
+}
+
+.sidebar-project-header:hover {
+    background: var(--panel-muted);
+    color: var(--text);
+}
+
+.sidebar-project-header .chevron {
+    display: inline-block;
+    width: 12px;
+    height: 12px;
+    flex-shrink: 0;
+    font-size: 10px;
+    line-height: 1;
+}
+
+.sidebar-project-header .chevron.open {
+    transform: rotate(90deg);
+}
+
+.sidebar-project-header .project-name {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    flex: 1;
+    min-width: 0;
+    font-weight: 700;
+    color: var(--text);
+    font-size: 13px;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+}
+
+.sidebar-project-header .project-count {
+    color: var(--muted);
+    font-size: 11px;
+    font-variant-numeric: tabular-nums;
+    flex-shrink: 0;
+}
+
+.project-active-dot {
+    display: inline-block;
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--accent);
+    flex-shrink: 0;
+    animation: dot-pulse 2s ease-in-out infinite;
+}
+
+@keyframes dot-pulse {
+    0%,
+    100% {
+        opacity: 1;
+    }
+    50% {
+        opacity: 0.4;
+    }
+}
+
+/* New conversation button inside each project header */
+.sidebar-new-chat-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 20px;
+    height: 20px;
+    border: 0;
+    border-radius: 3px;
+    background: transparent;
+    color: var(--muted);
+    font-size: 14px;
+    font-weight: 400;
+    cursor: pointer;
+    flex-shrink: 0;
+    padding: 0;
+    line-height: 1;
+    opacity: 0;
+    transition: all 200ms cubic-bezier(0.25, 0.46, 0.45, 0.94);
+}
+
+.sidebar-project-header:hover .sidebar-new-chat-btn {
+    opacity: 1;
+}
+
+.sidebar-new-chat-btn:hover {
+    background: var(--accent);
+    color: #fff;
+}
+
+/* Folder open button in sidebar */
+.sidebar-open-project-btn {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    width: 100%;
+    min-height: 38px;
+    padding: 8px 14px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--panel-muted);
+    color: var(--text);
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: all 160ms ease;
+}
+
+.sidebar-open-project-btn:hover {
+    background: var(--panel-raised);
+    border-color: var(--border-strong);
+}
+
+.sidebar-open-project-btn .folder-icon {
+    font-size: 15px;
+    line-height: 1;
+}
+
+.sidebar-session-list {
+    margin: 0;
+    padding: 4px 0 4px 16px;
+    overflow: hidden;
+    border-left: 2px solid var(--border);
+    margin-left: 12px;
+    transition:
+        opacity 240ms cubic-bezier(0.25, 0.46, 0.45, 0.94),
+        max-height 320ms cubic-bezier(0.25, 0.46, 0.45, 0.94);
+}
+
+.sidebar-draft-task {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-height: 30px;
+    padding: 6px 10px;
+    color: var(--text);
+    font-size: 12px;
+    font-weight: 600;
+    border-radius: var(--radius-sm);
+    background: color-mix(in srgb, var(--accent) 10%, transparent);
+}
+
+.sidebar-session-list.open {
+    max-height: none;
+    opacity: 1;
+}
+
+.sidebar-session-list.collapsed {
+    max-height: 0 !important;
+    opacity: 0;
+    padding-top: 0;
+    padding-bottom: 0;
+    border-left-color: transparent;
+}
+
+.sidebar-session-item {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-height: 34px;
+    padding: 7px 10px;
+    color: var(--muted);
+    font-size: 12px;
+    border: 0;
+    border-radius: var(--radius-sm);
+    background: transparent;
+    width: 100%;
+    text-align: left;
+    cursor: pointer;
+    transition: all 160ms ease;
+}
+
+.sidebar-session-item:hover {
+    background: var(--panel-muted);
+    color: var(--text);
+}
+
+.sidebar-session-item.active {
+    background: var(--panel-muted);
+    color: var(--text);
+}
+
+.sidebar-session-item .session-label {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 13px;
+    font-weight: 500;
+    color: inherit;
+}
+
+.sidebar-session-item .session-meta {
+    font-size: 11px;
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+}

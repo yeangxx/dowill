@@ -10,17 +10,25 @@ authors.workspace = true
 name = "opend"
 path = "src/main.rs"
 
+[lib]
+name = "opend_cli"
+path = "src/app.rs"
+
 [dependencies]
 anyhow.workspace = true
 async-trait.workspace = true
+chrono.workspace = true
 clap.workspace = true
 opend-config = { path = "../opend-config" }
+opend-app = { path = "../opend-app" }
 opend-core = { path = "../opend-core" }
 opend-credentials = { path = "../opend-credentials" }
 opend-model = { path = "../opend-model" }
 opend-protocol = { path = "../opend-protocol" }
 opend-session = { path = "../opend-session" }
 opend-tools = { path = "../opend-tools" }
+serde_json.workspace = true
+serde_yaml.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true

@@ -8,6 +8,7 @@ mod mcp;
 mod message;
 mod permission;
 mod plugin;
+mod security;
 mod session;
 mod tool;
 mod usage;
@@ -15,12 +16,12 @@ mod usage;
 pub use cloud::{
     PermissionContext, RemoteAuth, RemoteEndpoint, RemoteEventTransportKind, TeamContext,
 };
-pub use error::{ProtocolError, ProtocolResult};
+pub use error::{ErrorCode, ErrorEnvelope, ProtocolError, ProtocolResult};
 pub use event::{
     AssistantMessageCompletedPayload, CancelledPayload, CheckpointCreatedPayload, DonePayload,
     ErrorPayload, EventPayload, FileChangePayload, InterruptedPayload, PermissionResolvedPayload,
-    RunStartedPayload, RuntimeEvent, RuntimeEventType, TextDeltaPayload, ToolCallStartPayload,
-    ToolResultPayload, UsageUpdatedPayload,
+    RunStartedPayload, RuntimeEvent, RuntimeEventType, TextDeltaPayload, ToolCallCompletedPayload,
+    ToolCallDeltaPayload, ToolCallStartPayload, ToolResultPayload, UsageUpdatedPayload,
 };
 pub use ids::{ChangeId, CheckpointId, EventId, RequestId, RunId, SessionId, ToolCallId};
 pub use mcp::{McpAdapterConfig, McpServerConfig};
@@ -33,8 +34,10 @@ pub use plugin::{
     PluginEntrypoint, PluginManifest, PluginPermission, PluginToolManifest, ToolProviderKind,
     PLUGIN_SCHEMA_VERSION,
 };
+pub use security::{is_sensitive_path, path_escapes_project_root, path_risk_reason};
 pub use session::{
     CheckpointSummary, CreateSession, Session, SessionMessage, SessionQuery, SessionSummary,
+    TaskPlan, TaskPlanStatus, TaskPlanStep,
 };
 pub use tool::{
     CommandOutput, FileChange, PermissionLevel, ToolCall, ToolContext, ToolDefinition, ToolResult,

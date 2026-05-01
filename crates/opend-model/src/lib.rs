@@ -7,8 +7,8 @@ use futures_util::StreamExt;
 use opend_protocol::{Message, MessageRole, TokenUsage, ToolCall, ToolCallInfo, ToolDefinition};
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
-use std::{collections::BTreeMap, pin::Pin, time::Duration};
+use serde_json::{json, Map, Value};
+use std::{collections::BTreeMap, collections::BTreeSet, fmt, pin::Pin, time::Duration};
 use thiserror::Error;
 use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
@@ -102,13 +102,26 @@ pub trait ModelProvider: Send + Sync {
     ) -> ModelResult<ModelEventStream>;
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct OpenAICompatibleConfig {
     pub api_key: String,
     pub api_base: String,
     pub model: String,
     pub timeout: Duration,
     pub max_retries: usize,
+}
+
+impl fmt::Debug for OpenAICompatibleConfig {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("OpenAICompatibleConfig")
+            .field("api_key", &"[REDACTED]")
+            .field("api_base", &self.api_base)
+            .field("model", &self.model)
+            .field("timeout", &self.timeout)
+            .field("max_retries", &self.max_retries)
+            .finish()
+    }
 }
 
 impl OpenAICompatibleConfig {
@@ -140,15 +153,41 @@ impl OpenAICompatibleProvider {
     }
 
     fn request_body(&self, request: &ModelRequest) -> Value {
+        self.request_body_with_stream(request, true)
+    }
+
+    fn request_body_with_stream(&self, request: &ModelRequest, stream: bool) -> Value {
+        self.request_body_with_stream_schema(request, stream, ToolSchemaMode::Strict)
+    }
+
+    fn request_body_with_stream_schema(
+        &self,
+        request: &ModelRequest,
+        stream: bool,
+        schema_mode: ToolSchemaMode,
+    ) -> Value {
         let mut body = json!({
             "model": &self.config.model,
-            "stream": true,
-            "stream_options": {"include_usage": true},
+            "stream": stream,
             "messages": request.messages.iter().map(openai_message).collect::<Vec<_>>(),
         });
+        if stream {
+            body["stream_options"] = json!({"include_usage": true});
+        }
 
         if !request.tools.is_empty() {
-            body["tools"] = Value::Array(request.tools.iter().map(openai_tool).collect());
+            body["tools"] = Value::Array(
+                request
+                    .tools
+                    .iter()
+                    .map(|tool| match schema_mode {
+                        ToolSchemaMode::Strict => openai_tool(tool),
+                        ToolSchemaMode::Compatible => {
+                            openai_tool_with_mode(tool, ToolSchemaMode::Compatible)
+                        }
+                    })
+                    .collect(),
+            );
             body["tool_choice"] = Value::String("auto".to_owned());
         }
         if let Some(temperature) = request.temperature {
@@ -159,6 +198,55 @@ impl OpenAICompatibleProvider {
         }
 
         body
+    }
+
+    pub async fn smoke_test(&self, tools: Vec<ToolDefinition>) -> ModelResult<()> {
+        let request = ModelRequest {
+            messages: vec![Message {
+                role: MessageRole::User,
+                content: Some("Reply with ok.".to_owned()),
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+            }],
+            tools,
+            temperature: Some(0.0),
+            max_tokens: Some(8),
+        };
+        let body = self.request_body_with_stream_schema(&request, false, ToolSchemaMode::Strict);
+        match self.send_smoke_request(body).await {
+            Err(ModelError::HttpStatus { status, body })
+                if should_retry_with_compatible_tool_schema(status, &body) =>
+            {
+                self.send_smoke_request(self.request_body_with_stream_schema(
+                    &request,
+                    false,
+                    ToolSchemaMode::Compatible,
+                ))
+                .await
+            }
+            result => result,
+        }
+    }
+
+    async fn send_smoke_request(&self, body: Value) -> ModelResult<()> {
+        let mut builder = self
+            .client
+            .post(self.config.chat_completions_url())
+            .json(&body);
+        if !self.config.api_key.trim().is_empty() {
+            builder = builder.bearer_auth(&self.config.api_key);
+        }
+        let response = builder.send().await?;
+        if response.status().is_success() {
+            Ok(())
+        } else {
+            let status = response.status();
+            let body = response
+                .text()
+                .await
+                .unwrap_or_else(|error| error.to_string());
+            Err(ModelError::HttpStatus { status, body })
+        }
     }
 
     async fn send_stream_request(
@@ -222,7 +310,22 @@ impl ModelProvider for OpenAICompatibleProvider {
         cancellation: CancellationToken,
     ) -> ModelResult<ModelEventStream> {
         let body = self.request_body(&request);
-        let response = self.send_stream_request(body, &cancellation).await?;
+        let response = match self.send_stream_request(body, &cancellation).await {
+            Err(ModelError::HttpStatus { status, body })
+                if should_retry_with_compatible_tool_schema(status, &body) =>
+            {
+                self.send_stream_request(
+                    self.request_body_with_stream_schema(
+                        &request,
+                        true,
+                        ToolSchemaMode::Compatible,
+                    ),
+                    &cancellation,
+                )
+                .await?
+            }
+            result => result?,
+        };
         let mut chunks = response.bytes_stream();
 
         let output = stream! {
@@ -528,15 +631,191 @@ fn openai_message(message: &Message) -> Value {
     value
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ToolSchemaMode {
+    Strict,
+    Compatible,
+}
+
 fn openai_tool(tool: &ToolDefinition) -> Value {
+    openai_tool_with_mode(tool, ToolSchemaMode::Strict)
+}
+
+fn openai_tool_with_mode(tool: &ToolDefinition, schema_mode: ToolSchemaMode) -> Value {
+    let mut function = json!({
+        "name": &tool.name,
+        "description": &tool.description,
+        "parameters": match schema_mode {
+            ToolSchemaMode::Strict => openai_strict_schema(&tool.parameters_schema),
+            ToolSchemaMode::Compatible => openai_compatible_schema(&tool.parameters_schema),
+        },
+    });
+    if schema_mode == ToolSchemaMode::Strict {
+        function["strict"] = Value::Bool(true);
+    }
     json!({
         "type": "function",
-        "function": {
-            "name": &tool.name,
-            "description": &tool.description,
-            "parameters": &tool.parameters_schema,
-        }
+        "function": function
     })
+}
+
+fn openai_strict_schema(schema: &Value) -> Value {
+    strict_schema_value(schema, false)
+}
+
+fn openai_compatible_schema(schema: &Value) -> Value {
+    let Some(object) = schema.as_object() else {
+        return json!({"type": "object", "properties": {}});
+    };
+    if object.get("type").and_then(Value::as_str) != Some("object") {
+        return schema.clone();
+    }
+    let mut output = Map::new();
+    output.insert("type".to_owned(), Value::String("object".to_owned()));
+    if let Some(properties) = object.get("properties") {
+        if let Some(properties) = properties.as_object() {
+            output.insert(
+                "properties".to_owned(),
+                Value::Object(
+                    properties
+                        .iter()
+                        .map(|(property_name, property_schema)| {
+                            (
+                                property_name.clone(),
+                                compatible_schema_value(property_schema),
+                            )
+                        })
+                        .collect(),
+                ),
+            );
+        } else {
+            output.insert("properties".to_owned(), properties.clone());
+        }
+    } else {
+        output.insert("properties".to_owned(), Value::Object(Map::new()));
+    }
+    if let Some(required) = object.get("required") {
+        output.insert("required".to_owned(), required.clone());
+    }
+    Value::Object(output)
+}
+
+fn compatible_schema_value(schema: &Value) -> Value {
+    let Some(object) = schema.as_object() else {
+        return schema.clone();
+    };
+    let mut output = Map::new();
+    for (key, value) in object {
+        if !is_supported_schema_keyword(key) && !matches!(key.as_str(), "required") {
+            continue;
+        }
+        if key == "properties" {
+            let Some(properties) = value.as_object() else {
+                output.insert(key.clone(), value.clone());
+                continue;
+            };
+            output.insert(
+                key.clone(),
+                Value::Object(
+                    properties
+                        .iter()
+                        .map(|(property_name, property_schema)| {
+                            (
+                                property_name.clone(),
+                                compatible_schema_value(property_schema),
+                            )
+                        })
+                        .collect(),
+                ),
+            );
+            continue;
+        }
+        if key == "items" {
+            output.insert(key.clone(), compatible_schema_value(value));
+            continue;
+        }
+        output.insert(key.clone(), value.clone());
+    }
+    Value::Object(output)
+}
+
+fn strict_schema_value(schema: &Value, nullable: bool) -> Value {
+    let Some(object) = schema.as_object() else {
+        return schema.clone();
+    };
+    let original_required = object
+        .get("required")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect::<BTreeSet<_>>();
+
+    let mut output = Map::new();
+    for (key, value) in object {
+        if matches!(key.as_str(), "required" | "additionalProperties") {
+            continue;
+        }
+        if !is_supported_schema_keyword(key) {
+            continue;
+        }
+        if key == "properties" {
+            let Some(properties) = value.as_object() else {
+                output.insert(key.clone(), value.clone());
+                continue;
+            };
+            let mut normalized = Map::new();
+            for (property_name, property_schema) in properties {
+                normalized.insert(
+                    property_name.clone(),
+                    strict_schema_value(
+                        property_schema,
+                        !original_required.contains(property_name.as_str()),
+                    ),
+                );
+            }
+            output.insert(key.clone(), Value::Object(normalized));
+            output.insert(
+                "required".to_owned(),
+                Value::Array(properties.keys().cloned().map(Value::String).collect()),
+            );
+            output.insert("additionalProperties".to_owned(), Value::Bool(false));
+            continue;
+        }
+        if key == "items" {
+            output.insert(key.clone(), strict_schema_value(value, false));
+            continue;
+        }
+        output.insert(key.clone(), value.clone());
+    }
+
+    if nullable {
+        make_nullable(&mut output);
+    }
+    Value::Object(output)
+}
+
+fn is_supported_schema_keyword(key: &str) -> bool {
+    matches!(
+        key,
+        "type" | "properties" | "items" | "enum" | "description" | "anyOf"
+    )
+}
+
+fn make_nullable(schema: &mut Map<String, Value>) {
+    match schema.get_mut("type") {
+        Some(Value::String(kind)) => {
+            let kind = std::mem::take(kind);
+            schema.insert(
+                "type".to_owned(),
+                Value::Array(vec![Value::String(kind), Value::String("null".to_owned())]),
+            );
+        }
+        Some(Value::Array(kinds)) if !kinds.iter().any(|kind| kind.as_str() == Some("null")) => {
+            kinds.push(Value::String("null".to_owned()));
+        }
+        _ => {}
+    }
 }
 
 fn is_retryable_status(status: StatusCode) -> bool {
@@ -545,6 +824,28 @@ fn is_retryable_status(status: StatusCode) -> bool {
 
 fn retry_delay(attempt: usize) -> Duration {
     Duration::from_millis(200 * attempt as u64)
+}
+
+fn should_retry_with_compatible_tool_schema(status: StatusCode, body: &str) -> bool {
+    if !status.is_client_error()
+        || matches!(
+            status,
+            StatusCode::UNAUTHORIZED
+                | StatusCode::FORBIDDEN
+                | StatusCode::NOT_FOUND
+                | StatusCode::TOO_MANY_REQUESTS
+        )
+    {
+        return false;
+    }
+    let lower = body.to_ascii_lowercase();
+    let schema_like = lower.contains("schema")
+        || lower.contains("strict")
+        || lower.contains("parameters")
+        || lower.contains("additionalproperties");
+    let tool_like =
+        lower.contains("tool") || lower.contains("function") || lower.contains("apply_patch");
+    schema_like && tool_like
 }
 
 #[cfg(test)]
@@ -590,6 +891,155 @@ mod tests {
         assert_eq!(body["messages"][1]["tool_call_id"], "call-1");
         assert_eq!(body["tools"][0]["function"]["name"], "read_file");
         assert_eq!(body["tool_choice"], "auto");
+    }
+
+    #[test]
+    fn tool_schema_is_normalized_for_strict_openai_functions() {
+        let tool = ToolDefinition {
+            name: "apply_patch".to_owned(),
+            description: "Apply patch".to_owned(),
+            parameters_schema: json!({
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "patch": {"type": "string"},
+                    "dry_run": {"type": "boolean"}
+                },
+                "required": ["path", "patch"]
+            }),
+            permission_level: PermissionLevel::Write,
+        };
+
+        let value = openai_tool(&tool);
+        let parameters = &value["function"]["parameters"];
+
+        assert_eq!(value["function"]["strict"], true);
+        assert_eq!(parameters["additionalProperties"], false);
+        let required = parameters["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<BTreeSet<_>>();
+        assert_eq!(required, BTreeSet::from(["path", "patch", "dry_run"]));
+        assert_eq!(
+            parameters["properties"]["dry_run"]["type"],
+            json!(["boolean", "null"])
+        );
+    }
+
+    #[test]
+    fn strict_tool_schema_drops_unsupported_validation_keywords() {
+        let tool = ToolDefinition {
+            name: "read_file".to_owned(),
+            description: "Read".to_owned(),
+            parameters_schema: json!({
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "Workspace-relative path."},
+                    "start_line": {"type": "integer", "minimum": 1}
+                },
+                "required": ["path"]
+            }),
+            permission_level: PermissionLevel::Read,
+        };
+
+        let value = openai_tool(&tool);
+        let start_line = &value["function"]["parameters"]["properties"]["start_line"];
+
+        assert_eq!(start_line["type"], json!(["integer", "null"]));
+        assert!(start_line.get("minimum").is_none());
+    }
+
+    #[test]
+    fn compatible_tool_schema_preserves_original_required_fields() {
+        let tool = ToolDefinition {
+            name: "apply_patch".to_owned(),
+            description: "Apply patch".to_owned(),
+            parameters_schema: json!({
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "patch": {"type": "string", "description": "Unified diff patch text."},
+                    "dry_run": {"type": "boolean"},
+                    "timeout": {"type": "integer", "minimum": 1}
+                },
+                "required": ["path", "patch"]
+            }),
+            permission_level: PermissionLevel::Write,
+        };
+
+        let value = openai_tool_with_mode(&tool, ToolSchemaMode::Compatible);
+        let parameters = &value["function"]["parameters"];
+
+        assert!(value["function"].get("strict").is_none());
+        assert_eq!(parameters["required"], json!(["path", "patch"]));
+        assert!(parameters.get("additionalProperties").is_none());
+        assert_eq!(parameters["properties"]["dry_run"]["type"], "boolean");
+        assert!(parameters["properties"]["timeout"].get("minimum").is_none());
+    }
+
+    #[test]
+    fn schema_fallback_only_retries_tool_schema_client_errors() {
+        assert!(should_retry_with_compatible_tool_schema(
+            StatusCode::BAD_REQUEST,
+            "Invalid schema for function apply_patch"
+        ));
+        assert!(should_retry_with_compatible_tool_schema(
+            StatusCode::BAD_REQUEST,
+            "tools[0].function.parameters is invalid"
+        ));
+
+        assert!(!should_retry_with_compatible_tool_schema(
+            StatusCode::UNAUTHORIZED,
+            "invalid api key"
+        ));
+        assert!(!should_retry_with_compatible_tool_schema(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate limit"
+        ));
+        assert!(!should_retry_with_compatible_tool_schema(
+            StatusCode::NOT_FOUND,
+            "model not found"
+        ));
+        assert!(!should_retry_with_compatible_tool_schema(
+            StatusCode::BAD_REQUEST,
+            "missing required field messages"
+        ));
+    }
+
+    #[test]
+    fn non_stream_request_body_omits_stream_options() {
+        let provider =
+            OpenAICompatibleProvider::new(OpenAICompatibleConfig::new("sk-test", "gpt-test"))
+                .unwrap();
+        let request = ModelRequest {
+            messages: vec![Message {
+                role: MessageRole::User,
+                content: Some("ping".to_owned()),
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+            }],
+            tools: Vec::new(),
+            temperature: Some(0.0),
+            max_tokens: Some(8),
+        };
+
+        let body = provider.request_body_with_stream(&request, false);
+
+        assert_eq!(body["stream"], false);
+        assert!(body.get("stream_options").is_none());
+    }
+
+    #[test]
+    fn config_debug_redacts_api_key() {
+        let debug = format!(
+            "{:?}",
+            OpenAICompatibleConfig::new("sk-secret123456789", "gpt-test")
+        );
+
+        assert!(debug.contains("[REDACTED]"));
+        assert!(!debug.contains("sk-secret123456789"));
     }
 
     #[test]

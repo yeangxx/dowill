@@ -1,6 +1,7 @@
 param(
     [string]$RustToolchain = "stable",
     [switch]$SkipTests,
+    [switch]$SkipInstall,
     [switch]$SkipDesktop
 )
 
@@ -19,8 +20,10 @@ function Invoke-Step {
     & $Command
 }
 
-Invoke-Step "Install desktop UI dependencies" {
-    npm install --prefix apps/desktop-ui
+if (-not $SkipInstall) {
+    Invoke-Step "Install desktop UI dependencies" {
+        npm ci --prefix apps/desktop-ui
+    }
 }
 
 Invoke-Step "Build desktop UI" {
@@ -31,6 +34,10 @@ if (-not $SkipTests) {
     Invoke-Step "Run Rust tests" {
         cargo "+$RustToolchain" test --workspace
     }
+}
+
+Invoke-Step "Check desktop crate" {
+    cargo "+$RustToolchain" check -p opend-desktop
 }
 
 Invoke-Step "Build CLI release binary" {
@@ -81,6 +88,19 @@ if (Test-Path $BundleRoot) {
 
 foreach ($Artifact in $Artifacts) {
     & (Join-Path $PSScriptRoot "sign-artifact.ps1") -ArtifactPath $Artifact
+}
+
+if ($Artifacts.Count -gt 0) {
+    $ChecksumPath = Join-Path $Root "target/release/checksums-windows.txt"
+    if (Test-Path $ChecksumPath) {
+        Remove-Item -LiteralPath $ChecksumPath
+    }
+    foreach ($Artifact in $Artifacts) {
+        $Hash = Get-FileHash -Algorithm SHA256 -LiteralPath $Artifact
+        $Relative = Resolve-Path -LiteralPath $Artifact -Relative
+        Add-Content -LiteralPath $ChecksumPath -Value "$($Hash.Hash.ToLowerInvariant())  $Relative"
+    }
+    Write-Host "Checksums: $ChecksumPath"
 }
 
 Write-Host "Release artifacts:"

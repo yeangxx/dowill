@@ -48,6 +48,25 @@ impl PluginManifest {
                 "plugin version is required".to_owned(),
             ));
         }
+        for tool in &self.tools {
+            if tool.name.trim().is_empty() {
+                return Err(ProtocolError::InvalidJson(
+                    "plugin tool name is required".to_owned(),
+                ));
+            }
+            if tool.description.trim().is_empty() {
+                return Err(ProtocolError::InvalidJson(
+                    "plugin tool description is required".to_owned(),
+                ));
+            }
+        }
+        for permission in &self.permissions {
+            if permission.name.trim().is_empty() {
+                return Err(ProtocolError::InvalidJson(
+                    "plugin permission name is required".to_owned(),
+                ));
+            }
+        }
         Ok(())
     }
 }
@@ -118,7 +137,11 @@ mod tests {
                 parameters_schema: json!({"type": "object"}),
                 permission_level: PermissionLevel::Read,
             }],
-            permissions: Vec::new(),
+            permissions: vec![PluginPermission {
+                name: "filesystem.read".to_owned(),
+                level: PermissionLevel::Read,
+                reason: Some("Read workspace files".to_owned()),
+            }],
             metadata: Value::Null,
         };
 
@@ -126,6 +149,41 @@ mod tests {
         let encoded = serde_json::to_string(&manifest).unwrap();
         let decoded = serde_json::from_str::<PluginManifest>(&encoded).unwrap();
         assert_eq!(decoded, manifest);
+    }
+
+    #[test]
+    fn plugin_manifest_has_stable_json_shape() {
+        let manifest = PluginManifest {
+            schema_version: PLUGIN_SCHEMA_VERSION.to_owned(),
+            id: "example.plugin".to_owned(),
+            name: "Example".to_owned(),
+            version: "0.1.0".to_owned(),
+            description: Some("Demo plugin".to_owned()),
+            author: None,
+            entrypoint: PluginEntrypoint::Command {
+                command: vec!["node".to_owned(), "plugin.js".to_owned()],
+                env: BTreeMap::new(),
+            },
+            tools: vec![PluginToolManifest {
+                name: "echo".to_owned(),
+                description: "Echo input".to_owned(),
+                parameters_schema: json!({"type": "object"}),
+                permission_level: PermissionLevel::Read,
+            }],
+            permissions: vec![PluginPermission {
+                name: "network".to_owned(),
+                level: PermissionLevel::Execute,
+                reason: Some("Calls localhost helper".to_owned()),
+            }],
+            metadata: Value::Null,
+        };
+
+        let value = serde_json::to_value(&manifest).unwrap();
+
+        assert_eq!(value["schema_version"], PLUGIN_SCHEMA_VERSION);
+        assert_eq!(value["entrypoint"]["kind"], "command");
+        assert_eq!(value["tools"][0]["permission_level"], "read");
+        assert_eq!(value["permissions"][0]["level"], "execute");
     }
 
     #[test]
@@ -142,6 +200,35 @@ mod tests {
             },
             tools: Vec::new(),
             permissions: Vec::new(),
+            metadata: Value::Null,
+        };
+
+        assert!(manifest.validate().is_err());
+    }
+
+    #[test]
+    fn plugin_manifest_rejects_empty_tool_and_permission_names() {
+        let manifest = PluginManifest {
+            schema_version: PLUGIN_SCHEMA_VERSION.to_owned(),
+            id: "example.plugin".to_owned(),
+            name: "Example".to_owned(),
+            version: "0.1.0".to_owned(),
+            description: None,
+            author: None,
+            entrypoint: PluginEntrypoint::Http {
+                url: "http://127.0.0.1".to_owned(),
+            },
+            tools: vec![PluginToolManifest {
+                name: " ".to_owned(),
+                description: "Echo input".to_owned(),
+                parameters_schema: json!({"type": "object"}),
+                permission_level: PermissionLevel::Read,
+            }],
+            permissions: vec![PluginPermission {
+                name: " ".to_owned(),
+                level: PermissionLevel::Read,
+                reason: None,
+            }],
             metadata: Value::Null,
         };
 

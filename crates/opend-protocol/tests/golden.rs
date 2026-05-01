@@ -1,6 +1,8 @@
 use chrono::{TimeZone, Utc};
 use opend_protocol::{
-    EventId, EventPayload, RunId, RuntimeEvent, RuntimeEventType, SessionId, TextDeltaPayload,
+    ErrorCode, ErrorEnvelope, ErrorPayload, EventId, EventPayload, RunId, RuntimeEvent,
+    RuntimeEventType, SessionId, TextDeltaPayload, ToolCallCompletedPayload, ToolCallId,
+    ToolCallInfo,
 };
 use serde_json::json;
 
@@ -34,6 +36,28 @@ fn terminal_event_detection_matches_protocol() {
 }
 
 #[test]
+fn serializes_error_envelope_with_stable_code() {
+    let payload = ErrorPayload {
+        error: "permission denied for tool call run_command".to_owned(),
+        envelope: Some(ErrorEnvelope::new(
+            ErrorCode::PermissionDenied,
+            "permission denied for tool call run_command",
+        )),
+    };
+
+    assert_eq!(
+        serde_json::to_value(payload).unwrap(),
+        json!({
+            "error": "permission denied for tool call run_command",
+            "envelope": {
+                "code": "permission_denied",
+                "message": "permission denied for tool call run_command"
+            }
+        })
+    );
+}
+
+#[test]
 fn deserializes_text_delta_payload_without_falling_back_to_run_started() {
     let value = json!({
         "id": "event-1",
@@ -50,5 +74,34 @@ fn deserializes_text_delta_payload_without_falling_back_to_run_started() {
     let event: RuntimeEvent = serde_json::from_value(value).unwrap();
     assert_eq!(event.event_type, RuntimeEventType::TextDelta);
     assert!(matches!(event.payload, EventPayload::TextDelta(_)));
+    event.validate().unwrap();
+}
+
+#[test]
+fn deserializes_tool_call_completed_payload_without_start_ambiguity() {
+    let value = json!({
+        "id": "event-1",
+        "run_id": "run-1",
+        "session_id": "session-1",
+        "sequence": 1,
+        "timestamp": "2026-04-30T00:00:00Z",
+        "type": "tool_call_completed",
+        "payload": {
+            "tool_call_info": {
+                "id": "call-1",
+                "name": "read_file",
+                "arguments": "{\"path\":\"README.md\"}"
+            }
+        }
+    });
+
+    let event: RuntimeEvent = serde_json::from_value(value).unwrap();
+    assert_eq!(event.event_type, RuntimeEventType::ToolCallCompleted);
+    assert!(matches!(
+        event.payload,
+        EventPayload::ToolCallCompleted(ToolCallCompletedPayload {
+            tool_call_info: ToolCallInfo { ref id, .. },
+        }) if *id == ToolCallId::from("call-1")
+    ));
     event.validate().unwrap();
 }

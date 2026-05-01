@@ -5,7 +5,8 @@ use chrono::{DateTime, NaiveDateTime, Utc};
 use opend_core::{CoreError, CoreResult, SessionStore};
 use opend_protocol::{
     CheckpointId, CheckpointSummary, CreateSession, Message, MessageRole, RuntimeEvent, Session,
-    SessionId, SessionMessage, SessionQuery, SessionSummary, TokenUsage, ToolCallId, ToolCallInfo,
+    SessionId, SessionMessage, SessionQuery, SessionSummary, TaskPlan, TaskPlanStatus, TokenUsage,
+    ToolCallId, ToolCallInfo,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -24,6 +25,10 @@ pub enum SessionError {
     SessionNotFound(String),
     #[error("checkpoint not found: {0}")]
     CheckpointNotFound(String),
+    #[error("session already exists: {0}")]
+    SessionAlreadyExists(String),
+    #[error("unsupported session bundle schema version: {0}")]
+    UnsupportedBundleSchema(u32),
     #[error("io error at {path}: {source}")]
     Io {
         path: String,
@@ -78,6 +83,50 @@ pub struct LocalCheckpoint {
     pub metadata: LocalCheckpointMetadata,
     pub messages: Vec<SessionMessage>,
     pub usage: TokenUsage,
+}
+
+pub const SESSION_BUNDLE_SCHEMA_VERSION: u32 = 1;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionHistoryQuery {
+    pub session_id: SessionId,
+    #[serde(default)]
+    pub event_tail: Option<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SessionHistory {
+    pub session: Session,
+    pub checkpoints: Vec<LocalCheckpointMetadata>,
+    pub events: Vec<RuntimeEvent>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionEventQuery {
+    pub session_id: SessionId,
+    #[serde(default)]
+    pub tail: Option<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SessionEventPage {
+    pub session_id: SessionId,
+    pub events: Vec<RuntimeEvent>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SessionBundle {
+    pub schema_version: u32,
+    pub session: Session,
+    #[serde(default)]
+    pub checkpoints: Vec<LocalCheckpoint>,
+    #[serde(default)]
+    pub events: Vec<RuntimeEvent>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ImportBundleOptions {
+    pub overwrite: bool,
 }
 
 impl LocalCheckpoint {
@@ -138,12 +187,60 @@ impl LocalSessionStore {
         self.save_session(&session)
     }
 
+    pub fn add_session_cost(&self, id: &SessionId, cost_usd: f64) -> SessionResult<()> {
+        let mut session = self.load(id)?;
+        session.cost_usd += cost_usd;
+        session.updated_at = Utc::now();
+        self.save_session(&session)
+    }
+
+    pub fn set_task_plan(&self, id: &SessionId, mut plan: TaskPlan) -> SessionResult<TaskPlan> {
+        let mut session = self.load(id)?;
+        plan.updated_at = Utc::now();
+        session.plan = Some(plan.clone());
+        session.updated_at = Utc::now();
+        self.save_session(&session)?;
+        Ok(plan)
+    }
+
+    pub fn update_task_plan_step(
+        &self,
+        id: &SessionId,
+        step_id: u64,
+        status: TaskPlanStatus,
+    ) -> SessionResult<TaskPlan> {
+        let mut session = self.load(id)?;
+        let Some(plan) = session.plan.as_mut() else {
+            return Err(SessionError::InvalidLegacy(
+                "session plan is missing".to_owned(),
+            ));
+        };
+        let Some(step) = plan.steps.iter_mut().find(|step| step.id == step_id) else {
+            return Err(SessionError::InvalidLegacy(format!(
+                "plan step not found: {step_id}"
+            )));
+        };
+        step.status = status;
+        plan.updated_at = Utc::now();
+        let plan = plan.clone();
+        session.updated_at = Utc::now();
+        self.save_session(&session)?;
+        Ok(plan)
+    }
+
+    pub fn clear_task_plan(&self, id: &SessionId) -> SessionResult<()> {
+        let mut session = self.load(id)?;
+        session.plan = None;
+        session.updated_at = Utc::now();
+        self.save_session(&session)
+    }
+
     pub fn load(&self, id: &SessionId) -> SessionResult<Session> {
         let path = self.session_path(id);
         if !path.exists() {
             return Err(SessionError::SessionNotFound(id.as_str().to_owned()));
         }
-        read_json(&path)
+        read_session_file(&path)
     }
 
     pub fn find_session(&self, query: &str) -> SessionResult<Option<Session>> {
@@ -178,17 +275,13 @@ impl LocalSessionStore {
         project_path: Option<&str>,
         limit: Option<u64>,
     ) -> SessionResult<Vec<SessionSummary>> {
-        let mut sessions = if self.index_path().exists() {
-            read_json::<Vec<SessionSummary>>(&self.index_path())?
-        } else {
-            self.scan_sessions()?
-        };
+        let mut sessions = self.read_index_or_scan()?;
 
         if let Some(project_path) = project_path {
             sessions.retain(|session| session.project_path == project_path);
         }
 
-        sessions.sort_by(|left, right| right.updated_at.cmp(&left.updated_at));
+        sessions.sort_by_key(|session| std::cmp::Reverse(session.updated_at));
         if let Some(limit) = limit {
             sessions.truncate(limit as usize);
         }
@@ -262,7 +355,7 @@ impl LocalSessionStore {
             let checkpoint = read_json::<LocalCheckpoint>(&path)?;
             checkpoints.push(checkpoint.metadata);
         }
-        checkpoints.sort_by(|left, right| right.created_at.cmp(&left.created_at));
+        checkpoints.sort_by_key(|checkpoint| std::cmp::Reverse(checkpoint.created_at));
         Ok(checkpoints)
     }
 
@@ -294,6 +387,100 @@ impl LocalSessionStore {
             .next()
             .ok_or_else(|| SessionError::CheckpointNotFound("latest".to_owned()))?;
         self.restore_checkpoint(session_id, &latest.id)
+    }
+
+    pub fn session_history(&self, query: SessionHistoryQuery) -> SessionResult<SessionHistory> {
+        let session = self.load(&query.session_id)?;
+        let checkpoints = self.list_checkpoints(&query.session_id)?;
+        let events = self
+            .session_events(SessionEventQuery {
+                session_id: query.session_id,
+                tail: query.event_tail,
+            })?
+            .events;
+        Ok(SessionHistory {
+            session,
+            checkpoints,
+            events,
+        })
+    }
+
+    pub fn session_events(&self, query: SessionEventQuery) -> SessionResult<SessionEventPage> {
+        let path = self.event_log_path(&query.session_id);
+        if !path.exists() {
+            return Ok(SessionEventPage {
+                session_id: query.session_id,
+                events: Vec::new(),
+            });
+        }
+        let text = fs::read_to_string(&path).map_err(|source| SessionError::Io {
+            path: path.display().to_string(),
+            source,
+        })?;
+        let lines = text.lines().collect::<Vec<_>>();
+        let start = query
+            .tail
+            .map(|tail| lines.len().saturating_sub(tail))
+            .unwrap_or(0);
+        let mut events = Vec::new();
+        for line in &lines[start..] {
+            events.push(
+                serde_json::from_str::<RuntimeEvent>(line).map_err(|source| {
+                    SessionError::Json {
+                        path: path.display().to_string(),
+                        source,
+                    }
+                })?,
+            );
+        }
+        Ok(SessionEventPage {
+            session_id: query.session_id,
+            events,
+        })
+    }
+
+    pub fn export_bundle(&self, session_id: &SessionId) -> SessionResult<SessionBundle> {
+        let session = self.load(session_id)?;
+        let checkpoints = self
+            .list_checkpoints(session_id)?
+            .into_iter()
+            .map(|checkpoint| self.load_checkpoint(session_id, &checkpoint.id))
+            .collect::<SessionResult<Vec<_>>>()?;
+        let events = self
+            .session_events(SessionEventQuery {
+                session_id: session_id.clone(),
+                tail: None,
+            })?
+            .events;
+        Ok(SessionBundle {
+            schema_version: SESSION_BUNDLE_SCHEMA_VERSION,
+            session,
+            checkpoints,
+            events,
+        })
+    }
+
+    pub fn import_bundle(
+        &self,
+        bundle: SessionBundle,
+        options: ImportBundleOptions,
+    ) -> SessionResult<SessionId> {
+        if bundle.schema_version != SESSION_BUNDLE_SCHEMA_VERSION {
+            return Err(SessionError::UnsupportedBundleSchema(bundle.schema_version));
+        }
+        if self.session_path(&bundle.session.id).exists() && !options.overwrite {
+            return Err(SessionError::SessionAlreadyExists(
+                bundle.session.id.as_str().to_owned(),
+            ));
+        }
+
+        let session_id = bundle.session.id.clone();
+        self.save_session(&bundle.session)?;
+        for checkpoint in bundle.checkpoints {
+            self.save_checkpoint(&checkpoint)?;
+        }
+        self.write_events(&session_id, &bundle.events)?;
+        Ok(session_id)
     }
 
     pub fn migrate_python_sessions(
@@ -343,22 +530,41 @@ impl LocalSessionStore {
             if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
                 continue;
             }
-            let session = read_json::<Session>(&path)?;
+            let session = read_session_file(&path)?;
             sessions.push(summary_for(&session));
         }
         Ok(sessions)
     }
 
+    fn read_index_or_scan(&self) -> SessionResult<Vec<SessionSummary>> {
+        if !self.index_path().exists() {
+            return self.scan_sessions();
+        }
+        match read_json::<Vec<SessionSummary>>(&self.index_path()) {
+            Ok(index) => Ok(index),
+            Err(SessionError::Json { .. }) => {
+                let sessions = self.scan_sessions()?;
+                write_json(&self.index_path(), &sessions)?;
+                Ok(sessions)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     fn update_index(&self, session: &Session) -> SessionResult<()> {
         let mut index = if self.index_path().exists() {
-            read_json::<Vec<SessionSummary>>(&self.index_path())?
+            match read_json::<Vec<SessionSummary>>(&self.index_path()) {
+                Ok(index) => index,
+                Err(SessionError::Json { .. }) => self.scan_sessions()?,
+                Err(error) => return Err(error),
+            }
         } else {
             Vec::new()
         };
 
         index.retain(|summary| summary.id != session.id);
         index.push(summary_for(session));
-        index.sort_by(|left, right| right.updated_at.cmp(&left.updated_at));
+        index.sort_by_key(|session| std::cmp::Reverse(session.updated_at));
         write_json(&self.index_path(), &index)
     }
 
@@ -388,7 +594,7 @@ impl LocalSessionStore {
         self.root.join("events")
     }
 
-    fn event_log_path(&self, id: &SessionId) -> PathBuf {
+    pub fn event_log_path(&self, id: &SessionId) -> PathBuf {
         self.events_dir()
             .join(format!("{}.jsonl", safe_id(id.as_str())))
     }
@@ -405,6 +611,24 @@ impl LocalSessionStore {
         self.checkpoint_dir(session_id)
             .join(format!("{}.json", safe_id(checkpoint_id.as_str())))
     }
+
+    fn write_events(&self, session_id: &SessionId, events: &[RuntimeEvent]) -> SessionResult<()> {
+        self.ensure_dirs()?;
+        let path = self.event_log_path(session_id);
+        let mut text = String::new();
+        for event in events {
+            let line = serde_json::to_string(event).map_err(|source| SessionError::Json {
+                path: path.display().to_string(),
+                source,
+            })?;
+            text.push_str(&line);
+            text.push('\n');
+        }
+        fs::write(&path, text).map_err(|source| SessionError::Io {
+            path: path.display().to_string(),
+            source,
+        })
+    }
 }
 
 #[async_trait]
@@ -420,6 +644,7 @@ impl SessionStore for LocalSessionStore {
             usage: TokenUsage::default(),
             model_name: input.model_name,
             cost_usd: 0.0,
+            plan: None,
         };
         self.save_session(&session).map_err(CoreError::from)?;
         let _ = self.create_checkpoint(
@@ -442,6 +667,11 @@ impl SessionStore for LocalSessionStore {
 
     async fn add_usage(&self, id: SessionId, usage: TokenUsage) -> CoreResult<()> {
         self.add_session_usage(&id, &usage).map_err(CoreError::from)
+    }
+
+    async fn add_cost(&self, id: SessionId, cost_usd: f64) -> CoreResult<()> {
+        self.add_session_cost(&id, cost_usd)
+            .map_err(CoreError::from)
     }
 
     async fn append_event(&self, event: RuntimeEvent) -> CoreResult<()> {
@@ -497,6 +727,18 @@ fn summary_for(session: &Session) -> SessionSummary {
         usage: session.usage.clone(),
         model_name: session.model_name.clone(),
         cost_usd: session.cost_usd,
+        first_message: session
+            .messages
+            .iter()
+            .find(|m| m.message.role == MessageRole::User)
+            .and_then(|m| m.message.content.clone())
+            .map(|content| {
+                if content.len() > 80 {
+                    format!("{}...", &content[..80])
+                } else {
+                    content
+                }
+            }),
     }
 }
 
@@ -562,6 +804,14 @@ fn write_json<T: Serialize>(path: &Path, value: &T) -> SessionResult<()> {
     })
 }
 
+fn read_session_file(path: &Path) -> SessionResult<Session> {
+    match read_json::<Session>(path) {
+        Ok(session) => Ok(session),
+        Err(SessionError::Json { .. }) => parse_legacy_session(path),
+        Err(error) => Err(error),
+    }
+}
+
 fn parse_legacy_session(path: &Path) -> SessionResult<Session> {
     let data = read_json::<Value>(path)?;
     let id = data
@@ -592,20 +842,41 @@ fn parse_legacy_session(path: &Path) -> SessionResult<Session> {
             .unwrap_or_default()
             .to_owned(),
         messages,
-        usage: TokenUsage {
-            total_tokens: data
-                .get("total_tokens")
-                .and_then(Value::as_u64)
-                .unwrap_or(0),
-            ..TokenUsage::default()
-        },
+        usage: parse_legacy_usage(&data),
         model_name: data
             .get("model_name")
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_owned(),
         cost_usd: data.get("cost_usd").and_then(Value::as_f64).unwrap_or(0.0),
+        plan: None,
     })
+}
+
+fn parse_legacy_usage(data: &Value) -> TokenUsage {
+    if let Some(usage) = data.get("usage") {
+        return TokenUsage {
+            prompt_tokens: usage
+                .get("prompt_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            completion_tokens: usage
+                .get("completion_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            total_tokens: usage
+                .get("total_tokens")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+        };
+    }
+    TokenUsage {
+        total_tokens: data
+            .get("total_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+        ..TokenUsage::default()
+    }
 }
 
 fn parse_legacy_message(data: &Value) -> SessionResult<SessionMessage> {
@@ -755,6 +1026,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn history_events_and_bundle_round_trip() {
+        let source = tempdir().unwrap();
+        let target = tempdir().unwrap();
+        let store = LocalSessionStore::new(source.path()).unwrap();
+        let session = store
+            .create_session(CreateSession {
+                project_path: "project-a".to_owned(),
+                model_name: "gpt-test".to_owned(),
+            })
+            .await
+            .unwrap();
+        store
+            .append_message(session.id.clone(), user_message("hello"))
+            .await
+            .unwrap();
+        store
+            .append_event(RuntimeEvent::new(
+                RunId::from("run-1"),
+                session.id.clone(),
+                1,
+                EventPayload::TextDelta(TextDeltaPayload {
+                    text: "hi".to_owned(),
+                }),
+            ))
+            .await
+            .unwrap();
+
+        let history = store
+            .session_history(SessionHistoryQuery {
+                session_id: session.id.clone(),
+                event_tail: Some(10),
+            })
+            .unwrap();
+        assert_eq!(history.session.messages.len(), 1);
+        assert_eq!(history.events.len(), 1);
+        assert!(!history.checkpoints.is_empty());
+
+        let bundle = store.export_bundle(&session.id).unwrap();
+        assert_eq!(bundle.schema_version, SESSION_BUNDLE_SCHEMA_VERSION);
+
+        let imported_store = LocalSessionStore::new(target.path()).unwrap();
+        let imported = imported_store
+            .import_bundle(bundle.clone(), ImportBundleOptions::default())
+            .unwrap();
+        assert_eq!(imported, session.id);
+        assert!(matches!(
+            imported_store.import_bundle(bundle, ImportBundleOptions::default()),
+            Err(SessionError::SessionAlreadyExists(_))
+        ));
+
+        let imported_history = imported_store
+            .session_history(SessionHistoryQuery {
+                session_id: session.id,
+                event_tail: None,
+            })
+            .unwrap();
+        assert_eq!(imported_history.session.messages.len(), 1);
+        assert_eq!(imported_history.events.len(), 1);
+    }
+
+    #[tokio::test]
     async fn append_message_updates_session_json_and_index() {
         let dir = tempdir().unwrap();
         let store = LocalSessionStore::new(dir.path()).unwrap();
@@ -822,6 +1154,83 @@ mod tests {
         assert_eq!(listed[0].usage.total_tokens, 7);
     }
 
+    #[tokio::test]
+    async fn task_plan_create_update_and_clear_round_trips() {
+        let dir = tempdir().unwrap();
+        let store = LocalSessionStore::new(dir.path()).unwrap();
+        let session = store
+            .create_session(CreateSession {
+                project_path: "project-a".to_owned(),
+                model_name: "gpt-test".to_owned(),
+            })
+            .await
+            .unwrap();
+        let plan = TaskPlan {
+            goal: "Ship diagnostics".to_owned(),
+            steps: vec![opend_protocol::TaskPlanStep {
+                id: 1,
+                title: "Run doctor".to_owned(),
+                status: TaskPlanStatus::Pending,
+            }],
+            updated_at: Utc::now(),
+        };
+
+        store.set_task_plan(&session.id, plan).unwrap();
+        let updated = store
+            .update_task_plan_step(&session.id, 1, TaskPlanStatus::Done)
+            .unwrap();
+        assert_eq!(updated.steps[0].status, TaskPlanStatus::Done);
+        assert!(store.load(&session.id).unwrap().plan.is_some());
+
+        store.clear_task_plan(&session.id).unwrap();
+        assert!(store.load(&session.id).unwrap().plan.is_none());
+    }
+
+    #[tokio::test]
+    async fn list_sessions_rebuilds_legacy_index_with_naive_datetimes() {
+        let dir = tempdir().unwrap();
+        let store = LocalSessionStore::new(dir.path()).unwrap();
+        fs::write(
+            dir.path().join("legacy.json"),
+            json!({
+                "id": "legacy",
+                "created_at": "2026-04-30T12:00:00.000000",
+                "updated_at": "2026-04-30T12:01:00.000000",
+                "project_path": "project-a",
+                "messages": [
+                    {"role": "user", "content": "hello", "timestamp": "2026-04-30T12:00:00.000000"}
+                ],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 2, "total_tokens": 3},
+                "model_name": "gpt-test",
+                "cost_usd": 0.0
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("index.json"),
+            r#"[{"id":"legacy","created_at":"2026-04-30T12:00:00.000000","updated_at":"2026-04-30T12:01:00.000000","project_path":"project-a","message_count":1,"usage":{"total_tokens":3},"model_name":"gpt-test","cost_usd":0.0}]"#,
+        )
+        .unwrap();
+
+        let listed = store
+            .list_sessions(SessionQuery {
+                project_path: Some("project-a".to_owned()),
+                limit: Some(10),
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id.as_str(), "legacy");
+        assert_eq!(listed[0].usage.total_tokens, 3);
+        let rebuilt = read_json::<Vec<SessionSummary>>(&store.index_path()).unwrap();
+        assert_eq!(
+            rebuilt[0].updated_at.to_rfc3339(),
+            "2026-04-30T12:01:00+00:00"
+        );
+    }
+
     #[test]
     fn checkpoint_restore_and_undo_work() {
         let dir = tempdir().unwrap();
@@ -835,6 +1244,7 @@ mod tests {
             usage: TokenUsage::default(),
             model_name: "gpt-test".to_owned(),
             cost_usd: 0.0,
+            plan: None,
         };
         store.save_session(&session).unwrap();
         let checkpoint = store
@@ -865,6 +1275,7 @@ mod tests {
             usage: TokenUsage::default(),
             model_name: "m".to_owned(),
             cost_usd: 0.0,
+            plan: None,
         };
         let mut second = first.clone();
         second.id = SessionId::from("second");

@@ -1,0 +1,4 @@
+/* ====== New layout without right sidebar ====== */
+.cockpit-shell.codex-layout {
+    grid-template-columns: 260px minmax(0, 1fr);
+}

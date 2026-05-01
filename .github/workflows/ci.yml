@@ -1,0 +1,113 @@
+name: ci
+
+on:
+  push:
+    branches:
+      - main
+      - "codex/**"
+  pull_request:
+
+jobs:
+  build:
+    name: build-${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - windows-latest
+          - macos-latest
+          - ubuntu-22.04
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: apps/desktop-ui/package-lock.json
+
+      - name: Install Linux desktop dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf
+
+      - name: Install desktop UI dependencies
+        run: npm ci --prefix apps/desktop-ui
+
+      - name: Build desktop UI
+        run: npm run build --prefix apps/desktop-ui
+
+      - name: Test desktop UI
+        run: npm run test --prefix apps/desktop-ui
+
+      - name: Check Rust formatting
+        run: cargo fmt --all --check
+
+      - name: Lint Rust workspace
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Test Rust workspace
+        run: cargo test --workspace
+
+      - name: Check desktop crate
+        run: cargo check -p opend-desktop
+
+      - name: Run CLI smoke on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File scripts/smoke-cli.ps1
+
+      - name: Run CLI smoke on Unix
+        if: runner.os != 'Windows'
+        run: bash scripts/smoke-cli.sh
+
+      - name: Build CLI release binary
+        run: cargo build -p opend-cli --release
+
+      - name: Check Tauri desktop build on Windows
+        if: runner.os == 'Windows'
+        working-directory: crates/opend-desktop
+        run: ..\..\apps\desktop-ui\node_modules\.bin\tauri.cmd build --no-bundle
+
+      - name: Check Tauri desktop build on Unix
+        if: runner.os != 'Windows'
+        working-directory: crates/opend-desktop
+        run: ../../apps/desktop-ui/node_modules/.bin/tauri build --no-bundle
+
+      - name: Generate artifact checksums
+        shell: pwsh
+        run: |
+          $files = @()
+          foreach ($path in @("target/release/opend", "target/release/opend.exe")) {
+            if (Test-Path $path) { $files += Get-Item $path }
+          }
+          if (Test-Path "target/release/bundle") {
+            $files += Get-ChildItem "target/release/bundle" -Recurse -File |
+              Where-Object { $_.Extension -in ".exe", ".msi", ".dmg", ".deb", ".rpm" -or $_.Name -like "*.AppImage" }
+          }
+          $checksumPath = "target/release/checksums-${{ runner.os }}.txt"
+          if (Test-Path $checksumPath) { Remove-Item $checksumPath }
+          foreach ($file in $files) {
+            $hash = Get-FileHash -Algorithm SHA256 -LiteralPath $file.FullName
+            Add-Content -LiteralPath $checksumPath -Value "$($hash.Hash.ToLowerInvariant())  $($file.FullName)"
+          }
+
+      - name: Upload OS-specific artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: opend-${{ runner.os }}-${{ runner.arch }}
+          if-no-files-found: warn
+          path: |
+            target/release/opend
+            target/release/opend.exe
+            target/release/checksums-*.txt
+            target/release/bundle/**

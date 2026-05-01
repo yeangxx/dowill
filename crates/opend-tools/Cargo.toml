@@ -9,8 +9,10 @@ authors.workspace = true
 [dependencies]
 async-trait.workspace = true
 opend-core = { path = "../opend-core" }
+opend-credentials = { path = "../opend-credentials" }
 opend-protocol = { path = "../opend-protocol" }
 regex.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
@@ -21,4 +23,3 @@ tempfile.workspace = true
 
 [lints]
 workspace = true
-

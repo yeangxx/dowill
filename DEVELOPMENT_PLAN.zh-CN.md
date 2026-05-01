@@ -1,234 +1,121 @@
-﻿# OpenD 后续开发计划
+# OpenD v1 可用闭环开发计划
 
-本文档用于 `doWill` 后续开发执行。目标是把当前 Rust rewrite 从迁移骨架推进为接近 Codex 桌面版体验的本地优先 coding agent。
+本文档是当前 Rust/Tauri/React 工作区的开发主计划。代码、测试、smoke 脚本、release checklist 是交付事实来源；旧 Python OpenD 仅作为行为迁移参考。
 
-## 0. 总原则
+## 目标
 
-- Core 是唯一 runtime truth。
-- CLI 和 Desktop 复用同一套 core、tools、session、permission。
-- Desktop UI 只做展示和控制，不直接承担业务真相。
-- 所有文件写入、命令执行、patch、checkpoint、undo 必须走受控链路。
-- 所有用户可见状态通过 runtime event 表达。
-- 高风险能力必须覆盖失败路径测试。
+v1 的目标不是一次做完整扩展生态，而是先交付一个可验证、可审阅、可回滚的本地优先 coding agent 工作台：
 
-## M11: Session 状态闭环
+- Rust core 是运行时事实来源，CLI 和 Desktop 复用同一套 session、tool、permission、config 语义。
+- Desktop 提供 Codex/IDE 风格三栏工作台，支持任务输入、执行状态、权限审批、文件审阅、diff、保存、checkpoint、日志和诊断。
+- 所有文件写入保持 hash-aware、diff-aware、checkpoint-aware、permission-aware。
+- secret 不进入日志、事件、UI、测试 fixture 或调试输出。
+- 每个开发批次必须通过 Rust、Desktop UI、CLI smoke 和 release 相关检查。
 
-目标：确保对话、工具结果、usage 和事件都能可靠持久化与恢复。
+## 里程碑
 
-任务：
-- 为 `SessionStore` 增加保存或追加消息能力。
-- 在 agent run 中持久化 user、assistant、tool message。
-- 将 usage 聚合回 session。
-- 保持 session JSON 与 event jsonl 职责清晰。
-- 修正 resume 后上下文缺失的问题。
+### M1：基线收敛
 
-验收：
-- 普通对话后 reload session 能看到 user + assistant。
-- tool call 后 reload 能看到 assistant tool call + tool message。
-- session list 的 message_count 和 usage 正确。
-- `cargo test --workspace --exclude opend-desktop` 通过。
+优先级：P0
 
-风险：
-- 事件日志和 session JSON 可能出现双写不一致，需要明确写入顺序。
-
-## M12: 文件修改统一链路
-
-目标：所有文件修改都经过 core/tools，不允许 Desktop 直接写项目文件。
-
-任务：
-- 改造 desktop `save_file`，移除直接 `std::fs::write`。
-- 统一 path safety、`.opendignore`、diff、hash、checkpoint。
-- 写入前自动创建 checkpoint。
-- 文件修改后发出 file change event。
-- 为 CLI、Desktop、Agent 共用同一写入 API。
+- 修复中文文档和 UI 文案编码问题。
+- README、release checklist、desktop smoke checklist 指向同一套当前入口。
+- 保留现有未提交工程状态，不回滚无关变更。
 
 验收：
-- Desktop 保存文件会生成 checkpoint。
-- 每次写入都有 before hash、after hash、diff。
-- ignored 文件不能写。
-- 越过 project root 的写入被拒绝。
 
-风险：
-- UI 编辑器需要携带文件 hash，否则会覆盖并发修改。
+- `README.md` 能明确指向本计划和验证命令。
+- `docs/desktop-smoke-checklist.zh-CN.md` 可直接用于人工验收。
+- UI 中不再出现 mojibake 文案。
 
-## M13: 权限系统升级
+### M2：Desktop 可用工作台
 
-目标：权限决策可解释，危险操作不会被静默执行。
+优先级：P0
 
-任务：
-- 定义更细的 action 类型：read、write、patch、command、shell、plugin。
-- 增加危险等级：read、write、execute、dangerous。
-- 实现 allow once、allow session、deny once。
-- 为 shell、删除、重置、密钥文件、越界路径标记危险。
-- Desktop 权限弹窗展示风险原因和参数摘要。
+- 保留左侧 Project/Sessions/Files，中间 Run Workspace，右侧 Inspector 的三栏结构。
+- Composer 支持任务提交和运行状态反馈。
+- Plan 面板使用正式输入框创建计划，不使用浏览器 prompt。
+- Permission 弹窗清晰展示 action、risk、reason、affected、payload，并支持 Allow、Session、Deny。
+- Changes/File Review 支持打开文件、编辑草稿、预览 diff、按 expected hash 保存；hash mismatch 时保留草稿并显示错误。
+- Terminal/Verification 展示工具事件、命令、退出码、耗时和验证状态。
 
 验收：
-- plan 模式拒绝写入和执行。
-- auto 模式仍阻断 dangerous。
-- allow session 不再只按工具名粗放放行。
-- 权限事件包含 action、dangerous、reason。
 
-风险：
-- 规则过严会影响体验，过松会破坏安全边界，需要测试覆盖常见命令。
+- 用户可以完成“输入任务 -> 查看运行事件 -> 审批权限 -> 审阅文件 diff -> 保存或回滚”的闭环。
+- 权限和文件写入路径不绕过 Rust backend。
 
-## M14: Patch 和 Diff 可靠化
+### M3：Codex/IDE 风格样式
 
-目标：让 patch 能用于真实代码修改，不误打 hunk。
+优先级：P1
 
-任务：
-- 替换当前简化 `unified_diff`。
-- 重写 `apply_unified_patch`，支持多 hunk 和 context 校验。
-- 支持 dry run、冲突结果、hash mismatch。
-- 处理 CRLF/LF 和 EOF newline。
-- 增加 patch conflict 的结构化错误。
+当前状态：实施中，作为 v1 beta 发布前的主要产品化收敛批次。
 
-验收：
-- 重复行 patch 不打错位置。
-- context mismatch 被拒绝。
-- dry run 不写文件。
-- hash mismatch 被拒绝。
-- 多 hunk patch 测试通过。
-
-风险：
-- 自研 patch 复杂度高，优先评估成熟 Rust crate。
-
-## M15: Agent Runtime 完整化
-
-目标：让 core 稳定完成多步 coding task。
-
-任务：
-- 处理 streaming tool call delta 事件。
-- 引入 system prompt 和 OPEND.md 上下文。
-- 实现 `/compact` 所需的 summary 接口。
-- 完善 cancellation：模型、工具、命令都可取消。
-- 明确 tool failure、permission deny、model interrupted 的恢复策略。
+- 本批次执行“视觉基线 + 视图语义收敛”：移除 macOS traffic lights，保留跨平台 Codex/OpenD 品牌区。
+- Files 与 Changes 拆分为独立工作区视图：Files 只负责目录浏览和打开文件，Changes 负责文件审阅、diff、保存、checkpoint 和变更事件。
+- 完整覆盖浅色/暗色主题 token，sidebar、topbar、tabs、panel、modal、diff、terminal、log、input、textarea、select 都必须可读。
+- 使用克制、高密度、低装饰的开发工具风格。
+- 固定三栏滚动边界和最小宽度，避免长路径、长日志、长 diff 导致布局重排。
+- 统一 button、tab、input、textarea、status pill、permission modal、diff/code block 的视觉状态。
+- 深浅主题都必须保持 code、diff、terminal、error 可读。
+- 右侧 Actions 必须触发真实 agent 请求，busy 时禁用，不保留静态占位按钮。
+- Context 只展示真实 state：repository、session、permission、events、version，不显示假 branch 或 environment。
+- Integrations 明确标注为 v1 beta 未连接，不伪装为真实接入。
+- Task progress 必须从 runtime event 和 verification 推导；checkpoint-only 活动不能误判为 complete。
 
 验收：
-- 多轮 tool loop 稳定。
-- terminal event 每个 run 只出现一次。
-- cancellation 不丢已有消息。
-- tool failure 能进入下一轮模型判断或明确终止。
 
-风险：
-- 上下文构建会影响模型行为，需要 golden tests 或 fixture tests。
+- 首屏即是可操作工作台，不做 landing page 或营销式 hero。
+- 左上角不出现红黄绿 macOS 圆点或其他平台窗口装饰。
+- `Files` tab 和 `Changes` tab 不共享同一个 active 状态；打开文件后自动进入审阅视图。
+- 卡片圆角不超过 8px，不使用大面积渐变装饰。
+- 所有按钮、输入框和 tabs 有清晰 hover、disabled、focus-visible 状态。
+- Vite 页面和 Tauri dev 都要检查浅色/暗色主题、长路径、长日志、长 diff 的滚动边界。
 
-## M16: CLI 产品化
+### M4：验证和发布门禁
 
-目标：CLI 先成为完整可用入口。
+优先级：P0
 
-任务：
-- 完善 `config get/set/list`。
-- 增加 `sessions`、`resume`、`checkpoint`、`logs`、`doctor`。
-- 实现 `/compact`、`/diff`、`/log`。
-- 优化 streaming 渲染，避免 tool event 打断文本。
-- permission prompt 展示风险原因。
+每个批次必须运行：
 
-验收：
-- CLI 不依赖 Desktop 可完成基本 coding workflow。
-- 非交互命令不需要 API key。
-- `opend version`、`opend config --list`、`opend doctor` 可作为 smoke tests。
+```powershell
+cargo test --workspace
+cargo check -p opend-desktop
+npm run test --prefix apps/desktop-ui
+npm run build --prefix apps/desktop-ui
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\smoke-cli.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\build-release.ps1 -SkipInstall -SkipDesktop
+```
 
-风险：
-- 交互体验容易被事件输出打乱，需要统一 terminal renderer。
+候选发布还必须执行：
 
-## M17: Desktop Event UI
+- `docs/desktop-smoke-checklist.zh-CN.md`
+- `docs/release-checklist.md`
+- Windows signing dry-run 和 updater rollback drill 文档检查。
 
-目标：Desktop 成为 core 的可视化控制台。
+### M5：桌面人工 smoke 与视觉 QA
 
-任务：
-- UI 状态来自 backend snapshot + runtime events。
-- 增加 session、chat、tool timeline、permission、file tree、diff、checkpoint、logs 视图。
-- 修正中文文档和 UI 图标编码问题。
-- 文件编辑器保存时携带 hash。
-- 权限弹窗支持 allow once、allow session、deny。
+优先级：P0
 
-验收：
-- Desktop 不直接写项目文件。
-- UI 能展示 runtime event timeline。
-- diff review 能显示文件修改。
-- permission dialog 信息足够判断。
-
-风险：
-- 当前 UI 是直接 innerHTML 渲染，复杂后可能需要引入轻量状态管理或组件化。
-
-## M18: 构建与发布稳定
-
-目标：恢复全量 workspace 测试和桌面打包链路。
-
-任务：
-- 修复 Tauri build script 旧路径问题。
-- 清理并重新生成 desktop 权限/配置产物。
-- 确认 `tauri.conf.json` 中 UI 路径稳定。
-- 完善 release script 和 checklist。
-- 增加 Windows/macOS/Linux CI 构建。
+- 使用 Vite 页面检查 UI 基线、深浅主题、三栏滚动边界和长内容表现。
+- 使用 Tauri dev 检查真实 IPC：启动、新建 session、发送任务、停止任务、权限审批、打开文件、diff、save、checkpoint restore、logs、diagnostics、settings。
+- 对照 `codex_cc.png` 检查首屏是否是工作台、信息密度是否专业、是否无 macOS traffic lights、是否无 landing page。
 
 验收：
-- `cargo test --workspace` 通过。
-- `npm run build` 通过。
-- release script 能产出 CLI 和 Desktop artifact。
-- 日志、crash log、版本信息可检查。
 
-风险：
-- Tauri 平台依赖差异较大，需要分平台验证。
+- `docs/desktop-smoke-checklist.zh-CN.md` 的人工场景可逐项填写。
+- 任何自动化门禁失败都必须先修复，再进入人工 smoke。
+- 手工 smoke 发现的视觉或 IPC 问题必须回写本计划或相关 issue/记录。
 
-## M19: MCP 和插件边界
+## 样式规范
 
-目标：让预留的插件和 MCP skeleton 变成第一版可用扩展能力。
+- 布局：三栏工作台，左侧 260-286px，中间最小 520px，右侧 380-430px。
+- 字体：系统 UI 字体；代码、diff、日志使用等宽字体。
+- 颜色：中性背景、清晰边框、少量 accent；danger/success 只用于状态语义。
+- 组件：按钮、tabs、状态 pill、权限弹窗、diff/code block 使用统一 border、radius、padding。
+- 文案：中文和英文 catalog 都必须可读，不允许混入 mojibake。
 
-任务：
-- 实现 plugin manifest loader。
-- 校验 schema、权限声明和工具声明。
-- 实现 MCP server 启动、list tools、call tool。
-- 将 plugin/MCP tool 接入 permission engine。
-- 捕获 plugin/MCP stderr 和运行日志。
+## 不在本批次范围
 
-验收：
-- 至少一个 MCP server 可被加载。
-- MCP tool call 能产生 runtime event。
-- plugin manifest 无效时有明确错误。
-- core 不依赖 CLI/Desktop。
-
-风险：
-- 插件执行边界涉及安全和生命周期，需要先保持能力最小化。
-
-## 近期执行顺序
-
-第一批只做底座，不做 UI 大改。
-
-1. M11 Session 状态闭环。
-2. M12 文件修改统一链路。
-3. M13 权限系统升级。
-4. M14 Patch 和 Diff 可靠化。
-
-完成第一批后，再推进：
-
-1. M15 Agent Runtime 完整化。
-2. M16 CLI 产品化。
-3. M17 Desktop Event UI。
-
-最后处理：
-
-1. M18 构建与发布稳定。
-2. M19 MCP 和插件边界。
-
-## 开发检查清单
-
-每个里程碑完成前必须检查：
-
-- 是否破坏 core/CLI/Desktop 的依赖方向。
-- 是否绕过 permission。
-- 是否绕过 checkpoint。
-- 是否绕过 session truth。
-- 是否有失败路径测试。
-- 是否有用户可理解的错误信息。
-- 是否能被 runtime event 表达。
-
-## 当前已知问题
-
-- `opend-core` 修改 session 后没有保存回 session store。
-- Desktop `save_file` 直接写文件，绕过 tools 和 permission。
-- permission dangerous 标记目前固定为 false。
-- allow session 目前按工具名放行，粒度过粗。
-- 当前 diff/patch 实现过于简化。
-- 全量 `cargo test --workspace` 被 `opend-desktop` 的 Tauri 旧路径问题阻断。
-- README 和部分 UI 文本存在编码乱码。
+- 不实现真实 MCP/plugin/cloud 扩展能力。
+- 不新增 Tauri command 或 Rust 协议字段，除非测试暴露现有接口无法满足 v1 闭环。
+- 不恢复旧 migration development logs；旧 Python 迁移内容保留在 research/report 类文档中作为参考。

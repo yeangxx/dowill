@@ -1,0 +1,202 @@
+import { t } from "./i18n";
+import { formatError } from "./views";
+import type {
+  Checkpoint,
+  DesktopAppState,
+  ErrorDiagnostic,
+  ErrorEnvelope,
+  FileEntry,
+  InspectorTab,
+  LogEntry,
+  ModelDiagnosticReport,
+  RuntimeEvent,
+  SessionMessage,
+  SessionSnapshot,
+  SessionSummary,
+  TaskPlan,
+  ThemeMode,
+} from "./types";
+
+const themeStorageKey = "opend.theme";
+
+export interface WorkbenchState {
+  app?: DesktopAppState;
+  sessions: SessionSummary[];
+  files: FileEntry[];
+  messages: SessionMessage[];
+  checkpoints: Checkpoint[];
+  timeline: RuntimeEvent[];
+  logs: LogEntry[];
+  modelDiagnostics?: ModelDiagnosticReport;
+  errorDiagnostic?: ErrorDiagnostic;
+  plan?: TaskPlan;
+  pendingPermission?: RuntimeEvent;
+  currentDirectory: string;
+  currentFile: string;
+  fileContent: string;
+  fileHash: string;
+  diffText: string;
+  selectedLogPath: string;
+  logContent: string;
+  error: string;
+  activeInspectorTab: InspectorTab;
+  theme: ThemeMode;
+  busy: boolean;
+}
+
+export type WorkbenchAction =
+  | { type: "bootstrap"; app: DesktopAppState; snapshot: SessionSnapshot; sessions: SessionSummary[]; files: FileEntry[]; logs: LogEntry[]; modelDiagnostics?: ModelDiagnosticReport }
+  | { type: "set_app"; app: DesktopAppState }
+  | { type: "set_sessions"; sessions: SessionSummary[] }
+  | { type: "set_files"; files: FileEntry[]; currentDirectory: string }
+  | { type: "set_snapshot"; snapshot: SessionSnapshot }
+  | { type: "set_logs"; logs: LogEntry[] }
+  | { type: "set_model_diagnostics"; modelDiagnostics?: ModelDiagnosticReport }
+  | { type: "set_error_diagnostic"; errorDiagnostic?: ErrorDiagnostic }
+  | { type: "set_file"; path: string; content: string; hash: string }
+  | { type: "clear_review_state" }
+  | { type: "set_diff"; diffText: string }
+  | { type: "set_log_content"; path: string; content: string }
+  | { type: "set_inspector_tab"; tab: InspectorTab }
+  | { type: "set_theme"; theme: ThemeMode }
+  | { type: "set_busy"; busy: boolean }
+  | { type: "clear_error" }
+  | { type: "set_error"; error: unknown }
+  | { type: "runtime_event"; event: RuntimeEvent }
+  | { type: "clear_permission" };
+
+export function createInitialState(theme = getInitialTheme()): WorkbenchState {
+  return {
+    sessions: [],
+    files: [],
+    messages: [],
+    checkpoints: [],
+    timeline: [],
+    logs: [],
+    currentDirectory: ".",
+    currentFile: "",
+    fileContent: "",
+    fileHash: "",
+    diffText: "",
+    selectedLogPath: "",
+    logContent: "",
+    error: "",
+    activeInspectorTab: "plan",
+    theme,
+    busy: false,
+  };
+}
+
+export function workbenchReducer(state: WorkbenchState, action: WorkbenchAction): WorkbenchState {
+  switch (action.type) {
+    case "bootstrap":
+      return {
+        ...state,
+        app: action.app,
+        sessions: action.sessions,
+        files: action.files,
+        logs: action.logs,
+        modelDiagnostics: action.modelDiagnostics,
+        messages: action.snapshot.messages,
+        checkpoints: action.snapshot.checkpoints,
+        timeline: action.snapshot.events,
+        plan: action.snapshot.plan,
+        error: "",
+        errorDiagnostic: undefined,
+      };
+    case "set_app":
+      return { ...state, app: action.app };
+    case "set_sessions":
+      return { ...state, sessions: action.sessions };
+    case "set_files":
+      return { ...state, files: action.files, currentDirectory: action.currentDirectory };
+    case "set_snapshot":
+      return {
+        ...state,
+        messages: action.snapshot.messages,
+        checkpoints: action.snapshot.checkpoints,
+        timeline: action.snapshot.events,
+        plan: action.snapshot.plan,
+      };
+    case "set_logs":
+      return { ...state, logs: action.logs };
+    case "set_model_diagnostics":
+      return { ...state, modelDiagnostics: action.modelDiagnostics };
+    case "set_error_diagnostic":
+      return { ...state, errorDiagnostic: action.errorDiagnostic };
+    case "set_file":
+      return { ...state, currentFile: action.path, fileContent: action.content, fileHash: action.hash, diffText: "" };
+    case "clear_review_state":
+      return {
+        ...state,
+        currentDirectory: ".",
+        currentFile: "",
+        fileContent: "",
+        fileHash: "",
+        diffText: "",
+        selectedLogPath: "",
+        logContent: "",
+        activeInspectorTab: "plan",
+      };
+    case "set_diff":
+      return { ...state, diffText: action.diffText };
+    case "set_log_content":
+      return { ...state, selectedLogPath: action.path, logContent: action.content };
+    case "set_inspector_tab":
+      return { ...state, activeInspectorTab: action.tab };
+    case "set_theme":
+      return { ...state, theme: action.theme };
+    case "set_busy":
+      return { ...state, busy: action.busy };
+    case "clear_error":
+      return { ...state, error: "", errorDiagnostic: undefined };
+    case "set_error":
+      return { ...state, error: formatError(action.error), errorDiagnostic: undefined };
+    case "runtime_event":
+      return applyRuntimeEvent(state, action.event);
+    case "clear_permission":
+      return { ...state, pendingPermission: undefined };
+    default:
+      return state;
+  }
+}
+
+export function applyRuntimeEvent(state: WorkbenchState, event: RuntimeEvent): WorkbenchState {
+  const next: WorkbenchState = { ...state, timeline: [...state.timeline, event].slice(-200) };
+  if (event.type === "permission_request") {
+    next.pendingPermission = event;
+  }
+  if (event.type === "permission_resolved") {
+    const payload = event.payload as { request_id?: string };
+    const pending = state.pendingPermission?.payload as { id?: string } | undefined;
+    if (payload.request_id && payload.request_id === pending?.id) {
+      next.pendingPermission = undefined;
+    }
+  }
+  if (event.type === "interrupted") {
+    const payload = event.payload as { error?: string; message?: string; envelope?: ErrorEnvelope };
+    next.error = formatError(payload.envelope ?? payload.error ?? payload.message ?? t("runtimeInterrupted"));
+  }
+  if (event.type === "cancelled") {
+    next.error = "";
+    next.errorDiagnostic = undefined;
+  }
+  if (event.type === "error") {
+    const payload = event.payload as { error?: string; envelope?: ErrorEnvelope };
+    next.error = formatError(payload.envelope ?? payload.error ?? t("runtimeError"));
+  }
+  return next;
+}
+
+export function getInitialTheme(): ThemeMode {
+  const stored = typeof localStorage !== "undefined" ? localStorage.getItem(themeStorageKey) : undefined;
+  if (stored === "light" || stored === "dark") {
+    return stored;
+  }
+  return "dark";
+}
+
+export function persistTheme(theme: ThemeMode) {
+  localStorage.setItem(themeStorageKey, theme);
+  document.documentElement.dataset.theme = theme;
+}

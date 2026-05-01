@@ -1,0 +1,285 @@
+//! Shared application wiring for CLI and desktop entry points.
+
+use anyhow::Result;
+use opend_config::AppConfig;
+use opend_core::{CostLedger, ModelPricing};
+use opend_credentials::{resolve_credential, CredentialScope};
+use opend_model::{OpenAICompatibleConfig, OpenAICompatibleProvider};
+use opend_protocol::{Action, ErrorCode, ErrorEnvelope};
+use opend_tools::ToolRuntimeConfig;
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CredentialScopeMode {
+    Project,
+    Global,
+}
+
+pub const PROJECT_ROOT_ENV: &str = "OPEND_PROJECT";
+pub const PROJECT_ROOT_MARKERS: &[&str] = &["AGENTS.md", ".git"];
+
+pub fn resolve_project_root_from(path: impl AsRef<Path>) -> Result<PathBuf> {
+    let current = canonical_project_dir(path.as_ref().to_path_buf())?;
+    if let Some(root) = nearest_project_root(&current) {
+        return Ok(root);
+    }
+    Ok(current)
+}
+
+pub fn resolve_project_root_with_env(
+    env_path: Option<PathBuf>,
+    current: impl AsRef<Path>,
+) -> Result<PathBuf> {
+    if let Some(path) = env_path {
+        return canonical_project_dir(path);
+    }
+    resolve_project_root_from(current)
+}
+
+fn canonical_project_dir(path: PathBuf) -> Result<PathBuf> {
+    let path = path.canonicalize()?;
+    if !path.is_dir() {
+        anyhow::bail!("project path is not a directory: {}", path.display());
+    }
+    Ok(path)
+}
+
+fn nearest_project_root(start: &Path) -> Option<PathBuf> {
+    start.ancestors().find_map(|candidate| {
+        PROJECT_ROOT_MARKERS
+            .iter()
+            .any(|marker| candidate.join(marker).exists())
+            .then(|| candidate.to_path_buf())
+    })
+}
+
+pub fn credential_scope(project_path: &Path, mode: CredentialScopeMode) -> CredentialScope {
+    CredentialScope {
+        project_path: match mode {
+            CredentialScopeMode::Project => Some(project_path.display().to_string()),
+            CredentialScopeMode::Global => None,
+        },
+    }
+}
+
+pub async fn build_model_provider<F>(
+    project_path: &Path,
+    config: &AppConfig,
+    scope_mode: CredentialScopeMode,
+    on_missing_api_key: F,
+) -> Result<OpenAICompatibleProvider>
+where
+    F: FnOnce(),
+{
+    let resolved = config.model.resolved();
+    let api_key = match resolve_credential(
+        credential_scope(project_path, scope_mode),
+        "openai-compatible",
+    )
+    .await
+    {
+        Ok((credential, _source)) => credential.expose_secret().to_owned(),
+        Err(_) => {
+            let api_key = resolved.api_key.clone().unwrap_or_default();
+            if api_key.is_empty() {
+                on_missing_api_key();
+            }
+            api_key
+        }
+    };
+    let mut model_config = OpenAICompatibleConfig::new(api_key, resolved.default);
+    if let Some(api_base) = resolved.api_base {
+        model_config.api_base = api_base;
+    }
+    OpenAICompatibleProvider::new(model_config).map_err(Into::into)
+}
+
+pub async fn credential_source(
+    project_path: &Path,
+    config: &AppConfig,
+    scope_mode: CredentialScopeMode,
+) -> String {
+    match resolve_credential(
+        credential_scope(project_path, scope_mode),
+        "openai-compatible",
+    )
+    .await
+    {
+        Ok((_credential, source)) => source.to_owned(),
+        Err(_) if config.model.resolved().api_key.is_some() => "config".to_owned(),
+        Err(_) => "missing".to_owned(),
+    }
+}
+
+pub fn tool_runtime_config(project_path: &Path, config: &AppConfig) -> ToolRuntimeConfig {
+    let mut runtime_config = ToolRuntimeConfig::new(project_path);
+    runtime_config.max_file_size = config.context.max_file_size;
+    runtime_config.max_output_lines = config.context.max_output_lines as usize;
+    runtime_config.denied_command_patterns = config.permissions.denied_commands.clone();
+    runtime_config
+}
+
+pub fn cost_ledger(config: &AppConfig) -> CostLedger {
+    CostLedger::new(
+        config
+            .model
+            .pricing
+            .iter()
+            .map(|(model, pricing)| {
+                (
+                    model.clone(),
+                    ModelPricing {
+                        input_per_million: pricing.input_per_million,
+                        output_per_million: pricing.output_per_million,
+                    },
+                )
+            })
+            .collect(),
+    )
+}
+
+pub fn action_summary(action: &Action) -> String {
+    match action {
+        Action::Read { target } => format!("read {target}"),
+        Action::Write { path } => format!("write {path}"),
+        Action::Patch { path } => format!("patch {path}"),
+        Action::Shell { command } => format!("shell {command}"),
+        Action::Plugin { name } => format!("plugin {name}"),
+        Action::ToolCall { call } => format!("tool {} {}", call.name, call.arguments),
+        Action::FileWrite { path } => format!("write {path}"),
+        Action::Command { command, shell } => {
+            format!("command shell={shell} {}", command.join(" "))
+        }
+    }
+}
+
+pub fn cli_error_envelope(error: &anyhow::Error) -> ErrorEnvelope {
+    let message = format!("{error:#}");
+    ErrorEnvelope::new(classify_cli_error_message(&message), message)
+}
+
+pub fn classify_cli_error_message(message: &str) -> ErrorCode {
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("unknown config key")
+        || lower.contains("unknown permission mode")
+        || lower.contains("project path is not a directory")
+    {
+        ErrorCode::InvalidInput
+    } else if lower.contains("session not found") || lower.contains("no session found") {
+        ErrorCode::NotFound
+    } else if lower.contains("permission denied") {
+        ErrorCode::PermissionDenied
+    } else if lower.contains("config") {
+        ErrorCode::Config
+    } else if lower.contains("model") {
+        ErrorCode::Model
+    } else if lower.contains("tool") {
+        ErrorCode::Tool
+    } else if lower.contains("session") {
+        ErrorCode::Session
+    } else {
+        ErrorCode::Internal
+    }
+}
+
+pub fn desktop_error_envelope(error: impl std::fmt::Display) -> ErrorEnvelope {
+    let message = error.to_string();
+    ErrorEnvelope::new(classify_desktop_error_message(&message), message)
+}
+
+pub fn classify_desktop_error_message(message: &str) -> ErrorCode {
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("path escapes project root")
+        || lower.contains("path is not a file")
+        || lower.contains("path is not a directory")
+        || lower.contains("project path is not a directory")
+        || lower.contains("hash mismatch")
+    {
+        ErrorCode::InvalidInput
+    } else if lower.contains("permission denied") {
+        ErrorCode::PermissionDenied
+    } else if lower.contains("session not found") || lower.contains("no active session") {
+        ErrorCode::NotFound
+    } else if lower.contains("model") {
+        ErrorCode::Model
+    } else if lower.contains("tool") {
+        ErrorCode::Tool
+    } else if lower.contains("config") {
+        ErrorCode::Config
+    } else {
+        ErrorCode::Internal
+    }
+}
+
+pub fn set_nested_value(value: &mut Value, key: &str, new_value: Value) {
+    let parts = key.split('.').collect::<Vec<_>>();
+    let mut current = value;
+    for part in &parts[..parts.len().saturating_sub(1)] {
+        if !current.is_object() {
+            *current = Value::Object(Default::default());
+        }
+        current = current
+            .as_object_mut()
+            .unwrap()
+            .entry((*part).to_owned())
+            .or_insert_with(|| Value::Object(Default::default()));
+    }
+    if !current.is_object() {
+        *current = Value::Object(Default::default());
+    }
+    if let Some(last) = parts.last() {
+        current
+            .as_object_mut()
+            .unwrap()
+            .insert((*last).to_owned(), new_value);
+    }
+}
+
+pub fn parse_config_cli_value(value: &str) -> Value {
+    serde_yaml::from_str(value).unwrap_or_else(|_| Value::String(value.to_owned()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use tempfile::tempdir;
+
+    #[test]
+    fn project_root_resolves_from_target_release() {
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join("AGENTS.md"), "instructions").unwrap();
+        let nested = dir.path().join("target").join("release");
+        fs::create_dir_all(&nested).unwrap();
+
+        let resolved = resolve_project_root_from(&nested).unwrap();
+
+        assert_eq!(resolved, dir.path().canonicalize().unwrap());
+    }
+
+    #[test]
+    fn project_root_resolves_from_desktop_crate() {
+        let dir = tempdir().unwrap();
+        fs::create_dir_all(dir.path().join(".git")).unwrap();
+        let nested = dir.path().join("crates").join("opend-desktop");
+        fs::create_dir_all(&nested).unwrap();
+
+        let resolved = resolve_project_root_from(&nested).unwrap();
+
+        assert_eq!(resolved, dir.path().canonicalize().unwrap());
+    }
+
+    #[test]
+    fn project_root_env_override_wins_over_markers() {
+        let root = tempdir().unwrap();
+        fs::write(root.path().join("AGENTS.md"), "instructions").unwrap();
+        let override_dir = tempdir().unwrap();
+
+        let resolved =
+            resolve_project_root_with_env(Some(override_dir.path().to_path_buf()), root.path())
+                .unwrap();
+
+        assert_eq!(resolved, override_dir.path().canonicalize().unwrap());
+    }
+}

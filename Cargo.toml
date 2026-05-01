@@ -6,7 +6,9 @@ members = [
   "crates/opend-tools",
   "crates/opend-session",
   "crates/opend-config",
+  "crates/opend-context",
   "crates/opend-credentials",
+  "crates/opend-app",
   "crates/opend-cli",
   "crates/opend-desktop",
 ]
@@ -27,13 +29,15 @@ chrono = { version = "0.4", features = ["serde", "clock"] }
 clap = { version = "4.5", features = ["derive"] }
 futures-core = "0.3"
 futures-util = "0.3"
+keyring = "2.3"
 reqwest = { version = "0.12", default-features = false, features = ["json", "native-tls", "stream"] }
+regex = "1.10"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 serde_yaml = "0.9"
 tauri = { version = "2.0", features = [] }
 tauri-build = { version = "2.0", features = [] }
-regex = "1.10"
+tauri-plugin-dialog = "2"
 sha2 = "0.10"
 tempfile = "3.10"
 thiserror = "1.0"

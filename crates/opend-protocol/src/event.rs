@@ -2,9 +2,9 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    CheckpointId, EventId, FileChange, Message, PermissionDecision, PermissionRequest,
-    ProtocolError, ProtocolResult, RequestId, RunId, SessionId, TokenUsage, ToolCall, ToolCallId,
-    ToolResult,
+    CheckpointId, ErrorEnvelope, EventId, FileChange, Message, PermissionDecision,
+    PermissionRequest, ProtocolError, ProtocolResult, RequestId, RunId, SessionId, TokenUsage,
+    ToolCall, ToolCallId, ToolResult,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -14,6 +14,8 @@ pub enum RuntimeEventType {
     TextDelta,
     AssistantMessageCompleted,
     ToolCallStart,
+    ToolCallDelta,
+    ToolCallCompleted,
     PermissionRequest,
     PermissionResolved,
     ToolResult,
@@ -82,6 +84,8 @@ pub enum EventPayload {
     TextDelta(TextDeltaPayload),
     AssistantMessageCompleted(AssistantMessageCompletedPayload),
     ToolCallStart(ToolCallStartPayload),
+    ToolCallDelta(ToolCallDeltaPayload),
+    ToolCallCompleted(ToolCallCompletedPayload),
     PermissionRequest(PermissionRequestPayload),
     PermissionResolved(PermissionResolvedPayload),
     ToolResult(ToolResultPayload),
@@ -103,6 +107,8 @@ impl EventPayload {
                 RuntimeEventType::AssistantMessageCompleted
             }
             EventPayload::ToolCallStart(_) => RuntimeEventType::ToolCallStart,
+            EventPayload::ToolCallDelta(_) => RuntimeEventType::ToolCallDelta,
+            EventPayload::ToolCallCompleted(_) => RuntimeEventType::ToolCallCompleted,
             EventPayload::PermissionRequest(_) => RuntimeEventType::PermissionRequest,
             EventPayload::PermissionResolved(_) => RuntimeEventType::PermissionResolved,
             EventPayload::ToolResult(_) => RuntimeEventType::ToolResult,
@@ -122,6 +128,8 @@ impl EventPayload {
             EventPayload::TextDelta(_) => "TextDeltaPayload",
             EventPayload::AssistantMessageCompleted(_) => "AssistantMessageCompletedPayload",
             EventPayload::ToolCallStart(_) => "ToolCallStartPayload",
+            EventPayload::ToolCallDelta(_) => "ToolCallDeltaPayload",
+            EventPayload::ToolCallCompleted(_) => "ToolCallCompletedPayload",
             EventPayload::PermissionRequest(_) => "PermissionRequestPayload",
             EventPayload::PermissionResolved(_) => "PermissionResolvedPayload",
             EventPayload::ToolResult(_) => "ToolResultPayload",
@@ -161,6 +169,24 @@ pub struct AssistantMessageCompletedPayload {
 #[serde(deny_unknown_fields)]
 pub struct ToolCallStartPayload {
     pub tool_call: ToolCall,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ToolCallDeltaPayload {
+    pub index: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name_delta: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arguments_delta: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ToolCallCompletedPayload {
+    pub tool_call_info: crate::ToolCallInfo,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -213,19 +239,23 @@ pub struct CancelledPayload {
     pub message: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InterruptedPayload {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub envelope: Option<ErrorEnvelope>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ErrorPayload {
     pub error: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub envelope: Option<ErrorEnvelope>,
 }
 
 pub type PermissionRequestPayload = PermissionRequest;

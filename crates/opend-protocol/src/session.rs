@@ -23,6 +23,8 @@ pub struct Session {
     pub model_name: String,
     #[serde(default)]
     pub cost_usd: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<TaskPlan>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -47,6 +49,8 @@ pub struct SessionSummary {
     pub model_name: String,
     #[serde(default)]
     pub cost_usd: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_message: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -64,4 +68,33 @@ pub struct CheckpointSummary {
     pub created_at: DateTime<Utc>,
     pub label: String,
     pub message_count: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskPlan {
+    pub goal: String,
+    #[serde(default)]
+    pub steps: Vec<TaskPlanStep>,
+    #[serde(default = "utc_now")]
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskPlanStep {
+    pub id: u64,
+    pub title: String,
+    pub status: TaskPlanStatus,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskPlanStatus {
+    Pending,
+    Running,
+    Done,
+    Failed,
+}
+
+fn utc_now() -> DateTime<Utc> {
+    Utc::now()
 }
