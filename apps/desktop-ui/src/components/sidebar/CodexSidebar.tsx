@@ -1,5 +1,5 @@
 import type React from "react";
-import { useState } from "react";
+import { memo, useState } from "react";
 import {
   ChevronRight,
   Folder,
@@ -75,7 +75,7 @@ export function CodexSidebar({
     <aside
       className="app-sidebar"
       style={{ width: sidebarWidth }}
-      aria-label="OpenD navigation"
+      aria-label="DoWill navigation"
     >
       <div className="sidebar-resize-handle" onMouseDown={onResizeStart} />
 
@@ -83,9 +83,9 @@ export function CodexSidebar({
         <span className="brand-mark" aria-hidden="true">
           <PanelLeft size={15} />
         </span>
-        <strong>OpenD</strong>
+        <strong>DoWill</strong>
         <span className="muted">{app?.app_version ?? "0.1.0"}</span>
-        <span className="sr-only">OpenD {app?.app_version ?? "0.1.0"}</span>
+        <span className="sr-only">DoWill {app?.app_version ?? "0.1.0"}</span>
       </div>
 
       <button
@@ -141,7 +141,7 @@ export function CodexSidebar({
   );
 }
 
-function ProjectGroup({
+const ProjectGroup = memo(function ProjectGroup2({
   projectPath,
   sessions,
   activeProjectPath,
@@ -241,78 +241,78 @@ function ProjectGroup({
           )}
         </div>
       </div>
-      <div
-        className={`sidebar-session-list ${expanded ? "open" : "collapsed"}`}
-      >
-        {draftTask ? (
-          <div className="sidebar-draft-task">
-            <MessageSquarePlus size={13} aria-hidden="true" />
-            <span>{t("newTask")}</span>
-          </div>
-        ) : null}
-        {sessions.length === 0 && !draftTask ? (
-          <div className="sidebar-empty">{t("empty")}</div>
-        ) : (
-          sessions.map((session) => (
-            <div
-              key={session.id}
-              className={`sidebar-session-row ${
-                activeSessionId === session.id ? "active" : ""
-              }`}
-            >
-              <button
-                type="button"
-                className="sidebar-session-item"
-                onClick={() => onResume(session.id)}
-                disabled={busy}
+      <div className={`sidebar-session-list-wrapper ${expanded ? "open" : ""}`}>
+        <div
+          className={`sidebar-session-list ${expanded ? "open" : "collapsed"}`}
+        >
+          {draftTask ? (
+            <div className="sidebar-draft-task">
+              <MessageSquarePlus size={13} aria-hidden="true" />
+              <span>{t("newTask")}</span>
+            </div>
+          ) : null}
+          {sessions.length === 0 && !draftTask ? (
+            <div className="sidebar-empty">{t("empty")}</div>
+          ) : (
+            sessions.map((session) => (
+              <div
+                key={session.id}
+                className={`sidebar-session-row ${
+                  activeSessionId === session.id ? "active" : ""
+                }`}
               >
-                <span className="session-label">
-                  {sessionTitle(session)}
-                </span>
-                <span className="session-meta">
-                  {shortPath(session.project_path)} task ·{" "}
-                  {session.message_count} msg · {session.total_tokens} tok
-                </span>
-              </button>
-              {deletingSessionId === session.id ? (
-                <div className="sidebar-delete-confirm">
+                <button
+                  type="button"
+                  className="sidebar-session-item"
+                  onClick={() => onResume(session.id)}
+                  disabled={busy}
+                >
+                  <span className="session-label">{sessionTitle(session)}</span>
+                  <span className="session-meta">
+                    {shortPath(session.project_path)} task ·{" "}
+                    {session.message_count} msg · {session.total_tokens} tok
+                  </span>
+                </button>
+                {deletingSessionId === session.id ? (
+                  <div className="sidebar-delete-confirm">
+                    <button
+                      type="button"
+                      className="sidebar-action-btn danger"
+                      onClick={() => {
+                        onDeleteSession(session.id);
+                        setDeletingSessionId(null);
+                      }}
+                      disabled={busy}
+                    >
+                      <Trash2 size={12} aria-hidden="true" />
+                    </button>
+                    <button
+                      type="button"
+                      className="sidebar-action-btn"
+                      onClick={() => setDeletingSessionId(null)}
+                    >
+                      <X size={12} aria-hidden="true" />
+                    </button>
+                  </div>
+                ) : (
                   <button
                     type="button"
-                    className="sidebar-action-btn danger"
-                    onClick={() => {
-                      onDeleteSession(session.id);
-                      setDeletingSessionId(null);
+                    className="sidebar-session-delete"
+                    aria-label={t("deleteSession")}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setDeletingSessionId(session.id);
                     }}
                     disabled={busy}
                   >
                     <Trash2 size={12} aria-hidden="true" />
                   </button>
-                  <button
-                    type="button"
-                    className="sidebar-action-btn"
-                    onClick={() => setDeletingSessionId(null)}
-                  >
-                    <X size={12} aria-hidden="true" />
-                  </button>
-                </div>
-              ) : (
-                <button
-                  type="button"
-                  className="sidebar-session-delete"
-                  aria-label={t("deleteSession")}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    setDeletingSessionId(session.id);
-                  }}
-                  disabled={busy}
-                >
-                  <Trash2 size={12} aria-hidden="true" />
-                </button>
-              )}
-            </div>
-          ))
-        )}
+                )}
+              </div>
+            ))
+          )}
+        </div>
       </div>
     </section>
   );
-}
+});

@@ -1,10 +1,4 @@
-import {
-  ChevronDown,
-  CircleStop,
-  Languages,
-  Moon,
-  Sun,
-} from "lucide-react";
+import { ChevronDown, CircleStop, Languages, Moon, Sun } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { t } from "../../i18n";
 import type {
@@ -22,6 +16,8 @@ export function TaskTopbar({
   providers,
   activeProvider,
   activeModel,
+  busy,
+  hasActiveRun,
   onPermissionMode,
   onModelChange,
   onStop,
@@ -36,6 +32,8 @@ export function TaskTopbar({
   providers: ProviderDraft[];
   activeProvider?: string;
   activeModel?: string;
+  busy: boolean;
+  hasActiveRun: boolean;
   onPermissionMode: (value: PermissionMode) => void;
   onModelChange: (provider: string, model: string) => void;
   onStop: () => void;
@@ -95,7 +93,14 @@ export function TaskTopbar({
           <Languages size={15} aria-hidden="true" />
           <span>{locale === "zh-CN" ? "EN" : "ZH"}</span>
         </button>
-        <button type="button" className="command danger" onClick={onStop}>
+        <button
+          type="button"
+          className="command danger"
+          onClick={onStop}
+          style={{ visibility: hasActiveRun ? "visible" : "hidden" }}
+          tabIndex={hasActiveRun ? 0 : -1}
+          aria-hidden={!hasActiveRun}
+        >
           <CircleStop size={14} aria-hidden="true" />
           <span>{t("stop")}</span>
         </button>

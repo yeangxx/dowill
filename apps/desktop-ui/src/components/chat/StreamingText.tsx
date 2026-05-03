@@ -1,38 +1,19 @@
-export function StreamingText({ text }: { text: string }) {
-  const lines = text.split("\n");
+interface StreamingTextProps {
+  text: string;
+}
+
+/**
+ * Renders streaming assistant text during active generation.
+ * Intentionally simple — no code-block parsing — because:
+ * 1. The text is temporary; the final ChatMessage renders full markdown.
+ * 2. Parsing code fences mid-stream causes span→pre DOM remounts (visual flash).
+ */
+export function StreamingText({ text }: StreamingTextProps) {
+  if (!text) return null;
   return (
-    <>
-      {lines.map((line, i) => {
-        if (line.startsWith("```") && i < lines.length - 1) {
-          const endIdx = lines.findIndex(
-            (l, j) => j > i && l.startsWith("```"),
-          );
-          if (endIdx > i) {
-            const code = lines.slice(i + 1, endIdx).join("\n");
-            return (
-              <pre
-                key={i}
-                className="json"
-                style={{
-                  margin: "8px 0",
-                  whiteSpace: "pre-wrap",
-                  fontSize: 13,
-                }}
-              >
-                {code}
-              </pre>
-            );
-          }
-        }
-        if (line.startsWith("```")) return null;
-        return (
-          <span key={i}>
-            {line}
-            {i < lines.length - 1 && "\n"}
-          </span>
-        );
-      })}
+    <div className="streaming-text-body">
+      {text}
       <span className="streaming-cursor" />
-    </>
+    </div>
   );
 }

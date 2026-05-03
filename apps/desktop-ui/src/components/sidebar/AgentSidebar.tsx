@@ -81,7 +81,7 @@ export function AgentSidebar({
       >
         <PanelRight size={17} aria-hidden="true" />
         <span className={`agent-status ${runView.status}`} aria-hidden="true" />
-        <span>OpenD</span>
+        <span>DoWill</span>
       </button>
       <div
         className="agent-sidebar-content"
@@ -94,10 +94,13 @@ export function AgentSidebar({
               <Bot size={22} aria-hidden="true" />
             </span>
             <div>
-              <strong>OpenD-1</strong>
+              <strong>DoWill-1</strong>
               <span>{app?.model ?? runView.title}</span>
             </div>
-            <span className={`agent-status ${runView.status}`} aria-hidden="true" />
+            <span
+              className={`agent-status ${runView.status}`}
+              aria-hidden="true"
+            />
           </div>
           <p>{t("agentDescription")}</p>
           <div className="agent-state-grid">

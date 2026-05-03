@@ -1,4 +1,102 @@
 /* ====== OpenD chat view ====== */
+
+/* --- Message bookmarks --- */
+.msg-bookmarks-layout {
+    display: flex;
+    min-height: 0;
+}
+
+.msg-bookmarks {
+    flex: 0 0 160px;
+    min-width: 0;
+    overflow-y: auto;
+    border-right: 1px solid color-mix(in srgb, var(--border) 50%, transparent);
+    padding: 8px 0;
+    position: sticky;
+    top: 0;
+    align-self: flex-start;
+    max-height: 100%;
+}
+
+.msg-bookmarks-inner {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+}
+
+.msg-bookmark {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    width: 100%;
+    min-height: 30px;
+    padding: 5px 10px;
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+    color: var(--muted);
+    font-size: 11px;
+    line-height: 1.4;
+    text-align: left;
+    cursor: pointer;
+    transition:
+        background 120ms ease,
+        color 120ms ease;
+}
+
+.msg-bookmark:hover {
+    background: var(--panel-muted);
+    color: var(--text);
+}
+
+.msg-bookmark.active {
+    background: color-mix(in srgb, var(--accent) 10%, transparent);
+    color: var(--text);
+}
+
+.msg-bookmark-pin {
+    flex-shrink: 0;
+    width: 5px;
+    height: 5px;
+    border-radius: 50%;
+    background: var(--border);
+    transition: background 120ms ease;
+}
+
+.msg-bookmark:hover .msg-bookmark-pin {
+    background: var(--muted);
+}
+
+.msg-bookmark.active .msg-bookmark-pin {
+    background: var(--accent);
+}
+
+.msg-bookmark-text {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.msg-bookmarks-content {
+    flex: 1;
+    min-width: 0;
+}
+
+/* Highlight animation when jumping to a bookmarked message */
+@keyframes bookmark-flash {
+    0% {
+        background: color-mix(in srgb, var(--accent) 14%, transparent);
+    }
+    100% {
+        background: transparent;
+    }
+}
+
+.bookmark-highlight {
+    animation: bookmark-flash 1.2s ease-out;
+}
+
 .codex-chat {
     display: flex;
     flex-direction: column;
@@ -30,7 +128,7 @@
     align-items: center;
     gap: 10px;
     min-height: 44px;
-    max-width: 900px;
+    max-width: min(960px, 100%);
     margin: 0 auto;
     padding: 8px 20px;
     color: var(--text);
@@ -102,7 +200,7 @@
     display: grid;
     grid-template-columns: minmax(0, 1.1fr) minmax(280px, 0.9fr);
     gap: 12px;
-    max-width: 900px;
+    max-width: min(960px, 100%);
     margin: 0 auto;
     padding: 0 20px 14px;
 }
@@ -261,40 +359,47 @@
 
 .codex-composer {
     border-top: 1px solid var(--border);
-    padding: 14px 20px 18px;
+    padding: 16px 20px 20px;
     background: var(--panel);
 }
 
 .codex-composer-form {
     display: flex;
-    gap: 10px;
+    gap: 12px;
     align-items: flex-end;
-    background: var(--panel-muted);
+    background: var(--surface);
     border: 1px solid var(--border);
-    border-radius: var(--radius-lg);
-    padding: 6px 6px 6px 16px;
-    transition: border-color 160ms ease;
+    border-radius: 12px;
+    padding: 8px 8px 8px 16px;
+    transition:
+        border-color 160ms ease,
+        box-shadow 160ms ease;
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.06);
 }
 
 .codex-composer-form:focus-within {
-    border-color: var(--border-strong);
+    border-color: var(--accent);
+    box-shadow:
+        0 2px 12px rgba(0, 0, 0, 0.1),
+        0 0 0 3px color-mix(in srgb, var(--accent) 15%, transparent);
 }
 
 .codex-composer textarea {
     flex: 1;
     min-height: 44px;
-    max-height: 160px;
+    max-height: 200px;
     resize: none;
     border: none;
     border-radius: 0;
     background: transparent;
     color: var(--text);
-    padding: 10px 0;
+    padding: 12px 0;
     font-family: inherit;
     font-size: 14px;
     line-height: 1.5;
     outline: none;
     transition: none;
+    overflow-y: auto;
 }
 
 .codex-composer textarea:focus {
@@ -307,10 +412,10 @@
 }
 
 .codex-send-btn {
-    min-height: 36px;
-    min-width: 36px;
+    min-height: 40px;
+    min-width: 40px;
     border: none;
-    border-radius: var(--radius-sm);
+    border-radius: 10px;
     background: var(--accent);
     color: #fff;
     font-weight: 700;
@@ -324,20 +429,29 @@
     justify-content: center;
 }
 
+.codex-send-btn:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--accent) 85%, black);
+    transform: scale(1.05);
+}
+
+.codex-send-btn:active:not(:disabled) {
+    transform: scale(0.95);
+}
+
 .codex-send-btn:disabled {
     opacity: 0.4;
     cursor: not-allowed;
 }
 
-/* OpenD task thread: override the earlier chat-bubble layout. */
+/* ====== Task thread: overrides for the codex-chat context ====== */
 .codex-chat .chat-message {
     display: grid;
-    grid-template-columns: 88px minmax(0, 1fr);
-    gap: 18px;
-    max-width: 840px;
+    grid-template-columns: auto minmax(0, 1fr);
+    gap: 12px;
+    max-width: min(960px, 100%);
     margin: 0 auto;
-    padding: 18px 0;
-    border-bottom: 1px solid var(--border);
+    padding: 16px 0;
+    border-bottom: 1px solid color-mix(in srgb, var(--border) 60%, transparent);
 }
 
 .codex-chat .chat-message-user,
@@ -355,27 +469,40 @@
 
 .codex-chat .thread-role {
     color: var(--muted);
-    font-size: 12px;
-    font-weight: 700;
+    font-size: 11px;
+    font-weight: 600;
     line-height: 1.6;
     text-align: right;
+    padding-top: 3px;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
 }
 
 .codex-chat .thread-content {
     min-width: 0;
     color: var(--text);
     font-size: 14px;
-    line-height: 1.65;
+    line-height: 1.7;
     white-space: pre-wrap;
     word-break: break-word;
 }
 
+.codex-chat .chat-message-user .thread-role {
+    color: var(--accent);
+}
+
 .codex-chat .chat-message-user .thread-content {
-    color: color-mix(in srgb, var(--text) 88%, var(--muted));
+    color: var(--text);
+    opacity: 0.88;
+}
+
+.codex-chat .chat-message-assistant .thread-content {
+    color: var(--text);
 }
 
 .codex-chat .chat-message-tool .thread-content {
     color: var(--muted);
+    font-size: 13px;
 }
 
 .codex-chat .chat-message-tool .inline-code {

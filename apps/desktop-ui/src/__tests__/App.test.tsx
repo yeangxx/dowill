@@ -1,4 +1,11 @@
-﻿﻿import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+﻿﻿import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "../App";
 import type { ApiClient } from "../ipc";
@@ -25,18 +32,22 @@ function modelSettingsSnapshot(): ProviderSettingsSnapshot {
     project_config_path: "F:/workspace/home/doWill/.opend/config.yaml",
     active_provider: "default",
     active_model: "gpt-test",
-    providers: [{
-      name: "default",
-      kind: "openai-compatible",
-      credential_provider: "env",
-      api_base: "https://api.example.test/v1",
-      api_key_present: true,
-      models: [{
-        name: "gpt-test",
-        temperature: 0.2,
-        max_tokens: 4096,
-      }],
-    }],
+    providers: [
+      {
+        name: "default",
+        kind: "openai-compatible",
+        credential_provider: "env",
+        api_base: "https://api.example.test/v1",
+        api_key_present: true,
+        models: [
+          {
+            name: "gpt-test",
+            temperature: 0.2,
+            max_tokens: 4096,
+          },
+        ],
+      },
+    ],
   };
 }
 
@@ -46,7 +57,9 @@ function createApi(overrides: Partial<ApiClient> = {}): ApiClient {
     listSessions: vi.fn().mockResolvedValue([]),
     listProjectSessions: vi.fn().mockResolvedValue([]),
     listFiles: vi.fn().mockResolvedValue([]),
-    getSessionSnapshot: vi.fn().mockResolvedValue({ messages: [], checkpoints: [], events: [] }),
+    getSessionSnapshot: vi
+      .fn()
+      .mockResolvedValue({ messages: [], checkpoints: [], events: [] }),
     getSessionHistory: vi.fn(),
     listLogs: vi.fn().mockResolvedValue([]),
     sendMessage: vi.fn().mockResolvedValue(undefined),
@@ -84,7 +97,11 @@ function createApi(overrides: Partial<ApiClient> = {}): ApiClient {
       recommended_fix: "fix",
     }),
     getTaskPlan: vi.fn(),
-    createTaskPlan: vi.fn().mockResolvedValue({ goal: "test", updated_at: "2026-05-01T00:00:00Z", steps: [] }),
+    createTaskPlan: vi.fn().mockResolvedValue({
+      goal: "test",
+      updated_at: "2026-05-01T00:00:00Z",
+      steps: [],
+    }),
     clearTaskPlan: vi.fn().mockResolvedValue(undefined),
     revertCheckpoint: vi.fn(),
     readLogFile: vi.fn(),
@@ -114,26 +131,44 @@ describe("App", () => {
 
   it("bootstraps the workbench shell from app, session, files, logs, and diagnostics", async () => {
     const api = createApi({
-      listSessions: vi.fn().mockResolvedValue([{
-        id: "session-1",
-        updated_at: "2026-05-01T00:00:00Z",
-        project_path: "F:/workspace/home/doWill",
-        message_count: 2,
-        model_name: "gpt-test",
-        total_tokens: 42,
-        cost_usd: 0.001,
-        first_message: "Review repository status",
-      }]),
-      listFiles: vi.fn().mockResolvedValue([{ path: "README.md", name: "README.md", directory: false }]),
-      listLogs: vi.fn().mockResolvedValue([{ kind: "app", name: "opend-desktop.log", path: "logs/opend-desktop.log" }]),
+      listSessions: vi.fn().mockResolvedValue([
+        {
+          id: "session-1",
+          updated_at: "2026-05-01T00:00:00Z",
+          project_path: "F:/workspace/home/doWill",
+          message_count: 2,
+          model_name: "gpt-test",
+          total_tokens: 42,
+          cost_usd: 0.001,
+          first_message: "Review repository status",
+        },
+      ]),
+      listFiles: vi
+        .fn()
+        .mockResolvedValue([
+          { path: "README.md", name: "README.md", directory: false },
+        ]),
+      listLogs: vi.fn().mockResolvedValue([
+        {
+          kind: "app",
+          name: "opend-desktop.log",
+          path: "logs/opend-desktop.log",
+        },
+      ]),
     });
 
-    const { container } = render(<App api={api} listenRuntimeEvent={async () => () => undefined} />);
+    const { container } = render(
+      <App api={api} listenRuntimeEvent={async () => () => undefined} />,
+    );
 
-    expect((await screen.findAllByText("F:/workspace/home/doWill")).length).toBeGreaterThan(0);
+    expect(
+      (await screen.findAllByText("F:/workspace/home/doWill")).length,
+    ).toBeGreaterThan(0);
     expect(container.querySelector(".window-dot")).toBeNull();
     fireEvent.click(await screen.findByRole("button", { name: /^Files$/ }));
-    expect(await screen.findByRole("button", { name: /README.md/ })).toBeInTheDocument();
+    expect(
+      await screen.findByRole("button", { name: /README.md/ }),
+    ).toBeInTheDocument();
     expect(api.getAppState).toHaveBeenCalled();
     expect(api.listSessions).toHaveBeenCalled();
     expect(api.listFiles).toHaveBeenCalledWith(".");
@@ -145,29 +180,44 @@ describe("App", () => {
     const api = createApi();
     render(<App api={api} listenRuntimeEvent={async () => () => undefined} />);
 
-    expect(await screen.findByRole("button", { name: /Overview/ })).toBeInTheDocument();
+    expect(
+      await screen.findByRole("button", { name: /Overview/ }),
+    ).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /^Files$/ })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /^Changes$/ })).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /^Terminal$/ })).toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: /^OpenD$/ }));
-    expect(screen.getByRole("heading", { name: /OpenD assistant/ })).toBeInTheDocument();
-    expect(screen.getByRole("heading", { name: /Actions/ })).toBeInTheDocument();
-    expect(screen.getByRole("heading", { name: /Context/ })).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: /^Changes$/ }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: /^Terminal$/ }),
+    ).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: /^DoWill$/ }));
+    expect(
+      screen.getByRole("heading", { name: /DoWill assistant/ }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("heading", { name: /Actions/ }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("heading", { name: /Context/ }),
+    ).toBeInTheDocument();
     expect(screen.getByText(/Repository/)).toBeInTheDocument();
     expect(screen.queryByText("Branch")).not.toBeInTheDocument();
     expect(screen.queryByText("Environment")).not.toBeInTheDocument();
     expect(screen.queryByText(/Context window/)).not.toBeInTheDocument();
     expect(screen.queryByText(/Memory/)).not.toBeInTheDocument();
-    const rightRail = screen.getByLabelText(/OpenD panel/);
+    const rightRail = screen.getByLabelText(/DoWill panel/);
     expect(within(rightRail).getByText(/Active model/)).toBeInTheDocument();
     expect(within(rightRail).getByText(/Sessions/)).toBeInTheDocument();
   });
 
   it("navigates directories from the IDE-style file browser", async () => {
     const api = createApi({
-      listFiles: vi.fn()
+      listFiles: vi
+        .fn()
         .mockResolvedValueOnce([{ path: "src", name: "src", directory: true }])
-        .mockResolvedValueOnce([{ path: "src/App.tsx", name: "App.tsx", directory: false }]),
+        .mockResolvedValueOnce([
+          { path: "src/App.tsx", name: "App.tsx", directory: false },
+        ]),
     });
     render(<App api={api} listenRuntimeEvent={async () => () => undefined} />);
 
@@ -176,22 +226,30 @@ describe("App", () => {
     fireEvent.click(filesTab);
     expect(filesTab).toHaveClass("active");
     expect(changesTab).not.toHaveClass("active");
-    fireEvent.click(await screen.findByRole("button", { name: /Folder\s+src|目录\s+src/ }));
+    fireEvent.click(
+      await screen.findByRole("button", { name: /Folder\s+src|目录\s+src/ }),
+    );
 
     await waitFor(() => expect(api.listFiles).toHaveBeenCalledWith("src"));
     expect(await screen.findByText("src")).toBeInTheDocument();
-    expect(await screen.findByRole("button", { name: /File\s+App.tsx|文件\s+App.tsx/ })).toBeInTheDocument();
+    expect(
+      await screen.findByRole("button", {
+        name: /File\s+App.tsx|文件\s+App.tsx/,
+      }),
+    ).toBeInTheDocument();
   });
 
   it("sends a composer message and clears the input", async () => {
     const api = createApi();
     render(<App api={api} listenRuntimeEvent={async () => () => undefined} />);
 
-    const composer = await screen.findByRole("textbox", { name: /Ask OpenD/ });
+    const composer = await screen.findByRole("textbox", { name: /Ask DoWill/ });
     fireEvent.change(composer, { target: { value: "implement tests" } });
     fireEvent.click(screen.getByRole("button", { name: /Send/ }));
 
-    await waitFor(() => expect(api.sendMessage).toHaveBeenCalledWith("implement tests"));
+    await waitFor(() =>
+      expect(api.sendMessage).toHaveBeenCalledWith("implement tests"),
+    );
     expect(composer).toHaveValue("");
   });
 
@@ -217,7 +275,7 @@ describe("App", () => {
     });
     render(<App api={api} listenRuntimeEvent={async () => () => undefined} />);
 
-    const composer = await screen.findByRole("textbox", { name: /Ask OpenD/ });
+    const composer = await screen.findByRole("textbox", { name: /Ask DoWill/ });
     fireEvent.change(composer, { target: { value: "second task" } });
     const send = screen.getByRole("button", { name: /Send/ });
 
@@ -236,29 +294,41 @@ describe("App", () => {
     });
     render(<App api={api} listenRuntimeEvent={async () => () => undefined} />);
 
-    const composer = await screen.findByRole("textbox", { name: /Ask OpenD/ });
+    const composer = await screen.findByRole("textbox", { name: /Ask DoWill/ });
     fireEvent.change(composer, { target: { value: "new task" } });
     const send = screen.getByRole("button", { name: /Send/ });
 
     expect(send).not.toBeDisabled();
     fireEvent.click(send);
-    await waitFor(() => expect(api.sendMessage).toHaveBeenCalledWith("new task"));
+    await waitFor(() =>
+      expect(api.sendMessage).toHaveBeenCalledWith("new task"),
+    );
   });
 
   it("keeps active-run send failures recoverable without adding a chat notice", async () => {
     const api = createApi({
-      sendMessage: vi.fn().mockRejectedValue(new Error("session already has an active run")),
+      sendMessage: vi
+        .fn()
+        .mockRejectedValue(new Error("session already has an active run")),
+      getAppState: vi
+        .fn()
+        .mockResolvedValueOnce({ ...appState, active_run: false })
+        .mockResolvedValue({ ...appState, active_run: true }),
     });
     render(<App api={api} listenRuntimeEvent={async () => () => undefined} />);
 
-    const composer = await screen.findByRole("textbox", { name: /Ask OpenD/ });
+    const composer = await screen.findByRole("textbox", { name: /Ask DoWill/ });
     fireEvent.change(composer, { target: { value: "continue work" } });
     fireEvent.click(screen.getByRole("button", { name: /Send/ }));
 
     await waitFor(() => expect(api.getAppState).toHaveBeenCalled());
-    expect(screen.queryByText(/This session is still running/)).not.toBeInTheDocument();
+    expect(
+      screen.queryByText(/This session is still running/),
+    ).not.toBeInTheDocument();
     expect(composer).toHaveValue("continue work");
-    expect(api.explainError).not.toHaveBeenCalledWith("session already has an active run");
+    expect(api.explainError).not.toHaveBeenCalledWith(
+      "session already has an active run",
+    );
 
     fireEvent.click(screen.getByRole("button", { name: /Stop|停止/ }));
 
@@ -267,7 +337,8 @@ describe("App", () => {
 
   it("starts a draft task without creating an empty session, then creates one on submit", async () => {
     const api = createApi({
-      getAppState: vi.fn()
+      getAppState: vi
+        .fn()
         .mockResolvedValueOnce({
           app_name: "OpenD",
           app_version: "0.1.0",
@@ -290,23 +361,29 @@ describe("App", () => {
           crash_dir: "crashes",
         }),
       getSessionSnapshot: vi.fn().mockResolvedValue({
-        messages: [{
-          role: "assistant",
-          content: "old session answer",
-          timestamp: "2026-05-01T00:00:00Z",
-        }],
+        messages: [
+          {
+            role: "assistant",
+            content: "old session answer",
+            timestamp: "2026-05-01T00:00:00Z",
+          },
+        ],
         checkpoints: [],
         events: [{ type: "done", payload: { message: "old session answer" } }],
       }),
     });
     render(<App api={api} listenRuntimeEvent={async () => () => undefined} />);
 
-    expect((await screen.findAllByText("old session answer")).length).toBeGreaterThan(0);
+    expect(
+      (await screen.findAllByText("old session answer")).length,
+    ).toBeGreaterThan(0);
     fireEvent.click(await screen.findByRole("button", { name: /\+ New task/ }));
-    await waitFor(() => expect(screen.queryAllByText("old session answer")).toHaveLength(0));
+    await waitFor(() =>
+      expect(screen.queryAllByText("old session answer")).toHaveLength(0),
+    );
     expect(screen.getAllByText(/New task|新任务/).length).toBeGreaterThan(0);
     expect(api.newSession).not.toHaveBeenCalled();
-    const composer = await screen.findByRole("textbox", { name: /Ask OpenD/ });
+    const composer = await screen.findByRole("textbox", { name: /Ask DoWill/ });
     fireEvent.change(composer, { target: { value: "draft task message" } });
     fireEvent.click(screen.getByRole("button", { name: /Send/ }));
 
@@ -332,17 +409,20 @@ describe("App", () => {
       openProject,
       newSession,
       sendMessage,
-      listProjectSessions: vi.fn().mockResolvedValue([{
-        id: "next-session",
-        updated_at: "2026-05-01T00:00:00Z",
-        project_path: "F:/workspace/home/next",
-        message_count: 1,
-        model_name: "gpt-next",
-        total_tokens: 20,
-        cost_usd: 0.001,
-        first_message: "Set up next project",
-      }]),
-      getAppState: vi.fn()
+      listProjectSessions: vi.fn().mockResolvedValue([
+        {
+          id: "next-session",
+          updated_at: "2026-05-01T00:00:00Z",
+          project_path: "F:/workspace/home/next",
+          message_count: 1,
+          model_name: "gpt-next",
+          total_tokens: 20,
+          cost_usd: 0.001,
+          first_message: "Set up next project",
+        },
+      ]),
+      getAppState: vi
+        .fn()
         .mockResolvedValueOnce({
           app_name: "OpenD",
           app_version: "0.1.0",
@@ -367,22 +447,41 @@ describe("App", () => {
     });
     render(<App api={api} listenRuntimeEvent={async () => () => undefined} />);
 
-    fireEvent.click(await screen.findByRole("button", { name: /Open project|打开项目/ }));
-    const dialog = await screen.findByRole("dialog", { name: /Open project|打开项目/ });
-    fireEvent.change(await screen.findByRole("textbox", { name: /Project path|项目路径/ }), { target: { value: "F:/workspace/home/next" } });
-    fireEvent.click(within(dialog).getByRole("button", { name: /Add project|添加项目/ }));
-    await waitFor(() => expect(api.listProjectSessions).toHaveBeenCalledWith("F:/workspace/home/next"));
+    fireEvent.click(
+      await screen.findByRole("button", { name: /Open project|打开项目/ }),
+    );
+    const dialog = await screen.findByRole("dialog", {
+      name: /Open project|打开项目/,
+    });
+    fireEvent.change(
+      await screen.findByRole("textbox", { name: /Project path|项目路径/ }),
+      { target: { value: "F:/workspace/home/next" } },
+    );
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: /Add project|添加项目/ }),
+    );
+    await waitFor(() =>
+      expect(api.listProjectSessions).toHaveBeenCalledWith(
+        "F:/workspace/home/next",
+      ),
+    );
 
     fireEvent.click(await screen.findByRole("button", { name: /\+ New task/ }));
-    const composer = await screen.findByRole("textbox", { name: /Ask OpenD/ });
+    const composer = await screen.findByRole("textbox", { name: /Ask DoWill/ });
     fireEvent.change(composer, { target: { value: "new project task" } });
     fireEvent.click(screen.getByRole("button", { name: /Send/ }));
 
-    await waitFor(() => expect(api.openProject).toHaveBeenCalledWith("F:/workspace/home/next"));
+    await waitFor(() =>
+      expect(api.openProject).toHaveBeenCalledWith("F:/workspace/home/next"),
+    );
     expect(api.newSession).toHaveBeenCalledTimes(1);
     expect(api.sendMessage).toHaveBeenCalledWith("new project task");
-    expect(openProject.mock.invocationCallOrder[0]).toBeLessThan(newSession.mock.invocationCallOrder[0]);
-    expect(newSession.mock.invocationCallOrder[0]).toBeLessThan(sendMessage.mock.invocationCallOrder[0]);
+    expect(openProject.mock.invocationCallOrder[0]).toBeLessThan(
+      newSession.mock.invocationCallOrder[0],
+    );
+    expect(newSession.mock.invocationCallOrder[0]).toBeLessThan(
+      sendMessage.mock.invocationCallOrder[0],
+    );
   });
 
   it("moves theme and locale controls to the topbar and persists locale changes", async () => {
@@ -391,51 +490,74 @@ describe("App", () => {
 
     await screen.findByRole("button", { name: /Theme|主题/ });
     const language = screen.getByRole("button", { name: /Language|语言/ });
-    expect(screen.queryByRole("button", { name: /^Dark$|^深色$|^Light$|^浅色$/ })).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: /^Dark$|^深色$|^Light$|^浅色$/ }),
+    ).not.toBeInTheDocument();
 
     fireEvent.click(language);
 
-    await waitFor(() => expect(localStorage.getItem("opend.locale")).toMatch(/zh-CN|en-US/));
+    await waitFor(() =>
+      expect(localStorage.getItem("opend.locale")).toMatch(/zh-CN|en-US/),
+    );
     expect(document.documentElement.lang).toMatch(/zh-CN|en-US/);
   });
 
   it("adds a project through the switcher without activating the backend project", async () => {
     const api = createApi({
-      listProjectSessions: vi.fn().mockResolvedValue([{
-        id: "next-session",
-        updated_at: "2026-05-01T00:00:00Z",
-        project_path: "F:/workspace/home/next",
-        message_count: 3,
-        model_name: "gpt-next",
-        total_tokens: 91,
-        cost_usd: 0.002,
-        first_message: "set up next workspace",
-      }]),
-      getAppState: vi.fn()
-        .mockResolvedValueOnce({
-          app_name: "OpenD",
-          app_version: "0.1.0",
-          app_identifier: "dev.opend",
-          project_path: "F:/workspace/home/doWill",
-          current_session_id: "session-1",
-          model: "gpt-test",
-          permission_mode: "ask",
-          logs_dir: "logs",
-          crash_dir: "crashes",
-        }),
+      listProjectSessions: vi.fn().mockResolvedValue([
+        {
+          id: "next-session",
+          updated_at: "2026-05-01T00:00:00Z",
+          project_path: "F:/workspace/home/next",
+          message_count: 3,
+          model_name: "gpt-next",
+          total_tokens: 91,
+          cost_usd: 0.002,
+          first_message: "set up next workspace",
+        },
+      ]),
+      getAppState: vi.fn().mockResolvedValueOnce({
+        app_name: "OpenD",
+        app_version: "0.1.0",
+        app_identifier: "dev.opend",
+        project_path: "F:/workspace/home/doWill",
+        current_session_id: "session-1",
+        model: "gpt-test",
+        permission_mode: "ask",
+        logs_dir: "logs",
+        crash_dir: "crashes",
+      }),
     });
     render(<App api={api} listenRuntimeEvent={async () => () => undefined} />);
 
-    fireEvent.click(await screen.findByRole("button", { name: /Open project|打开项目/ }));
-    const dialog = await screen.findByRole("dialog", { name: /Open project|打开项目/ });
-    const input = await screen.findByRole("textbox", { name: /Project path|项目路径/ });
+    fireEvent.click(
+      await screen.findByRole("button", { name: /Open project|打开项目/ }),
+    );
+    const dialog = await screen.findByRole("dialog", {
+      name: /Open project|打开项目/,
+    });
+    const input = await screen.findByRole("textbox", {
+      name: /Project path|项目路径/,
+    });
     fireEvent.change(input, { target: { value: "F:/workspace/home/next" } });
-    fireEvent.click(within(dialog).getByRole("button", { name: /Add project|添加项目/ }));
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: /Add project|添加项目/ }),
+    );
 
-    await waitFor(() => expect(api.listProjectSessions).toHaveBeenCalledWith("F:/workspace/home/next"));
+    await waitFor(() =>
+      expect(api.listProjectSessions).toHaveBeenCalledWith(
+        "F:/workspace/home/next",
+      ),
+    );
     expect(api.openProject).not.toHaveBeenCalled();
-    await waitFor(() => expect(localStorage.getItem("opend.projects")).toContain("F:/workspace/home/next"));
-    expect(await screen.findByText("set up next workspace")).toBeInTheDocument();
+    await waitFor(() =>
+      expect(localStorage.getItem("opend.projects")).toContain(
+        "F:/workspace/home/next",
+      ),
+    );
+    expect(
+      await screen.findByText("set up next workspace"),
+    ).toBeInTheDocument();
   });
 
   it("loads remembered project sessions during bootstrap", async () => {
@@ -446,16 +568,18 @@ describe("App", () => {
       ]),
     );
     const api = createApi({
-      listProjectSessions: vi.fn().mockResolvedValue([{
-        id: "next-session",
-        updated_at: "2026-05-01T00:00:00Z",
-        project_path: "F:/workspace/home/next",
-        message_count: 3,
-        model_name: "gpt-next",
-        total_tokens: 91,
-        cost_usd: 0.002,
-        first_message: "remembered next task",
-      }]),
+      listProjectSessions: vi.fn().mockResolvedValue([
+        {
+          id: "next-session",
+          updated_at: "2026-05-01T00:00:00Z",
+          project_path: "F:/workspace/home/next",
+          message_count: 3,
+          model_name: "gpt-next",
+          total_tokens: 91,
+          cost_usd: 0.002,
+          first_message: "remembered next task",
+        },
+      ]),
       getAppState: vi.fn().mockResolvedValue({
         app_name: "OpenD",
         app_version: "0.1.0",
@@ -471,7 +595,9 @@ describe("App", () => {
     render(<App api={api} listenRuntimeEvent={async () => () => undefined} />);
 
     await waitFor(() =>
-      expect(api.listProjectSessions).toHaveBeenCalledWith("F:/workspace/home/next"),
+      expect(api.listProjectSessions).toHaveBeenCalledWith(
+        "F:/workspace/home/next",
+      ),
     );
     expect(await screen.findByText("remembered next task")).toBeInTheDocument();
     expect(api.openProject).not.toHaveBeenCalled();
@@ -493,17 +619,20 @@ describe("App", () => {
     const api = createApi({
       openProject,
       resumeSession,
-      listProjectSessions: vi.fn().mockResolvedValue([{
-        id: "next-session",
-        updated_at: "2026-05-01T00:00:00Z",
-        project_path: "F:/workspace/home/next",
-        message_count: 3,
-        model_name: "gpt-next",
-        total_tokens: 91,
-        cost_usd: 0.002,
-        first_message: "resume next project work",
-      }]),
-      getAppState: vi.fn()
+      listProjectSessions: vi.fn().mockResolvedValue([
+        {
+          id: "next-session",
+          updated_at: "2026-05-01T00:00:00Z",
+          project_path: "F:/workspace/home/next",
+          message_count: 3,
+          model_name: "gpt-next",
+          total_tokens: 91,
+          cost_usd: 0.002,
+          first_message: "resume next project work",
+        },
+      ]),
+      getAppState: vi
+        .fn()
         .mockResolvedValueOnce({
           app_name: "OpenD",
           app_version: "0.1.0",
@@ -529,16 +658,29 @@ describe("App", () => {
     });
     render(<App api={api} listenRuntimeEvent={async () => () => undefined} />);
 
-    fireEvent.click(await screen.findByRole("button", { name: /Open project|打开项目/ }));
-    const dialog = await screen.findByRole("dialog", { name: /Open project|打开项目/ });
-    fireEvent.change(await screen.findByRole("textbox", { name: /Project path|项目路径/ }), { target: { value: "F:/workspace/home/next" } });
-    fireEvent.click(within(dialog).getByRole("button", { name: /Add project|添加项目/ }));
+    fireEvent.click(
+      await screen.findByRole("button", { name: /Open project|打开项目/ }),
+    );
+    const dialog = await screen.findByRole("dialog", {
+      name: /Open project|打开项目/,
+    });
+    fireEvent.change(
+      await screen.findByRole("textbox", { name: /Project path|项目路径/ }),
+      { target: { value: "F:/workspace/home/next" } },
+    );
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: /Add project|添加项目/ }),
+    );
     const task = await screen.findByText("resume next project work");
     fireEvent.click(task.closest("button")!);
 
-    await waitFor(() => expect(api.resumeSession).toHaveBeenCalledWith("next-session"));
+    await waitFor(() =>
+      expect(api.resumeSession).toHaveBeenCalledWith("next-session"),
+    );
     expect(api.openProject).toHaveBeenCalledWith("F:/workspace/home/next");
-    expect(openProject.mock.invocationCallOrder[0]).toBeLessThan(resumeSession.mock.invocationCallOrder[0]);
+    expect(openProject.mock.invocationCallOrder[0]).toBeLessThan(
+      resumeSession.mock.invocationCallOrder[0],
+    );
   });
 
   it("renders final assistant output in the thread without dashboard panels", async () => {
@@ -546,17 +688,23 @@ describe("App", () => {
       getSessionSnapshot: vi.fn().mockResolvedValue({
         messages: [],
         checkpoints: [],
-        events: [{
-          type: "done",
-          sequence: 1,
-          timestamp: "2026-05-01T00:00:00Z",
-          payload: { summary: "final assistant answer" },
-        }],
+        events: [
+          {
+            type: "done",
+            sequence: 1,
+            timestamp: "2026-05-01T00:00:00Z",
+            payload: { summary: "final assistant answer" },
+          },
+        ],
       }),
     });
-    const { container } = render(<App api={api} listenRuntimeEvent={async () => () => undefined} />);
+    const { container } = render(
+      <App api={api} listenRuntimeEvent={async () => () => undefined} />,
+    );
 
-    expect((await screen.findAllByText("final assistant answer")).length).toBeGreaterThan(0);
+    expect(
+      (await screen.findAllByText("final assistant answer")).length,
+    ).toBeGreaterThan(0);
     expect(screen.queryByText(/Final Result/)).not.toBeInTheDocument();
     expect(container.querySelector(".run-command-surface")).toBeNull();
     expect(container.querySelector(".run-grid")).toBeNull();
@@ -566,21 +714,30 @@ describe("App", () => {
   it("renders assistant markdown as formatted content", async () => {
     const api = createApi({
       getSessionSnapshot: vi.fn().mockResolvedValue({
-        messages: [{
-          role: "assistant",
-          content: "## Summary\n\n- Added Markdown view\n\n```ts\nconst ok = true;\n```",
-          timestamp: "2026-05-01T00:00:00Z",
-          tool_calls: 0,
-        }],
+        messages: [
+          {
+            role: "assistant",
+            content:
+              "## Summary\n\n- Added Markdown view\n\n```ts\nconst ok = true;\n```",
+            timestamp: "2026-05-01T00:00:00Z",
+            tool_calls: 0,
+          },
+        ],
         checkpoints: [],
         events: [],
       }),
     });
     render(<App api={api} listenRuntimeEvent={async () => () => undefined} />);
 
-    expect(await screen.findByRole("heading", { name: "Summary" })).toBeInTheDocument();
-    expect(screen.getByText("Added Markdown view").closest("li")).toBeInTheDocument();
-    expect(screen.getByText(/const ok = true/).closest("pre")).toBeInTheDocument();
+    expect(
+      await screen.findByRole("heading", { name: "Summary" }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText("Added Markdown view").closest("li"),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(/const ok = true/).closest("pre"),
+    ).toBeInTheDocument();
     expect(screen.queryByText(/## Summary/)).not.toBeInTheDocument();
   });
 
@@ -588,21 +745,25 @@ describe("App", () => {
     const api = createApi();
     render(<App api={api} listenRuntimeEvent={async () => () => undefined} />);
 
-    const composer = await screen.findByRole("textbox", { name: /Ask OpenD/ });
+    const composer = await screen.findByRole("textbox", { name: /Ask DoWill/ });
     fireEvent.change(composer, { target: { value: "run verification" } });
     fireEvent.keyDown(composer, { key: "Enter" });
     expect(api.sendMessage).not.toHaveBeenCalled();
 
     fireEvent.keyDown(composer, { key: "Enter", ctrlKey: true });
 
-    await waitFor(() => expect(api.sendMessage).toHaveBeenCalledWith("run verification"));
+    await waitFor(() =>
+      expect(api.sendMessage).toHaveBeenCalledWith("run verification"),
+    );
   });
 
   it("creates a task plan from the inspector form and disables empty goals", async () => {
     const api = createApi();
     render(<App api={api} listenRuntimeEvent={async () => () => undefined} />);
 
-    const goal = await screen.findByRole("textbox", { name: /Plan goal|计划目标/ });
+    const goal = await screen.findByRole("textbox", {
+      name: /Plan goal|计划目标/,
+    });
     const create = screen.getByRole("button", { name: /Create|创建/ });
     expect(create).toBeDisabled();
 
@@ -610,46 +771,72 @@ describe("App", () => {
     expect(create).not.toBeDisabled();
     fireEvent.click(create);
 
-    await waitFor(() => expect(api.createTaskPlan).toHaveBeenCalledWith("Ship the v1 workbench"));
+    await waitFor(() =>
+      expect(api.createTaskPlan).toHaveBeenCalledWith("Ship the v1 workbench"),
+    );
     expect(goal).toHaveValue("");
   });
 
   it("responds to permission requests from runtime events", async () => {
     const api = createApi();
     let listener: ((event: { payload: RuntimeEvent }) => void) | undefined;
-    render(<App api={api} listenRuntimeEvent={async (handler) => {
-      listener = handler as (event: { payload: RuntimeEvent }) => void;
-      return () => undefined;
-    }} />);
+    render(
+      <App
+        api={api}
+        listenRuntimeEvent={async (handler) => {
+          listener = handler as (event: { payload: RuntimeEvent }) => void;
+          return () => undefined;
+        }}
+      />,
+    );
 
-    await screen.findByText(/OpenD 0.1.0/);
+    await screen.findByText(/DoWill 0.1.0/);
     await act(async () => {
       listener?.({
         payload: {
           type: "permission_request",
-          payload: { id: "perm-1", action: "write_file", risk: "write", reason: "edit file" },
+          payload: {
+            id: "perm-1",
+            action: "write_file",
+            risk: "write",
+            reason: "edit file",
+          },
         },
       });
     });
 
     fireEvent.click(await screen.findByRole("button", { name: /Allow|允许/ }));
-    await waitFor(() => expect(api.respondPermission).toHaveBeenCalledWith("perm-1", true, false));
+    await waitFor(() =>
+      expect(api.respondPermission).toHaveBeenCalledWith("perm-1", true, false),
+    );
   });
 
   it("shows permission requests while the terminal tab is active", async () => {
     const api = createApi();
     let listener: ((event: { payload: RuntimeEvent }) => void) | undefined;
-    render(<App api={api} listenRuntimeEvent={async (handler) => {
-      listener = handler as (event: { payload: RuntimeEvent }) => void;
-      return () => undefined;
-    }} />);
+    render(
+      <App
+        api={api}
+        listenRuntimeEvent={async (handler) => {
+          listener = handler as (event: { payload: RuntimeEvent }) => void;
+          return () => undefined;
+        }}
+      />,
+    );
 
-    fireEvent.click(await screen.findByRole("button", { name: /Terminal|终端/ }));
+    fireEvent.click(
+      await screen.findByRole("button", { name: /Terminal|终端/ }),
+    );
     await act(async () => {
       listener?.({
         payload: {
           type: "permission_request",
-          payload: { id: "perm-terminal", action: "read_file", risk: "read", context: { summary: "pom.xml" } },
+          payload: {
+            id: "perm-terminal",
+            action: "read_file",
+            risk: "read",
+            context: { summary: "pom.xml" },
+          },
         },
       });
     });
@@ -657,56 +844,92 @@ describe("App", () => {
     const dialog = await screen.findByRole("dialog", { name: /Permission/ });
     expect(within(dialog).getByText("pom.xml")).toBeInTheDocument();
     fireEvent.click(within(dialog).getByRole("button", { name: /Allow|允许/ }));
-    await waitFor(() => expect(api.respondPermission).toHaveBeenCalledWith("perm-terminal", true, false));
+    await waitFor(() =>
+      expect(api.respondPermission).toHaveBeenCalledWith(
+        "perm-terminal",
+        true,
+        false,
+      ),
+    );
   });
 
   it("responds with session permission when requested", async () => {
     const api = createApi();
     let listener: ((event: { payload: RuntimeEvent }) => void) | undefined;
-    render(<App api={api} listenRuntimeEvent={async (handler) => {
-      listener = handler as (event: { payload: RuntimeEvent }) => void;
-      return () => undefined;
-    }} />);
+    render(
+      <App
+        api={api}
+        listenRuntimeEvent={async (handler) => {
+          listener = handler as (event: { payload: RuntimeEvent }) => void;
+          return () => undefined;
+        }}
+      />,
+    );
 
-    await screen.findByText(/OpenD 0.1.0/);
+    await screen.findByText(/DoWill 0.1.0/);
     await act(async () => {
       listener?.({
         payload: {
           type: "permission_request",
-          payload: { id: "perm-2", action: "run_command", risk: "execute", context: { summary: "cargo test" } },
+          payload: {
+            id: "perm-2",
+            action: "run_command",
+            risk: "execute",
+            context: { summary: "cargo test" },
+          },
         },
       });
     });
 
     const dialog = await screen.findByRole("dialog", { name: /Permission/ });
     fireEvent.click(within(dialog).getByRole("button", { name: /Session/ }));
-    await waitFor(() => expect(api.respondPermission).toHaveBeenCalledWith("perm-2", true, true));
+    await waitFor(() =>
+      expect(api.respondPermission).toHaveBeenCalledWith("perm-2", true, true),
+    );
   });
 
   it("denies permission requests without granting a session allowance", async () => {
     const api = createApi();
     let listener: ((event: { payload: RuntimeEvent }) => void) | undefined;
-    render(<App api={api} listenRuntimeEvent={async (handler) => {
-      listener = handler as (event: { payload: RuntimeEvent }) => void;
-      return () => undefined;
-    }} />);
+    render(
+      <App
+        api={api}
+        listenRuntimeEvent={async (handler) => {
+          listener = handler as (event: { payload: RuntimeEvent }) => void;
+          return () => undefined;
+        }}
+      />,
+    );
 
-    await screen.findByText(/OpenD 0.1.0/);
+    await screen.findByText(/DoWill 0.1.0/);
     await act(async () => {
       listener?.({
         payload: {
           type: "permission_request",
-          payload: { id: "perm-3", action: "write_file", risk: "write", reason: "deny test" },
+          payload: {
+            id: "perm-3",
+            action: "write_file",
+            risk: "write",
+            reason: "deny test",
+          },
         },
       });
     });
 
     fireEvent.click(await screen.findByRole("button", { name: /Deny|拒绝/ }));
-    await waitFor(() => expect(api.respondPermission).toHaveBeenCalledWith("perm-3", false, false));
+    await waitFor(() =>
+      expect(api.respondPermission).toHaveBeenCalledWith(
+        "perm-3",
+        false,
+        false,
+      ),
+    );
   });
 
   it("sends stop requests through the desktop backend", async () => {
-    const api = createApi();
+    const api = createApi({
+      getAppState: vi.fn().mockResolvedValue({ ...appState, active_run: true }),
+    });
     render(<App api={api} listenRuntimeEvent={async () => () => undefined} />);
 
     fireEvent.click(await screen.findByRole("button", { name: /Stop|停止/ }));
@@ -714,14 +937,56 @@ describe("App", () => {
     await waitFor(() => expect(api.stopGeneration).toHaveBeenCalled());
   });
 
+  it("clears visible permission prompts immediately when stopping a run", async () => {
+    const api = createApi({
+      getAppState: vi
+        .fn()
+        .mockResolvedValueOnce({ ...appState, active_run: true })
+        .mockResolvedValue({ ...appState, active_run: false }),
+      getSessionSnapshot: vi.fn().mockResolvedValue({
+        messages: [],
+        checkpoints: [],
+        events: [
+          {
+            type: "permission_request",
+            payload: {
+              id: "perm-stop",
+              action: "write_file",
+              risk: "write",
+              reason: "edit file",
+            },
+          },
+        ],
+      }),
+    });
+    render(<App api={api} listenRuntimeEvent={async () => () => undefined} />);
+
+    expect(
+      await screen.findByRole("dialog", { name: /Permission/ }),
+    ).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /Stop|停止/ }));
+
+    await waitFor(() => expect(api.stopGeneration).toHaveBeenCalled());
+    await waitFor(() => {
+      expect(
+        screen.queryByRole("dialog", { name: /Permission/ }),
+      ).not.toBeInTheDocument();
+    });
+  });
+
   it("turns right-rail actions into real agent requests", async () => {
     const api = createApi();
     render(<App api={api} listenRuntimeEvent={async () => () => undefined} />);
 
-    fireEvent.click(await screen.findByRole("button", { name: /^OpenD$/ }));
+    fireEvent.click(await screen.findByRole("button", { name: /^DoWill$/ }));
     fireEvent.click(await screen.findByRole("button", { name: /Run tests/ }));
 
-    await waitFor(() => expect(api.sendMessage).toHaveBeenCalledWith(expect.stringContaining("verification gates")));
+    await waitFor(() =>
+      expect(api.sendMessage).toHaveBeenCalledWith(
+        expect.stringContaining("verification gates"),
+      ),
+    );
     expect(api.getSessionSnapshot).toHaveBeenCalledTimes(2);
   });
 
@@ -744,17 +1009,20 @@ describe("App", () => {
       openProject,
       newSession,
       sendMessage,
-      listProjectSessions: vi.fn().mockResolvedValue([{
-        id: "next-session",
-        updated_at: "2026-05-01T00:00:00Z",
-        project_path: "F:/workspace/home/next",
-        message_count: 1,
-        model_name: "gpt-next",
-        total_tokens: 20,
-        cost_usd: 0.001,
-        first_message: "Set up next project",
-      }]),
-      getAppState: vi.fn()
+      listProjectSessions: vi.fn().mockResolvedValue([
+        {
+          id: "next-session",
+          updated_at: "2026-05-01T00:00:00Z",
+          project_path: "F:/workspace/home/next",
+          message_count: 1,
+          model_name: "gpt-next",
+          total_tokens: 20,
+          cost_usd: 0.001,
+          first_message: "Set up next project",
+        },
+      ]),
+      getAppState: vi
+        .fn()
         .mockResolvedValueOnce({
           app_name: "OpenD",
           app_version: "0.1.0",
@@ -780,33 +1048,57 @@ describe("App", () => {
     });
     render(<App api={api} listenRuntimeEvent={async () => () => undefined} />);
 
-    fireEvent.click(await screen.findByRole("button", { name: /Open project|打开项目/ }));
-    const dialog = await screen.findByRole("dialog", { name: /Open project|打开项目/ });
-    fireEvent.change(await screen.findByRole("textbox", { name: /Project path|项目路径/ }), { target: { value: "F:/workspace/home/next" } });
-    fireEvent.click(within(dialog).getByRole("button", { name: /Add project|添加项目/ }));
-    await waitFor(() => expect(api.listProjectSessions).toHaveBeenCalledWith("F:/workspace/home/next"));
+    fireEvent.click(
+      await screen.findByRole("button", { name: /Open project|打开项目/ }),
+    );
+    const dialog = await screen.findByRole("dialog", {
+      name: /Open project|打开项目/,
+    });
+    fireEvent.change(
+      await screen.findByRole("textbox", { name: /Project path|项目路径/ }),
+      { target: { value: "F:/workspace/home/next" } },
+    );
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: /Add project|添加项目/ }),
+    );
+    await waitFor(() =>
+      expect(api.listProjectSessions).toHaveBeenCalledWith(
+        "F:/workspace/home/next",
+      ),
+    );
 
     fireEvent.click(await screen.findByRole("button", { name: /\+ New task/ }));
-    fireEvent.click(await screen.findByRole("button", { name: /^OpenD$/ }));
+    fireEvent.click(await screen.findByRole("button", { name: /^DoWill$/ }));
     fireEvent.click(await screen.findByRole("button", { name: /Run tests/ }));
 
-    await waitFor(() => expect(api.openProject).toHaveBeenCalledWith("F:/workspace/home/next"));
+    await waitFor(() =>
+      expect(api.openProject).toHaveBeenCalledWith("F:/workspace/home/next"),
+    );
     expect(api.newSession).toHaveBeenCalledTimes(1);
-    expect(api.sendMessage).toHaveBeenCalledWith(expect.stringContaining("verification gates"));
-    expect(openProject.mock.invocationCallOrder[0]).toBeLessThan(newSession.mock.invocationCallOrder[0]);
-    expect(newSession.mock.invocationCallOrder[0]).toBeLessThan(sendMessage.mock.invocationCallOrder[0]);
+    expect(api.sendMessage).toHaveBeenCalledWith(
+      expect.stringContaining("verification gates"),
+    );
+    expect(openProject.mock.invocationCallOrder[0]).toBeLessThan(
+      newSession.mock.invocationCallOrder[0],
+    );
+    expect(newSession.mock.invocationCallOrder[0]).toBeLessThan(
+      sendMessage.mock.invocationCallOrder[0],
+    );
   });
 
   it("disables right-rail actions while an action request is running", async () => {
     let resolveSend: (() => void) | undefined;
     const api = createApi({
-      sendMessage: vi.fn().mockImplementation(() => new Promise<void>((resolve) => {
-        resolveSend = resolve;
-      })),
+      sendMessage: vi.fn().mockImplementation(
+        () =>
+          new Promise<void>((resolve) => {
+            resolveSend = resolve;
+          }),
+      ),
     });
     render(<App api={api} listenRuntimeEvent={async () => () => undefined} />);
 
-    fireEvent.click(await screen.findByRole("button", { name: /^OpenD$/ }));
+    fireEvent.click(await screen.findByRole("button", { name: /^DoWill$/ }));
     const runTests = await screen.findByRole("button", { name: /Run tests/ });
     fireEvent.click(runTests);
 
@@ -818,8 +1110,16 @@ describe("App", () => {
 
   it("previews and saves a reviewed file with the expected hash", async () => {
     const api = createApi({
-      listFiles: vi.fn().mockResolvedValue([{ path: "src/App.tsx", name: "App.tsx", directory: false }]),
-      readFile: vi.fn().mockResolvedValue({ path: "src/App.tsx", content: "old", hash: "hash-1" }),
+      listFiles: vi
+        .fn()
+        .mockResolvedValue([
+          { path: "src/App.tsx", name: "App.tsx", directory: false },
+        ]),
+      readFile: vi.fn().mockResolvedValue({
+        path: "src/App.tsx",
+        content: "old",
+        hash: "hash-1",
+      }),
       previewMutation: vi.fn().mockResolvedValue({
         path: "src/App.tsx",
         changed: true,
@@ -836,7 +1136,12 @@ describe("App", () => {
           after_hash: "hash-2",
           diff: "-old\n+new",
         },
-        file_change: { id: "change-1", path: "src/App.tsx", before_hash: "hash-1", after_hash: "hash-2" },
+        file_change: {
+          id: "change-1",
+          path: "src/App.tsx",
+          before_hash: "hash-1",
+          after_hash: "hash-2",
+        },
       }),
     });
     render(<App api={api} listenRuntimeEvent={async () => () => undefined} />);
@@ -847,29 +1152,41 @@ describe("App", () => {
     const editor = await screen.findByDisplayValue("old");
     fireEvent.change(editor, { target: { value: "new" } });
     fireEvent.click(screen.getByRole("button", { name: /Diff|宸紓/ }));
-    await waitFor(() => expect(api.previewMutation).toHaveBeenCalledWith({
-      path: "src/App.tsx",
-      mutation: { kind: "write", content: "new" },
-      expected_hash: "hash-1",
-      context_lines: 3,
-    }));
+    await waitFor(() =>
+      expect(api.previewMutation).toHaveBeenCalledWith({
+        path: "src/App.tsx",
+        mutation: { kind: "write", content: "new" },
+        expected_hash: "hash-1",
+        context_lines: 3,
+      }),
+    );
     expect(await screen.findByText("-old")).toHaveClass("diff-remove");
     expect(await screen.findByText("+new")).toHaveClass("diff-add");
 
     const saveButtons = screen.getAllByRole("button", { name: /Save|淇濆瓨/ });
     fireEvent.click(saveButtons.at(-1)!);
-    await waitFor(() => expect(api.applyMutation).toHaveBeenCalledWith({
-      path: "src/App.tsx",
-      mutation: { kind: "write", content: "new" },
-      expected_hash: "hash-1",
-      context_lines: 3,
-    }));
+    await waitFor(() =>
+      expect(api.applyMutation).toHaveBeenCalledWith({
+        path: "src/App.tsx",
+        mutation: { kind: "write", content: "new" },
+        expected_hash: "hash-1",
+        context_lines: 3,
+      }),
+    );
   });
 
   it("shows hash mismatch save errors without overwriting review state", async () => {
     const api = createApi({
-      listFiles: vi.fn().mockResolvedValue([{ path: "src/App.tsx", name: "App.tsx", directory: false }]),
-      readFile: vi.fn().mockResolvedValue({ path: "src/App.tsx", content: "old", hash: "hash-1" }),
+      listFiles: vi
+        .fn()
+        .mockResolvedValue([
+          { path: "src/App.tsx", name: "App.tsx", directory: false },
+        ]),
+      readFile: vi.fn().mockResolvedValue({
+        path: "src/App.tsx",
+        content: "old",
+        hash: "hash-1",
+      }),
       applyMutation: vi.fn().mockRejectedValue(new Error("hash mismatch")),
     });
     render(<App api={api} listenRuntimeEvent={async () => () => undefined} />);
@@ -881,7 +1198,9 @@ describe("App", () => {
     const saveButtons = screen.getAllByRole("button", { name: /Save|淇濆瓨/ });
     fireEvent.click(saveButtons.at(-1)!);
 
-    expect(await screen.findByText(/changed outside OpenD|澶栭儴淇敼/)).toBeInTheDocument();
+    expect(
+      await screen.findByText(/changed outside DoWill|澶栭儴淇敼/),
+    ).toBeInTheDocument();
     expect(await screen.findAllByText(/hash mismatch/)).not.toHaveLength(0);
     expect(editor).toHaveValue("new");
   });
@@ -891,23 +1210,27 @@ describe("App", () => {
       getSessionSnapshot: vi.fn().mockResolvedValue({
         messages: [],
         checkpoints: [],
-        events: [{
-          type: "tool_result",
-          sequence: 1,
-          timestamp: "2026-05-01T00:00:00Z",
-          payload: {
-            command: "cargo test",
-            cwd: ".",
-            exit_code: 101,
-            duration_ms: 1200,
-            stderr: "failed",
+        events: [
+          {
+            type: "tool_result",
+            sequence: 1,
+            timestamp: "2026-05-01T00:00:00Z",
+            payload: {
+              command: "cargo test",
+              cwd: ".",
+              exit_code: 101,
+              duration_ms: 1200,
+              stderr: "failed",
+            },
           },
-        }],
+        ],
       }),
     });
     render(<App api={api} listenRuntimeEvent={async () => () => undefined} />);
 
-    fireEvent.click(await screen.findByRole("button", { name: /Terminal|终端/ }));
+    fireEvent.click(
+      await screen.findByRole("button", { name: /Terminal|终端/ }),
+    );
 
     expect(await screen.findAllByText("cargo test")).not.toHaveLength(0);
     expect(await screen.findByText("exit 101")).toBeInTheDocument();
@@ -917,6 +1240,7 @@ describe("App", () => {
 
   it("keeps tool results out of the chat thread while waiting for the final response", async () => {
     const api = createApi({
+      getAppState: vi.fn().mockResolvedValue({ ...appState, active_run: true }),
       getSessionSnapshot: vi.fn().mockResolvedValue({
         messages: [
           {
@@ -952,8 +1276,10 @@ describe("App", () => {
     });
     render(<App api={api} listenRuntimeEvent={async () => () => undefined} />);
 
-    await screen.findByText("initialize project");
-    expect(screen.queryByText(/OpenD is still working/)).not.toBeInTheDocument();
+    await screen.findAllByText("initialize project");
+    expect(
+      screen.queryByText(/DoWill is still working/),
+    ).not.toBeInTheDocument();
     expect(screen.queryByText(/2 tool call\(s\)/)).not.toBeInTheDocument();
     expect(screen.queryByText(/\[file\] pom\.xml/)).not.toBeInTheDocument();
 
@@ -971,7 +1297,9 @@ describe("App", () => {
     const toggle = await screen.findByRole("button", { name: /Theme|主题/ });
     fireEvent.click(toggle);
 
-    await waitFor(() => expect(localStorage.getItem("opend.theme")).toMatch(/light|dark/));
+    await waitFor(() =>
+      expect(localStorage.getItem("opend.theme")).toMatch(/light|dark/),
+    );
     expect(document.documentElement.dataset.theme).toMatch(/light|dark/);
   });
 
@@ -989,12 +1317,16 @@ describe("App", () => {
       { target: { value: "auto" } },
     );
 
-    await waitFor(() => expect(api.updateSettings).toHaveBeenCalledWith("auto"));
+    await waitFor(() =>
+      expect(api.updateSettings).toHaveBeenCalledWith("auto"),
+    );
     expect(api.getModelDiagnostics).toHaveBeenCalled();
   });
 
   it("opens the settings dialog and saves provider configuration", async () => {
-    const getProviderSettings = vi.fn().mockResolvedValue(modelSettingsSnapshot());
+    const getProviderSettings = vi
+      .fn()
+      .mockResolvedValue(modelSettingsSnapshot());
     const saveProviderSettings = vi.fn().mockResolvedValue(appState);
     const testProviderSettings = vi.fn().mockResolvedValue("connection ok");
     const api = createApi({
@@ -1004,15 +1336,21 @@ describe("App", () => {
     });
     render(<App api={api} listenRuntimeEvent={async () => () => undefined} />);
 
-    fireEvent.click(await screen.findByRole("button", { name: /Settings|设置/ }));
+    fireEvent.click(
+      await screen.findByRole("button", { name: /Settings|设置/ }),
+    );
 
     const dialog = await screen.findByRole("dialog", { name: /Settings|设置/ });
     expect(dialog).toBeInTheDocument();
 
-    const modelCategory = within(dialog).getByRole("button", { name: /Model|模型/ });
+    const modelCategory = within(dialog).getByRole("button", {
+      name: /Model|模型/,
+    });
     fireEvent.click(modelCategory);
 
-    const testBtn = await within(dialog).findByRole("button", { name: /Test|测试/ });
+    const testBtn = await within(dialog).findByRole("button", {
+      name: /Test|测试/,
+    });
     fireEvent.click(testBtn);
     await waitFor(() => expect(testProviderSettings).toHaveBeenCalled());
 
@@ -1029,15 +1367,31 @@ describe("App", () => {
 
   it("opens log files from the logs inspector", async () => {
     const api = createApi({
-      listLogs: vi.fn().mockResolvedValue([{ kind: "app", name: "opend-desktop.log", path: "logs/opend-desktop.log" }]),
-      readLogFile: vi.fn().mockResolvedValue({ path: "logs/opend-desktop.log", content: "desktop started" }),
+      listLogs: vi.fn().mockResolvedValue([
+        {
+          kind: "app",
+          name: "opend-desktop.log",
+          path: "logs/opend-desktop.log",
+        },
+      ]),
+      readLogFile: vi.fn().mockResolvedValue({
+        path: "logs/opend-desktop.log",
+        content: "desktop started",
+      }),
     });
     render(<App api={api} listenRuntimeEvent={async () => () => undefined} />);
 
     fireEvent.click(await screen.findByRole("button", { name: /Logs|日志/ }));
-    fireEvent.click(await screen.findByRole("button", { name: /app: opend-desktop.log/ }));
+    fireEvent.click(
+      await screen.findByRole("button", { name: /app: opend-desktop.log/ }),
+    );
 
-    await waitFor(() => expect(api.readLogFile).toHaveBeenCalledWith("logs/opend-desktop.log", 240));
+    await waitFor(() =>
+      expect(api.readLogFile).toHaveBeenCalledWith(
+        "logs/opend-desktop.log",
+        240,
+      ),
+    );
     expect(await screen.findByText("desktop started")).toBeInTheDocument();
   });
 
@@ -1064,15 +1418,21 @@ describe("App", () => {
     });
     render(<App api={api} listenRuntimeEvent={async () => () => undefined} />);
 
-    fireEvent.click(await screen.findByRole("button", { name: /Reports|报告/ }));
-    const refreshButtons = await screen.findAllByRole("button", { name: /Refresh|刷新/ });
+    fireEvent.click(
+      await screen.findByRole("button", { name: /Reports|报告/ }),
+    );
+    const refreshButtons = await screen.findAllByRole("button", {
+      name: /Refresh|刷新/,
+    });
     fireEvent.click(refreshButtons.at(-1)!);
     fireEvent.click(screen.getByRole("button", { name: /Test|测试/ }));
     fireEvent.click(screen.getByRole("button", { name: /Calibrate|校准/ }));
 
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const diagMock = api.getModelDiagnostics as any;
-    await waitFor(() => expect(diagMock.mock.calls.length).toBeGreaterThanOrEqual(2));
+    await waitFor(() =>
+      expect(diagMock.mock.calls.length).toBeGreaterThanOrEqual(2),
+    );
     await waitFor(() => expect(api.applyModelCalibration).toHaveBeenCalled());
   });
 });

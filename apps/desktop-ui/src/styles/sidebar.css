@@ -14,10 +14,15 @@
     text-align: left;
 }
 
-.app-sidebar .sidebar-session-item:hover,
-.app-sidebar .sidebar-session-item.active {
+.app-sidebar .sidebar-session-item:hover {
     background: var(--panel);
     border-color: var(--border);
+    color: var(--text);
+}
+
+.app-sidebar .sidebar-session-item.active {
+    background: color-mix(in srgb, var(--accent) 8%, var(--panel));
+    border-color: color-mix(in srgb, var(--accent) 40%, var(--border));
     color: var(--text);
 }
 
@@ -232,9 +237,6 @@
     overflow: hidden;
     border-left: 2px solid var(--border);
     margin-left: 12px;
-    transition:
-        opacity 240ms cubic-bezier(0.25, 0.46, 0.45, 0.94),
-        max-height 320ms cubic-bezier(0.25, 0.46, 0.45, 0.94);
 }
 
 .sidebar-draft-task {
@@ -251,16 +253,32 @@
 }
 
 .sidebar-session-list.open {
-    max-height: none;
     opacity: 1;
 }
 
 .sidebar-session-list.collapsed {
-    max-height: 0 !important;
     opacity: 0;
     padding-top: 0;
     padding-bottom: 0;
     border-left-color: transparent;
+}
+
+/* Wrap .sidebar-session-list in a grid container so we can animate from 0fr
+   to 1fr — this gives a smooth, content-aware collapse/expand without the
+   jank of animating a fixed max-height through empty pixels. */
+.sidebar-session-list-wrapper {
+    display: grid;
+    grid-template-rows: 0fr;
+    transition: grid-template-rows 200ms cubic-bezier(0.25, 0.46, 0.45, 0.94);
+}
+
+.sidebar-session-list-wrapper.open {
+    grid-template-rows: 1fr;
+}
+
+.sidebar-session-list-wrapper > .sidebar-session-list {
+    min-height: 0;
+    overflow: hidden;
 }
 
 .sidebar-session-item {
@@ -286,7 +304,8 @@
 }
 
 .sidebar-session-item.active {
-    background: var(--panel-muted);
+    background: color-mix(in srgb, var(--accent) 8%, var(--panel));
+    border: 1px solid color-mix(in srgb, var(--accent) 40%, var(--border));
     color: var(--text);
 }
 
@@ -356,7 +375,8 @@
 }
 
 .sidebar-session-row.active {
-    background: var(--panel-muted);
+    background: color-mix(in srgb, var(--accent) 6%, transparent);
+    border-radius: var(--radius-sm);
 }
 
 .sidebar-session-row .sidebar-session-item {

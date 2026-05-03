@@ -260,12 +260,25 @@ export function useWorkbenchController({
   }, [state.currentFile, state.fileContent]);
 
   useEffect(() => {
-    if (chatScrollRef.current) {
-      chatScrollRef.current.scrollTop = chatScrollRef.current.scrollHeight;
+    const el = chatScrollRef.current;
+    if (!el) return;
+    // Only auto-scroll when the user is already at or near the bottom.
+    // Prevents forcibly scrolling back if the user scrolled up to read context.
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    if (distanceFromBottom < 120) {
+      el.scrollTop = el.scrollHeight;
     }
-  }, [state.messages, state.timeline, streamingText]);
+  }, [state.messages, streamingText]);
 
   async function handleRuntimeEvent(event: RuntimeEvent) {
+    // text_delta events are handled entirely by local streamingText state.
+    // Dispatching them to the reducer creates a new state.timeline array on
+    // every token (~20/s), causing the entire component tree to re-render.
+    if (event.type === "text_delta") {
+      const payload = event.payload as { text?: string };
+      if (payload.text) setStreamingText((prev) => prev + payload.text);
+      return;
+    }
     dispatch({ type: "runtime_event", event });
     if (event.type === "run_started") {
       setSubmittingMessage(false);
@@ -274,12 +287,6 @@ export function useWorkbenchController({
     }
     if (event.type === "permission_request") {
       setSubmittingMessage(false);
-    }
-    if (event.type === "text_delta") {
-      const payload = event.payload as { text?: string };
-      if (payload.text) {
-        setStreamingText((prev) => prev + payload.text);
-      }
     }
     if (
       [
@@ -364,8 +371,8 @@ export function useWorkbenchController({
       api.getAppState(),
       api.getSessionSnapshot(),
     ]);
-    dispatch({ type: "set_app", app });
-    dispatch({ type: "set_snapshot", snapshot });
+    // Single atomic dispatch avoids two consecutive render passes.
+    dispatch({ type: "set_runtime_state", app, snapshot });
   }
 
   async function refreshFiles(path = state.currentDirectory) {
@@ -383,9 +390,15 @@ export function useWorkbenchController({
   ) {
     if (!path) return;
     const entry = { path, updatedAt: new Date().toISOString() };
-    setProjectRegistry((current) =>
-      [entry, ...current.filter((item) => item.path !== path)].slice(0, 12),
-    );
+    setProjectRegistry((current) => {
+      const exists = current.some((item) => item.path === path);
+      if (exists) {
+        // Preserve insertion order — only bump updatedAt so persistence stays valid.
+        return current.map((item) => (item.path === path ? entry : item));
+      }
+      // New project goes to the front only on first encounter.
+      return [entry, ...current].slice(0, 12);
+    });
     if (sessions) {
       setProjectSessionsByPath((current) => ({ ...current, [path]: sessions }));
     }
@@ -685,10 +698,30 @@ export function useWorkbenchController({
   }
 
   async function stopGeneration() {
+    const currentRunView = deriveAgentRunView(stateRef.current);
+    const shouldMarkCancelled =
+      Boolean(stateRef.current.app?.active_run) ||
+      ["running", "planning", "blocked"].includes(currentRunView.status);
+    // Optimistically clear local streaming state so the UI responds instantly.
     setStreamingText("");
     setRunActive(false);
-    await api.stopGeneration();
-    await refreshSnapshot();
+    dispatch({ type: "clear_permission" });
+    if (shouldMarkCancelled) {
+      dispatch({
+        type: "runtime_event",
+        event: {
+          type: "cancelled",
+          timestamp: new Date().toISOString(),
+          payload: { message: t("runtimeCancelled") },
+        },
+      });
+    }
+    // Fire-and-forget: the backend cancellation is non-blocking so the user
+    // sees immediate feedback. If the IPC call hangs, the optimistic UI state
+    // is already correct.
+    api.stopGeneration().catch(() => {});
+    // Refresh in the background — don't block the caller.
+    refreshRuntimeState().catch(() => {});
   }
 
   async function respondPermission(
@@ -848,9 +881,9 @@ export function useWorkbenchController({
     });
   }
 
-  function toggleSidebarProject(path: string) {
-    setSidebarExpanded((prev) => ({ ...prev, [path]: !prev[path] }));
-  }
+  const toggleSidebarProject = useCallback((path: string) => {
+    setSidebarExpanded((prev) => ({ ...prev, [path]: !(prev[path] ?? true) }));
+  }, []);
 
   const sidebarElRef = useRef<HTMLElement | null>(null);
   const handleSidebarDragStart = useCallback(
@@ -965,6 +998,7 @@ export function useWorkbenchController({
     activeProjectSessions,
     showChat,
     interactionBusy,
+    hasActiveRun: sessionHasActiveRun,
     setFileDraft,
     toggleSidebarProject,
     newSessionForProject,

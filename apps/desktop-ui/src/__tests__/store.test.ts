@@ -32,6 +32,35 @@ describe("workbench state", () => {
     expect(cleared.timeline).toHaveLength(2);
   });
 
+  it("drops stale permission prompts after a terminal event", () => {
+    const request: RuntimeEvent = {
+      type: "permission_request",
+      payload: { id: "perm-1", action: "write", risk: "write" },
+    };
+    const blocked = workbenchReducer(createInitialState("light"), {
+      type: "runtime_event",
+      event: request,
+    });
+    const stopped = workbenchReducer(blocked, {
+      type: "runtime_event",
+      event: { type: "cancelled", payload: { message: "Stopped" } },
+    });
+    const state = workbenchReducer(createInitialState("light"), {
+      type: "set_snapshot",
+      snapshot: {
+        messages: [],
+        checkpoints: [],
+        events: [
+          request,
+          { type: "cancelled", payload: { message: "Stopped" } },
+        ],
+      },
+    });
+
+    expect(stopped.pendingPermission).toBeUndefined();
+    expect(state.pendingPermission).toBeUndefined();
+  });
+
   it("stores visible runtime errors but keeps user cancellation out of the error banner", () => {
     const failed = workbenchReducer(createInitialState("light"), {
       type: "runtime_event",
@@ -45,6 +74,7 @@ describe("workbench state", () => {
     });
     expect(cancelled.error).toBe("");
     expect(cancelled.errorDiagnostic).toBeUndefined();
+    expect(cancelled.pendingPermission).toBeUndefined();
 
     const interrupted = workbenchReducer(cancelled, {
       type: "runtime_event",

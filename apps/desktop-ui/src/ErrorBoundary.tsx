@@ -8,7 +8,10 @@ interface ErrorBoundaryState {
   error?: Error;
 }
 
-export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundaryState> {
+export class ErrorBoundary extends Component<
+  ErrorBoundaryProps,
+  ErrorBoundaryState
+> {
   state: ErrorBoundaryState = {};
 
   static getDerivedStateFromError(error: Error): ErrorBoundaryState {
@@ -16,16 +19,18 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
   }
 
   componentDidCatch(error: Error, errorInfo: ErrorInfo) {
-    console.error("OpenD UI render failure", error, errorInfo);
+    console.error("DoWill UI render failure", error, errorInfo);
   }
 
   render() {
     if (this.state.error) {
       return (
         <main className="fatal">
-          <h1>OpenD UI render failure</h1>
+          <h1>DoWill UI render failure</h1>
           <pre>{this.state.error.message}</pre>
-          <button type="button" onClick={() => window.location.reload()}>Reload</button>
+          <button type="button" onClick={() => window.location.reload()}>
+            Reload
+          </button>
         </main>
       );
     }

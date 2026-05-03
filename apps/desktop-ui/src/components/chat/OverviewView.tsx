@@ -5,6 +5,7 @@ import { t } from "../../i18n";
 import { Panel } from "../common/Panel";
 import { TaskProgress } from "../inspector/TaskProgress";
 import { ChatMessage } from "./ChatMessage";
+import { MessageBookmarks } from "./MessageBookmarks";
 import { StreamingText } from "./StreamingText";
 import { StatusIndicator } from "./StatusIndicator";
 import type {
@@ -72,14 +73,11 @@ export function OverviewView({
   }
 
   function handleKeyDown(event: React.KeyboardEvent<HTMLTextAreaElement>) {
-    if (
-      (event.ctrlKey || event.metaKey) &&
-      event.key === "Enter" &&
-      composerValue.trim().length > 0 &&
-      !busy
-    ) {
+    if (event.key === "Enter" && !event.shiftKey) {
       event.preventDefault();
-      event.currentTarget.form?.requestSubmit();
+      if (composerValue.trim().length > 0 && !busy) {
+        event.currentTarget.form?.requestSubmit();
+      }
     }
   }
 
@@ -89,7 +87,7 @@ export function OverviewView({
         <summary>
           <span className={`run-status-dot run-status-${runView.status}`} />
           <span className="run-summary-main">
-            <strong>{activity.title}</strong>
+            <strong>{runView.title}</strong>
             <small>{overviewDetail}</small>
           </span>
           <span className="run-summary-meta">
@@ -183,7 +181,7 @@ export function OverviewView({
         {error && (
           <div
             className="thread-error"
-            style={{ maxWidth: 800, margin: "0 auto 16px" }}
+            style={{ maxWidth: 960, margin: "0 auto 16px" }}
           >
             <strong>{error}</strong>
             {isErrorDiagnostic(errorDiagnostic) ? (
@@ -206,21 +204,24 @@ export function OverviewView({
             </span>
           </div>
         ) : (
-          <div style={{ maxWidth: 800, margin: "0 auto" }}>
-            {messages.map((message, index) => (
-              <ChatMessage
-                key={`${message.timestamp}-${index}`}
-                message={message}
-              />
-            ))}
-            {streamingText && (
-              <div className="chat-message chat-message-assistant">
-                <span className="thread-role">OpenD</span>
-                <div className="thread-content">
-                  <StreamingText text={streamingText} />
+          <div className="msg-bookmarks-layout">
+            <MessageBookmarks messages={messages} />
+            <div
+              className="msg-bookmarks-content"
+              style={{ maxWidth: 960, margin: "0 auto" }}
+            >
+              {messages.map((message) => (
+                <ChatMessage key={message.timestamp} message={message} />
+              ))}
+              {streamingText && (
+                <div className="chat-message chat-message-assistant">
+                  <span className="thread-role">DoWill</span>
+                  <div className="thread-content">
+                    <StreamingText text={streamingText} />
+                  </div>
                 </div>
-              </div>
-            )}
+              )}
+            </div>
           </div>
         )}
       </div>
@@ -282,11 +283,7 @@ function agentActivityCopy(runView: AgentRunView) {
   }
 }
 
-function ErrorDiagnosticView({
-  diagnostic,
-}: {
-  diagnostic: ErrorDiagnostic;
-}) {
+function ErrorDiagnosticView({ diagnostic }: { diagnostic: ErrorDiagnostic }) {
   return (
     <div className="error-diagnostic">
       <p>{diagnostic.summary}</p>

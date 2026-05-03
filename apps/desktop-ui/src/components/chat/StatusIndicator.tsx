@@ -12,7 +12,10 @@ export function StatusIndicator({
 }) {
   const [expanded, setExpanded] = useState(false);
 
-  const status = useMemo(() => deriveStatus(runView, timelineItems), [runView, timelineItems]);
+  const status = useMemo(
+    () => deriveStatus(runView, timelineItems),
+    [runView, timelineItems],
+  );
 
   if (!status.show) return null;
 
@@ -84,7 +87,7 @@ function deriveStatus(
 ): { show: boolean; label: string } {
   const status = runView.status;
 
-  if (status === "idle" || status === "complete") {
+  if (status === "idle" || status === "complete" || status === "cancelled") {
     return { show: false, label: "" };
   }
 

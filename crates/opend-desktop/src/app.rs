@@ -1842,7 +1842,18 @@ async fn run_agent_task(task: RunAgentTask) {
                 publish_runtime_error_fallback(&session_store, &events, session_id, error).await;
         }
     }
-    let _ = inner.current_cancel.lock().unwrap().take();
+    clear_completed_run_cancel(&inner, &cancel);
+}
+
+fn clear_completed_run_cancel(inner: &DesktopStateInner, cancel: &CancellationToken) {
+    cancel.cancel();
+    let mut current_cancel = inner.current_cancel.lock().unwrap();
+    if current_cancel
+        .as_ref()
+        .is_some_and(|current| current.is_cancelled())
+    {
+        current_cancel.take();
+    }
 }
 
 fn runtime_error_code(error: &CoreError) -> ErrorCode {
@@ -2745,6 +2756,38 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("session already has an active run"));
+    }
+
+    #[test]
+    fn completed_old_run_does_not_clear_new_active_cancel() {
+        let project = tempdir().unwrap();
+        let sessions = tempdir().unwrap();
+        let runtime = tempdir().unwrap();
+        let config = AppConfig::default();
+        let old_cancel = CancellationToken::new();
+        let next_cancel = CancellationToken::new();
+        let inner = DesktopStateInner {
+            config: Mutex::new(config),
+            project_path: Mutex::new(project.path().canonicalize().unwrap()),
+            session_store: Mutex::new(ConfiguredSessionStore::json(sessions.path()).unwrap()),
+            current_session: Mutex::new(None),
+            current_cancel: Mutex::new(Some(next_cancel)),
+            permissions: Arc::new(DesktopPermissionEngine::new(
+                PermissionMode::Auto,
+                Vec::new(),
+                Vec::new(),
+            )),
+            events: Arc::new(DesktopEventTransport::default()),
+            runtime_paths: DesktopRuntimePaths::from_base(runtime.path()),
+        };
+
+        clear_completed_run_cancel(&inner, &old_cancel);
+
+        let current_cancel = inner.current_cancel.lock().unwrap();
+        let current_cancel = current_cancel
+            .as_ref()
+            .expect("new active run cancellation token should remain");
+        assert!(!current_cancel.is_cancelled());
     }
 
     #[tokio::test]

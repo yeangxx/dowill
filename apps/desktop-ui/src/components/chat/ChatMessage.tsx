@@ -7,11 +7,12 @@ export function ChatMessage({ message }: { message: SessionMessage }) {
   const roleLabel = isUser
     ? "You"
     : message.role === "system"
-        ? "System"
-        : "OpenD";
+      ? "System"
+      : "DoWill";
   const content = normalizeMessageText(message.content);
   return (
     <article
+      id={`msg-${message.timestamp}`}
       className={`chat-message ${isUser ? "chat-message-user" : `chat-message-${message.role}`}`}
     >
       <span className="thread-role">{roleLabel}</span>

@@ -1,9 +1,10 @@
+import React from "react";
 import { api as defaultApi, type ApiClient } from "./ipc";
 import { t } from "./i18n";
-import { CodexSidebar } from "./components/sidebar/CodexSidebar";
-import { AgentSidebar } from "./components/sidebar/AgentSidebar";
+import { CodexSidebar as _CodexSidebar } from "./components/sidebar/CodexSidebar";
+import { AgentSidebar as _AgentSidebar } from "./components/sidebar/AgentSidebar";
 import { ProjectSwitcher } from "./components/sidebar/ProjectSwitcher";
-import { TaskTopbar } from "./components/topbar/TaskTopbar";
+import { TaskTopbar as _TaskTopbar } from "./components/topbar/TaskTopbar";
 import { OverviewView } from "./components/chat/OverviewView";
 import { ChangesPanel } from "./components/inspector/ChangesPanel";
 import { DiagnosticsPanel } from "./components/inspector/DiagnosticsPanel";
@@ -13,6 +14,12 @@ import { LogsPanel } from "./components/inspector/LogsPanel";
 import { TerminalPanel } from "./components/inspector/TerminalPanel";
 import { SettingsDialog } from "./components/settings/SettingsDialog";
 import type { InspectorTab } from "./types";
+
+// Memoize layout shells so streaming text changes (which only affect OverviewView)
+// do not cascade re-renders into sidebar, topbar, and inspector panels.
+const CodexSidebar = React.memo(_CodexSidebar);
+const TaskTopbar = React.memo(_TaskTopbar);
+const AgentSidebar = React.memo(_AgentSidebar);
 import type { ListenRuntimeEvent } from "./runtimeEvents";
 import { useWorkbenchController } from "./useWorkbenchController";
 
@@ -67,6 +74,7 @@ export function App({ api = defaultApi, listenRuntimeEvent }: AppProps) {
     activeProjectSessions,
     showChat,
     interactionBusy,
+    hasActiveRun,
     setFileDraft,
     toggleSidebarProject,
     newSessionForProject,
@@ -179,6 +187,8 @@ export function App({ api = defaultApi, listenRuntimeEvent }: AppProps) {
           providers={modelSettings?.providers ?? []}
           activeProvider={modelSettings?.active_provider}
           activeModel={modelSettings?.active_model}
+          busy={interactionBusy}
+          hasActiveRun={hasActiveRun}
           onPermissionMode={(mode) => void savePermissionMode(mode)}
           onModelChange={(provider, model) =>
             void switchActiveModel(provider, model)

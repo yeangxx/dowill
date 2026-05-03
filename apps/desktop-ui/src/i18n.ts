@@ -8,20 +8,21 @@ const catalog = {
     action: "操作",
     actions: "操作",
     affected: "影响范围",
-    agent: "OpenD 助手",
+    agent: "DoWill 助手",
     agentReady: "可以开始新的对话",
-    agentWorking: "OpenD 正在处理...",
-    agentWaitingPermission: "OpenD 需要你确认权限",
+    agentWorking: "DoWill 正在处理...",
+    agentWaitingPermission: "DoWill 需要你确认权限",
     agentNeedsAttention: "运行需要处理",
     agentStopped: "运行已停止",
     agentComplete: "运行已完成",
-    agentDescription: "本地优先的 coding agent，可以在当前工作区读取、写入和编辑代码。",
-    agentPanel: "OpenD 面板",
+    agentDescription:
+      "本地优先的 coding agent，可以在当前工作区读取、写入和编辑代码。",
+    agentPanel: "DoWill 面板",
     agentTerminalReady: "终端已就绪",
     addTests: "添加测试",
     allow: "允许",
     activityTimeline: "活动时间线",
-    askOpenD: "询问 OpenD",
+    askOpenD: "询问 DoWill",
     auto: "自动",
     blocked: "等待审批",
     calibrate: "校准",
@@ -38,12 +39,14 @@ const catalog = {
     complete: "完成",
     context: "上下文",
     contextWindow: "上下文窗口",
-    continuingRunDetail: "工具结果已经返回，OpenD 正在继续整理最终回复。如果长时间没有变化，可以停止本次任务后重试。",
-    continuingRunTitle: "OpenD 仍在处理",
+    continuingRunDetail:
+      "工具结果已经返回，DoWill 正在继续整理最终回复。如果长时间没有变化，可以停止本次任务后重试。",
+    continuingRunTitle: "DoWill 仍在处理",
     activeModel: "当前模型",
     activeProvider: "当前厂商",
     activeProject: "当前项目",
-    activeRunDetail: "上一条请求还在执行。可以等待它完成，或先停止当前任务后再发送。",
+    activeRunDetail:
+      "上一条请求还在执行。可以等待它完成，或先停止当前任务后再发送。",
     activeRunTitle: "当前会话正在运行",
     addProject: "添加项目",
     create: "创建",
@@ -91,7 +94,7 @@ const catalog = {
     noMessages: "暂无消息",
     noPlan: "暂无计划",
     noVerification: "暂无验证证据",
-    openDWorkbench: "OpenD 工作台",
+    openDWorkbench: "DoWill 工作台",
     optimize: "优化",
     overview: "概览",
     parentDirectory: "上级目录",
@@ -134,7 +137,8 @@ const catalog = {
     statusPlanning: "正在规划...",
     showDetails: "查看详情",
     hideDetails: "收起详情",
-    conversationStoppedDetail: "本次回复已经停止。可以修改问题后重新发送，或直接继续下一轮。",
+    conversationStoppedDetail:
+      "本次回复已经停止。可以修改问题后重新发送，或直接继续下一轮。",
     conversationStoppedTitle: "已停止本次回复",
     likelyCause: "可能原因",
     permissionAffects: "将影响",
@@ -262,7 +266,8 @@ const catalog = {
     totalTokens: "总 tokens",
     testConnection: "测试连接",
     activeProfileMissing: "当前方案不存在",
-    activeProfileMissingDetail: "已忽略不存在的 active_profile；保存时会写入“无”，请选择一个有效方案后再保存。",
+    activeProfileMissingDetail:
+      "已忽略不存在的 active_profile；保存时会写入“无”，请选择一个有效方案后再保存。",
     diagnosticProfile: "方案",
     diagnosticProvider: "厂商",
     diagnosticModel: "模型",
@@ -280,20 +285,21 @@ const catalog = {
     action: "Action",
     actions: "Actions",
     affected: "Affected",
-    agent: "OpenD assistant",
+    agent: "DoWill assistant",
     agentReady: "Ready for a new message",
-    agentWorking: "OpenD is working...",
-    agentWaitingPermission: "OpenD needs your approval",
+    agentWorking: "DoWill is working...",
+    agentWaitingPermission: "DoWill needs your approval",
     agentNeedsAttention: "The run needs attention",
     agentStopped: "The run was stopped",
     agentComplete: "The run is complete",
-    agentDescription: "Local-first coding agent that can read, write, and edit code across this workspace.",
-    agentPanel: "OpenD panel",
+    agentDescription:
+      "Local-first coding agent that can read, write, and edit code across this workspace.",
+    agentPanel: "DoWill panel",
     agentTerminalReady: "Terminal ready",
     addTests: "Add tests",
     allow: "Allow",
     activityTimeline: "Activity timeline",
-    askOpenD: "Ask OpenD",
+    askOpenD: "Ask DoWill",
     auto: "Auto",
     blocked: "Blocked",
     calibrate: "Calibrate",
@@ -310,12 +316,14 @@ const catalog = {
     complete: "Complete",
     context: "Context",
     contextWindow: "Context window",
-    continuingRunDetail: "Tool results are back, and OpenD is continuing the final response. If this does not change for a while, stop this run and try again.",
-    continuingRunTitle: "OpenD is still working",
+    continuingRunDetail:
+      "Tool results are back, and DoWill is continuing the final response. If this does not change for a while, stop this run and try again.",
+    continuingRunTitle: "DoWill is still working",
     activeModel: "Active model",
     activeProvider: "Active provider",
     activeProject: "Active project",
-    activeRunDetail: "The previous request is still running. Wait for it to finish, or stop the current run before sending again.",
+    activeRunDetail:
+      "The previous request is still running. Wait for it to finish, or stop the current run before sending again.",
     activeRunTitle: "This session is still running",
     addProject: "Add project",
     create: "Create",
@@ -332,7 +340,8 @@ const catalog = {
     editor: "Editor",
     empty: "Empty",
     events: "events",
-    externalChange: "The file changed outside OpenD. Your draft was preserved.",
+    externalChange:
+      "The file changed outside DoWill. Your draft was preserved.",
     failed: "Failed",
     failedVerification: "Verification failed",
     file: "File",
@@ -363,7 +372,7 @@ const catalog = {
     noMessages: "No messages",
     noPlan: "No plan",
     noVerification: "No verification evidence",
-    openDWorkbench: "OpenD workbench",
+    openDWorkbench: "DoWill workbench",
     optimize: "Optimize",
     overview: "Overview",
     parentDirectory: "Parent directory",
@@ -406,7 +415,8 @@ const catalog = {
     statusPlanning: "Planning...",
     showDetails: "Show details",
     hideDetails: "Hide details",
-    conversationStoppedDetail: "This response has stopped. You can revise the message or continue with the next turn.",
+    conversationStoppedDetail:
+      "This response has stopped. You can revise the message or continue with the next turn.",
     conversationStoppedTitle: "Response stopped",
     likelyCause: "Likely cause",
     permissionAffects: "Affects",
@@ -534,7 +544,8 @@ const catalog = {
     totalTokens: "Total tokens",
     testConnection: "Test",
     activeProfileMissing: "Active profile is missing",
-    activeProfileMissingDetail: "The missing active_profile has been ignored. Saving will write none; select a valid profile before saving if needed.",
+    activeProfileMissingDetail:
+      "The missing active_profile has been ignored. Saving will write none; select a valid profile before saving if needed.",
     diagnosticProfile: "Profile",
     diagnosticProvider: "Provider",
     diagnosticModel: "Model",
@@ -545,12 +556,14 @@ const catalog = {
     security: "Security",
     plugins: "Plugins",
     about: "About",
-    securitySettingsPlaceholder: "Security settings will be available in a future release.",
-    pluginsSettingsPlaceholder: "Plugin management will be available in a future release.",
+    securitySettingsPlaceholder:
+      "Security settings will be available in a future release.",
+    pluginsSettingsPlaceholder:
+      "Plugin management will be available in a future release.",
   },
 } satisfies Record<LocaleMode, Record<string, string>>;
 
-export function t(key: keyof typeof catalog["en-US"]) {
+export function t(key: keyof (typeof catalog)["en-US"]) {
   return catalog[currentLocale][key] ?? catalog["en-US"][key] ?? key;
 }
 
@@ -564,7 +577,10 @@ export function getInitialLocale(): LocaleMode {
 }
 
 function resolveInitialLocale(): LocaleMode {
-  const stored = typeof localStorage !== "undefined" ? localStorage.getItem(localeStorageKey) : undefined;
+  const stored =
+    typeof localStorage !== "undefined"
+      ? localStorage.getItem(localeStorageKey)
+      : undefined;
   if (stored === "zh-CN" || stored === "en-US") {
     return stored;
   }

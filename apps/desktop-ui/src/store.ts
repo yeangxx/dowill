@@ -74,7 +74,12 @@ export type WorkbenchAction =
   | { type: "set_error"; error: unknown }
   | { type: "runtime_event"; event: RuntimeEvent }
   | { type: "clear_permission" }
-  | { type: "set_git_status"; gitStatus: GitStatus };
+  | { type: "set_git_status"; gitStatus: GitStatus }
+  | {
+      type: "set_runtime_state";
+      app: DesktopAppState;
+      snapshot: SessionSnapshot;
+    };
 
 export function createInitialState(theme = getInitialTheme()): WorkbenchState {
   return {
@@ -114,9 +119,17 @@ function findUnresolvedPermission(
       .map((e) => (e.payload as { request_id?: string }).request_id)
       .filter((id): id is string => typeof id === "string"),
   );
+  let latestRunEnded = false;
   for (let i = events.length - 1; i >= 0; i--) {
     const e = events[i];
+    if (isTerminalEvent(e)) {
+      latestRunEnded = true;
+      continue;
+    }
     if (e.type === "permission_request") {
+      if (latestRunEnded) {
+        continue;
+      }
       const id = (e.payload as { id?: string }).id;
       if (id && !resolvedIds.has(id)) {
         return e;
@@ -124,6 +137,10 @@ function findUnresolvedPermission(
     }
   }
   return undefined;
+}
+
+function isTerminalEvent(event: RuntimeEvent): boolean {
+  return ["cancelled", "done", "error", "interrupted"].includes(event.type);
 }
 
 export function workbenchReducer(
@@ -220,6 +237,16 @@ export function workbenchReducer(
       return { ...state, pendingPermission: undefined };
     case "set_git_status":
       return { ...state, gitStatus: action.gitStatus };
+    case "set_runtime_state":
+      return {
+        ...state,
+        app: action.app,
+        messages: action.snapshot.messages,
+        checkpoints: action.snapshot.checkpoints,
+        timeline: action.snapshot.events,
+        plan: action.snapshot.plan,
+        pendingPermission: findUnresolvedPermission(action.snapshot.events),
+      };
     default:
       return state;
   }
@@ -253,6 +280,7 @@ export function applyRuntimeEvent(
     }
   }
   if (event.type === "interrupted") {
+    next.pendingPermission = undefined;
     const payload = event.payload as {
       error?: string;
       message?: string;
@@ -268,8 +296,13 @@ export function applyRuntimeEvent(
   if (event.type === "cancelled") {
     next.error = "";
     next.errorDiagnostic = undefined;
+    next.pendingPermission = undefined;
+  }
+  if (event.type === "done") {
+    next.pendingPermission = undefined;
   }
   if (event.type === "error") {
+    next.pendingPermission = undefined;
     const payload = event.payload as {
       error?: string;
       envelope?: ErrorEnvelope;
