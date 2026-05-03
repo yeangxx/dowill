@@ -45,6 +45,7 @@ export function App({ api = defaultApi, listenRuntimeEvent }: AppProps) {
     composerValue,
     setComposerValue,
     permissionDraft,
+    authorizationDraft,
     locale,
     draftTask,
     projectSwitcherOpen,
@@ -87,6 +88,7 @@ export function App({ api = defaultApi, listenRuntimeEvent }: AppProps) {
     previewDiff,
     saveFile,
     savePermissionMode,
+    saveAuthorizationLevel,
     openSettingsPage,
     closeSettingsDialog,
     loadModelSettings,
@@ -184,12 +186,14 @@ export function App({ api = defaultApi, listenRuntimeEvent }: AppProps) {
           app={state.app}
           runView={visibleRunView}
           permissionDraft={permissionDraft}
+          authorizationDraft={authorizationDraft}
           providers={modelSettings?.providers ?? []}
           activeProvider={modelSettings?.active_provider}
           activeModel={modelSettings?.active_model}
           busy={interactionBusy}
           hasActiveRun={hasActiveRun}
           onPermissionMode={(mode) => void savePermissionMode(mode)}
+          onAuthorizationLevel={(level) => void saveAuthorizationLevel(level)}
           onModelChange={(provider, model) =>
             void switchActiveModel(provider, model)
           }
@@ -264,6 +268,7 @@ export function App({ api = defaultApi, listenRuntimeEvent }: AppProps) {
           busy={state.busy}
           error={state.error}
           permissionMode={permissionDraft}
+          authorizationLevel={authorizationDraft}
           theme={state.theme}
           locale={locale}
           onScope={(scope) => void loadModelSettings(scope)}
@@ -271,6 +276,9 @@ export function App({ api = defaultApi, listenRuntimeEvent }: AppProps) {
           onTest={(input) => void testModelSettings(input)}
           onClose={closeSettingsDialog}
           onPermissionModeChange={(mode) => void savePermissionMode(mode)}
+          onAuthorizationLevelChange={(level) =>
+            void saveAuthorizationLevel(level)
+          }
           onThemeChange={switchTheme}
           onLocaleChange={switchLocale}
         />

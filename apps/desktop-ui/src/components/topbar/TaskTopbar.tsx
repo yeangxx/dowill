@@ -3,6 +3,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { t } from "../../i18n";
 import type {
   AgentRunView,
+  AuthorizationLevel,
   DesktopAppState,
   LocaleMode,
   PermissionMode,
@@ -13,12 +14,14 @@ export function TaskTopbar({
   app,
   runView,
   permissionDraft,
+  authorizationDraft,
   providers,
   activeProvider,
   activeModel,
   busy,
   hasActiveRun,
   onPermissionMode,
+  onAuthorizationLevel,
   onModelChange,
   onStop,
   onTheme,
@@ -29,12 +32,14 @@ export function TaskTopbar({
   app?: DesktopAppState;
   runView: AgentRunView;
   permissionDraft: PermissionMode;
+  authorizationDraft: AuthorizationLevel;
   providers: ProviderDraft[];
   activeProvider?: string;
   activeModel?: string;
   busy: boolean;
   hasActiveRun: boolean;
   onPermissionMode: (value: PermissionMode) => void;
+  onAuthorizationLevel: (value: AuthorizationLevel) => void;
   onModelChange: (provider: string, model: string) => void;
   onStop: () => void;
   onTheme: () => void;
@@ -71,6 +76,17 @@ export function TaskTopbar({
           <option value="ask">{t("permissionAsk")}</option>
           <option value="plan">{t("permissionPlan")}</option>
           <option value="auto">{t("permissionAuto")}</option>
+        </select>
+        <select
+          aria-label={t("authorizationLevel")}
+          value={authorizationDraft}
+          onChange={(event) =>
+            onAuthorizationLevel(event.target.value as AuthorizationLevel)
+          }
+        >
+          <option value="auto">{t("authorizationAuto")}</option>
+          <option value="strict">{t("authorizationStrict")}</option>
+          <option value="full">{t("authorizationFull")}</option>
         </select>
         <button
           type="button"

@@ -23,6 +23,7 @@ import {
   mergeAssistantTurns,
 } from "./runView";
 import type {
+  AuthorizationLevel,
   FileEntry,
   FileReviewState,
   InspectorTab,
@@ -65,6 +66,8 @@ export function useWorkbenchController({
   const [fileDraft, setFileDraft] = useState("");
   const [modelDraft, setModelDraft] = useState("");
   const [permissionDraft, setPermissionDraft] = useState<PermissionMode>("ask");
+  const [authorizationDraft, setAuthorizationDraft] =
+    useState<AuthorizationLevel>("auto");
   const [locale, setLocale] = useState<LocaleMode>(() => getInitialLocale());
   const [draftTask, setDraftTask] = useState(false);
   const [projectSwitcherOpen, setProjectSwitcherOpen] = useState(false);
@@ -239,6 +242,7 @@ export function useWorkbenchController({
       );
       setModelDraft(app.model);
       setPermissionDraft(app.permission_mode);
+      setAuthorizationDraft(app.authorization_level);
       try {
         setModelSettings(await api.getProviderSettings("global"));
       } catch {
@@ -623,6 +627,14 @@ export function useWorkbenchController({
         type: "set_model_diagnostics",
         modelDiagnostics: await api.getModelDiagnostics(),
       });
+    });
+  }
+
+  async function saveAuthorizationLevel(level: AuthorizationLevel) {
+    setAuthorizationDraft(level);
+    await runAction(async () => {
+      const app = await api.updateSettings(undefined, level);
+      dispatch({ type: "set_app", app });
     });
   }
 
@@ -1016,6 +1028,8 @@ export function useWorkbenchController({
     setModelDraft,
     permissionDraft,
     setPermissionDraft,
+    authorizationDraft,
+    saveAuthorizationLevel,
     locale,
     draftTask,
     projectSwitcherOpen,

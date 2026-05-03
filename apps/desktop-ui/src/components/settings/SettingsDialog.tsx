@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { X, Bot, Settings, Shield, Plug, Info } from "lucide-react";
 import { t } from "../../i18n";
 import type {
+  AuthorizationLevel,
   ModelProviderKind,
   ModelSettingsScope,
   ModelVariantDraft,
@@ -46,6 +47,7 @@ export function SettingsDialog({
   busy,
   error,
   permissionMode,
+  authorizationLevel,
   theme,
   locale,
   onScope,
@@ -53,6 +55,7 @@ export function SettingsDialog({
   onTest,
   onClose,
   onPermissionModeChange,
+  onAuthorizationLevelChange,
   onThemeChange,
   onLocaleChange,
 }: {
@@ -62,6 +65,7 @@ export function SettingsDialog({
   busy: boolean;
   error: string;
   permissionMode: PermissionMode;
+  authorizationLevel: AuthorizationLevel;
   theme: ThemeMode;
   locale: LocaleMode;
   onScope: (scope: ModelSettingsScope) => void;
@@ -69,6 +73,7 @@ export function SettingsDialog({
   onTest: (input: ProviderSettingsInput) => void;
   onClose: () => void;
   onPermissionModeChange: (mode: PermissionMode) => void;
+  onAuthorizationLevelChange: (level: AuthorizationLevel) => void;
   onThemeChange: () => void;
   onLocaleChange: () => void;
 }) {
@@ -88,18 +93,14 @@ export function SettingsDialog({
           <div className="settings-dialog-scope">
             <button
               type="button"
-              className={
-                scope === "global" ? "segmented-active" : "segmented"
-              }
+              className={scope === "global" ? "segmented-active" : "segmented"}
               onClick={() => onScope("global")}
             >
               {t("globalScope")}
             </button>
             <button
               type="button"
-              className={
-                scope === "project" ? "segmented-active" : "segmented"
-              }
+              className={scope === "project" ? "segmented-active" : "segmented"}
               onClick={() => onScope("project")}
             >
               {t("projectScope")}
@@ -122,7 +123,10 @@ export function SettingsDialog({
         )}
 
         <div className="settings-dialog-body">
-          <nav className="settings-category-nav" aria-label="Settings categories">
+          <nav
+            className="settings-category-nav"
+            aria-label="Settings categories"
+          >
             {categories().map((cat) => (
               <button
                 key={cat.id}
@@ -144,9 +148,11 @@ export function SettingsDialog({
             {activeCategory === "general" && (
               <GeneralSettingsPanel
                 permissionMode={permissionMode}
+                authorizationLevel={authorizationLevel}
                 theme={theme}
                 locale={locale}
                 onPermissionModeChange={onPermissionModeChange}
+                onAuthorizationLevelChange={onAuthorizationLevelChange}
                 onThemeChange={onThemeChange}
                 onLocaleChange={onLocaleChange}
               />
@@ -176,16 +182,20 @@ export function SettingsDialog({
 
 function GeneralSettingsPanel({
   permissionMode,
+  authorizationLevel,
   theme,
   locale,
   onPermissionModeChange,
+  onAuthorizationLevelChange,
   onThemeChange,
   onLocaleChange,
 }: {
   permissionMode: PermissionMode;
+  authorizationLevel: AuthorizationLevel;
   theme: ThemeMode;
   locale: LocaleMode;
   onPermissionModeChange: (mode: PermissionMode) => void;
+  onAuthorizationLevelChange: (level: AuthorizationLevel) => void;
   onThemeChange: () => void;
   onLocaleChange: () => void;
 }) {
@@ -211,22 +221,32 @@ function GeneralSettingsPanel({
         </label>
 
         <label className="field">
+          <span className="field-label">{t("authorizationLevel")}</span>
+          <select
+            value={authorizationLevel}
+            onChange={(e) =>
+              onAuthorizationLevelChange(e.target.value as AuthorizationLevel)
+            }
+          >
+            <option value="auto">{t("authorizationAuto")}</option>
+            <option value="strict">{t("authorizationStrict")}</option>
+            <option value="full">{t("authorizationFull")}</option>
+          </select>
+        </label>
+
+        <label className="field">
           <span className="field-label">{t("theme")}</span>
           <div className="row">
             <button
               type="button"
-              className={
-                theme === "light" ? "segmented-active" : "segmented"
-              }
+              className={theme === "light" ? "segmented-active" : "segmented"}
               onClick={onThemeChange}
             >
               {t("light")}
             </button>
             <button
               type="button"
-              className={
-                theme === "dark" ? "segmented-active" : "segmented"
-              }
+              className={theme === "dark" ? "segmented-active" : "segmented"}
               onClick={onThemeChange}
             >
               {t("dark")}
@@ -239,18 +259,14 @@ function GeneralSettingsPanel({
           <div className="row">
             <button
               type="button"
-              className={
-                locale === "zh-CN" ? "segmented-active" : "segmented"
-              }
+              className={locale === "zh-CN" ? "segmented-active" : "segmented"}
               onClick={onLocaleChange}
             >
               中文
             </button>
             <button
               type="button"
-              className={
-                locale === "en-US" ? "segmented-active" : "segmented"
-              }
+              className={locale === "en-US" ? "segmented-active" : "segmented"}
               onClick={onLocaleChange}
             >
               English
@@ -291,7 +307,9 @@ function ModelSettingsPanel({
 
   useEffect(() => {
     if (!settings) return;
-    setProviders(settings.providers.map((p) => ({ ...p, models: [...p.models] })));
+    setProviders(
+      settings.providers.map((p) => ({ ...p, models: [...p.models] })),
+    );
     setActiveProvider(settings.active_provider);
     setActiveModel(settings.active_model);
     setSelection(undefined);
@@ -356,10 +374,7 @@ function ModelSettingsPanel({
     }
     if (selection?.kind === "provider" && selection.name === name) {
       setSelection(undefined);
-    } else if (
-      selection?.kind === "model" &&
-      selection.providerName === name
-    ) {
+    } else if (selection?.kind === "model" && selection.providerName === name) {
       setSelection(undefined);
     }
   }
@@ -390,7 +405,10 @@ function ModelSettingsPanel({
     }
   }
 
-  function buildInput(testProvider?: string, testModel?: string): ProviderSettingsInput {
+  function buildInput(
+    testProvider?: string,
+    testModel?: string,
+  ): ProviderSettingsInput {
     return {
       scope,
       active_provider: testProvider ?? activeProvider,
@@ -490,7 +508,9 @@ function ModelSettingsPanel({
               draft={selectedProvider}
               onChange={(patch) => updateProvider(selectedProvider.name, patch)}
             />
-          ) : selection?.kind === "model" && selectedModel && selectedProvider ? (
+          ) : selection?.kind === "model" &&
+            selectedModel &&
+            selectedProvider ? (
             <ModelForm
               draft={selectedModel}
               onChange={(patch) =>
@@ -498,9 +518,7 @@ function ModelSettingsPanel({
               }
             />
           ) : (
-            <div className="settings-placeholder">
-              {t("selectProvider")}
-            </div>
+            <div className="settings-placeholder">{t("selectProvider")}</div>
           )}
         </div>
       </div>

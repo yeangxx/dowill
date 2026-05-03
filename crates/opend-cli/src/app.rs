@@ -20,9 +20,10 @@ use opend_credentials::{
 };
 use opend_model::ModelProvider;
 use opend_protocol::{
-    CheckpointId, ContextCompactedPayload, CreateSession, ErrorCode, ErrorEnvelope, EventPayload,
-    PermissionMode, PermissionRequest, PermissionRisk, PermissionRule, PermissionRuleScope, RunId,
-    RuntimeEvent, Session, SessionId, SessionQuery, TaskPlan, TaskPlanStatus, TaskPlanStep,
+    AuthorizationLevel, CheckpointId, ContextCompactedPayload, CreateSession, ErrorCode,
+    ErrorEnvelope, EventPayload, PermissionMode, PermissionRequest, PermissionRisk, PermissionRule,
+    PermissionRuleScope, RunId, RuntimeEvent, Session, SessionId, SessionQuery, TaskPlan,
+    TaskPlanStatus, TaskPlanStep,
 };
 use opend_session::{
     CheckpointTrigger, ConfiguredSessionStore, ImportBundleOptions, SessionBundle,
@@ -56,6 +57,8 @@ struct Cli {
     #[arg(long, global = true)]
     permission: Option<PermissionModeArg>,
     #[arg(long, global = true)]
+    authorization: Option<AuthorizationLevelArg>,
+    #[arg(long, global = true)]
     resume: Option<String>,
     #[command(subcommand)]
     command: Option<Command>,
@@ -74,6 +77,23 @@ impl From<PermissionModeArg> for PermissionMode {
             PermissionModeArg::Ask => PermissionMode::Ask,
             PermissionModeArg::Plan => PermissionMode::Plan,
             PermissionModeArg::Auto => PermissionMode::Auto,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+enum AuthorizationLevelArg {
+    Auto,
+    Strict,
+    Full,
+}
+
+impl From<AuthorizationLevelArg> for AuthorizationLevel {
+    fn from(value: AuthorizationLevelArg) -> Self {
+        match value {
+            AuthorizationLevelArg::Auto => AuthorizationLevel::Auto,
+            AuthorizationLevelArg::Strict => AuthorizationLevel::Strict,
+            AuthorizationLevelArg::Full => AuthorizationLevel::Full,
         }
     }
 }
@@ -319,6 +339,9 @@ async fn run_cli(cli: Cli) -> Result<()> {
     if let Some(permission) = cli.permission {
         config.permissions.mode = permission.into();
     }
+    if let Some(authorization) = cli.authorization {
+        config.permissions.authorization_level = authorization.into();
+    }
 
     let json_output = cli.json;
     match cli.command {
@@ -429,6 +452,7 @@ async fn run_noninteractive(
         Arc::new(ProjectToolRegistry::new(tool_runtime_config(&project_path, &config)).await?);
     let model = build_model_provider(&project_path, &config).await?;
     let permissions = Arc::new(CliPermissionEngine::new(
+        config.permissions.authorization_level,
         config.permissions.auto_allow.clone(),
         config.permissions.rules.clone(),
     ));
@@ -630,6 +654,7 @@ async fn run_interactive(
         Arc::new(ProjectToolRegistry::new(tool_runtime_config(&project_path, &config)).await?);
     let model = build_model_provider(&project_path, &config).await?;
     let permissions = Arc::new(CliPermissionEngine::new(
+        config.permissions.authorization_level,
         config.permissions.auto_allow.clone(),
         config.permissions.rules.clone(),
     ));
@@ -1979,13 +2004,19 @@ impl EventTransport for QuietEventTransport {
 }
 
 struct CliPermissionEngine {
+    authorization_level: AuthorizationLevel,
     auto_allow: HashSet<String>,
     rules: Vec<PermissionRule>,
 }
 
 impl CliPermissionEngine {
-    fn new(auto_allow: Vec<String>, rules: Vec<PermissionRule>) -> Self {
+    fn new(
+        authorization_level: AuthorizationLevel,
+        auto_allow: Vec<String>,
+        rules: Vec<PermissionRule>,
+    ) -> Self {
         Self {
+            authorization_level,
             auto_allow: auto_allow.into_iter().collect(),
             rules,
         }
@@ -2002,20 +2033,29 @@ impl PermissionEngine for CliPermissionEngine {
                 .with_matched_rule(matched.rule_id.clone())
                 .with_reason(format!("matched permission rule {}", matched.rule_id));
         }
+        // Full authorization: auto-approve everything.
+        if self.authorization_level == AuthorizationLevel::Full {
+            return PermissionResolution::allow()
+                .with_scope(PermissionRuleScope::Global)
+                .with_reason("allowed by full authorization");
+        }
         // Auto-approve operations that the current mode considers safe.
         // Nothing is ever auto-denied here — only auto-approved or forwarded to the user.
-        match request.mode {
-            PermissionMode::Auto if !request.dangerous => {
-                return PermissionResolution::allow()
-                    .with_scope(PermissionRuleScope::Global)
-                    .with_reason("allowed by auto mode");
+        // In Strict mode, skip mode-based auto-approve.
+        if self.authorization_level != AuthorizationLevel::Strict {
+            match request.mode {
+                PermissionMode::Auto if !request.dangerous => {
+                    return PermissionResolution::allow()
+                        .with_scope(PermissionRuleScope::Global)
+                        .with_reason("allowed by auto mode");
+                }
+                PermissionMode::Plan if request.risk == PermissionRisk::Read => {
+                    return PermissionResolution::allow()
+                        .with_scope(PermissionRuleScope::Global)
+                        .with_reason("allowed by plan mode for read-only requests");
+                }
+                _ => {}
             }
-            PermissionMode::Plan if request.risk == PermissionRisk::Read => {
-                return PermissionResolution::allow()
-                    .with_scope(PermissionRuleScope::Global)
-                    .with_reason("allowed by plan mode for read-only requests");
-            }
-            _ => {}
         }
         // All remaining operations — dangerous in Auto, non-read in Plan, everything in Ask —
         // require an explicit user decision.
@@ -2311,7 +2351,7 @@ mod tests {
     /// in a non-tty test environment stdin returns EOF which defaults to Deny.
     #[tokio::test]
     async fn permission_modes_respect_risk() {
-        let engine = CliPermissionEngine::new(Vec::new(), Vec::new());
+        let engine = CliPermissionEngine::new(AuthorizationLevel::Auto, Vec::new(), Vec::new());
         let read = PermissionRequest {
             id: opend_protocol::RequestId::from("request-1"),
             action: Action::Read {
@@ -2345,7 +2385,11 @@ mod tests {
 
     #[tokio::test]
     async fn ask_mode_auto_allows_configured_tools() {
-        let engine = CliPermissionEngine::new(vec!["read_file".to_owned()], Vec::new());
+        let engine = CliPermissionEngine::new(
+            AuthorizationLevel::Auto,
+            vec!["read_file".to_owned()],
+            Vec::new(),
+        );
         let request = PermissionRequest {
             id: opend_protocol::RequestId::from("request-read"),
             action: Action::Read {
@@ -2367,6 +2411,7 @@ mod tests {
     #[tokio::test]
     async fn permission_rule_resolution_records_metadata() {
         let engine = CliPermissionEngine::new(
+            AuthorizationLevel::Auto,
             Vec::new(),
             vec![PermissionRule {
                 id: "deny-writes".to_owned(),

@@ -261,12 +261,15 @@ export function applyRuntimeEvent(
     timeline: [...state.timeline, event].slice(-200),
   };
   if (event.type === "permission_request") {
-    // Suppress the dialog only when we *know* the mode is Auto or Plan —
-    // those permissions are resolved server-side without user input.
+    // Suppress the dialog when we *know* the mode auto-resolves server-side
+    // (Auto or Plan mode) or when full authorization is active.
     // An absent mode field (test events, legacy payloads) defaults to Ask
     // behaviour for backward compatibility.
     const mode = (event.payload as { mode?: string }).mode;
-    if (mode !== "auto" && mode !== "plan") {
+    const authLevel = state.app?.authorization_level;
+    if (authLevel === "full") {
+      // Full authorization: never show the dialog.
+    } else if (mode !== "auto" && mode !== "plan") {
       next.pendingPermission = event;
     }
   }

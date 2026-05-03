@@ -2,8 +2,9 @@
 
 use chrono::{DateTime, Utc};
 use opend_protocol::{
-    Action, PermissionDecision, PermissionMode, PermissionRequest, PermissionRisk, PermissionRule,
-    PermissionRuleAction, PermissionRuleEffect, PermissionRuleScope, ToolDefinition,
+    Action, AuthorizationLevel, PermissionDecision, PermissionMode, PermissionRequest,
+    PermissionRisk, PermissionRule, PermissionRuleAction, PermissionRuleEffect,
+    PermissionRuleScope, ToolDefinition,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -655,6 +656,8 @@ pub fn explain_error_text(
 pub struct PermissionConfig {
     pub mode: PermissionMode,
     #[serde(default)]
+    pub authorization_level: AuthorizationLevel,
+    #[serde(default)]
     pub auto_allow: Vec<String>,
     #[serde(default)]
     pub denied_commands: Vec<String>,
@@ -666,6 +669,7 @@ impl Default for PermissionConfig {
     fn default() -> Self {
         Self {
             mode: PermissionMode::Ask,
+            authorization_level: AuthorizationLevel::Auto,
             auto_allow: vec![
                 "read_file".to_owned(),
                 "list_directory".to_owned(),

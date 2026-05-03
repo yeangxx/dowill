@@ -20,9 +20,9 @@ use opend_core::{
 use opend_credentials::{redact_json, redact_text};
 use opend_model::ModelProvider;
 use opend_protocol::{
-    path_risk_reason, Action, CheckpointCreatedPayload, CheckpointId, CreateSession, ErrorCode,
-    ErrorEnvelope, ErrorPayload, EventPayload, FileChangePayload, MessageRole,
-    MutationApplyRequest, MutationApplyResult, MutationOperation, MutationPreview,
+    path_risk_reason, Action, AuthorizationLevel, CheckpointCreatedPayload, CheckpointId,
+    CreateSession, ErrorCode, ErrorEnvelope, ErrorPayload, EventPayload, FileChangePayload,
+    MessageRole, MutationApplyRequest, MutationApplyResult, MutationOperation, MutationPreview,
     PermissionDecision, PermissionMode, PermissionRequest, PermissionResolvedPayload,
     PermissionRisk, PermissionRule, PermissionRuleScope, RequestId, RunId, RuntimeEvent,
     RuntimeEventType, SessionId, SessionQuery, TaskPlan, TaskPlanStatus, TaskPlanStep,
@@ -78,6 +78,7 @@ impl DesktopState {
         runtime_paths.ensure()?;
         let permissions = Arc::new(DesktopPermissionEngine::new(
             config.permissions.mode,
+            config.permissions.authorization_level,
             config.permissions.auto_allow.clone(),
             config.permissions.rules.clone(),
         ));
@@ -180,6 +181,7 @@ pub struct DesktopAppState {
     pub active_run: bool,
     pub model: String,
     pub permission_mode: PermissionMode,
+    pub authorization_level: AuthorizationLevel,
     pub logs_dir: String,
     pub crash_dir: String,
 }
@@ -279,6 +281,8 @@ pub struct PermissionResponseInput {
 #[derive(Clone, Debug, Deserialize)]
 pub struct SettingsInput {
     pub permission_mode: Option<PermissionMode>,
+    #[serde(default)]
+    pub authorization_level: Option<AuthorizationLevel>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -735,6 +739,7 @@ impl DesktopState {
             active_run: self.has_active_run(),
             model: resolved_model,
             permission_mode: config.permissions.mode,
+            authorization_level: config.permissions.authorization_level,
             logs_dir: self.inner.runtime_paths.logs_dir.display().to_string(),
             crash_dir: self.inner.runtime_paths.crash_dir.display().to_string(),
         }
@@ -753,6 +758,9 @@ impl DesktopState {
             config.permissions.auto_allow.clone(),
             config.permissions.rules.clone(),
         );
+        self.inner
+            .permissions
+            .set_authorization_level(config.permissions.authorization_level);
         *self.inner.config.lock().unwrap() = config;
         *self.inner.session_store.lock().unwrap() = session_store;
         *self.inner.current_session.lock().unwrap() = None;
@@ -1141,13 +1149,23 @@ impl DesktopState {
                 "after_hash": preview.after_hash,
             }),
         };
-        self.emit_runtime_event(
-            &run_id,
-            &session_id,
-            &mut sequence,
-            EventPayload::PermissionRequest(permission_request.clone()),
-        )
-        .await?;
+        // Only surface the permission event to the UI when a human decision
+        // is actually required. Auto-resolved permissions (full authorization,
+        // mode-based auto-approve, rules, session-allow, auto-allow list) resolve
+        // without emitting the event to avoid a one-frame dialog flicker.
+        if self
+            .inner
+            .permissions
+            .needs_user_prompt(&permission_request)
+        {
+            self.emit_runtime_event(
+                &run_id,
+                &session_id,
+                &mut sequence,
+                EventPayload::PermissionRequest(permission_request.clone()),
+            )
+            .await?;
+        }
         let resolution = self
             .inner
             .permissions
@@ -1260,6 +1278,16 @@ impl DesktopState {
             );
             drop(config);
         }
+        if let Some(authorization_level) = input.authorization_level {
+            let project_path = self.inner.project_path.lock().unwrap().clone();
+            persist_project_config(&project_path, &input)?;
+            let mut config = self.inner.config.lock().unwrap();
+            config.permissions.authorization_level = authorization_level;
+            self.inner
+                .permissions
+                .set_authorization_level(authorization_level);
+            drop(config);
+        }
         Ok(self.snapshot())
     }
 
@@ -1285,6 +1313,9 @@ impl DesktopState {
             config.permissions.auto_allow.clone(),
             config.permissions.rules.clone(),
         );
+        self.inner
+            .permissions
+            .set_authorization_level(config.permissions.authorization_level);
         *self.inner.config.lock().unwrap() = config;
         Ok(self.snapshot())
     }
@@ -1323,6 +1354,9 @@ impl DesktopState {
             config.permissions.auto_allow.clone(),
             config.permissions.rules.clone(),
         );
+        self.inner
+            .permissions
+            .set_authorization_level(config.permissions.authorization_level);
         *self.inner.config.lock().unwrap() = config;
         Ok(self.snapshot())
     }
@@ -1352,6 +1386,9 @@ impl DesktopState {
                 config.permissions.auto_allow.clone(),
                 config.permissions.rules.clone(),
             );
+            self.inner
+                .permissions
+                .set_authorization_level(config.permissions.authorization_level);
             *self.inner.config.lock().unwrap() = config;
         }
         self.model_diagnostics().await
@@ -1891,6 +1928,7 @@ impl EventTransport for DesktopEventTransport {
 
 struct DesktopPermissionEngine {
     mode: Mutex<PermissionMode>,
+    authorization_level: Mutex<AuthorizationLevel>,
     auto_allow: Mutex<HashSet<String>>,
     rules: Mutex<Vec<PermissionRule>>,
     pending: Mutex<HashMap<String, PendingPermission>>,
@@ -1910,9 +1948,15 @@ struct PermissionResponse {
 }
 
 impl DesktopPermissionEngine {
-    fn new(mode: PermissionMode, auto_allow: Vec<String>, rules: Vec<PermissionRule>) -> Self {
+    fn new(
+        mode: PermissionMode,
+        authorization_level: AuthorizationLevel,
+        auto_allow: Vec<String>,
+        rules: Vec<PermissionRule>,
+    ) -> Self {
         Self {
             mode: Mutex::new(mode),
+            authorization_level: Mutex::new(authorization_level),
             auto_allow: Mutex::new(auto_allow.into_iter().collect()),
             rules: Mutex::new(rules),
             pending: Mutex::new(HashMap::new()),
@@ -1930,6 +1974,10 @@ impl DesktopPermissionEngine {
         *self.mode.lock().unwrap() = mode;
         *self.auto_allow.lock().unwrap() = auto_allow.into_iter().collect();
         *self.rules.lock().unwrap() = rules;
+    }
+
+    fn set_authorization_level(&self, level: AuthorizationLevel) {
+        *self.authorization_level.lock().unwrap() = level;
     }
 
     fn respond(&self, request_id: &str, allow: bool, always_allow_session: bool) -> Result<()> {
@@ -2002,17 +2050,26 @@ impl DesktopPermissionEngine {
 impl PermissionEngine for DesktopPermissionEngine {
     fn needs_user_prompt(&self, request: &PermissionRequest) -> bool {
         let mode = *self.mode.lock().unwrap();
+        let authorization_level = *self.authorization_level.lock().unwrap();
+        // Full authorization: never need a user prompt.
+        if authorization_level == AuthorizationLevel::Full {
+            return false;
+        }
         // A matching permission rule auto-resolves the request without a prompt.
         if evaluate_permission_rules(request, &self.rules.lock().unwrap(), chrono::Utc::now())
             .is_some()
         {
             return false;
         }
-        // Operations that the current mode auto-approves never need a prompt.
-        match mode {
-            PermissionMode::Auto if !request.dangerous => return false,
-            PermissionMode::Plan if request.risk == PermissionRisk::Read => return false,
-            _ => {}
+        // In Strict mode, skip mode-based auto-approve — everything needs a prompt
+        // unless already covered by rules, auto-allow, or session-allow below.
+        if authorization_level != AuthorizationLevel::Strict {
+            // Operations that the current mode auto-approves never need a prompt.
+            match mode {
+                PermissionMode::Auto if !request.dangerous => return false,
+                PermissionMode::Plan if request.risk == PermissionRisk::Read => return false,
+                _ => {}
+            }
         }
         // Non-dangerous tools in the auto-allow list are approved without a prompt.
         if !request.dangerous
@@ -2047,6 +2104,7 @@ impl PermissionEngine for DesktopPermissionEngine {
 
     async fn check(&self, mut request: PermissionRequest) -> PermissionResolution {
         let mode = *self.mode.lock().unwrap();
+        let authorization_level = *self.authorization_level.lock().unwrap();
         request.mode = mode;
         // Explicit permission rules take highest priority.
         if let Some(matched) =
@@ -2057,20 +2115,29 @@ impl PermissionEngine for DesktopPermissionEngine {
                 .with_matched_rule(matched.rule_id.clone())
                 .with_reason(format!("matched permission rule {}", matched.rule_id));
         }
+        // Full authorization: auto-approve everything.
+        if authorization_level == AuthorizationLevel::Full {
+            return PermissionResolution::allow()
+                .with_scope(PermissionRuleScope::Global)
+                .with_reason("allowed by full authorization");
+        }
         // Auto-approve operations that the current mode considers safe.
         // Nothing is ever auto-denied here — only auto-approved or forwarded to the user.
-        match mode {
-            PermissionMode::Auto if !request.dangerous => {
-                return PermissionResolution::allow()
-                    .with_scope(PermissionRuleScope::Global)
-                    .with_reason("allowed by auto mode");
+        // In Strict mode, skip mode-based auto-approve.
+        if authorization_level != AuthorizationLevel::Strict {
+            match mode {
+                PermissionMode::Auto if !request.dangerous => {
+                    return PermissionResolution::allow()
+                        .with_scope(PermissionRuleScope::Global)
+                        .with_reason("allowed by auto mode");
+                }
+                PermissionMode::Plan if request.risk == PermissionRisk::Read => {
+                    return PermissionResolution::allow()
+                        .with_scope(PermissionRuleScope::Global)
+                        .with_reason("allowed by plan mode for read-only requests");
+                }
+                _ => {}
             }
-            PermissionMode::Plan if request.risk == PermissionRisk::Read => {
-                return PermissionResolution::allow()
-                    .with_scope(PermissionRuleScope::Global)
-                    .with_reason("allowed by plan mode for read-only requests");
-            }
-            _ => {}
         }
         // All remaining operations — dangerous in Auto, non-read in Plan, everything in Ask —
         // require an explicit user decision. Check fast-path caches before blocking.
@@ -2477,6 +2544,14 @@ fn persist_project_config(project_path: &Path, input: &SettingsInput) -> Result<
         set_nested_value(&mut value, "permissions.mode", json!(permission_mode));
         updated = true;
     }
+    if let Some(authorization_level) = input.authorization_level {
+        set_nested_value(
+            &mut value,
+            "permissions.authorization_level",
+            json!(authorization_level),
+        );
+        updated = true;
+    }
     if !updated {
         return Ok(());
     }
@@ -2588,6 +2663,7 @@ mod tests {
                 current_cancel: Mutex::new(None),
                 permissions: Arc::new(DesktopPermissionEngine::new(
                     PermissionMode::Auto,
+                    AuthorizationLevel::Auto,
                     Vec::new(),
                     Vec::new(),
                 )),
@@ -2653,6 +2729,7 @@ mod tests {
                 current_cancel: Mutex::new(None),
                 permissions: Arc::new(DesktopPermissionEngine::new(
                     PermissionMode::Auto,
+                    AuthorizationLevel::Auto,
                     Vec::new(),
                     Vec::new(),
                 )),
@@ -2693,6 +2770,7 @@ mod tests {
                 current_cancel: Mutex::new(None),
                 permissions: Arc::new(DesktopPermissionEngine::new(
                     PermissionMode::Auto,
+                    AuthorizationLevel::Auto,
                     Vec::new(),
                     Vec::new(),
                 )),
@@ -2741,6 +2819,7 @@ mod tests {
                 current_cancel: Mutex::new(Some(CancellationToken::new())),
                 permissions: Arc::new(DesktopPermissionEngine::new(
                     PermissionMode::Auto,
+                    AuthorizationLevel::Auto,
                     Vec::new(),
                     Vec::new(),
                 )),
@@ -2774,6 +2853,7 @@ mod tests {
             current_cancel: Mutex::new(Some(next_cancel)),
             permissions: Arc::new(DesktopPermissionEngine::new(
                 PermissionMode::Auto,
+                AuthorizationLevel::Auto,
                 Vec::new(),
                 Vec::new(),
             )),
@@ -2966,6 +3046,7 @@ mod tests {
                 current_cancel: Mutex::new(None),
                 permissions: Arc::new(DesktopPermissionEngine::new(
                     PermissionMode::Auto,
+                    AuthorizationLevel::Auto,
                     Vec::new(),
                     Vec::new(),
                 )),
@@ -3013,6 +3094,7 @@ permissions:
                 current_cancel: Mutex::new(None),
                 permissions: Arc::new(DesktopPermissionEngine::new(
                     PermissionMode::Ask,
+                    AuthorizationLevel::Auto,
                     Vec::new(),
                     Vec::new(),
                 )),
@@ -3024,6 +3106,7 @@ permissions:
         let snapshot = state
             .update_settings(SettingsInput {
                 permission_mode: Some(PermissionMode::Auto),
+                authorization_level: None,
             })
             .unwrap();
         let persisted = serde_yaml::from_str::<serde_json::Value>(
@@ -3073,6 +3156,7 @@ context:
                 current_cancel: Mutex::new(None),
                 permissions: Arc::new(DesktopPermissionEngine::new(
                     PermissionMode::Ask,
+                    AuthorizationLevel::Auto,
                     Vec::new(),
                     Vec::new(),
                 )),
@@ -3187,6 +3271,7 @@ model:
                 current_cancel: Mutex::new(None),
                 permissions: Arc::new(DesktopPermissionEngine::new(
                     PermissionMode::Ask,
+                    AuthorizationLevel::Auto,
                     Vec::new(),
                     Vec::new(),
                 )),
@@ -3267,6 +3352,7 @@ model:
                 current_cancel: Mutex::new(None),
                 permissions: Arc::new(DesktopPermissionEngine::new(
                     PermissionMode::Auto,
+                    AuthorizationLevel::Auto,
                     Vec::new(),
                     Vec::new(),
                 )),
@@ -3330,6 +3416,7 @@ model:
                 current_cancel: Mutex::new(None),
                 permissions: Arc::new(DesktopPermissionEngine::new(
                     PermissionMode::Auto,
+                    AuthorizationLevel::Auto,
                     Vec::new(),
                     Vec::new(),
                 )),
@@ -3349,7 +3436,12 @@ model:
 
     #[test]
     fn permission_response_uses_action_key_for_allow_session() {
-        let engine = DesktopPermissionEngine::new(PermissionMode::Ask, Vec::new(), Vec::new());
+        let engine = DesktopPermissionEngine::new(
+            PermissionMode::Ask,
+            AuthorizationLevel::Auto,
+            Vec::new(),
+            Vec::new(),
+        );
         let request = PermissionRequest {
             id: RequestId::from("request-1"),
             action: Action::Write {
@@ -3379,6 +3471,7 @@ model:
     async fn session_allow_response_sets_session_scope_for_followup_requests() {
         let engine = Arc::new(DesktopPermissionEngine::new(
             PermissionMode::Ask,
+            AuthorizationLevel::Auto,
             Vec::new(),
             Vec::new(),
         ));
@@ -3416,7 +3509,12 @@ model:
 
     #[tokio::test]
     async fn early_permission_allow_response_is_consumed_when_check_starts() {
-        let engine = DesktopPermissionEngine::new(PermissionMode::Ask, Vec::new(), Vec::new());
+        let engine = DesktopPermissionEngine::new(
+            PermissionMode::Ask,
+            AuthorizationLevel::Auto,
+            Vec::new(),
+            Vec::new(),
+        );
         let request = permission_test_request("request-early-allow", "src/lib.rs");
 
         engine
@@ -3435,7 +3533,12 @@ model:
 
     #[tokio::test]
     async fn early_permission_session_allow_response_updates_session_allow_list() {
-        let engine = DesktopPermissionEngine::new(PermissionMode::Ask, Vec::new(), Vec::new());
+        let engine = DesktopPermissionEngine::new(
+            PermissionMode::Ask,
+            AuthorizationLevel::Auto,
+            Vec::new(),
+            Vec::new(),
+        );
         let request = permission_test_request("request-early-session", "src/lib.rs");
 
         engine
@@ -3467,7 +3570,12 @@ model:
 
     #[tokio::test]
     async fn early_permission_deny_response_is_consumed_when_check_starts() {
-        let engine = DesktopPermissionEngine::new(PermissionMode::Ask, Vec::new(), Vec::new());
+        let engine = DesktopPermissionEngine::new(
+            PermissionMode::Ask,
+            AuthorizationLevel::Auto,
+            Vec::new(),
+            Vec::new(),
+        );
         let request = permission_test_request("request-early-deny", "src/lib.rs");
 
         engine
@@ -3482,7 +3590,12 @@ model:
 
     #[test]
     fn deny_all_pending_clears_queued_permission_responses() {
-        let engine = DesktopPermissionEngine::new(PermissionMode::Ask, Vec::new(), Vec::new());
+        let engine = DesktopPermissionEngine::new(
+            PermissionMode::Ask,
+            AuthorizationLevel::Auto,
+            Vec::new(),
+            Vec::new(),
+        );
 
         engine
             .respond("request-clear", true, true)
@@ -3500,7 +3613,12 @@ model:
     #[tokio::test]
     async fn desktop_permission_modes_respect_risk() {
         // Plan mode: reads are auto-approved without prompting.
-        let engine = DesktopPermissionEngine::new(PermissionMode::Plan, Vec::new(), Vec::new());
+        let engine = DesktopPermissionEngine::new(
+            PermissionMode::Plan,
+            AuthorizationLevel::Auto,
+            Vec::new(),
+            Vec::new(),
+        );
         let read = PermissionRequest {
             id: RequestId::from("request-read"),
             action: Action::Read {
@@ -3576,6 +3694,7 @@ model:
     async fn desktop_permission_rule_resolution_records_metadata() {
         let engine = DesktopPermissionEngine::new(
             PermissionMode::Ask,
+            AuthorizationLevel::Auto,
             Vec::new(),
             vec![PermissionRule {
                 id: "allow-read".to_owned(),
@@ -3612,6 +3731,7 @@ model:
     async fn ask_mode_auto_allows_configured_read_tools_without_pending_prompt() {
         let engine = DesktopPermissionEngine::new(
             PermissionMode::Ask,
+            AuthorizationLevel::Auto,
             vec!["read_file".to_owned(), "list_directory".to_owned()],
             Vec::new(),
         );

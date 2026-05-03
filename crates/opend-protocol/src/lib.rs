@@ -28,8 +28,8 @@ pub use ids::{ChangeId, CheckpointId, EventId, RequestId, RunId, SessionId, Tool
 pub use mcp::{McpAdapterConfig, McpServerConfig};
 pub use message::{Message, MessageRole, ToolCallInfo};
 pub use permission::{
-    Action, AllowScope, PermissionDecision, PermissionDecisionRecord, PermissionMode,
-    PermissionRequest, PermissionRequestPayload, PermissionRisk, PermissionRule,
+    Action, AllowScope, AuthorizationLevel, PermissionDecision, PermissionDecisionRecord,
+    PermissionMode, PermissionRequest, PermissionRequestPayload, PermissionRisk, PermissionRule,
     PermissionRuleAction, PermissionRuleEffect, PermissionRuleScope,
 };
 pub use plugin::{

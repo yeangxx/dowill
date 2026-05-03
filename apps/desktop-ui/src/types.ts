@@ -1,6 +1,10 @@
 export type PermissionMode = "ask" | "plan" | "auto";
+export type AuthorizationLevel = "auto" | "strict" | "full";
 export type ModelSettingsScope = "global" | "project";
-export type ModelProviderKind = "openai-compatible" | "custom-http" | "openai-responses";
+export type ModelProviderKind =
+  | "openai-compatible"
+  | "custom-http"
+  | "openai-responses";
 export type AgentRunStatus =
   | "idle"
   | "planning"
@@ -37,6 +41,7 @@ export interface DesktopAppState {
   active_run?: boolean;
   model: string;
   permission_mode: PermissionMode;
+  authorization_level: AuthorizationLevel;
   logs_dir: string;
   crash_dir: string;
 }
@@ -133,7 +138,12 @@ export interface DiffPreview {
 
 export type MutationOperation =
   | { kind: "write"; content: string }
-  | { kind: "replace"; old_text: string; new_text: string; replace_all?: boolean }
+  | {
+      kind: "replace";
+      old_text: string;
+      new_text: string;
+      replace_all?: boolean;
+    }
   | { kind: "patch"; patch: string };
 
 export interface MutationApplyRequest {
