@@ -3038,6 +3038,121 @@ mod tests {
     }
 
     #[test]
+    fn valid_context_history_strips_orphaned_tool_result_without_truncation() {
+        // A short session (no truncation) where a Tool result appears
+        // without its matching Assistant tool_call. This can happen when
+        // a previous run was interrupted after persisting the tool result
+        // but before persisting the assistant message, or when messages
+        // are manually edited.
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = session("session-1", dir.path().display().to_string(), "gpt-test");
+
+        // Tool result with no preceding assistant tool_call
+        session.messages.push(session_message(Message {
+            role: MessageRole::Tool,
+            content: Some("file content".to_owned()),
+            tool_calls: Vec::new(),
+            tool_call_id: Some(ToolCallId::from("call_yjLbyWXT3NtxZerNaiNRD2oQ")),
+        }));
+        session.messages.push(session_message(Message {
+            role: MessageRole::User,
+            content: Some("continue".to_owned()),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        }));
+
+        let outcome = build_context_messages(
+            &dir.path().display().to_string(),
+            &session,
+            &ContextAssemblerOptions::default(),
+        );
+        let messages = outcome.messages;
+
+        // The orphaned Tool result must not appear in the output.
+        assert!(
+            messages.iter().all(|m| m.role != MessageRole::Tool),
+            "Expected no Tool messages, but found: {:?}",
+            messages
+                .iter()
+                .filter(|m| m.role == MessageRole::Tool)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(messages.last().unwrap().role, MessageRole::User);
+    }
+
+    #[test]
+    fn valid_context_history_drops_partial_tool_round() {
+        // Assistant has two tool_calls but only one tool result is in the session.
+        // The entire partial round (assistant + results) should be dropped.
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = session("session-1", dir.path().display().to_string(), "gpt-test");
+
+        session.messages.push(session_message(Message {
+            role: MessageRole::User,
+            content: Some("do things".to_owned()),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        }));
+        session.messages.push(session_message(Message {
+            role: MessageRole::Assistant,
+            content: None,
+            tool_calls: vec![
+                ToolCallInfo {
+                    id: ToolCallId::from("call-A"),
+                    call_id: None,
+                    name: "read_file".to_owned(),
+                    arguments: r#"{"path":"a.txt"}"#.to_owned(),
+                },
+                ToolCallInfo {
+                    id: ToolCallId::from("call-B"),
+                    call_id: None,
+                    name: "read_file".to_owned(),
+                    arguments: r#"{"path":"b.txt"}"#.to_owned(),
+                },
+            ],
+            tool_call_id: None,
+        }));
+        // Only result for call-A, call-B result is missing
+        session.messages.push(session_message(Message {
+            role: MessageRole::Tool,
+            content: Some("a content".to_owned()),
+            tool_calls: Vec::new(),
+            tool_call_id: Some(ToolCallId::from("call-A")),
+        }));
+        session.messages.push(session_message(Message {
+            role: MessageRole::User,
+            content: Some("continue".to_owned()),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        }));
+
+        let outcome = build_context_messages(
+            &dir.path().display().to_string(),
+            &session,
+            &ContextAssemblerOptions::default(),
+        );
+        let messages = outcome.messages;
+
+        // The partial tool round must be completely absent.
+        assert!(
+            messages.iter().all(|m| m.role != MessageRole::Tool),
+            "Expected no Tool messages, but found: {:?}",
+            messages
+                .iter()
+                .filter(|m| m.role == MessageRole::Tool)
+                .collect::<Vec<_>>()
+        );
+        // The orphaned assistant with tool_calls should also be gone.
+        assert!(
+            messages
+                .iter()
+                .all(|m| !(m.role == MessageRole::Assistant && !m.tool_calls.is_empty())),
+            "Expected no assistant tool_call messages"
+        );
+        assert_eq!(messages.last().unwrap().role, MessageRole::User);
+    }
+
+    #[test]
     fn context_messages_inject_compact_summary_for_long_sessions() {
         let dir = tempfile::tempdir().unwrap();
         let mut session = session("session-1", dir.path().display().to_string(), "gpt-test");
