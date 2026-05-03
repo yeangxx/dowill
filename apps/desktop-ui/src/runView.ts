@@ -2,8 +2,10 @@ import { t } from "./i18n";
 import type {
   AgentRunView,
   PermissionReview,
+  RunPhaseSummary,
   RunTimelineItem,
   RuntimeEvent,
+  SessionMessage,
   TaskPlan,
   VerificationStatus,
   VerificationSummary,
@@ -26,6 +28,7 @@ const terminalEventTypes = new Set([
   "permission_resolved",
   "file_change",
   "checkpoint_created",
+  "context_compacted",
   "usage_updated",
   "error",
   "cancelled",
@@ -41,6 +44,75 @@ const verificationPatterns = [
   /\btauri(\.cmd)?\s+build\b/i,
 ];
 
+export function deriveAgentPhase(
+  events: RuntimeEvent[],
+  pendingPermission?: RuntimeEvent,
+): RunPhaseSummary {
+  if (pendingPermission) {
+    return {
+      label: t("agentWaitingPermission"),
+      detail: permissionSummary(pendingPermission),
+    };
+  }
+
+  const meaningful = events.filter(
+    (e) => e.type !== "text_delta" && e.type !== "usage_updated" && e.type !== "tool_call_delta"
+  );
+  const last = meaningful.at(-1);
+  if (!last) return { label: t("agentWorking"), detail: "" };
+
+  const summary = phaseSummary(last);
+  const empty = t("empty");
+  if (summary === empty) return { label: t("agentWorking"), detail: "" };
+  return { label: summary, detail: summary };
+}
+
+function phaseSummary(event: RuntimeEvent): string {
+  const payload = event.payload;
+  const cmd = commandText(payload);
+  if (cmd) return humanizeToolName(cmd);
+  return firstText(
+    valueAt(payload, "context.summary"),
+    valueAt(payload, "summary"),
+    valueAt(payload, "input"),
+    valueAt(payload, "error"),
+    messageContent(valueAt(payload, "message")),
+    t("agentWorking"),
+  );
+}
+
+export function mergeAssistantTurns(messages: SessionMessage[]): SessionMessage[] {
+  const result: SessionMessage[] = [];
+  let i = 0;
+  while (i < messages.length) {
+    const msg = messages[i];
+    if (msg.role === "assistant") {
+      const parts: string[] = [];
+      let timestamp = msg.timestamp;
+      let toolCalls = msg.tool_calls;
+      let toolCallId = msg.tool_call_id;
+      while (i < messages.length && messages[i].role === "assistant") {
+        const content = messages[i].content.trim();
+        if (content) parts.push(content);
+        i++;
+      }
+      if (parts.length > 0) {
+        result.push({
+          role: "assistant",
+          content: parts.join("\n\n"),
+          timestamp,
+          tool_calls: toolCalls,
+          tool_call_id: toolCallId,
+        });
+      }
+    } else {
+      result.push(msg);
+      i++;
+    }
+  }
+  return result;
+}
+
 export function deriveAgentRunView(input: RunViewInput): AgentRunView {
   const timeline = deriveRunTimeline(input.timeline);
   const verification = deriveVerificationSummary(timeline);
@@ -49,14 +121,15 @@ export function deriveAgentRunView(input: RunViewInput): AgentRunView {
   const finalText = finalAssistantText(input.messages, events);
 
   if (input.pendingPermission) {
+    const phase = deriveAgentPhase(events, input.pendingPermission);
     return {
       status: "blocked",
-      title: t("blocked"),
+      title: taskTitle(input),
       summary: permissionSummary(input.pendingPermission),
       last_event: input.pendingPermission,
       event_count: events.length,
       updated_at: input.pendingPermission.timestamp,
-      phase: { label: t("permission"), detail: permissionSummary(input.pendingPermission) },
+      phase,
       verification,
     };
   }
@@ -73,30 +146,42 @@ export function deriveAgentRunView(input: RunViewInput): AgentRunView {
   }
 
   if (lastEvent?.type === "error" || lastEvent?.type === "interrupted") {
-    return runView("failed", t("failed"), lastEvent, events.length, verification, finalText);
+    return runView("failed", taskTitle(input), lastEvent, events.length, verification, finalText);
   }
   if (lastEvent?.type === "cancelled") {
-    return runView("cancelled", t("runtimeCancelled"), lastEvent, events.length, verification, finalText);
+    return runView("cancelled", taskTitle(input), lastEvent, events.length, verification, finalText);
   }
   const hasDoneEvent = events.some((event) => event.type === "done");
   if (lastEvent && (lastEvent.type === "done" || (lastEvent.type === "usage_updated" && hasDoneEvent))) {
-    return runView("complete", t("complete"), lastEvent, events.length, verification, finalText);
+    return runView("complete", taskTitle(input), lastEvent, events.length, verification, finalText);
   }
   if (input.plan?.steps.some((step) => step.status === "running")) {
+    const phase = deriveAgentPhase(events, input.pendingPermission);
     return {
       status: "planning",
-      title: t("planning"),
+      title: taskTitle(input),
       summary: input.plan.goal,
       last_event: lastEvent,
       event_count: events.length,
       updated_at: lastEvent?.timestamp,
       final_text: finalText,
-      phase: { label: t("planning"), detail: input.plan.goal },
+      phase,
       verification,
     };
   }
   if (lastEvent) {
-    return runView("running", t("running"), lastEvent, events.length, verification, finalText);
+    const phase = deriveAgentPhase(events, input.pendingPermission);
+    return {
+      status: "running",
+      title: taskTitle(input),
+      summary: eventSummary(lastEvent),
+      last_event: lastEvent,
+      event_count: events.length,
+      updated_at: lastEvent?.timestamp,
+      final_text: finalText,
+      phase,
+      verification,
+    };
   }
   return {
     status: "idle",
@@ -110,8 +195,26 @@ export function deriveAgentRunView(input: RunViewInput): AgentRunView {
 }
 
 export function deriveRunTimeline(events: RuntimeEvent[]): RunTimelineItem[] {
+  // Build tool_call_id → tool_name map so tool_result items can resolve the tool name
+  const toolCallNames = new Map<string, string>();
+  for (const e of events) {
+    if (e.type === "tool_call_start") {
+      const id = firstString(e.payload, ["tool_call.id"]);
+      const name = firstString(e.payload, ["tool_call.name"]);
+      if (id && name) toolCallNames.set(id, name);
+    }
+    if (e.type === "tool_call_completed") {
+      const id = firstString(e.payload, ["tool_call_info.id"]);
+      const callId = firstString(e.payload, ["tool_call_info.call_id"]);
+      const name = firstString(e.payload, ["tool_call_info.name"]);
+      if (name) {
+        if (id) toolCallNames.set(id, name);
+        if (callId) toolCallNames.set(callId, name);
+      }
+    }
+  }
   return events
-    .filter((event) => event.type !== "text_delta")
+    .filter((event) => event.type !== "text_delta" && event.type !== "tool_call_delta")
     .filter((event) => terminalEventTypes.has(event.type) || isCommandLike(event.payload))
     .map((event, index) => {
       const command = commandText(event.payload);
@@ -120,7 +223,7 @@ export function deriveRunTimeline(events: RuntimeEvent[]): RunTimelineItem[] {
       return {
         id: event.id ?? `${event.sequence ?? index}-${event.type}-${event.timestamp ?? ""}`,
         kind: eventKind(event, command),
-        title: itemTitle(event, command),
+        title: itemTitle(event, command, toolCallNames),
         detail: itemDetail(event),
         timestamp: event.timestamp,
         status,
@@ -154,15 +257,146 @@ export function deriveVerificationSummary(items: RunTimelineItem[]): Verificatio
 export function derivePermissionReview(event: RuntimeEvent | undefined): PermissionReview | undefined {
   if (!event) return undefined;
   const payload = event.payload;
+  const humanized = humanizePermissionAction(payload);
   return {
     request_id: firstString(payload, ["id", "request_id", "requestId"]),
-    action: firstText(valueAt(payload, "action"), valueAt(payload, "tool_name"), t("permission")),
+    action: humanized.title,
     risk: firstText(valueAt(payload, "risk"), t("riskUnknown")),
     reason: firstText(valueAt(payload, "reason"), valueAt(payload, "context.reason"), ""),
-    affected: firstText(valueAt(payload, "context.summary"), valueAt(payload, "path"), valueAt(payload, "command"), valueAt(payload, "action"), ""),
+    affected: humanized.detail || firstText(valueAt(payload, "context.summary"), valueAt(payload, "path"), ""),
     dangerous: Boolean(valueAt(payload, "dangerous")),
     payload,
   };
+}
+
+/** Convert a structured Action payload to a human-readable title + detail pair. */
+function humanizePermissionAction(payload: Record<string, unknown>): { title: string; detail: string } {
+  const act = valueAt(payload, "action");
+  if (!act || typeof act !== "object") {
+    return { title: t("permission"), detail: "" };
+  }
+  const action = act as Record<string, unknown>;
+  const kind = String(action.kind ?? "");
+  switch (kind) {
+    case "read": {
+      return { title: t("permissionActionRead"), detail: trimPath(String(action.target ?? "")) };
+    }
+    case "write":
+    case "file_write": {
+      return { title: t("permissionActionWrite"), detail: trimPath(String(action.path ?? "")) };
+    }
+    case "patch": {
+      return { title: t("permissionActionPatch"), detail: trimPath(String(action.path ?? "")) };
+    }
+    case "shell": {
+      return humanizeCommandText(String(action.command ?? ""));
+    }
+    case "command": {
+      const cmdArr = action.command;
+      const cmd = Array.isArray(cmdArr) ? (cmdArr as string[]).join(" ") : String(cmdArr ?? "");
+      return humanizeCommandText(cmd);
+    }
+    case "plugin": {
+      return { title: t("permissionActionPlugin"), detail: String(action.name ?? "") };
+    }
+    case "tool_call": {
+      const call = action.call as Record<string, unknown> | undefined;
+      return { title: t("permissionActionPlugin"), detail: String(call?.name ?? "") };
+    }
+    default:
+      return { title: t("permission"), detail: "" };
+  }
+}
+
+function trimPath(path: string): string {
+  if (!path) return "";
+  const parts = path.replace(/\\/g, "/").split("/").filter(Boolean);
+  if (parts.length <= 2) return parts.join("/") || path;
+  return "\u2026/" + parts.slice(-2).join("/");
+}
+
+/**
+ * Convert a raw tool name or shell command to a human-readable label.
+ * Shell commands (contain spaces) are returned as-is.
+ */
+function humanizeToolName(name: string): string {
+  if (name.includes(" ")) return name; // already a shell command phrase
+  const n = name.toLowerCase();
+  if (/^(read_file|read_files|get_file|view_file|cat)$/.test(n)) return t("toolReadFile");
+  if (/^(write_file|create_file|save_file|write_to_file|overwrite_file)$/.test(n)) return t("toolWriteFile");
+  if (/^(str_replace_in_file|str_replace|replace_in_file|patch_file|edit_file|apply_diff|apply_patch|insert_content|multi_replace|multi_replace_string_in_file)$/.test(n)) return t("toolEditFile");
+  if (/^(search_files|grep_search|file_search|find_files|search_in_file|search_file|semantic_search)$/.test(n)) return t("toolSearchFiles");
+  if (/^(list_dir|list_directory|list_files|read_directory|read_directory_tree)$/.test(n)) return t("toolListDirectory");
+  if (/^(run_command|run_terminal_command|execute_command|bash|shell|run_in_terminal)$/.test(n)) return t("toolRunCommand");
+  if (/^(web_search|search_web|search_internet|brave_search)$/.test(n)) return t("toolWebSearch");
+  if (/^(fetch_url|fetch_webpage|read_url|read_webpage|get_url)$/.test(n)) return t("toolFetchUrl");
+  if (/^(get_memory|read_memory|memory_read)$/.test(n)) return t("toolGetMemory");
+  if (/^(write_memory|update_memory|save_memory|memory_write|create_memory)$/.test(n)) return t("toolWriteMemory");
+  // Unknown tool: snake_case → space-separated words so it's at least readable
+  return name.replace(/_/g, " ");
+}
+
+function humanizeCommandText(cmd: string): { title: string; detail: string } {
+  const c = cmd.trim();
+  // Package installation
+  if (/^npm\s+(i|install)\b/.test(c)) {
+    const pkgs = c.replace(/^npm\s+(?:i|install)\s+/, "").replace(/\s*--\S+/g, "").trim();
+    return { title: t("permissionCmdInstallDeps"), detail: pkgs };
+  }
+  if (/^(yarn|pnpm)\s+add\b/.test(c)) {
+    const pkgs = c.replace(/^(?:yarn|pnpm)\s+add\s+/, "").replace(/\s*--\S+/g, "").trim();
+    return { title: t("permissionCmdInstallDeps"), detail: pkgs };
+  }
+  // Script execution
+  if (/^npm\s+run\b/.test(c)) {
+    return { title: t("permissionCmdRunScript"), detail: c.replace(/^npm\s+run\s+/, "").split(/\s/)[0] };
+  }
+  if (/^(yarn|pnpm)\s+run\b/.test(c)) {
+    return { title: t("permissionCmdRunScript"), detail: c.replace(/^(?:yarn|pnpm)\s+run\s+/, "").split(/\s/)[0] };
+  }
+  // Build/test shorthands
+  if (/^(npm|yarn|pnpm)\s+build\b/.test(c)) return { title: t("permissionCmdBuild"), detail: "" };
+  if (/^(npm|yarn|pnpm)\s+test\b/.test(c)) return { title: t("permissionCmdTest"), detail: "" };
+  // Git
+  if (/^git\s+commit\b/.test(c)) {
+    const msg = c.match(/-m\s+["']?([^"']+)["']?/)?.[1] ?? "";
+    return { title: t("permissionCmdGitCommit"), detail: msg.slice(0, 60) };
+  }
+  if (/^git\s+push\b/.test(c)) return { title: t("permissionCmdGitPush"), detail: "" };
+  if (/^git\b/.test(c)) return { title: t("permissionCmdGitOp"), detail: c.split(/\s/)[1] ?? "" };
+  // Cargo
+  if (/^cargo\s+build\b/.test(c)) return { title: t("permissionCmdBuild"), detail: "Rust" };
+  if (/^cargo\s+test\b/.test(c)) return { title: t("permissionCmdTest"), detail: "Rust" };
+  if (/^cargo\s+run\b/.test(c)) return { title: t("permissionCmdRunScript"), detail: "cargo run" };
+  if (/^cargo\b/.test(c)) return { title: t("permissionCmdBuild"), detail: `cargo ${c.split(/\s/)[1] ?? ""}` };
+  // File deletion
+  if (/^rm\s+.*-[rRfF]*r/.test(c) || /^rm\s+-[rRfF]*r/.test(c)) {
+    const target = c.replace(/^rm\s+(?:-\S+\s+)+/, "").trim();
+    return { title: t("permissionCmdDeleteDir"), detail: trimPath(target) };
+  }
+  if (/^rm\b/.test(c)) {
+    return { title: t("permissionCmdDeleteFile"), detail: trimPath(c.replace(/^rm\s+(?:-\S+\s+)?/, "").trim()) };
+  }
+  if (/^(rmdir|rd)\b/.test(c)) {
+    return { title: t("permissionCmdDeleteDir"), detail: trimPath(c.replace(/^(?:rmdir|rd)\s+(?:\/[sS]\s+)?/, "").trim()) };
+  }
+  // mkdir / mv / cp
+  if (/^mkdir\b/.test(c)) {
+    return { title: t("permissionCmdMkdir"), detail: trimPath(c.replace(/^mkdir\s+(?:-p\s+)?/, "").trim()) };
+  }
+  // Python / Node
+  if (/^python[23]?\b/.test(c)) {
+    return { title: t("permissionCmdRunProgram"), detail: trimPath(c.split(/\s/)[1] ?? "") };
+  }
+  if (/^node\b/.test(c)) {
+    return { title: t("permissionCmdRunProgram"), detail: trimPath(c.split(/\s/)[1] ?? "") };
+  }
+  // Shell mode — explicitly dangerous
+  if (c.includes("|") || c.includes("&&") || c.includes(";")) {
+    return { title: t("permissionActionShell"), detail: c.length > 60 ? c.slice(0, 60) + "\u2026" : c };
+  }
+  // Default
+  return { title: t("permissionCmdExecute"), detail: c.length > 60 ? c.slice(0, 60) + "\u2026" : c };
 }
 
 export function safeSummary(value: unknown): string {
@@ -186,7 +420,7 @@ function runView(
     event_count: eventCount,
     updated_at: event?.timestamp,
     final_text: finalText,
-    phase: { label: title, detail: summary },
+    phase: { label: title, detail: "" },
     verification,
   };
 }
@@ -213,7 +447,7 @@ function eventSummary(event: RuntimeEvent | undefined) {
 
 function permissionSummary(event: RuntimeEvent) {
   const review = derivePermissionReview(event);
-  return firstText(review?.reason, review?.affected, review?.action, t("permission"));
+  return firstText(review?.affected, review?.reason, review?.action, t("permission"));
 }
 
 function eventKind(event: RuntimeEvent, command?: string): RunTimelineItem["kind"] {
@@ -224,11 +458,20 @@ function eventKind(event: RuntimeEvent, command?: string): RunTimelineItem["kind
   return "runtime";
 }
 
-function itemTitle(event: RuntimeEvent, command?: string) {
-  if (command) return command;
+function itemTitle(event: RuntimeEvent, command?: string, toolCallNames?: Map<string, string>) {
+  if (command) return humanizeToolName(command);
   if (event.type === "permission_request") return t("permission");
   if (event.type === "file_change") return t("changes");
-  return event.type;
+  if (event.type === "tool_call_start" || event.type === "tool_call_completed") {
+    const name = firstString(event.payload, ["tool_call.name", "tool_call_info.name"]);
+    if (name) return humanizeToolName(name);
+  }
+  if (event.type === "tool_result") {
+    const callId = firstString(event.payload, ["tool_call_id"]);
+    const name = callId ? toolCallNames?.get(callId) : undefined;
+    return name ? humanizeToolName(name) : t("agentWorking");
+  }
+  return t("agentWorking");
 }
 
 function itemDetail(event: RuntimeEvent) {
@@ -294,6 +537,25 @@ function numberValue(payload: Record<string, unknown>, paths: string[]) {
     if (typeof value === "number") return value;
   }
   return undefined;
+}
+
+/**
+ * Stable title for the run: the user's original request text.
+ * Uses run_started input → first user message → fallback label.
+ * Must not change as tool calls execute.
+ */
+function taskTitle(input: RunViewInput): string {
+  const runStarted = input.timeline.find((e) => e.type === "run_started");
+  if (runStarted) {
+    const text = String(valueAt(runStarted.payload, "input") ?? "").trim();
+    if (text) return text.length > 60 ? text.slice(0, 60) + "\u2026" : text;
+  }
+  const firstUser = input.messages.find((m) => m.role === "user");
+  if (firstUser?.content) {
+    const text = firstUser.content.trim();
+    return text.length > 60 ? text.slice(0, 60) + "\u2026" : text;
+  }
+  return t("agentWorking");
 }
 
 function valueAt(source: unknown, path: string) {

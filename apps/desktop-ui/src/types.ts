@@ -1,4 +1,6 @@
 export type PermissionMode = "ask" | "plan" | "auto";
+export type ModelSettingsScope = "global" | "project";
+export type ModelProviderKind = "openai-compatible" | "custom-http" | "openai-responses";
 export type AgentRunStatus =
   | "idle"
   | "planning"
@@ -88,6 +90,21 @@ export interface RuntimeEvent {
   payload: Record<string, unknown>;
 }
 
+export interface SessionEventDiagnostic {
+  path: string;
+  line: number;
+  column: number;
+  error: string;
+}
+
+export interface SessionEventLogRepair {
+  path: string;
+  backup_path: string;
+  original_line_count: number;
+  retained_event_count: number;
+  invalid_line_count: number;
+}
+
 export interface ErrorEnvelope {
   code: string;
   message: string;
@@ -100,6 +117,8 @@ export interface SessionSnapshot {
   checkpoints: Checkpoint[];
   events: RuntimeEvent[];
   plan?: TaskPlan;
+  event_log_diagnostics?: SessionEventDiagnostic[];
+  event_log_repair?: SessionEventLogRepair;
 }
 
 export interface LogEntry {
@@ -112,29 +131,137 @@ export interface DiffPreview {
   diff: string;
 }
 
+export type MutationOperation =
+  | { kind: "write"; content: string }
+  | { kind: "replace"; old_text: string; new_text: string; replace_all?: boolean }
+  | { kind: "patch"; patch: string };
+
+export interface MutationApplyRequest {
+  path: string;
+  mutation: MutationOperation;
+  expected_hash?: string;
+  context_lines?: number;
+}
+
+export interface MutationPreview {
+  path: string;
+  changed: boolean;
+  before_hash: string;
+  after_hash: string;
+  diff: string;
+}
+
+export interface MutationApplyResult {
+  output: string;
+  preview: MutationPreview;
+  file_change: {
+    id: string;
+    path: string;
+    before_hash?: string;
+    after_hash?: string;
+    diff?: string;
+  };
+}
+
 export interface LogContent {
   content: string;
   path: string;
 }
 
 export interface ModelDiagnosticReport {
-  active_profile?: string;
+  active_provider?: string;
+  active_model?: string;
+  provider?: ModelProviderKind;
+  credential_provider?: string;
   resolved_model: string;
   api_base?: string;
   temperature: string;
   max_tokens: number;
   credential_source: string;
-  profiles: ModelProfileSummary[];
+  providers: ProviderSummary[];
   diagnostics: ModelDiagnostic[];
   calibration?: ModelCalibrationPatch;
 }
 
-export interface ModelProfileSummary {
+export interface ProviderSummary {
   name: string;
-  model: string;
+  kind: ModelProviderKind;
+  credential_provider?: string;
   api_base?: string;
   has_api_key: boolean;
   active: boolean;
+  models: ModelVariantSummary[];
+}
+
+export interface ModelVariantSummary {
+  name: string;
+  active: boolean;
+}
+
+export interface HttpModelTemplate {
+  method: string;
+  url: string;
+  headers: Record<string, string>;
+  body: unknown;
+  response: HttpModelResponseMapping;
+}
+
+export interface HttpModelResponseMapping {
+  text?: string;
+  tool_calls?: string;
+  finish_reason?: string;
+  input_tokens?: string;
+  output_tokens?: string;
+  total_tokens?: string;
+}
+
+export interface ProviderSettingsSnapshot {
+  scope: ModelSettingsScope;
+  config_path: string;
+  global_config_path: string;
+  project_config_path?: string;
+  active_provider?: string;
+  active_model?: string;
+  providers: ProviderDraft[];
+}
+
+export interface ProviderDraft {
+  name: string;
+  kind: ModelProviderKind;
+  api_base?: string;
+  api_key_present: boolean;
+  credential_provider?: string;
+  http?: HttpModelTemplate;
+  models: ModelVariantDraft[];
+}
+
+export interface ModelVariantDraft {
+  name: string;
+  temperature?: number;
+  max_tokens?: number;
+}
+
+export interface ProviderSettingsInput {
+  scope: ModelSettingsScope;
+  active_provider?: string;
+  active_model?: string;
+  providers: ProviderInput[];
+}
+
+export interface ProviderInput {
+  name: string;
+  kind: ModelProviderKind;
+  api_base?: string;
+  api_key?: string | null;
+  credential_provider?: string;
+  http?: HttpModelTemplate;
+  models: ModelVariantInput[];
+}
+
+export interface ModelVariantInput {
+  name: string;
+  temperature?: number;
+  max_tokens?: number;
 }
 
 export interface ModelDiagnostic {
@@ -145,7 +272,8 @@ export interface ModelDiagnostic {
 }
 
 export interface ModelCalibrationPatch {
-  active_profile?: string;
+  active_provider?: string;
+  active_model?: string;
   reason: string;
 }
 
@@ -218,6 +346,31 @@ export interface FileReviewState {
   dirty: boolean;
   saving: boolean;
   error: string;
+}
+
+export interface GitStatusEntry {
+  status: string;
+  path: string;
+}
+
+export interface GitStatus {
+  branch: string;
+  ahead: number;
+  behind: number;
+  staged: GitStatusEntry[];
+  unstaged: GitStatusEntry[];
+  untracked: string[];
+  is_repo: boolean;
+}
+
+export interface GitDiffResult {
+  diff: string;
+  path: string;
+}
+
+export interface GitCommitResult {
+  success: boolean;
+  output: string;
 }
 
 export interface PermissionReview {

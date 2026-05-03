@@ -3,11 +3,15 @@
 use async_trait::async_trait;
 use chrono::{DateTime, NaiveDateTime, Utc};
 use opend_core::{CoreError, CoreResult, SessionStore};
+#[cfg(feature = "sqlite")]
+use opend_protocol::RuntimeEventType;
 use opend_protocol::{
     CheckpointId, CheckpointSummary, CreateSession, Message, MessageRole, RuntimeEvent, Session,
     SessionId, SessionMessage, SessionQuery, SessionSummary, TaskPlan, TaskPlanStatus, TokenUsage,
     ToolCallId, ToolCallInfo,
 };
+#[cfg(feature = "sqlite")]
+use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -43,6 +47,17 @@ pub enum SessionError {
     },
     #[error("legacy session is invalid: {0}")]
     InvalidLegacy(String),
+    #[error(
+        "sqlite session storage is not enabled; rebuild with the opend-session/sqlite feature"
+    )]
+    SqliteUnavailable,
+    #[cfg(feature = "sqlite")]
+    #[error("sqlite error at {path}: {source}")]
+    Sqlite {
+        path: String,
+        #[source]
+        source: rusqlite::Error,
+    },
 }
 
 impl From<SessionError> for CoreError {
@@ -99,6 +114,10 @@ pub struct SessionHistory {
     pub session: Session,
     pub checkpoints: Vec<LocalCheckpointMetadata>,
     pub events: Vec<RuntimeEvent>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub event_log_diagnostics: Vec<SessionEventDiagnostic>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_log_repair: Option<SessionEventLogRepair>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -112,6 +131,27 @@ pub struct SessionEventQuery {
 pub struct SessionEventPage {
     pub session_id: SessionId,
     pub events: Vec<RuntimeEvent>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub diagnostics: Vec<SessionEventDiagnostic>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repair: Option<SessionEventLogRepair>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionEventDiagnostic {
+    pub path: String,
+    pub line: usize,
+    pub column: usize,
+    pub error: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionEventLogRepair {
+    pub path: String,
+    pub backup_path: String,
+    pub original_line_count: usize,
+    pub retained_event_count: usize,
+    pub invalid_line_count: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -127,6 +167,12 @@ pub struct SessionBundle {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ImportBundleOptions {
     pub overwrite: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionStorageBackend {
+    Json,
+    Sqlite,
 }
 
 impl LocalCheckpoint {
@@ -392,16 +438,16 @@ impl LocalSessionStore {
     pub fn session_history(&self, query: SessionHistoryQuery) -> SessionResult<SessionHistory> {
         let session = self.load(&query.session_id)?;
         let checkpoints = self.list_checkpoints(&query.session_id)?;
-        let events = self
-            .session_events(SessionEventQuery {
-                session_id: query.session_id,
-                tail: query.event_tail,
-            })?
-            .events;
+        let event_page = self.session_events(SessionEventQuery {
+            session_id: query.session_id,
+            tail: query.event_tail,
+        })?;
         Ok(SessionHistory {
             session,
             checkpoints,
-            events,
+            events: event_page.events,
+            event_log_diagnostics: event_page.diagnostics,
+            event_log_repair: event_page.repair,
         })
     }
 
@@ -411,31 +457,34 @@ impl LocalSessionStore {
             return Ok(SessionEventPage {
                 session_id: query.session_id,
                 events: Vec::new(),
+                diagnostics: Vec::new(),
+                repair: None,
             });
         }
         let text = fs::read_to_string(&path).map_err(|source| SessionError::Io {
             path: path.display().to_string(),
             source,
         })?;
-        let lines = text.lines().collect::<Vec<_>>();
-        let start = query
-            .tail
-            .map(|tail| lines.len().saturating_sub(tail))
-            .unwrap_or(0);
-        let mut events = Vec::new();
-        for line in &lines[start..] {
-            events.push(
-                serde_json::from_str::<RuntimeEvent>(line).map_err(|source| {
-                    SessionError::Json {
-                        path: path.display().to_string(),
-                        source,
-                    }
-                })?,
-            );
+        let (mut events, diagnostics) = read_event_log(&path, &text)?;
+        let repair = if diagnostics.is_empty() {
+            None
+        } else {
+            Some(repair_event_log(
+                &path,
+                &events,
+                text.lines().count(),
+                diagnostics.len(),
+            )?)
+        };
+        if let Some(tail) = query.tail {
+            let start = events.len().saturating_sub(tail);
+            events = events[start..].to_vec();
         }
         Ok(SessionEventPage {
             session_id: query.session_id,
             events,
+            diagnostics,
+            repair,
         })
     }
 
@@ -615,19 +664,1054 @@ impl LocalSessionStore {
     fn write_events(&self, session_id: &SessionId, events: &[RuntimeEvent]) -> SessionResult<()> {
         self.ensure_dirs()?;
         let path = self.event_log_path(session_id);
-        let mut text = String::new();
-        for event in events {
-            let line = serde_json::to_string(event).map_err(|source| SessionError::Json {
-                path: path.display().to_string(),
-                source,
-            })?;
-            text.push_str(&line);
-            text.push('\n');
+        write_event_log(&path, events)
+    }
+
+    pub fn delete_session(&self, id: &SessionId) -> SessionResult<()> {
+        let session_file = self.session_path(id);
+        if session_file.exists() {
+            remove_file(&session_file)?;
         }
-        fs::write(&path, text).map_err(|source| SessionError::Io {
-            path: path.display().to_string(),
-            source,
+        let event_file = self.event_log_path(id);
+        if event_file.exists() {
+            remove_file(&event_file)?;
+        }
+        let checkpoint_dir = self.checkpoint_dir(id);
+        if checkpoint_dir.exists() {
+            fs::remove_dir_all(&checkpoint_dir).map_err(|e| SessionError::Io {
+                path: checkpoint_dir.display().to_string(),
+                source: e,
+            })?;
+        }
+        let mut index = self.read_index_or_scan()?;
+        let before = index.len();
+        index.retain(|s| &s.id != id);
+        if index.len() != before {
+            write_json(&self.index_path(), &index)?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum ConfiguredSessionStore {
+    Json(LocalSessionStore),
+    #[cfg(feature = "sqlite")]
+    Sqlite(SqliteSessionStore),
+}
+
+impl ConfiguredSessionStore {
+    pub fn new(root: impl AsRef<Path>, backend: SessionStorageBackend) -> SessionResult<Self> {
+        let root = root.as_ref();
+        match backend {
+            SessionStorageBackend::Json => Self::json(root),
+            SessionStorageBackend::Sqlite => {
+                #[cfg(feature = "sqlite")]
+                {
+                    Ok(Self::Sqlite(SqliteSessionStore::new(root)?))
+                }
+                #[cfg(not(feature = "sqlite"))]
+                {
+                    Err(SessionError::SqliteUnavailable)
+                }
+            }
+        }
+    }
+
+    pub fn json(root: impl AsRef<Path>) -> SessionResult<Self> {
+        Ok(Self::Json(LocalSessionStore::new(root)?))
+    }
+
+    pub fn backend(&self) -> SessionStorageBackend {
+        match self {
+            Self::Json(_) => SessionStorageBackend::Json,
+            #[cfg(feature = "sqlite")]
+            Self::Sqlite(_) => SessionStorageBackend::Sqlite,
+        }
+    }
+
+    pub fn save_session(&self, session: &Session) -> SessionResult<()> {
+        match self {
+            Self::Json(store) => store.save_session(session),
+            #[cfg(feature = "sqlite")]
+            Self::Sqlite(store) => store.save_session(session),
+        }
+    }
+
+    pub fn append_session_message(
+        &self,
+        id: &SessionId,
+        message: SessionMessage,
+    ) -> SessionResult<()> {
+        match self {
+            Self::Json(store) => store.append_session_message(id, message),
+            #[cfg(feature = "sqlite")]
+            Self::Sqlite(store) => store.append_session_message(id, message),
+        }
+    }
+
+    pub fn add_session_usage(&self, id: &SessionId, usage: &TokenUsage) -> SessionResult<()> {
+        match self {
+            Self::Json(store) => store.add_session_usage(id, usage),
+            #[cfg(feature = "sqlite")]
+            Self::Sqlite(store) => store.add_session_usage(id, usage),
+        }
+    }
+
+    pub fn add_session_cost(&self, id: &SessionId, cost_usd: f64) -> SessionResult<()> {
+        match self {
+            Self::Json(store) => store.add_session_cost(id, cost_usd),
+            #[cfg(feature = "sqlite")]
+            Self::Sqlite(store) => store.add_session_cost(id, cost_usd),
+        }
+    }
+
+    pub fn set_task_plan(&self, id: &SessionId, plan: TaskPlan) -> SessionResult<TaskPlan> {
+        match self {
+            Self::Json(store) => store.set_task_plan(id, plan),
+            #[cfg(feature = "sqlite")]
+            Self::Sqlite(store) => store.set_task_plan(id, plan),
+        }
+    }
+
+    pub fn update_task_plan_step(
+        &self,
+        id: &SessionId,
+        step_id: u64,
+        status: TaskPlanStatus,
+    ) -> SessionResult<TaskPlan> {
+        match self {
+            Self::Json(store) => store.update_task_plan_step(id, step_id, status),
+            #[cfg(feature = "sqlite")]
+            Self::Sqlite(store) => store.update_task_plan_step(id, step_id, status),
+        }
+    }
+
+    pub fn clear_task_plan(&self, id: &SessionId) -> SessionResult<()> {
+        match self {
+            Self::Json(store) => store.clear_task_plan(id),
+            #[cfg(feature = "sqlite")]
+            Self::Sqlite(store) => store.clear_task_plan(id),
+        }
+    }
+
+    pub fn load(&self, id: &SessionId) -> SessionResult<Session> {
+        match self {
+            Self::Json(store) => store.load(id),
+            #[cfg(feature = "sqlite")]
+            Self::Sqlite(store) => store.load(id),
+        }
+    }
+
+    pub fn find_session(&self, query: &str) -> SessionResult<Option<Session>> {
+        match self {
+            Self::Json(store) => store.find_session(query),
+            #[cfg(feature = "sqlite")]
+            Self::Sqlite(store) => store.find_session(query),
+        }
+    }
+
+    pub fn resume_last(&self, project_path: Option<&str>) -> SessionResult<Option<Session>> {
+        match self {
+            Self::Json(store) => store.resume_last(project_path),
+            #[cfg(feature = "sqlite")]
+            Self::Sqlite(store) => store.resume_last(project_path),
+        }
+    }
+
+    pub fn list_local_sessions(
+        &self,
+        project_path: Option<&str>,
+        limit: Option<u64>,
+    ) -> SessionResult<Vec<SessionSummary>> {
+        match self {
+            Self::Json(store) => store.list_local_sessions(project_path, limit),
+            #[cfg(feature = "sqlite")]
+            Self::Sqlite(store) => store.list_local_sessions(project_path, limit),
+        }
+    }
+
+    pub fn create_checkpoint(
+        &self,
+        session: &Session,
+        label: impl Into<String>,
+        trigger: CheckpointTrigger,
+        description: impl Into<String>,
+    ) -> SessionResult<LocalCheckpoint> {
+        let label = label.into();
+        let description = description.into();
+        match self {
+            Self::Json(store) => store.create_checkpoint(session, label, trigger, description),
+            #[cfg(feature = "sqlite")]
+            Self::Sqlite(store) => store.create_checkpoint(session, label, trigger, description),
+        }
+    }
+
+    pub fn save_checkpoint(&self, checkpoint: &LocalCheckpoint) -> SessionResult<()> {
+        match self {
+            Self::Json(store) => store.save_checkpoint(checkpoint),
+            #[cfg(feature = "sqlite")]
+            Self::Sqlite(store) => store.save_checkpoint(checkpoint),
+        }
+    }
+
+    pub fn load_checkpoint(
+        &self,
+        session_id: &SessionId,
+        checkpoint_id: &CheckpointId,
+    ) -> SessionResult<LocalCheckpoint> {
+        match self {
+            Self::Json(store) => store.load_checkpoint(session_id, checkpoint_id),
+            #[cfg(feature = "sqlite")]
+            Self::Sqlite(store) => store.load_checkpoint(session_id, checkpoint_id),
+        }
+    }
+
+    pub fn list_checkpoints(
+        &self,
+        session_id: &SessionId,
+    ) -> SessionResult<Vec<LocalCheckpointMetadata>> {
+        match self {
+            Self::Json(store) => store.list_checkpoints(session_id),
+            #[cfg(feature = "sqlite")]
+            Self::Sqlite(store) => store.list_checkpoints(session_id),
+        }
+    }
+
+    pub fn restore_checkpoint(
+        &self,
+        session_id: &SessionId,
+        checkpoint_id: &CheckpointId,
+    ) -> SessionResult<Session> {
+        match self {
+            Self::Json(store) => store.restore_checkpoint(session_id, checkpoint_id),
+            #[cfg(feature = "sqlite")]
+            Self::Sqlite(store) => store.restore_checkpoint(session_id, checkpoint_id),
+        }
+    }
+
+    pub fn undo(&self, session_id: &SessionId) -> SessionResult<Session> {
+        match self {
+            Self::Json(store) => store.undo(session_id),
+            #[cfg(feature = "sqlite")]
+            Self::Sqlite(store) => store.undo(session_id),
+        }
+    }
+
+    pub fn session_history(&self, query: SessionHistoryQuery) -> SessionResult<SessionHistory> {
+        match self {
+            Self::Json(store) => store.session_history(query),
+            #[cfg(feature = "sqlite")]
+            Self::Sqlite(store) => store.session_history(query),
+        }
+    }
+
+    pub fn session_events(&self, query: SessionEventQuery) -> SessionResult<SessionEventPage> {
+        match self {
+            Self::Json(store) => store.session_events(query),
+            #[cfg(feature = "sqlite")]
+            Self::Sqlite(store) => store.session_events(query),
+        }
+    }
+
+    pub fn export_bundle(&self, session_id: &SessionId) -> SessionResult<SessionBundle> {
+        match self {
+            Self::Json(store) => store.export_bundle(session_id),
+            #[cfg(feature = "sqlite")]
+            Self::Sqlite(store) => store.export_bundle(session_id),
+        }
+    }
+
+    pub fn import_bundle(
+        &self,
+        bundle: SessionBundle,
+        options: ImportBundleOptions,
+    ) -> SessionResult<SessionId> {
+        match self {
+            Self::Json(store) => store.import_bundle(bundle, options),
+            #[cfg(feature = "sqlite")]
+            Self::Sqlite(store) => store.import_bundle(bundle, options),
+        }
+    }
+
+    pub fn migrate_python_sessions(
+        &self,
+        python_save_dir: impl AsRef<Path>,
+    ) -> SessionResult<Vec<SessionId>> {
+        match self {
+            Self::Json(store) => store.migrate_python_sessions(python_save_dir),
+            #[cfg(feature = "sqlite")]
+            Self::Sqlite(store) => store.migrate_python_sessions(python_save_dir),
+        }
+    }
+
+    pub fn event_log_path(&self, id: &SessionId) -> PathBuf {
+        match self {
+            Self::Json(store) => store.event_log_path(id),
+            #[cfg(feature = "sqlite")]
+            Self::Sqlite(store) => store.event_log_path(id),
+        }
+    }
+
+    pub async fn create_session(&self, input: CreateSession) -> CoreResult<Session> {
+        match self {
+            Self::Json(store) => store.create_session(input).await,
+            #[cfg(feature = "sqlite")]
+            Self::Sqlite(store) => store.create_session(input).await,
+        }
+    }
+
+    pub async fn append_event(&self, event: RuntimeEvent) -> CoreResult<()> {
+        match self {
+            Self::Json(store) => store.append_event(event).await,
+            #[cfg(feature = "sqlite")]
+            Self::Sqlite(store) => store.append_event(event).await,
+        }
+    }
+
+    pub async fn list_sessions(&self, query: SessionQuery) -> CoreResult<Vec<SessionSummary>> {
+        match self {
+            Self::Json(store) => store.list_sessions(query).await,
+            #[cfg(feature = "sqlite")]
+            Self::Sqlite(store) => store.list_sessions(query).await,
+        }
+    }
+
+    pub fn delete_session(&self, id: &SessionId) -> SessionResult<()> {
+        match self {
+            Self::Json(store) => store.delete_session(id),
+            #[cfg(feature = "sqlite")]
+            Self::Sqlite(store) => store.delete_session(id),
+        }
+    }
+}
+
+#[async_trait]
+impl SessionStore for ConfiguredSessionStore {
+    async fn create_session(&self, input: CreateSession) -> CoreResult<Session> {
+        ConfiguredSessionStore::create_session(self, input).await
+    }
+
+    async fn load_session(&self, id: SessionId) -> CoreResult<Session> {
+        self.load(&id).map_err(CoreError::from)
+    }
+
+    async fn append_message(&self, id: SessionId, message: SessionMessage) -> CoreResult<()> {
+        self.append_session_message(&id, message)
+            .map_err(CoreError::from)
+    }
+
+    async fn add_usage(&self, id: SessionId, usage: TokenUsage) -> CoreResult<()> {
+        self.add_session_usage(&id, &usage).map_err(CoreError::from)
+    }
+
+    async fn add_cost(&self, id: SessionId, cost_usd: f64) -> CoreResult<()> {
+        self.add_session_cost(&id, cost_usd)
+            .map_err(CoreError::from)
+    }
+
+    async fn append_event(&self, event: RuntimeEvent) -> CoreResult<()> {
+        ConfiguredSessionStore::append_event(self, event).await
+    }
+
+    async fn list_sessions(&self, query: SessionQuery) -> CoreResult<Vec<SessionSummary>> {
+        ConfiguredSessionStore::list_sessions(self, query).await
+    }
+}
+
+#[cfg(feature = "sqlite")]
+#[derive(Clone, Debug)]
+pub struct SqliteSessionStore {
+    json: LocalSessionStore,
+    db_path: PathBuf,
+}
+
+#[cfg(feature = "sqlite")]
+impl SqliteSessionStore {
+    pub fn new(root: impl AsRef<Path>) -> SessionResult<Self> {
+        let json = LocalSessionStore::new(root)?;
+        let store = Self {
+            db_path: json.root.join("sessions.sqlite3"),
+            json,
+        };
+        store.ensure_schema()?;
+        store.import_existing_json()?;
+        Ok(store)
+    }
+
+    pub fn save_session(&self, session: &Session) -> SessionResult<()> {
+        self.json.save_session(session)?;
+        self.upsert_session(session)
+    }
+
+    pub fn append_session_message(
+        &self,
+        id: &SessionId,
+        message: SessionMessage,
+    ) -> SessionResult<()> {
+        let mut session = self.load(id)?;
+        session.messages.push(message);
+        session.updated_at = Utc::now();
+        self.save_session(&session)
+    }
+
+    pub fn add_session_usage(&self, id: &SessionId, usage: &TokenUsage) -> SessionResult<()> {
+        let mut session = self.load(id)?;
+        session.usage.add_assign(usage);
+        session.updated_at = Utc::now();
+        self.save_session(&session)
+    }
+
+    pub fn add_session_cost(&self, id: &SessionId, cost_usd: f64) -> SessionResult<()> {
+        let mut session = self.load(id)?;
+        session.cost_usd += cost_usd;
+        session.updated_at = Utc::now();
+        self.save_session(&session)
+    }
+
+    pub fn set_task_plan(&self, id: &SessionId, plan: TaskPlan) -> SessionResult<TaskPlan> {
+        let plan = self.json.set_task_plan(id, plan)?;
+        let session = self.json.load(id)?;
+        self.upsert_session(&session)?;
+        Ok(plan)
+    }
+
+    pub fn update_task_plan_step(
+        &self,
+        id: &SessionId,
+        step_id: u64,
+        status: TaskPlanStatus,
+    ) -> SessionResult<TaskPlan> {
+        let plan = self.json.update_task_plan_step(id, step_id, status)?;
+        let session = self.json.load(id)?;
+        self.upsert_session(&session)?;
+        Ok(plan)
+    }
+
+    pub fn clear_task_plan(&self, id: &SessionId) -> SessionResult<()> {
+        self.json.clear_task_plan(id)?;
+        let session = self.json.load(id)?;
+        self.upsert_session(&session)
+    }
+
+    pub fn load(&self, id: &SessionId) -> SessionResult<Session> {
+        let conn = self.connection()?;
+        let json = conn
+            .query_row(
+                "SELECT json FROM sessions WHERE id = ?1",
+                rusqlite::params![id.as_str()],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|source| self.sqlite_error(source))?;
+        if let Some(json) = json {
+            return serde_json::from_str(&json).map_err(|source| SessionError::Json {
+                path: self.db_path.display().to_string(),
+                source,
+            });
+        }
+
+        let session = self.json.load(id)?;
+        self.upsert_session(&session)?;
+        Ok(session)
+    }
+
+    pub fn find_session(&self, query: &str) -> SessionResult<Option<Session>> {
+        let exact = SessionId::from(query);
+        if self.session_exists(&exact)? {
+            return self.load(&exact).map(Some);
+        }
+
+        let matches = self
+            .list_local_sessions(None, None)?
+            .into_iter()
+            .filter(|summary| summary.id.as_str().starts_with(query))
+            .collect::<Vec<_>>();
+
+        if matches.len() == 1 {
+            return self.load(&matches[0].id).map(Some);
+        }
+        Ok(None)
+    }
+
+    pub fn resume_last(&self, project_path: Option<&str>) -> SessionResult<Option<Session>> {
+        let mut sessions = self.list_local_sessions(project_path, Some(1))?;
+        if let Some(summary) = sessions.pop() {
+            return self.load(&summary.id).map(Some);
+        }
+        Ok(None)
+    }
+
+    pub fn list_local_sessions(
+        &self,
+        project_path: Option<&str>,
+        limit: Option<u64>,
+    ) -> SessionResult<Vec<SessionSummary>> {
+        let conn = self.connection()?;
+        let mut sessions = if let Some(project_path) = project_path {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT json FROM sessions WHERE project_path = ?1 ORDER BY updated_at DESC",
+                )
+                .map_err(|source| self.sqlite_error(source))?;
+            let rows = stmt
+                .query_map(rusqlite::params![project_path], |row| {
+                    row.get::<_, String>(0)
+                })
+                .map_err(|source| self.sqlite_error(source))?;
+            collect_session_summaries(rows, &self.db_path)?
+        } else {
+            let mut stmt = conn
+                .prepare("SELECT json FROM sessions ORDER BY updated_at DESC")
+                .map_err(|source| self.sqlite_error(source))?;
+            let rows = stmt
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(|source| self.sqlite_error(source))?;
+            collect_session_summaries(rows, &self.db_path)?
+        };
+
+        if let Some(limit) = limit {
+            sessions.truncate(limit as usize);
+        }
+        Ok(sessions)
+    }
+
+    pub fn create_checkpoint(
+        &self,
+        session: &Session,
+        label: impl Into<String>,
+        trigger: CheckpointTrigger,
+        description: impl Into<String>,
+    ) -> SessionResult<LocalCheckpoint> {
+        let checkpoint = self
+            .json
+            .create_checkpoint(session, label, trigger, description)?;
+        self.sync_checkpoints(&session.id)?;
+        Ok(checkpoint)
+    }
+
+    pub fn save_checkpoint(&self, checkpoint: &LocalCheckpoint) -> SessionResult<()> {
+        self.json.save_checkpoint(checkpoint)?;
+        self.upsert_checkpoint(checkpoint)
+    }
+
+    pub fn load_checkpoint(
+        &self,
+        session_id: &SessionId,
+        checkpoint_id: &CheckpointId,
+    ) -> SessionResult<LocalCheckpoint> {
+        let conn = self.connection()?;
+        let json = conn
+            .query_row(
+                "SELECT json FROM checkpoints WHERE session_id = ?1 AND id = ?2",
+                rusqlite::params![session_id.as_str(), checkpoint_id.as_str()],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|source| self.sqlite_error(source))?;
+        if let Some(json) = json {
+            return serde_json::from_str(&json).map_err(|source| SessionError::Json {
+                path: self.db_path.display().to_string(),
+                source,
+            });
+        }
+
+        let checkpoint = self.json.load_checkpoint(session_id, checkpoint_id)?;
+        self.upsert_checkpoint(&checkpoint)?;
+        Ok(checkpoint)
+    }
+
+    pub fn list_checkpoints(
+        &self,
+        session_id: &SessionId,
+    ) -> SessionResult<Vec<LocalCheckpointMetadata>> {
+        let conn = self.connection()?;
+        let mut stmt = conn
+            .prepare("SELECT json FROM checkpoints WHERE session_id = ?1 ORDER BY created_at DESC")
+            .map_err(|source| self.sqlite_error(source))?;
+        let rows = stmt
+            .query_map(rusqlite::params![session_id.as_str()], |row| {
+                row.get::<_, String>(0)
+            })
+            .map_err(|source| self.sqlite_error(source))?;
+        let mut checkpoints = Vec::new();
+        for row in rows {
+            let json = row.map_err(|source| self.sqlite_error(source))?;
+            let checkpoint = serde_json::from_str::<LocalCheckpoint>(&json).map_err(|source| {
+                SessionError::Json {
+                    path: self.db_path.display().to_string(),
+                    source,
+                }
+            })?;
+            checkpoints.push(checkpoint.metadata);
+        }
+        Ok(checkpoints)
+    }
+
+    pub fn restore_checkpoint(
+        &self,
+        session_id: &SessionId,
+        checkpoint_id: &CheckpointId,
+    ) -> SessionResult<Session> {
+        let session = self.json.restore_checkpoint(session_id, checkpoint_id)?;
+        self.upsert_session(&session)?;
+        self.sync_checkpoints(session_id)?;
+        Ok(session)
+    }
+
+    pub fn undo(&self, session_id: &SessionId) -> SessionResult<Session> {
+        let session = self.json.undo(session_id)?;
+        self.upsert_session(&session)?;
+        self.sync_checkpoints(session_id)?;
+        Ok(session)
+    }
+
+    pub fn session_history(&self, query: SessionHistoryQuery) -> SessionResult<SessionHistory> {
+        let session = self.load(&query.session_id)?;
+        let checkpoints = self.list_checkpoints(&query.session_id)?;
+        let event_page = self.session_events(SessionEventQuery {
+            session_id: query.session_id,
+            tail: query.event_tail,
+        })?;
+        Ok(SessionHistory {
+            session,
+            checkpoints,
+            events: event_page.events,
+            event_log_diagnostics: event_page.diagnostics,
+            event_log_repair: event_page.repair,
         })
+    }
+
+    pub fn session_events(&self, query: SessionEventQuery) -> SessionResult<SessionEventPage> {
+        let mut events = self.read_events_from_sqlite(&query.session_id)?;
+        let mut diagnostics = Vec::new();
+        let mut repair = None;
+        if events.is_empty() && self.json.event_log_path(&query.session_id).exists() {
+            let page = self.sync_events(&query.session_id)?;
+            diagnostics = page.diagnostics;
+            repair = page.repair;
+            events = self.read_events_from_sqlite(&query.session_id)?;
+        }
+        if let Some(tail) = query.tail {
+            let start = events.len().saturating_sub(tail);
+            events = events[start..].to_vec();
+        }
+        Ok(SessionEventPage {
+            session_id: query.session_id,
+            events,
+            diagnostics,
+            repair,
+        })
+    }
+
+    pub fn export_bundle(&self, session_id: &SessionId) -> SessionResult<SessionBundle> {
+        let session = self.load(session_id)?;
+        let checkpoints = self
+            .list_checkpoints(session_id)?
+            .into_iter()
+            .map(|checkpoint| self.load_checkpoint(session_id, &checkpoint.id))
+            .collect::<SessionResult<Vec<_>>>()?;
+        let events = self
+            .session_events(SessionEventQuery {
+                session_id: session_id.clone(),
+                tail: None,
+            })?
+            .events;
+        Ok(SessionBundle {
+            schema_version: SESSION_BUNDLE_SCHEMA_VERSION,
+            session,
+            checkpoints,
+            events,
+        })
+    }
+
+    pub fn import_bundle(
+        &self,
+        bundle: SessionBundle,
+        options: ImportBundleOptions,
+    ) -> SessionResult<SessionId> {
+        if bundle.schema_version != SESSION_BUNDLE_SCHEMA_VERSION {
+            return Err(SessionError::UnsupportedBundleSchema(bundle.schema_version));
+        }
+        if self.session_exists(&bundle.session.id)? && !options.overwrite {
+            return Err(SessionError::SessionAlreadyExists(
+                bundle.session.id.as_str().to_owned(),
+            ));
+        }
+
+        let session_id = bundle.session.id.clone();
+        let sqlite_bundle = bundle.clone();
+        let imported = self.json.import_bundle(bundle, options)?;
+        self.upsert_session(&sqlite_bundle.session)?;
+        self.replace_checkpoints(&session_id, &sqlite_bundle.checkpoints)?;
+        self.replace_events(&session_id, &sqlite_bundle.events)?;
+        Ok(imported)
+    }
+
+    pub fn migrate_python_sessions(
+        &self,
+        python_save_dir: impl AsRef<Path>,
+    ) -> SessionResult<Vec<SessionId>> {
+        let migrated = self.json.migrate_python_sessions(python_save_dir)?;
+        for session_id in &migrated {
+            let session = self.json.load(session_id)?;
+            self.upsert_session(&session)?;
+            self.sync_checkpoints(session_id)?;
+            let _ = self.sync_events(session_id)?;
+        }
+        Ok(migrated)
+    }
+
+    pub fn event_log_path(&self, id: &SessionId) -> PathBuf {
+        self.json.event_log_path(id)
+    }
+
+    fn connection(&self) -> SessionResult<rusqlite::Connection> {
+        rusqlite::Connection::open(&self.db_path).map_err(|source| self.sqlite_error(source))
+    }
+
+    fn sqlite_error(&self, source: rusqlite::Error) -> SessionError {
+        SessionError::Sqlite {
+            path: self.db_path.display().to_string(),
+            source,
+        }
+    }
+
+    fn ensure_schema(&self) -> SessionResult<()> {
+        let conn = self.connection()?;
+        conn.execute_batch(
+            r#"
+            PRAGMA journal_mode = WAL;
+            CREATE TABLE IF NOT EXISTS sessions (
+                id TEXT PRIMARY KEY,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                project_path TEXT NOT NULL,
+                message_count INTEGER NOT NULL,
+                prompt_tokens INTEGER NOT NULL,
+                completion_tokens INTEGER NOT NULL,
+                total_tokens INTEGER NOT NULL,
+                model_name TEXT NOT NULL,
+                cost_usd REAL NOT NULL,
+                first_message TEXT,
+                json TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS sessions_project_updated_idx
+                ON sessions(project_path, updated_at DESC);
+            CREATE TABLE IF NOT EXISTS messages (
+                session_id TEXT NOT NULL,
+                message_index INTEGER NOT NULL,
+                timestamp TEXT NOT NULL,
+                role TEXT NOT NULL,
+                content TEXT,
+                json TEXT NOT NULL,
+                PRIMARY KEY(session_id, message_index)
+            );
+            CREATE TABLE IF NOT EXISTS events (
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL,
+                run_id TEXT NOT NULL,
+                sequence INTEGER NOT NULL,
+                timestamp TEXT NOT NULL,
+                event_type TEXT NOT NULL,
+                json TEXT NOT NULL,
+                UNIQUE(session_id, run_id, sequence)
+            );
+            CREATE INDEX IF NOT EXISTS events_session_sequence_idx
+                ON events(session_id, sequence);
+            CREATE TABLE IF NOT EXISTS checkpoints (
+                id TEXT NOT NULL,
+                session_id TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                label TEXT NOT NULL,
+                message_count INTEGER NOT NULL,
+                total_tokens INTEGER NOT NULL,
+                trigger TEXT NOT NULL,
+                json TEXT NOT NULL,
+                PRIMARY KEY(session_id, id)
+            );
+            CREATE INDEX IF NOT EXISTS checkpoints_session_created_idx
+                ON checkpoints(session_id, created_at DESC);
+            "#,
+        )
+        .map_err(|source| self.sqlite_error(source))?;
+        Ok(())
+    }
+
+    fn import_existing_json(&self) -> SessionResult<()> {
+        for summary in self.json.scan_sessions()? {
+            let session = self.json.load(&summary.id)?;
+            self.upsert_session(&session)?;
+            self.sync_checkpoints(&session.id)?;
+        }
+        Ok(())
+    }
+
+    fn upsert_session(&self, session: &Session) -> SessionResult<()> {
+        let mut conn = self.connection()?;
+        let tx = conn
+            .transaction()
+            .map_err(|source| self.sqlite_error(source))?;
+        let summary = summary_for(session);
+        let json = serialize_for_store(&self.db_path, session)?;
+        tx.execute(
+            r#"
+            INSERT OR REPLACE INTO sessions (
+                id, created_at, updated_at, project_path, message_count,
+                prompt_tokens, completion_tokens, total_tokens, model_name,
+                cost_usd, first_message, json
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+            "#,
+            rusqlite::params![
+                session.id.as_str(),
+                session.created_at.to_rfc3339(),
+                session.updated_at.to_rfc3339(),
+                session.project_path.as_str(),
+                u64_to_i64(summary.message_count),
+                u64_to_i64(session.usage.prompt_tokens),
+                u64_to_i64(session.usage.completion_tokens),
+                u64_to_i64(session.usage.total_tokens),
+                session.model_name.as_str(),
+                session.cost_usd,
+                summary.first_message.as_deref(),
+                json,
+            ],
+        )
+        .map_err(|source| self.sqlite_error(source))?;
+        tx.execute(
+            "DELETE FROM messages WHERE session_id = ?1",
+            rusqlite::params![session.id.as_str()],
+        )
+        .map_err(|source| self.sqlite_error(source))?;
+        for (index, message) in session.messages.iter().enumerate() {
+            tx.execute(
+                r#"
+                INSERT INTO messages (
+                    session_id, message_index, timestamp, role, content, json
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                "#,
+                rusqlite::params![
+                    session.id.as_str(),
+                    u64_to_i64(index as u64),
+                    message.timestamp.to_rfc3339(),
+                    message_role_name(&message.message.role),
+                    message.message.content.as_deref(),
+                    serialize_for_store(&self.db_path, message)?,
+                ],
+            )
+            .map_err(|source| self.sqlite_error(source))?;
+        }
+        tx.commit().map_err(|source| self.sqlite_error(source))
+    }
+
+    fn upsert_checkpoint(&self, checkpoint: &LocalCheckpoint) -> SessionResult<()> {
+        let conn = self.connection()?;
+        conn.execute(
+            r#"
+            INSERT OR REPLACE INTO checkpoints (
+                id, session_id, created_at, label, message_count,
+                total_tokens, trigger, json
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            "#,
+            rusqlite::params![
+                checkpoint.metadata.id.as_str(),
+                checkpoint.metadata.session_id.as_str(),
+                checkpoint.metadata.created_at.to_rfc3339(),
+                checkpoint.metadata.label.as_str(),
+                u64_to_i64(checkpoint.metadata.message_count),
+                u64_to_i64(checkpoint.metadata.total_tokens),
+                checkpoint_trigger_name(checkpoint.metadata.trigger),
+                serialize_for_store(&self.db_path, checkpoint)?,
+            ],
+        )
+        .map_err(|source| self.sqlite_error(source))?;
+        Ok(())
+    }
+
+    fn sync_checkpoints(&self, session_id: &SessionId) -> SessionResult<()> {
+        let checkpoints = self
+            .json
+            .list_checkpoints(session_id)?
+            .into_iter()
+            .map(|checkpoint| self.json.load_checkpoint(session_id, &checkpoint.id))
+            .collect::<SessionResult<Vec<_>>>()?;
+        self.replace_checkpoints(session_id, &checkpoints)
+    }
+
+    fn replace_checkpoints(
+        &self,
+        session_id: &SessionId,
+        checkpoints: &[LocalCheckpoint],
+    ) -> SessionResult<()> {
+        let conn = self.connection()?;
+        conn.execute(
+            "DELETE FROM checkpoints WHERE session_id = ?1",
+            rusqlite::params![session_id.as_str()],
+        )
+        .map_err(|source| self.sqlite_error(source))?;
+        for checkpoint in checkpoints {
+            self.upsert_checkpoint(checkpoint)?;
+        }
+        Ok(())
+    }
+
+    fn insert_event(&self, event: &RuntimeEvent) -> SessionResult<()> {
+        let conn = self.connection()?;
+        conn.execute(
+            r#"
+            INSERT OR REPLACE INTO events (
+                id, session_id, run_id, sequence, timestamp, event_type, json
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+            "#,
+            rusqlite::params![
+                event.id.as_str(),
+                event.session_id.as_str(),
+                event.run_id.as_str(),
+                u64_to_i64(event.sequence),
+                event.timestamp.to_rfc3339(),
+                event_type_name(event.event_type),
+                serialize_for_store(&self.db_path, event)?,
+            ],
+        )
+        .map_err(|source| self.sqlite_error(source))?;
+        Ok(())
+    }
+
+    fn replace_events(&self, session_id: &SessionId, events: &[RuntimeEvent]) -> SessionResult<()> {
+        let conn = self.connection()?;
+        conn.execute(
+            "DELETE FROM events WHERE session_id = ?1",
+            rusqlite::params![session_id.as_str()],
+        )
+        .map_err(|source| self.sqlite_error(source))?;
+        for event in events {
+            self.insert_event(event)?;
+        }
+        Ok(())
+    }
+
+    fn sync_events(&self, session_id: &SessionId) -> SessionResult<SessionEventPage> {
+        let page = self.json.session_events(SessionEventQuery {
+            session_id: session_id.clone(),
+            tail: None,
+        })?;
+        self.replace_events(session_id, &page.events)?;
+        Ok(page)
+    }
+
+    fn read_events_from_sqlite(&self, session_id: &SessionId) -> SessionResult<Vec<RuntimeEvent>> {
+        let conn = self.connection()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT json FROM events WHERE session_id = ?1 ORDER BY timestamp ASC, sequence ASC",
+            )
+            .map_err(|source| self.sqlite_error(source))?;
+        let rows = stmt
+            .query_map(rusqlite::params![session_id.as_str()], |row| {
+                row.get::<_, String>(0)
+            })
+            .map_err(|source| self.sqlite_error(source))?;
+        let mut events = Vec::new();
+        for row in rows {
+            let json = row.map_err(|source| self.sqlite_error(source))?;
+            events.push(
+                serde_json::from_str::<RuntimeEvent>(&json).map_err(|source| {
+                    SessionError::Json {
+                        path: self.db_path.display().to_string(),
+                        source,
+                    }
+                })?,
+            );
+        }
+        Ok(events)
+    }
+
+    fn session_exists(&self, id: &SessionId) -> SessionResult<bool> {
+        let conn = self.connection()?;
+        let exists = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sessions WHERE id = ?1)",
+                rusqlite::params![id.as_str()],
+                |row| row.get::<_, i64>(0),
+            )
+            .map_err(|source| self.sqlite_error(source))?;
+        Ok(exists != 0 || self.json.session_path(id).exists())
+    }
+
+    pub fn delete_session(&self, id: &SessionId) -> SessionResult<()> {
+        self.json.delete_session(id)?;
+        let conn = self.connection()?;
+        conn.execute(
+            "DELETE FROM sessions WHERE id = ?1",
+            rusqlite::params![id.as_str()],
+        )
+        .map_err(|source| self.sqlite_error(source))?;
+        conn.execute(
+            "DELETE FROM events WHERE session_id = ?1",
+            rusqlite::params![id.as_str()],
+        )
+        .map_err(|source| self.sqlite_error(source))?;
+        conn.execute(
+            "DELETE FROM checkpoints WHERE session_id = ?1",
+            rusqlite::params![id.as_str()],
+        )
+        .map_err(|source| self.sqlite_error(source))?;
+        Ok(())
+    }
+}
+
+#[cfg(feature = "sqlite")]
+#[async_trait]
+impl SessionStore for SqliteSessionStore {
+    async fn create_session(&self, input: CreateSession) -> CoreResult<Session> {
+        let now = Utc::now();
+        let session = Session {
+            id: SessionId::new(),
+            created_at: now,
+            updated_at: now,
+            project_path: input.project_path,
+            messages: Vec::new(),
+            usage: TokenUsage::default(),
+            model_name: input.model_name,
+            cost_usd: 0.0,
+            plan: None,
+        };
+        self.save_session(&session).map_err(CoreError::from)?;
+        let _ = self.create_checkpoint(
+            &session,
+            "session start",
+            CheckpointTrigger::SessionStart,
+            "new session",
+        );
+        Ok(session)
+    }
+
+    async fn load_session(&self, id: SessionId) -> CoreResult<Session> {
+        self.load(&id).map_err(CoreError::from)
+    }
+
+    async fn append_message(&self, id: SessionId, message: SessionMessage) -> CoreResult<()> {
+        self.append_session_message(&id, message)
+            .map_err(CoreError::from)
+    }
+
+    async fn add_usage(&self, id: SessionId, usage: TokenUsage) -> CoreResult<()> {
+        self.add_session_usage(&id, &usage).map_err(CoreError::from)
+    }
+
+    async fn add_cost(&self, id: SessionId, cost_usd: f64) -> CoreResult<()> {
+        self.add_session_cost(&id, cost_usd)
+            .map_err(CoreError::from)
+    }
+
+    async fn append_event(&self, event: RuntimeEvent) -> CoreResult<()> {
+        self.json.append_event(event.clone()).await?;
+        self.insert_event(&event).map_err(CoreError::from)
+    }
+
+    async fn list_sessions(&self, query: SessionQuery) -> CoreResult<Vec<SessionSummary>> {
+        self.list_local_sessions(query.project_path.as_deref(), query.limit)
+            .map_err(CoreError::from)
     }
 }
 
@@ -804,6 +1888,78 @@ fn write_json<T: Serialize>(path: &Path, value: &T) -> SessionResult<()> {
     })
 }
 
+fn read_event_log(
+    path: &Path,
+    text: &str,
+) -> SessionResult<(Vec<RuntimeEvent>, Vec<SessionEventDiagnostic>)> {
+    let mut events = Vec::new();
+    let mut diagnostics = Vec::new();
+    for (index, line) in text.lines().enumerate() {
+        match serde_json::from_str::<RuntimeEvent>(line) {
+            Ok(event) => events.push(event),
+            Err(source) => diagnostics.push(SessionEventDiagnostic {
+                path: path.display().to_string(),
+                line: index + 1,
+                column: source.column().max(1),
+                error: source.to_string(),
+            }),
+        }
+    }
+    Ok((events, diagnostics))
+}
+
+fn repair_event_log(
+    path: &Path,
+    events: &[RuntimeEvent],
+    original_line_count: usize,
+    invalid_line_count: usize,
+) -> SessionResult<SessionEventLogRepair> {
+    let backup_path = event_log_backup_path(path);
+    fs::copy(path, &backup_path).map_err(|source| SessionError::Io {
+        path: backup_path.display().to_string(),
+        source,
+    })?;
+    write_event_log(path, events)?;
+    Ok(SessionEventLogRepair {
+        path: path.display().to_string(),
+        backup_path: backup_path.display().to_string(),
+        original_line_count,
+        retained_event_count: events.len(),
+        invalid_line_count,
+    })
+}
+
+fn event_log_backup_path(path: &Path) -> PathBuf {
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy())
+        .unwrap_or_else(|| "events.jsonl".into());
+    let suffix = Utc::now()
+        .timestamp_nanos_opt()
+        .map(|value| value.to_string())
+        .unwrap_or_else(|| Utc::now().timestamp_millis().to_string());
+    path.with_file_name(format!("{file_name}.corrupt-{suffix}.bak"))
+}
+
+fn write_event_log(path: &Path, events: &[RuntimeEvent]) -> SessionResult<()> {
+    if let Some(parent) = path.parent() {
+        create_dir_all(parent)?;
+    }
+    let mut text = String::new();
+    for event in events {
+        let line = serde_json::to_string(event).map_err(|source| SessionError::Json {
+            path: path.display().to_string(),
+            source,
+        })?;
+        text.push_str(&line);
+        text.push('\n');
+    }
+    fs::write(path, text).map_err(|source| SessionError::Io {
+        path: path.display().to_string(),
+        source,
+    })
+}
+
 fn read_session_file(path: &Path) -> SessionResult<Session> {
     match read_json::<Session>(path) {
         Ok(session) => Ok(session),
@@ -902,6 +2058,10 @@ fn parse_legacy_message(data: &Value) -> SessionResult<SessionMessage> {
                         id: ToolCallId::from(
                             item.get("id").and_then(Value::as_str).unwrap_or_default(),
                         ),
+                        call_id: item
+                            .get("call_id")
+                            .and_then(Value::as_str)
+                            .map(|s| s.to_owned()),
                         name: item
                             .get("name")
                             .and_then(Value::as_str)
@@ -946,6 +2106,88 @@ fn parse_legacy_datetime(value: Option<&Value>) -> Option<DateTime<Utc>> {
         return Some(DateTime::<Utc>::from_naive_utc_and_offset(naive, Utc));
     }
     None
+}
+
+#[cfg(feature = "sqlite")]
+fn collect_session_summaries<F>(
+    rows: rusqlite::MappedRows<'_, F>,
+    db_path: &Path,
+) -> SessionResult<Vec<SessionSummary>>
+where
+    F: FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<String>,
+{
+    let mut sessions = Vec::new();
+    for row in rows {
+        let json = row.map_err(|source| SessionError::Sqlite {
+            path: db_path.display().to_string(),
+            source,
+        })?;
+        let session =
+            serde_json::from_str::<Session>(&json).map_err(|source| SessionError::Json {
+                path: db_path.display().to_string(),
+                source,
+            })?;
+        sessions.push(summary_for(&session));
+    }
+    Ok(sessions)
+}
+
+#[cfg(feature = "sqlite")]
+fn serialize_for_store<T: Serialize>(path: &Path, value: &T) -> SessionResult<String> {
+    serde_json::to_string(value).map_err(|source| SessionError::Json {
+        path: path.display().to_string(),
+        source,
+    })
+}
+
+#[cfg(feature = "sqlite")]
+fn u64_to_i64(value: u64) -> i64 {
+    value.try_into().unwrap_or(i64::MAX)
+}
+
+#[cfg(feature = "sqlite")]
+fn message_role_name(role: &MessageRole) -> &'static str {
+    match role {
+        MessageRole::System => "system",
+        MessageRole::User => "user",
+        MessageRole::Assistant => "assistant",
+        MessageRole::Tool => "tool",
+    }
+}
+
+#[cfg(feature = "sqlite")]
+fn checkpoint_trigger_name(trigger: CheckpointTrigger) -> &'static str {
+    match trigger {
+        CheckpointTrigger::Auto => "auto",
+        CheckpointTrigger::Manual => "manual",
+        CheckpointTrigger::Timed => "timed",
+        CheckpointTrigger::PreEdit => "pre_edit",
+        CheckpointTrigger::PreCommand => "pre_command",
+        CheckpointTrigger::SessionStart => "session_start",
+    }
+}
+
+#[cfg(feature = "sqlite")]
+fn event_type_name(event_type: RuntimeEventType) -> &'static str {
+    match event_type {
+        RuntimeEventType::RunStarted => "run_started",
+        RuntimeEventType::TextDelta => "text_delta",
+        RuntimeEventType::AssistantMessageCompleted => "assistant_message_completed",
+        RuntimeEventType::ToolCallStart => "tool_call_start",
+        RuntimeEventType::ToolCallDelta => "tool_call_delta",
+        RuntimeEventType::ToolCallCompleted => "tool_call_completed",
+        RuntimeEventType::PermissionRequest => "permission_request",
+        RuntimeEventType::PermissionResolved => "permission_resolved",
+        RuntimeEventType::ToolResult => "tool_result",
+        RuntimeEventType::FileChange => "file_change",
+        RuntimeEventType::CheckpointCreated => "checkpoint_created",
+        RuntimeEventType::ContextCompacted => "context_compacted",
+        RuntimeEventType::UsageUpdated => "usage_updated",
+        RuntimeEventType::Done => "done",
+        RuntimeEventType::Cancelled => "cancelled",
+        RuntimeEventType::Interrupted => "interrupted",
+        RuntimeEventType::Error => "error",
+    }
 }
 
 #[cfg(test)]
@@ -1023,6 +2265,81 @@ mod tests {
 
         let log = fs::read_to_string(store.event_log_path(&session.id)).unwrap();
         assert!(log.contains("\"type\":\"text_delta\""));
+    }
+
+    #[tokio::test]
+    async fn session_events_repair_corrupt_jsonl_and_report_diagnostics() {
+        let dir = tempdir().unwrap();
+        let store = LocalSessionStore::new(dir.path()).unwrap();
+        let session = store
+            .create_session(CreateSession {
+                project_path: "project-a".to_owned(),
+                model_name: "gpt-test".to_owned(),
+            })
+            .await
+            .unwrap();
+        store
+            .append_event(RuntimeEvent::new(
+                RunId::from("run-1"),
+                session.id.clone(),
+                1,
+                EventPayload::TextDelta(TextDeltaPayload {
+                    text: "first".to_owned(),
+                }),
+            ))
+            .await
+            .unwrap();
+        store
+            .append_event(RuntimeEvent::new(
+                RunId::from("run-1"),
+                session.id.clone(),
+                2,
+                EventPayload::TextDelta(TextDeltaPayload {
+                    text: "second".to_owned(),
+                }),
+            ))
+            .await
+            .unwrap();
+
+        let path = store.event_log_path(&session.id);
+        let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+        writeln!(file, "{{\"type\":").unwrap();
+
+        let history = store
+            .session_history(SessionHistoryQuery {
+                session_id: session.id.clone(),
+                event_tail: None,
+            })
+            .unwrap();
+        assert_eq!(history.events.len(), 2);
+        assert_eq!(history.events[0].sequence, 1);
+        assert_eq!(history.events[1].sequence, 2);
+        assert_eq!(history.event_log_diagnostics.len(), 1);
+        assert_eq!(history.event_log_diagnostics[0].line, 3);
+        assert!(!history.event_log_diagnostics[0].error.is_empty());
+        let repair = history.event_log_repair.expect("repair metadata");
+        assert!(Path::new(&repair.backup_path).exists());
+        assert_eq!(repair.invalid_line_count, 1);
+        assert_eq!(repair.retained_event_count, 2);
+
+        let repaired_log = fs::read_to_string(&path).unwrap();
+        assert!(!repaired_log.lines().any(|line| line == "{\"type\":"));
+        assert!(repaired_log.contains("\"first\""));
+        assert!(repaired_log.contains("\"second\""));
+        let backup_log = fs::read_to_string(&repair.backup_path).unwrap();
+        assert!(backup_log.lines().any(|line| line == "{\"type\":"));
+
+        let tail = store
+            .session_events(SessionEventQuery {
+                session_id: session.id.clone(),
+                tail: Some(1),
+            })
+            .unwrap();
+        assert_eq!(tail.events.len(), 1);
+        assert_eq!(tail.events[0].sequence, 2);
+
+        let bundle = store.export_bundle(&session.id).unwrap();
+        assert_eq!(bundle.events.len(), 2);
     }
 
     #[tokio::test]
@@ -1317,5 +2634,210 @@ mod tests {
         let loaded = store.load(&SessionId::from("legacy")).unwrap();
         assert_eq!(loaded.messages.len(), 1);
         assert_eq!(loaded.usage.total_tokens, 42);
+    }
+
+    #[cfg(not(feature = "sqlite"))]
+    #[test]
+    fn sqlite_store_reports_clear_error_without_feature() {
+        let dir = tempdir().unwrap();
+        let error =
+            ConfiguredSessionStore::new(dir.path(), SessionStorageBackend::Sqlite).unwrap_err();
+
+        assert!(matches!(error, SessionError::SqliteUnavailable));
+        assert!(error
+            .to_string()
+            .contains("sqlite session storage is not enabled"));
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn sqlite_store_imports_json_files_idempotently() {
+        let dir = tempdir().unwrap();
+        let json_store = LocalSessionStore::new(dir.path()).unwrap();
+        let session = json_store
+            .create_session(CreateSession {
+                project_path: "project-a".to_owned(),
+                model_name: "gpt-test".to_owned(),
+            })
+            .await
+            .unwrap();
+        json_store
+            .append_message(session.id.clone(), user_message("hello"))
+            .await
+            .unwrap();
+        json_store
+            .append_event(RuntimeEvent::new(
+                RunId::from("run-1"),
+                session.id.clone(),
+                1,
+                EventPayload::TextDelta(TextDeltaPayload {
+                    text: "hi".to_owned(),
+                }),
+            ))
+            .await
+            .unwrap();
+        let loaded = json_store.load(&session.id).unwrap();
+        json_store
+            .create_checkpoint(&loaded, "manual", CheckpointTrigger::Manual, "manual")
+            .unwrap();
+
+        let sqlite_store =
+            ConfiguredSessionStore::new(dir.path(), SessionStorageBackend::Sqlite).unwrap();
+        assert!(dir.path().join("sessions.sqlite3").exists());
+        let history = sqlite_store
+            .session_history(SessionHistoryQuery {
+                session_id: session.id.clone(),
+                event_tail: None,
+            })
+            .unwrap();
+        assert_eq!(history.session.messages.len(), 1);
+        assert_eq!(history.events.len(), 1);
+        assert!(history.checkpoints.len() >= 2);
+
+        let reopened =
+            ConfiguredSessionStore::new(dir.path(), SessionStorageBackend::Sqlite).unwrap();
+        let listed = reopened
+            .list_sessions(SessionQuery {
+                project_path: Some("project-a".to_owned()),
+                limit: Some(10),
+            })
+            .await
+            .unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].message_count, 1);
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn sqlite_store_surfaces_jsonl_repair_on_first_event_sync() {
+        let dir = tempdir().unwrap();
+        let json_store = LocalSessionStore::new(dir.path()).unwrap();
+        let session = json_store
+            .create_session(CreateSession {
+                project_path: "project-a".to_owned(),
+                model_name: "gpt-test".to_owned(),
+            })
+            .await
+            .unwrap();
+        json_store
+            .append_event(RuntimeEvent::new(
+                RunId::from("run-1"),
+                session.id.clone(),
+                1,
+                EventPayload::TextDelta(TextDeltaPayload {
+                    text: "hi".to_owned(),
+                }),
+            ))
+            .await
+            .unwrap();
+        let path = json_store.event_log_path(&session.id);
+        let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+        writeln!(file, "not json").unwrap();
+
+        let sqlite_store =
+            ConfiguredSessionStore::new(dir.path(), SessionStorageBackend::Sqlite).unwrap();
+        let history = sqlite_store
+            .session_history(SessionHistoryQuery {
+                session_id: session.id.clone(),
+                event_tail: None,
+            })
+            .unwrap();
+
+        assert_eq!(history.events.len(), 1);
+        assert_eq!(history.event_log_diagnostics.len(), 1);
+        assert!(history.event_log_repair.is_some());
+
+        let second = sqlite_store
+            .session_history(SessionHistoryQuery {
+                session_id: session.id,
+                event_tail: None,
+            })
+            .unwrap();
+        assert_eq!(second.events.len(), 1);
+        assert!(second.event_log_diagnostics.is_empty());
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn sqlite_store_persists_queries_and_bundle_round_trip() {
+        let source = tempdir().unwrap();
+        let target = tempdir().unwrap();
+        let store =
+            ConfiguredSessionStore::new(source.path(), SessionStorageBackend::Sqlite).unwrap();
+        let session = store
+            .create_session(CreateSession {
+                project_path: "project-a".to_owned(),
+                model_name: "gpt-test".to_owned(),
+            })
+            .await
+            .unwrap();
+        store
+            .append_message(session.id.clone(), user_message("hello"))
+            .await
+            .unwrap();
+        store
+            .add_usage(
+                session.id.clone(),
+                TokenUsage {
+                    prompt_tokens: 2,
+                    completion_tokens: 3,
+                    total_tokens: 5,
+                },
+            )
+            .await
+            .unwrap();
+        store.add_cost(session.id.clone(), 0.25).await.unwrap();
+        store
+            .append_event(RuntimeEvent::new(
+                RunId::from("run-1"),
+                session.id.clone(),
+                1,
+                EventPayload::TextDelta(TextDeltaPayload {
+                    text: "hi".to_owned(),
+                }),
+            ))
+            .await
+            .unwrap();
+
+        let loaded = store.load(&session.id).unwrap();
+        assert_eq!(loaded.messages.len(), 1);
+        assert_eq!(loaded.usage.total_tokens, 5);
+        assert_eq!(loaded.cost_usd, 0.25);
+        store
+            .create_checkpoint(&loaded, "manual", CheckpointTrigger::Manual, "manual")
+            .unwrap();
+        let bundle = store.export_bundle(&session.id).unwrap();
+        assert_eq!(bundle.events.len(), 1);
+        assert!(bundle.checkpoints.len() >= 2);
+
+        let conn = rusqlite::Connection::open(source.path().join("sessions.sqlite3")).unwrap();
+        let message_rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM messages", [], |row| row.get(0))
+            .unwrap();
+        let event_rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM events", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(message_rows, 1);
+        assert_eq!(event_rows, 1);
+
+        let imported_store =
+            ConfiguredSessionStore::new(target.path(), SessionStorageBackend::Sqlite).unwrap();
+        let imported = imported_store
+            .import_bundle(bundle.clone(), ImportBundleOptions::default())
+            .unwrap();
+        assert_eq!(imported, session.id);
+        assert!(matches!(
+            imported_store.import_bundle(bundle, ImportBundleOptions::default()),
+            Err(SessionError::SessionAlreadyExists(_))
+        ));
+        let imported_history = imported_store
+            .session_history(SessionHistoryQuery {
+                session_id: session.id,
+                event_tail: None,
+            })
+            .unwrap();
+        assert_eq!(imported_history.session.messages.len(), 1);
+        assert_eq!(imported_history.events.len(), 1);
+        assert!(imported_history.checkpoints.len() >= 2);
     }
 }

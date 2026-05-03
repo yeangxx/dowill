@@ -1,0 +1,73 @@
+import { derivePermissionReview } from "../../runView";
+import { t } from "../../i18n";
+import type { RuntimeEvent } from "../../types";
+
+export function PermissionDialog({
+  event,
+  onRespond,
+}: {
+  event?: RuntimeEvent;
+  onRespond: (allow: boolean, alwaysAllowSession: boolean) => void;
+}) {
+  if (!event) return null;
+  const review = derivePermissionReview(event);
+  if (!review) return null;
+  return (
+    <div
+      className={
+        review.dangerous
+          ? "permission permission-popover dangerous-permission"
+          : "permission permission-popover"
+      }
+      role="dialog"
+      aria-label={t("permission")}
+    >
+      <div className="permission-head">
+        <div>
+          <div className="label">{t("permission")}</div>
+          <h2>{review.action}</h2>
+          {review.affected && (
+            <p className="permission-target">{review.affected}</p>
+          )}
+          {review.reason && (
+            <p className="permission-reason">{review.reason}</p>
+          )}
+          {!review.affected && !review.reason && (
+            <p>{t("permissionReviewPrompt")}</p>
+          )}
+        </div>
+        <span className={review.dangerous ? "risk high-risk" : "risk"}>
+          {review.dangerous ? t("riskDangerous") : review.risk}
+        </span>
+      </div>
+      <details className="permission-payload">
+        <summary>{t("showTechnicalDetails")}</summary>
+        <pre className="json">{JSON.stringify(review.payload, null, 2)}</pre>
+      </details>
+      <div className="row">
+        <button
+          type="button"
+          className="command"
+          onClick={() => onRespond(true, false)}
+        >
+          {t("allow")}
+        </button>
+        <button
+          type="button"
+          className="command"
+          onClick={() => onRespond(true, true)}
+        >
+          {t("sessionAllow")}
+        </button>
+        <button
+          type="button"
+          className="command danger"
+          onClick={() => onRespond(false, false)}
+        >
+          {t("deny")}
+        </button>
+      </div>
+    </div>
+  );
+}
+

@@ -1,0 +1,36 @@
+{
+  "id": "event-2",
+  "run_id": "run-1",
+  "session_id": "session-1",
+  "sequence": 2,
+  "timestamp": "2026-04-30T00:00:01Z",
+  "type": "permission_resolved",
+  "payload": {
+    "request_id": "request-1",
+    "decision": "allow",
+    "record": {
+      "request_id": "request-1",
+      "session_id": "session-1",
+      "run_id": "run-1",
+      "decision": "allow",
+      "scope": "session",
+      "matched_rule": "allow-read",
+      "reason": "matched permission rule allow-read",
+      "timestamp": "2026-04-30T00:00:01Z",
+      "redacted_request": {
+        "id": "request-1",
+        "mode": "ask",
+        "risk": "read",
+        "dangerous": false,
+        "context": {
+          "tool_name": "read_file",
+          "api_key": "[REDACTED]"
+        },
+        "action": {
+          "kind": "read",
+          "target": "README.md"
+        }
+      }
+    }
+  }
+}

@@ -3,8 +3,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     CheckpointId, ErrorEnvelope, EventId, FileChange, Message, PermissionDecision,
-    PermissionRequest, ProtocolError, ProtocolResult, RequestId, RunId, SessionId, TokenUsage,
-    ToolCall, ToolCallId, ToolResult,
+    PermissionDecisionRecord, PermissionRequest, ProtocolError, ProtocolResult, RequestId, RunId,
+    SessionId, TokenUsage, ToolCall, ToolCallId, ToolResult,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -21,6 +21,7 @@ pub enum RuntimeEventType {
     ToolResult,
     FileChange,
     CheckpointCreated,
+    ContextCompacted,
     UsageUpdated,
     Done,
     Cancelled,
@@ -91,6 +92,7 @@ pub enum EventPayload {
     ToolResult(ToolResultPayload),
     FileChange(FileChangePayload),
     CheckpointCreated(CheckpointCreatedPayload),
+    ContextCompacted(ContextCompactedPayload),
     UsageUpdated(UsageUpdatedPayload),
     Done(DonePayload),
     Cancelled(CancelledPayload),
@@ -114,6 +116,7 @@ impl EventPayload {
             EventPayload::ToolResult(_) => RuntimeEventType::ToolResult,
             EventPayload::FileChange(_) => RuntimeEventType::FileChange,
             EventPayload::CheckpointCreated(_) => RuntimeEventType::CheckpointCreated,
+            EventPayload::ContextCompacted(_) => RuntimeEventType::ContextCompacted,
             EventPayload::UsageUpdated(_) => RuntimeEventType::UsageUpdated,
             EventPayload::Done(_) => RuntimeEventType::Done,
             EventPayload::Cancelled(_) => RuntimeEventType::Cancelled,
@@ -135,6 +138,7 @@ impl EventPayload {
             EventPayload::ToolResult(_) => "ToolResultPayload",
             EventPayload::FileChange(_) => "FileChangePayload",
             EventPayload::CheckpointCreated(_) => "CheckpointCreatedPayload",
+            EventPayload::ContextCompacted(_) => "ContextCompactedPayload",
             EventPayload::UsageUpdated(_) => "UsageUpdatedPayload",
             EventPayload::Done(_) => "DonePayload",
             EventPayload::Cancelled(_) => "CancelledPayload",
@@ -194,6 +198,8 @@ pub struct ToolCallCompletedPayload {
 pub struct PermissionResolvedPayload {
     pub request_id: RequestId,
     pub decision: PermissionDecision,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record: Option<PermissionDecisionRecord>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -213,6 +219,18 @@ pub struct FileChangePayload {
 #[serde(deny_unknown_fields)]
 pub struct CheckpointCreatedPayload {
     pub checkpoint_id: CheckpointId,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContextCompactedPayload {
+    pub strategy: String,
+    pub message_count: u64,
+    pub retained_message_count: u64,
+    pub available_tokens: u32,
+    pub estimated_tokens: u32,
+    pub budget_trimmed: bool,
+    pub summary: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

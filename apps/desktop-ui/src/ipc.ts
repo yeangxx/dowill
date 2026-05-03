@@ -4,10 +4,19 @@ import type {
   DiffPreview,
   FileContent,
   FileEntry,
+  GitCommitResult,
+  GitDiffResult,
+  GitStatus,
   LogContent,
   LogEntry,
   ErrorDiagnostic,
   ModelDiagnosticReport,
+  ProviderSettingsInput,
+  ProviderSettingsSnapshot,
+  ModelSettingsScope,
+  MutationApplyRequest,
+  MutationApplyResult,
+  MutationPreview,
   PermissionMode,
   SessionSnapshot,
   SessionSummary,
@@ -27,14 +36,26 @@ export const api = {
   sendMessage: (message: string) => invoke<void>("send_message", { input: { message } }),
   newSession: () => invoke<string>("new_session"),
   resumeSession: (id: string) => invoke<string>("resume_session", { id }),
+  deleteSession: (id: string) => invoke<void>("delete_session", { id }),
   readFile: (path: string) => invoke<FileContent>("read_file", { path }),
+  previewMutation: (request: MutationApplyRequest) =>
+    invoke<MutationPreview>("preview_mutation", { request }),
+  applyMutation: (request: MutationApplyRequest) =>
+    invoke<MutationApplyResult>("apply_mutation", { request }),
   previewDiff: (path: string, content: string) => invoke<DiffPreview>("preview_diff", { path, content }),
   saveFile: (path: string, content: string, expectedHash?: string) =>
     invoke<void>("save_file", { path, content, expected_hash: expectedHash }),
-  updateSettings: (model: string | undefined, permissionMode: PermissionMode) =>
-    invoke<DesktopAppState>("update_settings", { input: { model, permission_mode: permissionMode } }),
+  updateSettings: (permissionMode: PermissionMode) =>
+    invoke<DesktopAppState>("update_settings", { input: { permission_mode: permissionMode } }),
+  getProviderSettings: (scope: ModelSettingsScope) =>
+    invoke<ProviderSettingsSnapshot>("get_provider_settings", { scope }),
+  saveProviderSettings: (input: ProviderSettingsInput) =>
+    invoke<DesktopAppState>("save_provider_settings", { input }),
+  testProviderSettings: (input: ProviderSettingsInput) =>
+    invoke<string>("test_provider_settings", { input }),
+  setActiveModel: (provider: string, model: string) =>
+    invoke<DesktopAppState>("set_active_model", { input: { provider, model } }),
   getModelDiagnostics: () => invoke<ModelDiagnosticReport>("get_model_diagnostics"),
-  testModelProfile: (profile?: string) => invoke<string>("test_model_profile", { profile }),
   applyModelCalibration: () => invoke<ModelDiagnosticReport>("apply_model_calibration"),
   explainError: (text: string) => invoke<ErrorDiagnostic>("explain_error", { input: { text } }),
   getTaskPlan: () => invoke<TaskPlan | undefined>("get_task_plan"),
@@ -47,6 +68,12 @@ export const api = {
       input: { request_id: requestId, allow, always_allow_session: alwaysAllowSession },
     }),
   stopGeneration: () => invoke<void>("stop_generation"),
+  gitStatus: () => invoke<GitStatus>("git_status"),
+  gitDiff: (path?: string, staged = false) => invoke<GitDiffResult>("git_diff", { input: { path, staged } }),
+  gitAdd: (path: string) => invoke<string>("git_add", { input: { path } }),
+  gitCommit: (message: string) => invoke<GitCommitResult>("git_commit", { input: { message } }),
+  gitRestore: (path: string, staged = false) => invoke<string>("git_restore", { input: { path, staged } }),
+  gitLog: () => invoke<string>("git_log"),
 };
 
 export type ApiClient = typeof api;

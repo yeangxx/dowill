@@ -6,13 +6,19 @@ license.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 
+[features]
+default = []
+sqlite = ["opend-session/sqlite"]
+
 [dependencies]
 anyhow.workspace = true
 opend-config = { path = "../opend-config" }
+opend-context = { path = "../opend-context" }
 opend-core = { path = "../opend-core" }
 opend-credentials = { path = "../opend-credentials" }
 opend-model = { path = "../opend-model" }
 opend-protocol = { path = "../opend-protocol" }
+opend-session = { path = "../opend-session" }
 opend-tools = { path = "../opend-tools" }
 serde_json.workspace = true
 serde_yaml.workspace = true

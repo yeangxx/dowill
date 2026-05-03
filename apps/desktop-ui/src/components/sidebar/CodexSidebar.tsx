@@ -1,4 +1,5 @@
 import type React from "react";
+import { useState } from "react";
 import {
   ChevronRight,
   Folder,
@@ -7,6 +8,8 @@ import {
   PanelLeft,
   Plus,
   Settings,
+  Trash2,
+  X,
 } from "lucide-react";
 import { t } from "../../i18n";
 import type { DesktopAppState, SessionSummary } from "../../types";
@@ -24,6 +27,8 @@ export function CodexSidebar({
   onToggleProject,
   onNewSessionForProject,
   onResume,
+  onDeleteSession,
+  onRemoveProject,
   onOpenFolderPicker,
   onSettings,
   onResizeStart,
@@ -40,6 +45,8 @@ export function CodexSidebar({
   onToggleProject: (path: string) => void;
   onNewSessionForProject: (projectPath: string) => void;
   onResume: (id: string) => void;
+  onDeleteSession: (id: string) => void;
+  onRemoveProject: (path: string) => void;
   onOpenFolderPicker: () => void;
   onSettings: () => void;
   onResizeStart: (e: React.MouseEvent) => void;
@@ -113,6 +120,8 @@ export function CodexSidebar({
               onToggleProject={onToggleProject}
               onNewSessionForProject={onNewSessionForProject}
               onResume={onResume}
+              onDeleteSession={onDeleteSession}
+              onRemoveProject={onRemoveProject}
             />
           ))
         )}
@@ -143,6 +152,8 @@ function ProjectGroup({
   onToggleProject,
   onNewSessionForProject,
   onResume,
+  onDeleteSession,
+  onRemoveProject,
 }: {
   projectPath: string;
   sessions: SessionSummary[];
@@ -154,9 +165,25 @@ function ProjectGroup({
   onToggleProject: (path: string) => void;
   onNewSessionForProject: (projectPath: string) => void;
   onResume: (id: string) => void;
+  onDeleteSession: (id: string) => void;
+  onRemoveProject: (path: string) => void;
 }) {
+  const [confirmRemoveProject, setConfirmRemoveProject] = useState(false);
+  const [deletingSessionId, setDeletingSessionId] = useState<string | null>(
+    null,
+  );
   const active = activeProjectPath === projectPath;
   const projectName = shortPath(projectPath);
+
+  function handleRemoveProject() {
+    if (confirmRemoveProject) {
+      onRemoveProject(projectPath);
+      setConfirmRemoveProject(false);
+    } else {
+      setConfirmRemoveProject(true);
+    }
+  }
+
   return (
     <section className="sidebar-project-group">
       <div className={`sidebar-project-header ${active ? "active" : ""}`}>
@@ -181,15 +208,38 @@ function ProjectGroup({
           </span>
           <span className="project-count">{sessions.length}</span>
         </button>
-        <button
-          type="button"
-          className="sidebar-new-chat-btn"
-          aria-label={`${t("newTask")} ${projectName}`}
-          onClick={() => onNewSessionForProject(projectPath)}
-          disabled={busy}
-        >
-          <Plus size={13} aria-hidden="true" />
-        </button>
+        <div className="sidebar-project-actions">
+          <button
+            type="button"
+            className="sidebar-new-chat-btn"
+            aria-label={`${t("newTask")} ${projectName}`}
+            onClick={() => onNewSessionForProject(projectPath)}
+            disabled={busy}
+          >
+            <Plus size={13} aria-hidden="true" />
+          </button>
+          {confirmRemoveProject ? (
+            <button
+              type="button"
+              className="sidebar-action-btn danger"
+              aria-label={t("confirmRemoveProject")}
+              onClick={handleRemoveProject}
+              disabled={busy}
+            >
+              <X size={13} aria-hidden="true" />
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="sidebar-action-btn"
+              aria-label={t("removeProject")}
+              onClick={() => setConfirmRemoveProject(true)}
+              disabled={busy}
+            >
+              <Trash2 size={13} aria-hidden="true" />
+            </button>
+          )}
+        </div>
       </div>
       <div
         className={`sidebar-session-list ${expanded ? "open" : "collapsed"}`}
@@ -204,21 +254,62 @@ function ProjectGroup({
           <div className="sidebar-empty">{t("empty")}</div>
         ) : (
           sessions.map((session) => (
-            <button
+            <div
               key={session.id}
-              type="button"
-              className={`sidebar-session-item ${
+              className={`sidebar-session-row ${
                 activeSessionId === session.id ? "active" : ""
               }`}
-              onClick={() => onResume(session.id)}
-              disabled={busy}
             >
-              <span className="session-label">{sessionTitle(session)}</span>
-              <span className="session-meta">
-                {shortPath(session.project_path)} task ·{" "}
-                {session.message_count} msg · {session.total_tokens} tok
-              </span>
-            </button>
+              <button
+                type="button"
+                className="sidebar-session-item"
+                onClick={() => onResume(session.id)}
+                disabled={busy}
+              >
+                <span className="session-label">
+                  {sessionTitle(session)}
+                </span>
+                <span className="session-meta">
+                  {shortPath(session.project_path)} task ·{" "}
+                  {session.message_count} msg · {session.total_tokens} tok
+                </span>
+              </button>
+              {deletingSessionId === session.id ? (
+                <div className="sidebar-delete-confirm">
+                  <button
+                    type="button"
+                    className="sidebar-action-btn danger"
+                    onClick={() => {
+                      onDeleteSession(session.id);
+                      setDeletingSessionId(null);
+                    }}
+                    disabled={busy}
+                  >
+                    <Trash2 size={12} aria-hidden="true" />
+                  </button>
+                  <button
+                    type="button"
+                    className="sidebar-action-btn"
+                    onClick={() => setDeletingSessionId(null)}
+                  >
+                    <X size={12} aria-hidden="true" />
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  className="sidebar-session-delete"
+                  aria-label={t("deleteSession")}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setDeletingSessionId(session.id);
+                  }}
+                  disabled={busy}
+                >
+                  <Trash2 size={12} aria-hidden="true" />
+                </button>
+              )}
+            </div>
           ))
         )}
       </div>

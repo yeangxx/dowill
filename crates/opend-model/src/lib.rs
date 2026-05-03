@@ -3,9 +3,11 @@
 use async_stream::stream;
 use async_trait::async_trait;
 use futures_core::Stream;
-use futures_util::StreamExt;
-use opend_protocol::{Message, MessageRole, TokenUsage, ToolCall, ToolCallInfo, ToolDefinition};
-use reqwest::StatusCode;
+use futures_util::{stream as futures_stream, StreamExt};
+use opend_protocol::{
+    Message, MessageRole, TokenUsage, ToolCall, ToolCallId, ToolCallInfo, ToolDefinition,
+};
+use reqwest::{Method, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::{collections::BTreeMap, collections::BTreeSet, fmt, pin::Pin, time::Duration};
@@ -17,8 +19,10 @@ pub type ModelResult<T> = Result<T, ModelError>;
 pub type ModelEventStream = Pin<Box<dyn Stream<Item = ModelResult<ModelEvent>> + Send>>;
 
 const DEFAULT_API_BASE: &str = "https://api.openai.com/v1";
-const DEFAULT_TIMEOUT_SECS: u64 = 60;
-const DEFAULT_MAX_RETRIES: usize = 2;
+const DEFAULT_TIMEOUT_SECS: u64 = 120;
+const DEFAULT_STREAM_CHUNK_TIMEOUT_SECS: u64 = 120;
+const DEFAULT_MAX_RETRIES: usize = 3;
+const DEFAULT_CONNECT_TIMEOUT_SECS: u64 = 15;
 
 #[derive(Debug, Error)]
 pub enum ModelError {
@@ -32,6 +36,8 @@ pub enum ModelError {
     Http(#[from] reqwest::Error),
     #[error("failed to parse model stream chunk: {0}")]
     Parse(#[from] serde_json::Error),
+    #[error("model provider error: {0}")]
+    Provider(String),
     #[error("tool call {id} arguments are not valid JSON: {source}")]
     InvalidToolArguments {
         id: String,
@@ -46,6 +52,14 @@ pub struct ModelRequest {
     pub tools: Vec<ToolDefinition>,
     pub temperature: Option<f32>,
     pub max_tokens: Option<u32>,
+    pub tool_choice: ToolChoice,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ToolChoice {
+    #[default]
+    Auto,
+    Required,
 }
 
 impl ModelRequest {
@@ -55,6 +69,7 @@ impl ModelRequest {
             tools: Vec::new(),
             temperature: None,
             max_tokens: None,
+            tool_choice: ToolChoice::Auto,
         }
     }
 }
@@ -100,6 +115,27 @@ pub trait ModelProvider: Send + Sync {
         request: ModelRequest,
         cancellation: CancellationToken,
     ) -> ModelResult<ModelEventStream>;
+
+    async fn smoke_test(&self, tools: Vec<ToolDefinition>) -> ModelResult<()> {
+        let mut request = ModelRequest::new(vec![Message {
+            role: MessageRole::User,
+            content: Some("Reply with ok.".to_owned()),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        }]);
+        request.tools = tools;
+        request.temperature = Some(0.0);
+        request.max_tokens = Some(8);
+        let mut stream = self.stream_chat(request, CancellationToken::new()).await?;
+        while let Some(event) = stream.next().await {
+            if let ModelEvent::Done(_) = event? {
+                return Ok(());
+            }
+        }
+        Err(ModelError::Provider(
+            "model stream ended without a completion".to_owned(),
+        ))
+    }
 }
 
 #[derive(Clone)]
@@ -108,6 +144,7 @@ pub struct OpenAICompatibleConfig {
     pub api_base: String,
     pub model: String,
     pub timeout: Duration,
+    pub stream_chunk_timeout: Duration,
     pub max_retries: usize,
 }
 
@@ -119,6 +156,7 @@ impl fmt::Debug for OpenAICompatibleConfig {
             .field("api_base", &self.api_base)
             .field("model", &self.model)
             .field("timeout", &self.timeout)
+            .field("stream_chunk_timeout", &self.stream_chunk_timeout)
             .field("max_retries", &self.max_retries)
             .finish()
     }
@@ -131,6 +169,7 @@ impl OpenAICompatibleConfig {
             api_base: DEFAULT_API_BASE.to_owned(),
             model: model.into(),
             timeout: Duration::from_secs(DEFAULT_TIMEOUT_SECS),
+            stream_chunk_timeout: Duration::from_secs(DEFAULT_STREAM_CHUNK_TIMEOUT_SECS),
             max_retries: DEFAULT_MAX_RETRIES,
         }
     }
@@ -148,7 +187,10 @@ pub struct OpenAICompatibleProvider {
 
 impl OpenAICompatibleProvider {
     pub fn new(config: OpenAICompatibleConfig) -> ModelResult<Self> {
-        let client = reqwest::Client::builder().timeout(config.timeout).build()?;
+        let client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(DEFAULT_CONNECT_TIMEOUT_SECS))
+            .timeout(config.timeout)
+            .build()?;
         Ok(Self { client, config })
     }
 
@@ -188,7 +230,7 @@ impl OpenAICompatibleProvider {
                     })
                     .collect(),
             );
-            body["tool_choice"] = Value::String("auto".to_owned());
+            body["tool_choice"] = openai_tool_choice(request.tool_choice);
         }
         if let Some(temperature) = request.temperature {
             body["temperature"] = json!(temperature);
@@ -198,34 +240,6 @@ impl OpenAICompatibleProvider {
         }
 
         body
-    }
-
-    pub async fn smoke_test(&self, tools: Vec<ToolDefinition>) -> ModelResult<()> {
-        let request = ModelRequest {
-            messages: vec![Message {
-                role: MessageRole::User,
-                content: Some("Reply with ok.".to_owned()),
-                tool_calls: Vec::new(),
-                tool_call_id: None,
-            }],
-            tools,
-            temperature: Some(0.0),
-            max_tokens: Some(8),
-        };
-        let body = self.request_body_with_stream_schema(&request, false, ToolSchemaMode::Strict);
-        match self.send_smoke_request(body).await {
-            Err(ModelError::HttpStatus { status, body })
-                if should_retry_with_compatible_tool_schema(status, &body) =>
-            {
-                self.send_smoke_request(self.request_body_with_stream_schema(
-                    &request,
-                    false,
-                    ToolSchemaMode::Compatible,
-                ))
-                .await
-            }
-            result => result,
-        }
     }
 
     async fn send_smoke_request(&self, body: Value) -> ModelResult<()> {
@@ -304,6 +318,32 @@ impl OpenAICompatibleProvider {
 
 #[async_trait]
 impl ModelProvider for OpenAICompatibleProvider {
+    async fn smoke_test(&self, tools: Vec<ToolDefinition>) -> ModelResult<()> {
+        let mut request = ModelRequest::new(vec![Message {
+            role: MessageRole::User,
+            content: Some("Reply with ok.".to_owned()),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        }]);
+        request.tools = tools;
+        request.temperature = Some(0.0);
+        request.max_tokens = Some(8);
+        let body = self.request_body_with_stream_schema(&request, false, ToolSchemaMode::Strict);
+        match self.send_smoke_request(body).await {
+            Err(ModelError::HttpStatus { status, body })
+                if should_retry_with_compatible_tool_schema(status, &body) =>
+            {
+                self.send_smoke_request(self.request_body_with_stream_schema(
+                    &request,
+                    false,
+                    ToolSchemaMode::Compatible,
+                ))
+                .await
+            }
+            result => result,
+        }
+    }
+
     async fn stream_chat(
         &self,
         request: ModelRequest,
@@ -326,72 +366,1149 @@ impl ModelProvider for OpenAICompatibleProvider {
             }
             result => result?,
         };
-        let mut chunks = response.bytes_stream();
+        let chunks = Box::pin(
+            response
+                .bytes_stream()
+                .map(|chunk| chunk.map(|bytes| bytes.to_vec())),
+        );
 
-        let output = stream! {
-            let mut buffer = String::new();
-            let mut state = OpenAIStreamState::default();
+        Ok(stream_response_chunks(
+            chunks,
+            cancellation,
+            self.config.stream_chunk_timeout,
+        ))
+    }
+}
 
-            loop {
-                let chunk = tokio::select! {
-                    _ = cancellation.cancelled() => {
-                        yield Err(ModelError::Cancelled);
-                        return;
-                    }
-                    chunk = chunks.next() => chunk,
+#[derive(Clone, Debug)]
+pub struct HttpTemplateConfig {
+    pub api_key: String,
+    pub model: String,
+    pub api_base: String,
+    pub timeout: Duration,
+    pub stream_chunk_timeout: Duration,
+    pub max_retries: usize,
+    pub request: HttpRequestTemplate,
+    pub response: HttpResponseTemplate,
+}
+
+#[derive(Clone, Debug)]
+pub struct HttpRequestTemplate {
+    pub method: String,
+    pub url: String,
+    pub headers: BTreeMap<String, String>,
+    pub body: Value,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct HttpResponseTemplate {
+    pub text: Option<String>,
+    pub tool_calls: Option<String>,
+    pub finish_reason: Option<String>,
+    pub input_tokens: Option<String>,
+    pub output_tokens: Option<String>,
+    pub total_tokens: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct HttpTemplateProvider {
+    client: reqwest::Client,
+    config: HttpTemplateConfig,
+}
+
+impl HttpTemplateProvider {
+    pub fn new(config: HttpTemplateConfig) -> ModelResult<Self> {
+        let client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(DEFAULT_CONNECT_TIMEOUT_SECS))
+            .timeout(config.timeout)
+            .build()?;
+        Ok(Self { client, config })
+    }
+
+    fn render_context<'a>(&'a self, request: &'a ModelRequest) -> TemplateRenderContext<'a> {
+        TemplateRenderContext {
+            model: &self.config.model,
+            api_base: &self.config.api_base,
+            api_key: &self.config.api_key,
+            messages: &request.messages,
+            tools: &request.tools,
+            temperature: request.temperature,
+            max_tokens: request.max_tokens,
+        }
+    }
+
+    fn render_request(&self, request: &ModelRequest) -> Result<RenderedHttpRequest, ModelError> {
+        let context = self.render_context(request);
+        let method = Method::from_bytes(
+            render_template_string(&self.config.request.method, &context).as_bytes(),
+        )
+        .map_err(|error| ModelError::Provider(error.to_string()))?;
+        let url = render_template_string(&self.config.request.url, &context);
+        let headers = self
+            .config
+            .request
+            .headers
+            .iter()
+            .map(|(key, value)| (key.clone(), render_template_string(value, &context)))
+            .collect::<Vec<_>>();
+        let body = render_template_value(&self.config.request.body, &context);
+        Ok(RenderedHttpRequest {
+            method,
+            url,
+            headers,
+            body,
+        })
+    }
+
+    async fn send_request(
+        &self,
+        request: &ModelRequest,
+        cancellation: &CancellationToken,
+    ) -> ModelResult<ModelCompletion> {
+        let rendered = self.render_request(request)?;
+        let mut builder = self.client.request(rendered.method, rendered.url);
+        let has_auth_header = rendered
+            .headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("authorization"));
+        for (name, value) in rendered.headers {
+            builder = builder.header(name, value);
+        }
+        if !has_auth_header && !self.config.api_key.trim().is_empty() {
+            builder = builder.bearer_auth(&self.config.api_key);
+        }
+        builder = builder.json(&rendered.body);
+
+        let response = tokio::select! {
+            _ = cancellation.cancelled() => return Err(ModelError::Cancelled),
+            result = builder.send() => result,
+        }
+        .map_err(|error| {
+            if error.is_timeout() {
+                ModelError::Timeout
+            } else {
+                ModelError::Http(error)
+            }
+        })?;
+
+        if !response.status().is_success() {
+            let status = response.status();
+            let body = response
+                .text()
+                .await
+                .unwrap_or_else(|error| error.to_string());
+            return Err(ModelError::HttpStatus { status, body });
+        }
+
+        let payload = response.json::<Value>().await?;
+        self.parse_completion(payload, request)
+    }
+
+    fn parse_completion(
+        &self,
+        payload: Value,
+        _request: &ModelRequest,
+    ) -> Result<ModelCompletion, ModelError> {
+        let text = self
+            .config
+            .response
+            .text
+            .as_ref()
+            .and_then(|path| select_value(&payload, path))
+            .and_then(value_to_string);
+        let tool_calls = self
+            .config
+            .response
+            .tool_calls
+            .as_ref()
+            .and_then(|path| select_value(&payload, path))
+            .map(parse_tool_calls)
+            .transpose()?
+            .unwrap_or_default();
+        let finish_reason = self
+            .config
+            .response
+            .finish_reason
+            .as_ref()
+            .and_then(|path| select_value(&payload, path))
+            .and_then(value_to_string);
+        let usage = build_usage(
+            self.config
+                .response
+                .input_tokens
+                .as_ref()
+                .and_then(|path| select_value(&payload, path)),
+            self.config
+                .response
+                .output_tokens
+                .as_ref()
+                .and_then(|path| select_value(&payload, path)),
+            self.config
+                .response
+                .total_tokens
+                .as_ref()
+                .and_then(|path| select_value(&payload, path)),
+        );
+        let message = Message {
+            role: MessageRole::Assistant,
+            content: text,
+            tool_calls,
+            tool_call_id: None,
+        };
+        Ok(ModelCompletion {
+            message,
+            finish_reason,
+            usage,
+        })
+    }
+}
+
+#[async_trait]
+impl ModelProvider for HttpTemplateProvider {
+    async fn stream_chat(
+        &self,
+        request: ModelRequest,
+        cancellation: CancellationToken,
+    ) -> ModelResult<ModelEventStream> {
+        let completion = self.send_request(&request, &cancellation).await?;
+        let mut events = Vec::new();
+        if let Some(content) = completion.message.content.clone() {
+            if !content.is_empty() {
+                events.push(Ok(ModelEvent::TextDelta(content)));
+            }
+        }
+        if let Some(usage) = completion.usage.clone() {
+            events.push(Ok(ModelEvent::Usage(usage)));
+        }
+        events.push(Ok(ModelEvent::Done(completion)));
+        Ok(Box::pin(futures_stream::iter(events)))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// OpenAI Responses API provider (/v1/responses)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone)]
+pub struct OpenAIResponsesConfig {
+    pub api_key: String,
+    pub api_base: String,
+    pub model: String,
+    pub timeout: Duration,
+    pub stream_chunk_timeout: Duration,
+    pub max_retries: usize,
+}
+
+impl fmt::Debug for OpenAIResponsesConfig {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("OpenAIResponsesConfig")
+            .field("api_key", &"[REDACTED]")
+            .field("api_base", &self.api_base)
+            .field("model", &self.model)
+            .field("timeout", &self.timeout)
+            .field("stream_chunk_timeout", &self.stream_chunk_timeout)
+            .field("max_retries", &self.max_retries)
+            .finish()
+    }
+}
+
+impl OpenAIResponsesConfig {
+    pub fn new(api_key: impl Into<String>, model: impl Into<String>) -> Self {
+        Self {
+            api_key: api_key.into(),
+            api_base: DEFAULT_API_BASE.to_owned(),
+            model: model.into(),
+            timeout: Duration::from_secs(DEFAULT_TIMEOUT_SECS),
+            stream_chunk_timeout: Duration::from_secs(DEFAULT_STREAM_CHUNK_TIMEOUT_SECS),
+            max_retries: DEFAULT_MAX_RETRIES,
+        }
+    }
+
+    fn responses_url(&self) -> String {
+        format!("{}/responses", self.api_base.trim_end_matches('/'))
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct OpenAIResponsesProvider {
+    client: reqwest::Client,
+    config: OpenAIResponsesConfig,
+}
+
+impl OpenAIResponsesProvider {
+    pub fn new(config: OpenAIResponsesConfig) -> ModelResult<Self> {
+        let client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(DEFAULT_CONNECT_TIMEOUT_SECS))
+            .timeout(config.timeout)
+            .build()?;
+        Ok(Self { client, config })
+    }
+
+    fn build_request_body(&self, request: &ModelRequest, stream: bool) -> Value {
+        let input_items: Vec<Value> = request
+            .messages
+            .iter()
+            .flat_map(responses_input_items)
+            .collect();
+        let mut body = json!({
+            "model": &self.config.model,
+            "stream": stream,
+            "input": input_items,
+        });
+
+        if !request.tools.is_empty() {
+            body["tools"] = Value::Array(request.tools.iter().map(responses_tool).collect());
+            body["tool_choice"] = openai_tool_choice(request.tool_choice);
+        }
+        if let Some(temperature) = request.temperature {
+            body["temperature"] = json!(temperature);
+        }
+        if let Some(max_tokens) = request.max_tokens {
+            body["max_output_tokens"] = json!(max_tokens);
+        }
+
+        body
+    }
+
+    async fn send_smoke_request(&self, body: Value) -> ModelResult<()> {
+        let mut builder = self.client.post(self.config.responses_url()).json(&body);
+        if !self.config.api_key.trim().is_empty() {
+            builder = builder.bearer_auth(&self.config.api_key);
+        }
+        let response = builder.send().await?;
+        if response.status().is_success() {
+            Ok(())
+        } else {
+            let status = response.status();
+            let body = response
+                .text()
+                .await
+                .unwrap_or_else(|error| error.to_string());
+            Err(ModelError::HttpStatus { status, body })
+        }
+    }
+
+    async fn send_stream_request(
+        &self,
+        body: Value,
+        cancellation: &CancellationToken,
+    ) -> ModelResult<reqwest::Response> {
+        let mut attempt = 0usize;
+        loop {
+            if cancellation.is_cancelled() {
+                return Err(ModelError::Cancelled);
+            }
+
+            let mut builder = self.client.post(self.config.responses_url()).json(&body);
+            if !self.config.api_key.trim().is_empty() {
+                builder = builder.bearer_auth(&self.config.api_key);
+            }
+
+            let result = tokio::select! {
+                _ = cancellation.cancelled() => return Err(ModelError::Cancelled),
+                result = builder.send() => result,
+            };
+
+            match result {
+                Ok(response) if response.status().is_success() => return Ok(response),
+                Ok(response)
+                    if is_retryable_status(response.status())
+                        && attempt < self.config.max_retries =>
+                {
+                    attempt += 1;
+                    sleep(retry_delay(attempt)).await;
+                }
+                Ok(response) => {
+                    let status = response.status();
+                    let body = response
+                        .text()
+                        .await
+                        .unwrap_or_else(|error| error.to_string());
+                    return Err(ModelError::HttpStatus { status, body });
+                }
+                Err(error) if error.is_timeout() => return Err(ModelError::Timeout),
+                Err(error) if attempt < self.config.max_retries => {
+                    attempt += 1;
+                    sleep(retry_delay(attempt)).await;
+                    let _ = error;
+                }
+                Err(error) => return Err(ModelError::Http(error)),
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl ModelProvider for OpenAIResponsesProvider {
+    async fn smoke_test(&self, tools: Vec<ToolDefinition>) -> ModelResult<()> {
+        let mut request = ModelRequest::new(vec![Message {
+            role: MessageRole::User,
+            content: Some("Reply with ok.".to_owned()),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        }]);
+        request.tools = tools;
+        request.temperature = Some(0.0);
+        request.max_tokens = Some(8);
+        let body = self.build_request_body(&request, false);
+        self.send_smoke_request(body).await
+    }
+
+    async fn stream_chat(
+        &self,
+        request: ModelRequest,
+        cancellation: CancellationToken,
+    ) -> ModelResult<ModelEventStream> {
+        let body = self.build_request_body(&request, true);
+        let response = self.send_stream_request(body, &cancellation).await?;
+        let chunks = Box::pin(
+            response
+                .bytes_stream()
+                .map(|chunk| chunk.map(|bytes| bytes.to_vec())),
+        );
+        Ok(stream_responses_chunks(
+            chunks,
+            cancellation,
+            self.config.stream_chunk_timeout,
+        ))
+    }
+}
+
+fn responses_input_items(message: &Message) -> Vec<Value> {
+    match &message.role {
+        MessageRole::Tool => {
+            // For Responses API, function_call_output.call_id must match
+            // the function_call.call_id from the API response.
+            // We use tool_call_id which stores the correlation ID.
+            let call_id = message
+                .tool_call_id
+                .as_ref()
+                .map(|id| id.as_str())
+                .unwrap_or("");
+            vec![json!({
+                "type": "function_call_output",
+                "call_id": call_id,
+                "output": message.content.clone().unwrap_or_default(),
+            })]
+        }
+        MessageRole::Assistant if !message.tool_calls.is_empty() => {
+            let mut items: Vec<Value> = Vec::new();
+            if let Some(content) = &message.content {
+                if !content.is_empty() {
+                    items.push(json!({
+                        "type": "message",
+                        "role": "assistant",
+                        "content": vec![json!({"type": "output_text", "text": content})],
+                    }));
+                }
+            }
+            for call in &message.tool_calls {
+                // OpenAI Responses API function_call item format:
+                // - id: item identifier (provider-specific format, e.g., "fc_123")
+                // - call_id: correlation identifier for matching with function_call_output
+                // - name: function name
+                // - arguments: function arguments as JSON string
+                //
+                // The provider generates both ids. For round-tripping:
+                // - id goes in ToolCallInfo.id (the item id)
+                // - call_id goes in ToolCallInfo.call_id (the correlation id)
+                // - tool_call_id for output uses call_id for correlation
+                let item_id = call.id.as_str();
+                let correlation_id = call.call_id.as_deref().unwrap_or(item_id);
+                items.push(json!({
+                    "type": "function_call",
+                    "id": item_id,
+                    "call_id": correlation_id,
+                    "name": &call.name,
+                    "arguments": &call.arguments,
+                }));
+            }
+            items
+        }
+        _ => {
+            let role = match &message.role {
+                MessageRole::System => "system",
+                MessageRole::User => "user",
+                MessageRole::Assistant => "assistant",
+                MessageRole::Tool => unreachable!(),
+            };
+            vec![json!({
+                "role": role,
+                "content": message.content.clone().unwrap_or_default(),
+            })]
+        }
+    }
+}
+
+fn responses_tool(tool: &ToolDefinition) -> Value {
+    json!({
+        "type": "function",
+        "name": &tool.name,
+        "description": &tool.description,
+        "parameters": &tool.parameters_schema,
+    })
+}
+
+fn stream_responses_chunks(
+    mut chunks: Pin<Box<dyn Stream<Item = Result<Vec<u8>, reqwest::Error>> + Send>>,
+    cancellation: CancellationToken,
+    chunk_timeout: Duration,
+) -> ModelEventStream {
+    let output = stream! {
+        let mut buffer = String::new();
+        let mut state = ResponsesStreamState::default();
+        let mut current_event = String::new();
+
+        loop {
+            let chunk = tokio::select! {
+                _ = cancellation.cancelled() => {
+                    yield Err(ModelError::Cancelled);
+                    return;
+                }
+                chunk = tokio::time::timeout(chunk_timeout, chunks.next()) => chunk,
+            };
+
+            let chunk = match chunk {
+                Ok(chunk) => chunk,
+                Err(_) => {
+                    yield Err(ModelError::Timeout);
+                    return;
+                }
+            };
+
+            let Some(chunk) = chunk else {
+                break;
+            };
+
+            let bytes = match chunk {
+                Ok(bytes) => bytes,
+                Err(error) if error.is_timeout() => {
+                    yield Err(ModelError::Timeout);
+                    return;
+                }
+                Err(error) => {
+                    yield Err(ModelError::Http(error));
+                    return;
+                }
+            };
+
+            buffer.push_str(&String::from_utf8_lossy(&bytes));
+            while let Some(line_end) = buffer.find('\n') {
+                let line = buffer[..line_end].trim_end_matches('\r').to_owned();
+                buffer.drain(..=line_end);
+
+                if let Some(ev) = line.strip_prefix("event:").map(str::trim) {
+                    current_event = ev.to_owned();
+                    continue;
+                }
+                let Some(data) = line.strip_prefix("data:").map(str::trim) else {
+                    continue;
                 };
+                if data.is_empty() {
+                    continue;
+                }
 
-                let Some(chunk) = chunk else {
-                    break;
-                };
-
-                let bytes = match chunk {
-                    Ok(bytes) => bytes,
-                    Err(error) if error.is_timeout() => {
-                        yield Err(ModelError::Timeout);
-                        return;
-                    }
-                    Err(error) => {
-                        yield Err(ModelError::Http(error));
-                        return;
-                    }
-                };
-
-                buffer.push_str(&String::from_utf8_lossy(&bytes));
-                while let Some(line_end) = buffer.find('\n') {
-                    let line = buffer[..line_end].trim_end_matches('\r').to_owned();
-                    buffer.drain(..=line_end);
-
-                    let Some(data) = line.strip_prefix("data:").map(str::trim) else {
-                        continue;
-                    };
-                    if data.is_empty() {
-                        continue;
-                    }
-                    if data == "[DONE]" {
-                        yield Ok(ModelEvent::Done(state.finish()));
-                        return;
-                    }
-
-                    match state.apply_json(data) {
-                        Ok(events) => {
-                            for event in events {
-                                yield Ok(event);
+                match state.apply_event(&current_event, data) {
+                    Ok(events) => {
+                        for event in events {
+                            match event {
+                                ModelEvent::Done(_) => {
+                                    yield Ok(event);
+                                    return;
+                                }
+                                _ => yield Ok(event),
                             }
                         }
-                        Err(error) => {
-                            yield Err(error);
-                            return;
+                    }
+                    Err(error) => {
+                        yield Err(error);
+                        return;
+                    }
+                }
+                current_event.clear();
+            }
+        }
+
+        yield Ok(ModelEvent::Done(state.finish()));
+    };
+
+    Box::pin(output)
+}
+
+#[derive(Default)]
+struct ResponsesStreamState {
+    content: String,
+    tool_calls: BTreeMap<String, PartialResponsesToolCall>,
+    emitted_tool_calls: Vec<String>,
+    finish_reason: Option<String>,
+    usage: Option<TokenUsage>,
+}
+
+impl ResponsesStreamState {
+    fn apply_event(&mut self, event_type: &str, data: &str) -> ModelResult<Vec<ModelEvent>> {
+        // Parse the event data as loose JSON Value first, then extract fields.
+        // This avoids serde deserialization errors when the API omits optional fields
+        // or changes the event shape slightly.
+        let value: Value = match serde_json::from_str(data) {
+            Ok(v) => v,
+            Err(e) => {
+                // Log and ignore malformed events rather than failing the entire stream.
+                eprintln!(
+                    "[opend-model] Warning: failed to parse SSE data for event '{}': {}. Data: {}",
+                    event_type, e, data
+                );
+                return Ok(Vec::new());
+            }
+        };
+
+        match event_type {
+            "response.output_text.delta" => {
+                let delta = value
+                    .get("delta")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                self.content.push_str(&delta);
+                Ok(vec![ModelEvent::TextDelta(delta)])
+            }
+            "response.output_item.added" => {
+                let item = value.get("item");
+                if let Some(item) = item {
+                    if item.get("type").and_then(Value::as_str) == Some("function_call") {
+                        let call_id = item
+                            .get("call_id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned();
+                        let name = item
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned();
+                        let item_id = item
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned();
+                        if !call_id.is_empty() {
+                            self.tool_calls.entry(call_id.clone()).or_insert_with(|| {
+                                PartialResponsesToolCall {
+                                    call_id: call_id.clone(),
+                                    name: name.clone(),
+                                    arguments: String::new(),
+                                    item_id: if item_id.is_empty() {
+                                        None
+                                    } else {
+                                        Some(item_id)
+                                    },
+                                }
+                            });
+                            if !name.is_empty() {
+                                if let Some(entry) = self.tool_calls.get_mut(&call_id) {
+                                    entry.name = name.clone();
+                                }
+                            }
                         }
                     }
                 }
+                Ok(Vec::new())
             }
+            "response.function_call_arguments.delta" => {
+                // Extract call_id for tracking the partial tool call.
+                // If missing, use "pending" as fallback until we get the done event.
+                let call_id = value
+                    .get("call_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("pending")
+                    .to_owned();
+                let name = value
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(|s| s.to_owned());
+                let arguments_delta = value
+                    .get("arguments_delta")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
 
-            yield Ok(ModelEvent::Done(state.finish()));
-        };
+                let entry = self.tool_calls.entry(call_id.clone()).or_insert_with(|| {
+                    PartialResponsesToolCall {
+                        call_id: call_id.clone(),
+                        name: name.clone().unwrap_or_default(),
+                        arguments: String::new(),
+                        item_id: None,
+                    }
+                });
+                if let Some(ref n) = name {
+                    entry.name = n.clone();
+                }
+                entry.arguments.push_str(&arguments_delta);
+                Ok(vec![ModelEvent::ToolCallDelta(ToolCallDelta {
+                    index: 0,
+                    id: Some(call_id),
+                    name_delta: name,
+                    arguments_delta: Some(arguments_delta),
+                })])
+            }
+            "response.output_item.done" => {
+                let mut events = Vec::new();
+                let item_type = value
+                    .get("item")
+                    .and_then(|item| item.get("type"))
+                    .and_then(Value::as_str);
 
-        Ok(Box::pin(output))
+                if item_type == Some("function_call") {
+                    let item = value.get("item").unwrap_or(&Value::Null);
+                    let call_id = item
+                        .get("call_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    let name = item
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    let arguments = item
+                        .get("arguments")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    // item.id is the unique item identifier (e.g., "fc_123456")
+                    // This is separate from call_id which is used for correlation.
+                    let item_id = item
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+
+                    if !self.emitted_tool_calls.contains(&call_id) {
+                        self.emitted_tool_calls.push(call_id.clone());
+                        self.tool_calls.insert(
+                            call_id.clone(),
+                            PartialResponsesToolCall {
+                                call_id: call_id.clone(),
+                                name: name.clone(),
+                                arguments: arguments.clone(),
+                                item_id: Some(item_id.clone()),
+                            },
+                        );
+                        // Store both IDs:
+                        // - id: the item id from the API (used when referencing this item)
+                        // - call_id: the correlation id (used for function_call_output matching)
+                        events.push(ModelEvent::ToolCallCompleted(ToolCallInfo {
+                            id: item_id.into(),
+                            call_id: Some(call_id),
+                            name,
+                            arguments,
+                        }));
+                    }
+                }
+                Ok(events)
+            }
+            "response.completed" => {
+                let mut events = Vec::new();
+                let response = value.get("response");
+                if let Some(resp) = response {
+                    if let Some(usage_val) = resp.get("usage") {
+                        // Try to parse usage into our TokenUsage type
+                        if let Ok(usage) =
+                            serde_json::from_value::<ResponsesUsage>(usage_val.clone())
+                        {
+                            let usage: TokenUsage = usage.into();
+                            self.usage = Some(usage.clone());
+                            events.push(ModelEvent::Usage(usage));
+                        }
+                    }
+                    if let Some(status) = resp.get("status").and_then(Value::as_str) {
+                        self.finish_reason = Some(status.to_owned());
+                    }
+                }
+                events.push(ModelEvent::Done(self.finish()));
+                Ok(events)
+            }
+            "response.error" => Err(ModelError::Provider(data.to_owned())),
+            _ => Ok(Vec::new()),
+        }
     }
+
+    fn finish(&self) -> ModelCompletion {
+        // Deduplicate tool calls: prefer finalized entries (with item_id) over
+        // stale partial entries. This handles the case where delta events arrive
+        // without a call_id (falling back to "pending") and output_item.done
+        // later provides the real call_id — potentially creating duplicate entries.
+        let mut finalized: BTreeMap<String, ToolCallInfo> = BTreeMap::new();
+
+        for partial in self.tool_calls.values() {
+            let item_id: ToolCallId = partial
+                .item_id
+                .clone()
+                .unwrap_or_else(|| partial.call_id.clone())
+                .into();
+            let has_item_id = partial.item_id.is_some();
+
+            if let Some(existing) = finalized.get(&partial.call_id) {
+                // Prefer the entry with an item_id from the API
+                if has_item_id && existing.call_id.as_deref() == Some(existing.id.as_str()) {
+                    finalized.insert(
+                        partial.call_id.clone(),
+                        ToolCallInfo {
+                            id: item_id.clone(),
+                            call_id: Some(partial.call_id.clone()),
+                            name: partial.name.clone(),
+                            arguments: partial.arguments.clone(),
+                        },
+                    );
+                }
+            } else {
+                finalized.insert(
+                    partial.call_id.clone(),
+                    ToolCallInfo {
+                        id: item_id,
+                        call_id: Some(partial.call_id.clone()),
+                        name: partial.name.clone(),
+                        arguments: partial.arguments.clone(),
+                    },
+                );
+            }
+        }
+
+        // Only include tool calls that have both arguments and a name (real calls).
+        // Skip "pending" placeholder entries that never received a proper call_id.
+        let tool_calls: Vec<ToolCallInfo> = finalized
+            .into_values()
+            .filter(|info| !info.name.is_empty() && !info.arguments.is_empty())
+            .collect();
+
+        ModelCompletion {
+            message: Message {
+                role: MessageRole::Assistant,
+                content: if self.content.is_empty() {
+                    None
+                } else {
+                    Some(self.content.clone())
+                },
+                tool_calls,
+                tool_call_id: None,
+            },
+            finish_reason: self.finish_reason.clone(),
+            usage: self.usage.clone(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct PartialResponsesToolCall {
+    call_id: String,
+    name: String,
+    arguments: String,
+    /// The item id from the API (e.g., "fc_123456"), separate from call_id.
+    item_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ResponsesUsage {
+    input_tokens: u64,
+    output_tokens: u64,
+    total_tokens: u64,
+}
+
+impl From<ResponsesUsage> for TokenUsage {
+    fn from(usage: ResponsesUsage) -> Self {
+        TokenUsage {
+            prompt_tokens: usage.input_tokens,
+            completion_tokens: usage.output_tokens,
+            total_tokens: usage.total_tokens,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct RenderedHttpRequest {
+    method: Method,
+    url: String,
+    headers: Vec<(String, String)>,
+    body: Value,
+}
+
+#[derive(Clone, Debug)]
+struct TemplateRenderContext<'a> {
+    model: &'a str,
+    api_base: &'a str,
+    api_key: &'a str,
+    messages: &'a [Message],
+    tools: &'a [ToolDefinition],
+    temperature: Option<f32>,
+    max_tokens: Option<u32>,
+}
+
+fn render_template_value(value: &Value, context: &TemplateRenderContext<'_>) -> Value {
+    match value {
+        Value::String(text) => render_template_string_value(text, context),
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|item| render_template_value(item, context))
+                .collect(),
+        ),
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(key, value)| (key.clone(), render_template_value(value, context)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+fn render_template_string_value(text: &str, context: &TemplateRenderContext<'_>) -> Value {
+    if let Some(selector) = placeholder_name(text) {
+        return template_value(selector, context);
+    }
+    Value::String(render_template_string(text, context))
+}
+
+fn render_template_string(text: &str, context: &TemplateRenderContext<'_>) -> String {
+    let mut output = text.to_owned();
+    for (needle, replacement) in template_scalar_pairs(context) {
+        output = output.replace(&needle, &replacement);
+    }
+    output
+}
+
+fn template_scalar_pairs(context: &TemplateRenderContext<'_>) -> Vec<(String, String)> {
+    vec![
+        ("{{model}}".to_owned(), context.model.to_owned()),
+        ("{{api_base}}".to_owned(), context.api_base.to_owned()),
+        ("{{api_key}}".to_owned(), context.api_key.to_owned()),
+        (
+            "{{temperature}}".to_owned(),
+            context
+                .temperature
+                .map(|value| value.to_string())
+                .unwrap_or_default(),
+        ),
+        (
+            "{{max_tokens}}".to_owned(),
+            context
+                .max_tokens
+                .map(|value| value.to_string())
+                .unwrap_or_default(),
+        ),
+        (
+            "{{messages_json}}".to_owned(),
+            serde_json::to_string(&openai_messages(context.messages)).unwrap_or_default(),
+        ),
+        (
+            "{{tools_json}}".to_owned(),
+            serde_json::to_string(&context.tools.iter().map(openai_tool).collect::<Vec<_>>())
+                .unwrap_or_default(),
+        ),
+    ]
+}
+
+fn openai_messages(messages: &[Message]) -> Vec<Value> {
+    messages.iter().map(openai_message).collect()
+}
+
+fn placeholder_name(text: &str) -> Option<&str> {
+    let trimmed = text.trim();
+    trimmed
+        .strip_prefix("{{")
+        .and_then(|value| value.strip_suffix("}}"))
+        .map(str::trim)
+}
+
+fn template_value(selector: &str, context: &TemplateRenderContext<'_>) -> Value {
+    match selector {
+        "model" => Value::String(context.model.to_owned()),
+        "api_base" => Value::String(context.api_base.to_owned()),
+        "api_key" => Value::String(context.api_key.to_owned()),
+        "temperature" => context
+            .temperature
+            .and_then(|value| serde_json::Number::from_f64(value as f64))
+            .map(Value::Number)
+            .unwrap_or(Value::Null),
+        "max_tokens" => context
+            .max_tokens
+            .map(|value| Value::Number(value.into()))
+            .unwrap_or(Value::Null),
+        "messages" => {
+            serde_json::to_value(openai_messages(context.messages)).unwrap_or(Value::Null)
+        }
+        "tools" => serde_json::to_value(context.tools.iter().map(openai_tool).collect::<Vec<_>>())
+            .unwrap_or(Value::Null),
+        _ => Value::String(format!("{{{{{selector}}}}}")),
+    }
+}
+
+fn select_value<'a>(value: &'a Value, path: &str) -> Option<&'a Value> {
+    let mut current = value;
+    for part in path.split('.') {
+        if part.is_empty() {
+            continue;
+        }
+        if let Ok(index) = part.parse::<usize>() {
+            current = current.as_array()?.get(index)?;
+            continue;
+        }
+        current = current.as_object()?.get(part)?;
+    }
+    Some(current)
+}
+
+fn value_to_string(value: &Value) -> Option<String> {
+    match value {
+        Value::String(text) => Some(text.clone()),
+        Value::Number(number) => Some(number.to_string()),
+        Value::Bool(value) => Some(value.to_string()),
+        Value::Null => None,
+        other => serde_json::to_string(other).ok(),
+    }
+}
+
+fn parse_tool_calls(value: &Value) -> Result<Vec<ToolCallInfo>, ModelError> {
+    let Some(items) = value.as_array() else {
+        return Err(ModelError::Provider(
+            "tool call selector did not resolve to an array".to_owned(),
+        ));
+    };
+    items
+        .iter()
+        .map(|item| {
+            let Some(object) = item.as_object() else {
+                return Err(ModelError::Provider(
+                    "tool call item did not resolve to an object".to_owned(),
+                ));
+            };
+            let id = object.get("id").and_then(Value::as_str).unwrap_or_default();
+            let name = object
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let arguments = object.get("arguments").cloned().unwrap_or(Value::Null);
+            let arguments = match arguments {
+                Value::String(text) => text,
+                other => serde_json::to_string(&other).unwrap_or_default(),
+            };
+            Ok(ToolCallInfo {
+                id: ToolCallId::from(id),
+                call_id: None,
+                name: name.to_owned(),
+                arguments,
+            })
+        })
+        .collect()
+}
+
+fn build_usage(
+    input_tokens: Option<&Value>,
+    output_tokens: Option<&Value>,
+    total_tokens: Option<&Value>,
+) -> Option<TokenUsage> {
+    let prompt_tokens = input_tokens.and_then(value_to_u64);
+    let completion_tokens = output_tokens.and_then(value_to_u64);
+    let total_tokens = total_tokens.and_then(value_to_u64).or_else(|| {
+        prompt_tokens
+            .zip(completion_tokens)
+            .map(|(prompt, completion)| prompt + completion)
+    });
+    if prompt_tokens.is_none() && completion_tokens.is_none() && total_tokens.is_none() {
+        return None;
+    }
+    Some(TokenUsage {
+        prompt_tokens: prompt_tokens.unwrap_or_default(),
+        completion_tokens: completion_tokens.unwrap_or_default(),
+        total_tokens: total_tokens.unwrap_or_default(),
+    })
+}
+
+fn value_to_u64(value: &Value) -> Option<u64> {
+    match value {
+        Value::Number(number) => number
+            .as_u64()
+            .or_else(|| number.as_i64().and_then(|value| u64::try_from(value).ok())),
+        Value::String(text) => text.parse().ok(),
+        _ => None,
+    }
+}
+
+fn stream_response_chunks(
+    mut chunks: Pin<Box<dyn Stream<Item = Result<Vec<u8>, reqwest::Error>> + Send>>,
+    cancellation: CancellationToken,
+    chunk_timeout: Duration,
+) -> ModelEventStream {
+    let output = stream! {
+        let mut buffer = String::new();
+        let mut state = OpenAIStreamState::default();
+
+        loop {
+            let chunk = tokio::select! {
+                _ = cancellation.cancelled() => {
+                    yield Err(ModelError::Cancelled);
+                    return;
+                }
+                chunk = tokio::time::timeout(chunk_timeout, chunks.next()) => chunk,
+            };
+
+            let chunk = match chunk {
+                Ok(chunk) => chunk,
+                Err(_) => {
+                    yield Err(ModelError::Timeout);
+                    return;
+                }
+            };
+
+            let Some(chunk) = chunk else {
+                break;
+            };
+
+            let bytes = match chunk {
+                Ok(bytes) => bytes,
+                Err(error) if error.is_timeout() => {
+                    yield Err(ModelError::Timeout);
+                    return;
+                }
+                Err(error) => {
+                    yield Err(ModelError::Http(error));
+                    return;
+                }
+            };
+
+            buffer.push_str(&String::from_utf8_lossy(&bytes));
+            while let Some(line_end) = buffer.find('\n') {
+                let line = buffer[..line_end].trim_end_matches('\r').to_owned();
+                buffer.drain(..=line_end);
+
+                let Some(data) = line.strip_prefix("data:").map(str::trim) else {
+                    continue;
+                };
+                if data.is_empty() {
+                    continue;
+                }
+                if data == "[DONE]" {
+                    yield Ok(ModelEvent::Done(state.finish()));
+                    return;
+                }
+
+                match state.apply_json(data) {
+                    Ok(events) => {
+                        for event in events {
+                            yield Ok(event);
+                        }
+                    }
+                    Err(error) => {
+                        yield Err(error);
+                        return;
+                    }
+                }
+            }
+        }
+
+        yield Ok(ModelEvent::Done(state.finish()));
+    };
+
+    Box::pin(output)
 }
 
 #[derive(Default)]
@@ -476,10 +1593,11 @@ impl OpenAIStreamState {
 
     fn finish(mut self) -> ModelCompletion {
         let _ = self.completed_tool_call_events();
-        let tool_calls = self
+        let tool_calls: Vec<_> = self
             .tool_calls
             .iter()
             .map(|(index, partial)| partial.to_tool_call_info(*index))
+            .filter(|info| !info.name.is_empty())
             .collect();
 
         ModelCompletion {
@@ -514,6 +1632,7 @@ impl PartialToolCall {
                 .clone()
                 .unwrap_or_else(|| format!("tool_call_{index}"))
                 .into(),
+            call_id: None,
             name: self.name.clone(),
             arguments: self.arguments.clone(),
         }
@@ -659,6 +1778,13 @@ fn openai_tool_with_mode(tool: &ToolDefinition, schema_mode: ToolSchemaMode) -> 
     })
 }
 
+fn openai_tool_choice(choice: ToolChoice) -> Value {
+    match choice {
+        ToolChoice::Auto => Value::String("auto".to_owned()),
+        ToolChoice::Required => Value::String("required".to_owned()),
+    }
+}
+
 fn openai_strict_schema(schema: &Value) -> Value {
     strict_schema_value(schema, false)
 }
@@ -667,6 +1793,9 @@ fn openai_compatible_schema(schema: &Value) -> Value {
     let Some(object) = schema.as_object() else {
         return json!({"type": "object", "properties": {}});
     };
+    if object.is_empty() {
+        return json!({"type": "object", "properties": {}});
+    }
     if object.get("type").and_then(Value::as_str) != Some("object") {
         return schema.clone();
     }
@@ -696,6 +1825,9 @@ fn openai_compatible_schema(schema: &Value) -> Value {
     }
     if let Some(required) = object.get("required") {
         output.insert("required".to_owned(), required.clone());
+    }
+    if !output.contains_key("properties") {
+        output.insert("properties".to_owned(), Value::Object(Map::new()));
     }
     Value::Object(output)
 }
@@ -734,7 +1866,23 @@ fn compatible_schema_value(schema: &Value) -> Value {
             output.insert(key.clone(), compatible_schema_value(value));
             continue;
         }
+        if key == "anyOf" {
+            if let Some(items) = value.as_array() {
+                output.insert(
+                    key.clone(),
+                    Value::Array(items.iter().map(compatible_schema_value).collect()),
+                );
+            } else {
+                output.insert(key.clone(), value.clone());
+            }
+            continue;
+        }
         output.insert(key.clone(), value.clone());
+    }
+    if object.is_empty() || object.get("type").and_then(Value::as_str) == Some("object") {
+        output
+            .entry("properties".to_owned())
+            .or_insert_with(|| Value::Object(Map::new()));
     }
     Value::Object(output)
 }
@@ -786,7 +1934,38 @@ fn strict_schema_value(schema: &Value, nullable: bool) -> Value {
             output.insert(key.clone(), strict_schema_value(value, false));
             continue;
         }
+        if key == "anyOf" {
+            if let Some(items) = value.as_array() {
+                output.insert(
+                    key.clone(),
+                    Value::Array(
+                        items
+                            .iter()
+                            .map(|item| strict_schema_value(item, false))
+                            .collect(),
+                    ),
+                );
+            } else {
+                output.insert(key.clone(), value.clone());
+            }
+            continue;
+        }
         output.insert(key.clone(), value.clone());
+    }
+
+    if object.is_empty() || object.get("type").and_then(Value::as_str) == Some("object") {
+        output
+            .entry("properties".to_owned())
+            .or_insert_with(|| Value::Object(Map::new()));
+        output
+            .entry("required".to_owned())
+            .or_insert_with(|| Value::Array(Vec::new()));
+        output
+            .entry("additionalProperties".to_owned())
+            .or_insert_with(|| Value::Bool(false));
+        output
+            .entry("type".to_owned())
+            .or_insert_with(|| Value::String("object".to_owned()));
     }
 
     if nullable {
@@ -823,7 +2002,14 @@ fn is_retryable_status(status: StatusCode) -> bool {
 }
 
 fn retry_delay(attempt: usize) -> Duration {
-    Duration::from_millis(200 * attempt as u64)
+    // Exponential backoff: 1s, 2s, 4s, …, capped at 30s.
+    // The deterministic offset (attempt % 5 * 100ms) provides spread without
+    // pulling in an external rand dependency.
+    let exp = attempt.min(5) as u32;
+    let base_ms = 1000u64.saturating_mul(1u64 << exp);
+    let cap_ms = 30_000u64;
+    let jitter_ms = (attempt % 5) as u64 * 100;
+    Duration::from_millis(base_ms.min(cap_ms) + jitter_ms)
 }
 
 fn should_retry_with_compatible_tool_schema(status: StatusCode, body: &str) -> bool {
@@ -881,6 +2067,7 @@ mod tests {
             }],
             temperature: Some(0.0),
             max_tokens: Some(128),
+            tool_choice: ToolChoice::Auto,
         };
 
         let body = provider.request_body(&request);
@@ -891,6 +2078,34 @@ mod tests {
         assert_eq!(body["messages"][1]["tool_call_id"], "call-1");
         assert_eq!(body["tools"][0]["function"]["name"], "read_file");
         assert_eq!(body["tool_choice"], "auto");
+    }
+
+    #[test]
+    fn request_body_serializes_required_tool_choice() {
+        let provider =
+            OpenAICompatibleProvider::new(OpenAICompatibleConfig::new("sk-test", "gpt-test"))
+                .unwrap();
+        let request = ModelRequest {
+            messages: vec![Message {
+                role: MessageRole::User,
+                content: Some("hello".to_owned()),
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+            }],
+            tools: vec![ToolDefinition {
+                name: "read_file".to_owned(),
+                description: "Read a file".to_owned(),
+                parameters_schema: json!({"type": "object"}),
+                permission_level: PermissionLevel::Read,
+            }],
+            temperature: Some(0.0),
+            max_tokens: Some(128),
+            tool_choice: ToolChoice::Required,
+        };
+
+        let body = provider.request_body(&request);
+
+        assert_eq!(body["tool_choice"], "required");
     }
 
     #[test]
@@ -1023,6 +2238,7 @@ mod tests {
             tools: Vec::new(),
             temperature: Some(0.0),
             max_tokens: Some(8),
+            tool_choice: ToolChoice::Auto,
         };
 
         let body = provider.request_body_with_stream(&request, false);
@@ -1085,6 +2301,7 @@ mod tests {
                 content: None,
                 tool_calls: vec![ToolCallInfo {
                     id: ToolCallId::from("call-1"),
+                    call_id: None,
                     name: "read_file".to_owned(),
                     arguments: r#"{"path":"README.md"}"#.to_owned(),
                 }],

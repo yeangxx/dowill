@@ -1,0 +1,53 @@
+import type { ReactNode } from "react";
+
+export function Field({
+  label,
+  children,
+}: {
+  label: string;
+  children: ReactNode;
+}) {
+  return (
+    <label className="field">
+      <span className="field-label">{label}</span>
+      {children}
+    </label>
+  );
+}
+
+export function ProviderSelect({
+  value,
+  onChange,
+}: {
+  value: string;
+  onChange: (v: string) => void;
+}) {
+  return (
+    <select value={value} onChange={(e) => onChange(e.target.value)}>
+      <option value="openai-compatible">openai-compatible</option>
+      <option value="openai-responses">openai-responses</option>
+      <option value="custom-http">custom-http</option>
+    </select>
+  );
+}
+
+export function ApiKeyField({
+  present,
+  value,
+  onChange,
+}: {
+  present: boolean;
+  value: string;
+  onChange: (v: string) => void;
+}) {
+  return (
+    <div className="api-key-row">
+      <input
+        type="password"
+        placeholder={present ? "(configured)" : "(not set)"}
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+      />
+    </div>
+  );
+}

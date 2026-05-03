@@ -1,0 +1,1017 @@
+import type React from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useReducer,
+  useRef,
+  useState,
+} from "react";
+import type { UnlistenFn } from "@tauri-apps/api/event";
+import { api as defaultApi, type ApiClient } from "./ipc";
+import { getInitialLocale, persistLocale, setDocumentLocale, t } from "./i18n";
+import {
+  createInitialState,
+  getSystemTheme,
+  hasStoredThemePreference,
+  persistTheme,
+  workbenchReducer,
+} from "./store";
+import {
+  deriveAgentRunView,
+  deriveRunTimeline,
+  mergeAssistantTurns,
+} from "./runView";
+import type {
+  FileEntry,
+  FileReviewState,
+  InspectorTab,
+  ProviderSettingsInput,
+  ProviderSettingsSnapshot,
+  ModelSettingsScope,
+  LocaleMode,
+  PermissionMode,
+  RuntimeEvent,
+  SessionSummary,
+  ThemeMode,
+} from "./types";
+import { isConversationMessage } from "./components/chat/ChatMessage";
+import {
+  loadProjectRegistry,
+  persistProjectRegistry,
+  type ProjectRegistryEntry,
+} from "./projectRegistry";
+import {
+  defaultListenRuntimeEvent,
+  type ListenRuntimeEvent,
+} from "./runtimeEvents";
+import { findSessionById } from "./utils";
+
+interface WorkbenchControllerOptions {
+  api?: ApiClient;
+  listenRuntimeEvent?: ListenRuntimeEvent;
+}
+
+export function useWorkbenchController({
+  api = defaultApi,
+  listenRuntimeEvent = defaultListenRuntimeEvent,
+}: WorkbenchControllerOptions = {}) {
+  const [state, dispatch] = useReducer(workbenchReducer, undefined, () =>
+    createInitialState(),
+  );
+  const [composerValue, setComposerValue] = useState("");
+  const [fileDraft, setFileDraft] = useState("");
+  const [modelDraft, setModelDraft] = useState("");
+  const [permissionDraft, setPermissionDraft] = useState<PermissionMode>("ask");
+  const [locale, setLocale] = useState<LocaleMode>(() => getInitialLocale());
+  const [draftTask, setDraftTask] = useState(false);
+  const [projectSwitcherOpen, setProjectSwitcherOpen] = useState(false);
+  const [settingsPageOpen, setSettingsPageOpen] = useState(false);
+  const [modelSettingsScope, setModelSettingsScope] =
+    useState<ModelSettingsScope>("global");
+  const [modelSettings, setModelSettings] =
+    useState<ProviderSettingsSnapshot>();
+  const [modelSettingsResult, setModelSettingsResult] = useState("");
+  const [submittingMessage, setSubmittingMessage] = useState(false);
+  const [projectRegistry, setProjectRegistry] = useState<
+    ProjectRegistryEntry[]
+  >(() => loadProjectRegistry());
+  const [selectedProjectPath, setSelectedProjectPath] = useState("");
+  const [projectSessionsByPath, setProjectSessionsByPath] = useState<
+    Record<string, SessionSummary[]>
+  >({});
+  const [sidebarExpanded, setSidebarExpanded] = useState<
+    Record<string, boolean>
+  >({});
+  const [streamingText, setStreamingText] = useState("");
+  const [runActive, setRunActive] = useState(false);
+  const [displayedPermission, setDisplayedPermission] = useState<
+    RuntimeEvent | undefined
+  >();
+  const [sidebarWidth, setSidebarWidth] = useState(260);
+  const sidebarDragRef = useRef<{
+    startX: number;
+    startWidth: number;
+    _nextWidth?: number;
+  } | null>(null);
+  const stateRef = useRef(state);
+  const composerRef = useRef<HTMLTextAreaElement>(null);
+  const chatScrollRef = useRef<HTMLDivElement>(null);
+  const runView = useMemo(() => deriveAgentRunView(state), [state, locale]);
+  const sessionHasActiveRun =
+    state.app?.active_run ??
+    ["running", "planning", "blocked"].includes(runView.status);
+  const interactionBusy =
+    state.busy || submittingMessage || sessionHasActiveRun;
+  const timelineItems = useMemo(
+    () => deriveRunTimeline(state.timeline),
+    [state.timeline, locale],
+  );
+  const emptyRunView = useMemo(
+    () => deriveAgentRunView({ messages: [], timeline: [] }),
+    [locale],
+  );
+  const visibleMessages = useMemo(() => {
+    if (draftTask) return [];
+    const conversation = state.messages.filter(isConversationMessage);
+    if (runActive) {
+      let lastUserIdx = -1;
+      for (let i = conversation.length - 1; i >= 0; i--) {
+        if (conversation[i].role === "user") {
+          lastUserIdx = i;
+          break;
+        }
+      }
+      if (lastUserIdx >= 0) {
+        return conversation.slice(0, lastUserIdx + 1);
+      }
+      return [];
+    }
+    return mergeAssistantTurns(conversation);
+  }, [draftTask, state.messages, runActive]);
+  const visibleRunView = draftTask ? emptyRunView : runView;
+  const visiblePlan = draftTask ? undefined : state.plan;
+  const visibleTimelineItems = draftTask ? [] : timelineItems;
+  const visiblePendingPermission = draftTask ? undefined : displayedPermission;
+  const activeProjectPath = state.app?.project_path ?? "";
+  const fileReview = useMemo<FileReviewState>(
+    () => ({
+      path: state.currentFile,
+      draft: fileDraft,
+      hash: state.fileHash,
+      diff: state.diffText,
+      dirty: state.currentFile.length > 0 && fileDraft !== state.fileContent,
+      saving: state.busy,
+      error: state.error.toLowerCase().includes("hash") ? state.error : "",
+    }),
+    [
+      fileDraft,
+      state.currentFile,
+      state.diffText,
+      state.fileContent,
+      state.fileHash,
+      state.busy,
+      state.error,
+    ],
+  );
+
+  useEffect(() => {
+    stateRef.current = state;
+  }, [state]);
+
+  // Debounce the permission dialog by 100 ms so that auto-resolved permissions
+  // (which emit request+resolved within a few ms) never cause a visible flicker.
+  // Only genuine Ask-mode prompts — where the backend blocks for user input —
+  // will still be present after the timer fires.
+  useEffect(() => {
+    const event = state.pendingPermission;
+    if (!event) {
+      setDisplayedPermission(undefined);
+      return;
+    }
+    const id = window.setTimeout(() => {
+      if (stateRef.current.pendingPermission === event) {
+        setDisplayedPermission(event);
+      }
+    }, 100);
+    return () => window.clearTimeout(id);
+  }, [state.pendingPermission]);
+  useEffect(() => {
+    setDocumentLocale(locale);
+  }, [locale]);
+  useEffect(() => {
+    document.documentElement.dataset.theme = state.theme;
+    void syncNativeWindowTheme(state.theme);
+  }, [state.theme]);
+  useEffect(() => {
+    if (
+      hasStoredThemePreference() ||
+      typeof window === "undefined" ||
+      typeof window.matchMedia !== "function"
+    ) {
+      return;
+    }
+    const media = window.matchMedia("(prefers-color-scheme: dark)");
+    const updateFromSystemTheme = () => {
+      if (hasStoredThemePreference()) return;
+      dispatch({ type: "set_theme", theme: getSystemTheme() });
+    };
+    updateFromSystemTheme();
+    media.addEventListener("change", updateFromSystemTheme);
+    return () => media.removeEventListener("change", updateFromSystemTheme);
+  }, []);
+  useEffect(() => {
+    persistProjectRegistry(projectRegistry);
+  }, [projectRegistry]);
+
+  useEffect(() => {
+    let unlisten: UnlistenFn | undefined;
+    let disposed = false;
+    void runAction(async () => {
+      const [app, sessions, files, snapshot, logs, modelDiagnostics] =
+        await Promise.all([
+          api.getAppState(),
+          api.listSessions(),
+          api.listFiles("."),
+          api.getSessionSnapshot(),
+          api.listLogs(),
+          api.getModelDiagnostics(),
+        ]);
+      dispatch({
+        type: "bootstrap",
+        app,
+        sessions,
+        files,
+        snapshot,
+        logs,
+        modelDiagnostics,
+      });
+      rememberProject(app.project_path, sessions, true);
+      await refreshKnownProjectSessions(
+        app.project_path,
+        sessions,
+        projectRegistry,
+      );
+      setModelDraft(app.model);
+      setPermissionDraft(app.permission_mode);
+      try {
+        setModelSettings(await api.getProviderSettings("global"));
+      } catch {
+        // ignore
+      }
+      await refreshGitStatus();
+      const nextUnlisten = await listenRuntimeEvent((event) => {
+        handleRuntimeEvent(event.payload);
+      });
+      if (disposed) {
+        nextUnlisten();
+      } else {
+        unlisten = nextUnlisten;
+      }
+    });
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
+
+  useEffect(() => {
+    setFileDraft(state.fileContent);
+  }, [state.currentFile, state.fileContent]);
+
+  useEffect(() => {
+    if (chatScrollRef.current) {
+      chatScrollRef.current.scrollTop = chatScrollRef.current.scrollHeight;
+    }
+  }, [state.messages, state.timeline, streamingText]);
+
+  async function handleRuntimeEvent(event: RuntimeEvent) {
+    dispatch({ type: "runtime_event", event });
+    if (event.type === "run_started") {
+      setSubmittingMessage(false);
+      setRunActive(true);
+      await refreshRuntimeState();
+    }
+    if (event.type === "permission_request") {
+      setSubmittingMessage(false);
+    }
+    if (event.type === "text_delta") {
+      const payload = event.payload as { text?: string };
+      if (payload.text) {
+        setStreamingText((prev) => prev + payload.text);
+      }
+    }
+    if (
+      [
+        "assistant_message_completed",
+        "tool_result",
+        "usage_updated",
+        "checkpoint_created",
+        "file_change",
+      ].includes(event.type)
+    ) {
+      await refreshSnapshot();
+    }
+    if (event.type === "file_change") {
+      await refreshFiles(stateRef.current.currentDirectory);
+    }
+    if (["error", "interrupted", "cancelled", "done"].includes(event.type)) {
+      setRunActive(false);
+      setStreamingText("");
+      if (["error", "interrupted"].includes(event.type)) {
+        await explainErrorFromEvent(event);
+      }
+      await refreshRuntimeState();
+    }
+  }
+
+  async function runAction(action: () => Promise<unknown>) {
+    dispatch({ type: "set_busy", busy: true });
+    dispatch({ type: "clear_error" });
+    try {
+      await action();
+    } catch (error) {
+      dispatch({ type: "set_error", error });
+      await explainError(error);
+      const message = error instanceof Error ? error.message : String(error);
+      if (message.toLowerCase().includes("hash")) {
+        dispatch({
+          type: "set_error",
+          error: new Error(`${t("externalChange")} ${message}`),
+        });
+      }
+    } finally {
+      dispatch({ type: "set_busy", busy: false });
+    }
+  }
+
+  async function explainError(error: unknown) {
+    try {
+      const text = error instanceof Error ? error.message : String(error);
+      dispatch({
+        type: "set_error_diagnostic",
+        errorDiagnostic: await api.explainError(text),
+      });
+    } catch {
+      dispatch({ type: "set_error_diagnostic", errorDiagnostic: undefined });
+    }
+  }
+
+  async function explainErrorFromEvent(event: RuntimeEvent) {
+    const payload = event.payload as { message?: string; error?: string };
+    await explainError(payload.error ?? payload.message ?? event.type);
+  }
+
+  function isActiveRunError(error: unknown) {
+    const message = error instanceof Error ? error.message : String(error);
+    const lower = message.toLowerCase();
+    return (
+      lower.includes("active run") ||
+      lower.includes("already has an active") ||
+      lower.includes("already in progress")
+    );
+  }
+
+  async function refreshSnapshot() {
+    dispatch({
+      type: "set_snapshot",
+      snapshot: await api.getSessionSnapshot(),
+    });
+  }
+
+  async function refreshRuntimeState() {
+    const [app, snapshot] = await Promise.all([
+      api.getAppState(),
+      api.getSessionSnapshot(),
+    ]);
+    dispatch({ type: "set_app", app });
+    dispatch({ type: "set_snapshot", snapshot });
+  }
+
+  async function refreshFiles(path = state.currentDirectory) {
+    dispatch({
+      type: "set_files",
+      files: await api.listFiles(path),
+      currentDirectory: path,
+    });
+  }
+
+  function rememberProject(
+    path: string,
+    sessions?: SessionSummary[],
+    select = false,
+  ) {
+    if (!path) return;
+    const entry = { path, updatedAt: new Date().toISOString() };
+    setProjectRegistry((current) =>
+      [entry, ...current.filter((item) => item.path !== path)].slice(0, 12),
+    );
+    if (sessions) {
+      setProjectSessionsByPath((current) => ({ ...current, [path]: sessions }));
+    }
+    if (select) {
+      setSelectedProjectPath(path);
+    }
+  }
+
+  async function refreshKnownProjectSessions(
+    activePath: string,
+    activeSessions: SessionSummary[],
+    knownProjects = projectRegistry,
+  ) {
+    const paths = Array.from(
+      new Set(
+        [...knownProjects.map((project) => project.path), activePath].filter(
+          Boolean,
+        ),
+      ),
+    );
+    const entries = await Promise.all(
+      paths.map(async (path) => {
+        if (path === activePath) {
+          return [path, activeSessions] as const;
+        }
+        try {
+          return [path, await api.listProjectSessions(path)] as const;
+        } catch {
+          return undefined;
+        }
+      }),
+    );
+    setProjectSessionsByPath((current) => {
+      const next = { ...current };
+      for (const entry of entries) {
+        if (entry) {
+          next[entry[0]] = entry[1];
+        }
+      }
+      return next;
+    });
+  }
+
+  async function activateProjectIfNeeded(projectPath?: string) {
+    const targetPath =
+      projectPath || selectedProjectPath || stateRef.current.app?.project_path;
+    if (!targetPath || targetPath === stateRef.current.app?.project_path)
+      return false;
+    await api.openProject(targetPath);
+    dispatch({ type: "clear_review_state" });
+    return true;
+  }
+
+  async function resumeSession(id: string) {
+    if (state.busy) return;
+    setSettingsPageOpen(false);
+    const session =
+      findSessionById(projectSessionsByPath, id) ??
+      state.sessions.find((item) => item.id === id);
+    await runAction(async () => {
+      await activateProjectIfNeeded(session?.project_path);
+      await api.resumeSession(id);
+      const [app, snapshot, sessions] = await Promise.all([
+        api.getAppState(),
+        api.getSessionSnapshot(),
+        api.listSessions(),
+      ]);
+      dispatch({ type: "set_app", app });
+      dispatch({ type: "set_snapshot", snapshot });
+      dispatch({ type: "set_sessions", sessions });
+      rememberProject(app.project_path, sessions, true);
+      setModelDraft(app.model);
+      setPermissionDraft(app.permission_mode);
+      setDraftTask(false);
+    });
+  }
+
+  async function deleteSession(id: string) {
+    if (state.busy) return;
+    await runAction(async () => {
+      await api.deleteSession(id);
+      const sessions = await api.listSessions();
+      dispatch({ type: "set_sessions", sessions });
+      setProjectSessionsByPath((current) => {
+        const next = { ...current };
+        for (const [path, list] of Object.entries(current)) {
+          next[path] = list.filter((s) => s.id !== id);
+        }
+        return next;
+      });
+      if (stateRef.current.app?.current_session_id === id) {
+        const app = await api.getAppState();
+        dispatch({ type: "set_app", app });
+      }
+    });
+  }
+
+  function removeProject(path: string) {
+    setProjectRegistry((current) =>
+      current.filter((item) => item.path !== path),
+    );
+    setProjectSessionsByPath((current) => {
+      const next = { ...current };
+      delete next[path];
+      return next;
+    });
+    if (selectedProjectPath === path) {
+      setSelectedProjectPath("");
+    }
+  }
+
+  async function openFile(file: FileEntry) {
+    setSettingsPageOpen(false);
+    await runAction(async () => {
+      if (file.directory) {
+        await refreshFiles(file.path);
+        return;
+      }
+      const content = await api.readFile(file.path);
+      dispatch({
+        type: "set_file",
+        path: content.path,
+        content: content.content,
+        hash: content.hash,
+      });
+      dispatch({ type: "set_inspector_tab", tab: "changes" });
+    });
+  }
+
+  async function previewDiff() {
+    if (!state.currentFile) return;
+    await runAction(async () => {
+      const result = await api.previewMutation({
+        path: state.currentFile,
+        mutation: { kind: "write", content: fileDraft },
+        expected_hash: state.fileHash || undefined,
+        context_lines: 3,
+      });
+      dispatch({ type: "set_diff", diffText: result.diff });
+      dispatch({ type: "set_inspector_tab", tab: "changes" });
+    });
+  }
+
+  async function saveFile() {
+    if (!state.currentFile) return;
+    await runAction(async () => {
+      const result = await api.applyMutation({
+        path: state.currentFile,
+        mutation: { kind: "write", content: fileDraft },
+        expected_hash: state.fileHash || undefined,
+        context_lines: 3,
+      });
+      dispatch({ type: "set_diff", diffText: result.preview.diff });
+      const content = await api.readFile(state.currentFile);
+      dispatch({
+        type: "set_file",
+        path: content.path,
+        content: content.content,
+        hash: content.hash,
+      });
+      await refreshSnapshot();
+    });
+  }
+
+  async function saveSettings() {
+    await savePermissionMode(permissionDraft);
+  }
+
+  async function savePermissionMode(mode: PermissionMode) {
+    setPermissionDraft(mode);
+    await runAction(async () => {
+      const app = await api.updateSettings(mode);
+      dispatch({ type: "set_app", app });
+      dispatch({
+        type: "set_model_diagnostics",
+        modelDiagnostics: await api.getModelDiagnostics(),
+      });
+    });
+  }
+
+  async function openSettingsPage() {
+    setSettingsPageOpen(true);
+    if (!modelSettings || modelSettings.scope !== modelSettingsScope) {
+      await loadModelSettings(modelSettingsScope);
+    }
+  }
+
+  function closeSettingsDialog() {
+    setSettingsPageOpen(false);
+    setModelSettingsResult("");
+  }
+
+  async function loadModelSettings(scope: ModelSettingsScope) {
+    await runAction(async () => {
+      setModelSettings(await api.getProviderSettings(scope));
+      setModelSettingsScope(scope);
+      setModelSettingsResult("");
+    });
+  }
+
+  async function saveModelSettings(input: ProviderSettingsInput) {
+    await runAction(async () => {
+      const app = await api.saveProviderSettings(input);
+      dispatch({ type: "set_app", app });
+      setModelDraft(app.model);
+      setModelSettings(await api.getProviderSettings(input.scope));
+      dispatch({
+        type: "set_model_diagnostics",
+        modelDiagnostics: await api.getModelDiagnostics(),
+      });
+      setModelSettingsResult(t("saveState"));
+    });
+  }
+
+  async function testModelSettings(input: ProviderSettingsInput) {
+    await runAction(async () => {
+      setModelSettingsResult(await api.testProviderSettings(input));
+    });
+  }
+
+  async function sendMessage(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const message = composerValue.trim();
+    if (!message || submittingMessage || sessionHasActiveRun) return;
+    setComposerValue("");
+    setStreamingText("");
+    setRunActive(false);
+    dispatch({ type: "clear_error" });
+    setSubmittingMessage(true);
+    try {
+      await activateProjectIfNeeded(selectedProjectPath);
+      if (draftTask || !stateRef.current.app?.current_session_id) {
+        await api.newSession();
+      }
+      await api.sendMessage(message);
+      // Drop draftTask immediately so that permission dialogs emitted by the
+      // agent (which starts running on the backend as soon as sendMessage returns)
+      // are visible without waiting for the trailing getAppState/listSessions round-trips.
+      setDraftTask(false);
+      const [app, sessions] = await Promise.all([
+        api.getAppState(),
+        api.listSessions(),
+      ]);
+      dispatch({ type: "set_app", app });
+      dispatch({ type: "set_sessions", sessions });
+      rememberProject(app.project_path, sessions, true);
+      setModelDraft(app.model);
+      setPermissionDraft(app.permission_mode);
+    } catch (error) {
+      if (isActiveRunError(error)) {
+        setComposerValue(message);
+        await refreshSnapshot();
+        await refreshRuntimeState();
+        return;
+      }
+      dispatch({ type: "set_error", error });
+      await explainError(error);
+    } finally {
+      setSubmittingMessage(false);
+    }
+  }
+
+  async function sendAgentAction(message: string) {
+    if (submittingMessage || sessionHasActiveRun) return;
+    dispatch({ type: "clear_error" });
+    setSubmittingMessage(true);
+    try {
+      await activateProjectIfNeeded(selectedProjectPath);
+      if (draftTask || !stateRef.current.app?.current_session_id) {
+        await api.newSession();
+      }
+      await api.sendMessage(message);
+      // Drop draftTask immediately so permission dialogs are visible right away.
+      setDraftTask(false);
+      const [app, snapshot, sessions] = await Promise.all([
+        api.getAppState(),
+        api.getSessionSnapshot(),
+        api.listSessions(),
+      ]);
+      dispatch({ type: "set_app", app });
+      dispatch({ type: "set_snapshot", snapshot });
+      dispatch({ type: "set_sessions", sessions });
+      rememberProject(app.project_path, sessions, true);
+      setModelDraft(app.model);
+      setPermissionDraft(app.permission_mode);
+    } catch (error) {
+      if (isActiveRunError(error)) {
+        await refreshSnapshot();
+        await refreshRuntimeState();
+        return;
+      }
+      dispatch({ type: "set_error", error });
+      await explainError(error);
+    } finally {
+      setSubmittingMessage(false);
+    }
+  }
+
+  async function stopGeneration() {
+    setStreamingText("");
+    setRunActive(false);
+    await api.stopGeneration();
+    await refreshSnapshot();
+  }
+
+  async function respondPermission(
+    allow: boolean,
+    alwaysAllowSession: boolean,
+  ) {
+    const payload = state.pendingPermission?.payload as
+      | { id?: string }
+      | undefined;
+    if (!payload?.id) return;
+    // Use a direct call — runAction is inappropriate here because:
+    // 1. It dispatches set_busy/clear_error which interfere with the dialog state.
+    // 2. The IPC call is sub-millisecond; busy state is meaningless noise.
+    // 3. On failure, the dialog stays open and we show the error without wiping
+    //    existing run context.
+    try {
+      await api.respondPermission(payload.id!, allow, alwaysAllowSession);
+      dispatch({ type: "clear_permission" });
+    } catch (error) {
+      dispatch({ type: "set_error", error });
+    }
+  }
+
+  async function createPlan(goal: string) {
+    const trimmed = goal.trim();
+    if (!trimmed) return;
+    await runAction(async () => {
+      await api.createTaskPlan(trimmed);
+      await refreshSnapshot();
+    });
+  }
+
+  async function restoreCheckpoint(id: string) {
+    await runAction(async () => {
+      await api.revertCheckpoint(id);
+      await refreshSnapshot();
+    });
+  }
+
+  async function refreshGitStatus() {
+    try {
+      const status = await api.gitStatus();
+      dispatch({ type: "set_git_status", gitStatus: status });
+    } catch {
+      dispatch({
+        type: "set_git_status",
+        gitStatus: {
+          branch: "",
+          ahead: 0,
+          behind: 0,
+          staged: [],
+          unstaged: [],
+          untracked: [],
+          is_repo: false,
+        },
+      });
+    }
+  }
+
+  async function gitAdd(path: string) {
+    await runAction(async () => {
+      await api.gitAdd(path);
+      await refreshGitStatus();
+    });
+  }
+
+  async function gitUnstage(path: string) {
+    await runAction(async () => {
+      await api.gitRestore(path, true);
+      await refreshGitStatus();
+    });
+  }
+
+  async function gitRestore(path: string, staged: boolean) {
+    await runAction(async () => {
+      await api.gitRestore(path, staged);
+      await refreshGitStatus();
+    });
+  }
+
+  async function gitCommit(message: string) {
+    await runAction(async () => {
+      await api.gitCommit(message);
+      await refreshGitStatus();
+    });
+  }
+
+  async function gitDiff(path: string, staged: boolean) {
+    return api.gitDiff(path, staged);
+  }
+
+  async function openLog(path: string) {
+    setSettingsPageOpen(false);
+    await runAction(async () => {
+      const log = await api.readLogFile(path, 240);
+      dispatch({
+        type: "set_log_content",
+        path: log.path,
+        content: log.content,
+      });
+      dispatch({ type: "set_inspector_tab", tab: "logs" });
+    });
+  }
+
+  async function refreshDiagnostics() {
+    await runAction(async () => {
+      dispatch({
+        type: "set_model_diagnostics",
+        modelDiagnostics: await api.getModelDiagnostics(),
+      });
+    });
+  }
+
+  async function testActiveModelProfile() {
+    return refreshDiagnostics();
+  }
+
+  async function calibrateDiagnostics() {
+    await runAction(async () => {
+      dispatch({
+        type: "set_model_diagnostics",
+        modelDiagnostics: await api.applyModelCalibration(),
+      });
+    });
+  }
+
+  function switchTheme() {
+    const theme = state.theme === "light" ? "dark" : "light";
+    persistTheme(theme);
+    dispatch({ type: "set_theme", theme });
+  }
+
+  function switchLocale() {
+    const nextLocale = locale === "zh-CN" ? "en-US" : "zh-CN";
+    persistLocale(nextLocale);
+    setLocale(nextLocale);
+  }
+
+  async function switchActiveModel(provider: string, model: string) {
+    await runAction(async () => {
+      const app = await api.setActiveModel(provider, model);
+      dispatch({ type: "set_app", app });
+      setModelDraft(app.model);
+      setModelSettings(await api.getProviderSettings("global"));
+    });
+  }
+
+  async function addProject(path: string) {
+    const trimmed = path.trim();
+    if (!trimmed || state.busy) return;
+    await runAction(async () => {
+      const sessions = await api.listProjectSessions(trimmed);
+      const projectPath = sessions[0]?.project_path ?? trimmed;
+      rememberProject(projectPath, sessions, true);
+      setDraftTask(false);
+      setProjectSwitcherOpen(false);
+    });
+  }
+
+  function toggleSidebarProject(path: string) {
+    setSidebarExpanded((prev) => ({ ...prev, [path]: !prev[path] }));
+  }
+
+  const sidebarElRef = useRef<HTMLElement | null>(null);
+  const handleSidebarDragStart = useCallback(
+    (e: React.MouseEvent) => {
+      e.preventDefault();
+      const startWidth = sidebarWidth;
+      sidebarDragRef.current = { startX: e.clientX, startWidth };
+      document.body.style.userSelect = "none";
+      document.body.style.cursor = "col-resize";
+      const sidebarEl = (e.currentTarget as HTMLElement).closest<HTMLElement>(
+        ".app-sidebar",
+      );
+      if (sidebarEl) sidebarElRef.current = sidebarEl;
+      const handleMove = (moveEvent: MouseEvent) => {
+        if (!sidebarDragRef.current) return;
+        const delta = moveEvent.clientX - sidebarDragRef.current.startX;
+        const nextWidth = Math.max(
+          200,
+          Math.min(420, sidebarDragRef.current.startWidth + delta),
+        );
+        if (sidebarElRef.current)
+          sidebarElRef.current.style.width = `${nextWidth}px`;
+        sidebarDragRef.current._nextWidth = nextWidth;
+      };
+      const handleUp = () => {
+        const nextWidth = sidebarDragRef.current?._nextWidth;
+        sidebarDragRef.current = null;
+        sidebarElRef.current = null;
+        document.body.style.userSelect = "";
+        document.body.style.cursor = "";
+        document.removeEventListener("mousemove", handleMove);
+        document.removeEventListener("mouseup", handleUp);
+        if (nextWidth != null) setSidebarWidth(nextWidth);
+      };
+      document.addEventListener("mousemove", handleMove);
+      document.addEventListener("mouseup", handleUp);
+    },
+    [sidebarWidth],
+  );
+
+  async function openFolderPicker() {
+    if (state.busy) return;
+    try {
+      const dialogModule = await import("@tauri-apps/plugin-dialog");
+      const selected = await dialogModule.open({
+        directory: true,
+        multiple: false,
+        title: t("openProject"),
+      });
+      if (selected && typeof selected === "string") {
+        await addProject(selected);
+      }
+    } catch {
+      setProjectSwitcherOpen(true);
+    }
+  }
+
+  async function newSessionForProject(projectPath: string) {
+    if (state.busy) return;
+    setSettingsPageOpen(false);
+    setDraftTask(true);
+    setComposerValue("");
+    setSelectedProjectPath(projectPath);
+    dispatch({ type: "set_inspector_tab", tab: "plan" });
+    setTimeout(() => composerRef.current?.focus(), 0);
+  }
+
+  function setInspectorTab(tab: InspectorTab) {
+    setSettingsPageOpen(false);
+    dispatch({ type: "set_inspector_tab", tab });
+  }
+
+  const changeItems = timelineItems.filter((item) => item.kind === "file");
+  const activeProjectSessions =
+    projectSessionsByPath[activeProjectPath]?.length ?? state.sessions.length;
+  const showChat = state.activeInspectorTab === "plan";
+
+  return {
+    state,
+    composerValue,
+    setComposerValue,
+    modelDraft,
+    setModelDraft,
+    permissionDraft,
+    setPermissionDraft,
+    locale,
+    draftTask,
+    projectSwitcherOpen,
+    closeProjectSwitcher: () => setProjectSwitcherOpen(false),
+    settingsPageOpen,
+    modelSettings,
+    modelSettingsScope,
+    modelSettingsResult,
+    projectRegistry,
+    selectedProjectPath,
+    setSelectedProjectPath,
+    projectSessionsByPath,
+    sidebarExpanded,
+    streamingText,
+    sidebarWidth,
+    composerRef,
+    chatScrollRef,
+    visibleMessages,
+    visibleRunView,
+    visiblePlan,
+    visibleTimelineItems,
+    visiblePendingPermission,
+    activeProjectPath,
+    fileReview,
+    timelineItems,
+    changeItems,
+    activeProjectSessions,
+    showChat,
+    interactionBusy,
+    setFileDraft,
+    toggleSidebarProject,
+    newSessionForProject,
+    resumeSession,
+    deleteSession,
+    removeProject,
+    openFolderPicker,
+    handleSidebarDragStart,
+    openFile,
+    previewDiff,
+    saveFile,
+    saveSettings,
+    savePermissionMode,
+    openSettingsPage,
+    closeSettingsDialog,
+    loadModelSettings,
+    saveModelSettings,
+    testModelSettings,
+    sendMessage,
+    sendAgentAction,
+    stopGeneration,
+    respondPermission,
+    createPlan,
+    restoreCheckpoint,
+    refreshGitStatus,
+    gitAdd,
+    gitUnstage,
+    gitRestore,
+    gitCommit,
+    gitDiff,
+    openLog,
+    refreshDiagnostics,
+    testActiveModelProfile,
+    calibrateDiagnostics,
+    switchTheme,
+    switchLocale,
+    switchActiveModel,
+    addProject,
+    setInspectorTab,
+  };
+}
+
+async function syncNativeWindowTheme(theme: ThemeMode) {
+  try {
+    const { getCurrentWindow } = await import("@tauri-apps/api/window");
+    await getCurrentWindow().setTheme(theme);
+  } catch {
+    // Browser tests and unsupported shells do not expose Tauri window APIs.
+  }
+}

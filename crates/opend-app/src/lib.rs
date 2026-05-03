@@ -1,14 +1,26 @@
 //! Shared application wiring for CLI and desktop entry points.
 
-use anyhow::Result;
-use opend_config::AppConfig;
+use anyhow::{Context, Result};
+use opend_config::{AppConfig, HttpModelTemplate, ModelProviderKind, StorageBackend, TrimStrategy};
+use opend_context::{
+    ContextAssemblerOptions, ContextAssemblyOptions, ContextBudget, ContextTrimStrategy,
+};
 use opend_core::{CostLedger, ModelPricing};
 use opend_credentials::{resolve_credential, CredentialScope};
-use opend_model::{OpenAICompatibleConfig, OpenAICompatibleProvider};
+use opend_model::{
+    HttpRequestTemplate, HttpResponseTemplate, HttpTemplateConfig, HttpTemplateProvider,
+    ModelProvider, OpenAICompatibleConfig, OpenAICompatibleProvider, OpenAIResponsesConfig,
+    OpenAIResponsesProvider,
+};
 use opend_protocol::{Action, ErrorCode, ErrorEnvelope};
+use opend_session::{ConfiguredSessionStore, SessionStorageBackend};
 use opend_tools::ToolRuntimeConfig;
 use serde_json::Value;
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CredentialScopeMode {
@@ -68,31 +80,83 @@ pub async fn build_model_provider<F>(
     config: &AppConfig,
     scope_mode: CredentialScopeMode,
     on_missing_api_key: F,
-) -> Result<OpenAICompatibleProvider>
+) -> Result<Arc<dyn ModelProvider>>
 where
     F: FnOnce(),
 {
     let resolved = config.model.resolved();
+    let credential_provider = resolved
+        .credential_provider
+        .as_deref()
+        .unwrap_or_else(|| resolved.provider.credential_provider_name());
     let api_key = match resolve_credential(
         credential_scope(project_path, scope_mode),
-        "openai-compatible",
+        credential_provider,
     )
     .await
     {
         Ok((credential, _source)) => credential.expose_secret().to_owned(),
         Err(_) => {
             let api_key = resolved.api_key.clone().unwrap_or_default();
-            if api_key.is_empty() {
+            if api_key.is_empty()
+                && matches!(
+                    resolved.provider,
+                    ModelProviderKind::OpenAiCompatible | ModelProviderKind::OpenAiResponses
+                )
+            {
                 on_missing_api_key();
             }
             api_key
         }
     };
-    let mut model_config = OpenAICompatibleConfig::new(api_key, resolved.default);
-    if let Some(api_base) = resolved.api_base {
-        model_config.api_base = api_base;
+    match resolved.provider {
+        ModelProviderKind::OpenAiCompatible => {
+            let mut model_config = OpenAICompatibleConfig::new(api_key, resolved.default);
+            if let Some(api_base) = resolved.api_base {
+                model_config.api_base = api_base;
+            }
+            if let Some(secs) = resolved.timeout_secs {
+                model_config.timeout = Duration::from_secs(secs);
+            }
+            if let Some(secs) = resolved.stream_chunk_timeout_secs {
+                model_config.stream_chunk_timeout = Duration::from_secs(secs);
+            }
+            if let Some(retries) = resolved.max_retries {
+                model_config.max_retries = retries;
+            }
+            Ok(Arc::new(OpenAICompatibleProvider::new(model_config)?))
+        }
+        ModelProviderKind::CustomHttp => {
+            let http = resolved
+                .http
+                .context("model.http is required for custom-http provider")?;
+            let api_base = resolved.api_base.unwrap_or_default();
+            Ok(Arc::new(HttpTemplateProvider::new(http_template_config(
+                api_key,
+                resolved.default,
+                api_base,
+                http,
+                resolved.timeout_secs,
+                resolved.max_retries,
+            ))?))
+        }
+        ModelProviderKind::OpenAiResponses => {
+            let mut model_config = OpenAIResponsesConfig::new(api_key, resolved.default);
+            if let Some(api_base) = resolved.api_base {
+                model_config.api_base = api_base;
+            }
+            if let Some(secs) = resolved.timeout_secs {
+                model_config.timeout = Duration::from_secs(secs);
+            }
+            if let Some(secs) = resolved.stream_chunk_timeout_secs {
+                model_config.stream_chunk_timeout = Duration::from_secs(secs);
+            }
+            if let Some(retries) = resolved.max_retries {
+                model_config.max_retries = retries;
+            }
+            Ok(Arc::new(OpenAIResponsesProvider::new(model_config)?))
+        }
     }
-    OpenAICompatibleProvider::new(model_config).map_err(Into::into)
 }
 
 pub async fn credential_source(
@@ -100,15 +164,52 @@ pub async fn credential_source(
     config: &AppConfig,
     scope_mode: CredentialScopeMode,
 ) -> String {
+    let resolved = config.model.resolved();
+    let credential_provider = resolved
+        .credential_provider
+        .as_deref()
+        .unwrap_or_else(|| resolved.provider.credential_provider_name());
     match resolve_credential(
         credential_scope(project_path, scope_mode),
-        "openai-compatible",
+        credential_provider,
     )
     .await
     {
         Ok((_credential, source)) => source.to_owned(),
-        Err(_) if config.model.resolved().api_key.is_some() => "config".to_owned(),
+        Err(_) if resolved.api_key.is_some() => "config".to_owned(),
         Err(_) => "missing".to_owned(),
+    }
+}
+
+fn http_template_config(
+    api_key: String,
+    model: String,
+    api_base: String,
+    template: HttpModelTemplate,
+    timeout_secs: Option<u64>,
+    max_retries: Option<usize>,
+) -> HttpTemplateConfig {
+    HttpTemplateConfig {
+        api_key,
+        model,
+        api_base,
+        timeout: Duration::from_secs(timeout_secs.unwrap_or(120)),
+        stream_chunk_timeout: Duration::from_secs(120),
+        max_retries: max_retries.unwrap_or(3),
+        request: HttpRequestTemplate {
+            method: template.method,
+            url: template.url,
+            headers: template.headers,
+            body: template.body,
+        },
+        response: HttpResponseTemplate {
+            text: template.response.text,
+            tool_calls: template.response.tool_calls,
+            finish_reason: template.response.finish_reason,
+            input_tokens: template.response.input_tokens,
+            output_tokens: template.response.output_tokens,
+            total_tokens: template.response.total_tokens,
+        },
     }
 }
 
@@ -118,6 +219,31 @@ pub fn tool_runtime_config(project_path: &Path, config: &AppConfig) -> ToolRunti
     runtime_config.max_output_lines = config.context.max_output_lines as usize;
     runtime_config.denied_command_patterns = config.permissions.denied_commands.clone();
     runtime_config
+}
+
+pub fn context_assembler_options(config: &AppConfig) -> ContextAssemblerOptions {
+    ContextAssemblerOptions {
+        project: ContextAssemblyOptions {
+            max_file_size: config.context.max_file_size,
+            ..ContextAssemblyOptions::default()
+        },
+        budget: ContextBudget {
+            max_tokens: config.context.max_tokens,
+            reserved_tokens: config.context.reserved_tokens,
+        },
+        trim_strategy: match config.context.trim_strategy {
+            TrimStrategy::SlidingWindow => ContextTrimStrategy::SlidingWindow,
+            TrimStrategy::Summary => ContextTrimStrategy::Summary,
+        },
+    }
+}
+
+pub fn session_store(config: &AppConfig) -> Result<ConfiguredSessionStore> {
+    let backend = match config.session.storage {
+        StorageBackend::Json => SessionStorageBackend::Json,
+        StorageBackend::Sqlite => SessionStorageBackend::Sqlite,
+    };
+    ConfiguredSessionStore::new(&config.session.save_dir, backend).map_err(Into::into)
 }
 
 pub fn cost_ledger(config: &AppConfig) -> CostLedger {
@@ -159,9 +285,15 @@ pub fn cli_error_envelope(error: &anyhow::Error) -> ErrorEnvelope {
     ErrorEnvelope::new(classify_cli_error_message(&message), message)
 }
 
+fn message_is_timeout(lower: &str) -> bool {
+    lower.contains("timed out") || lower.contains("timeout")
+}
+
 pub fn classify_cli_error_message(message: &str) -> ErrorCode {
     let lower = message.to_ascii_lowercase();
-    if lower.contains("unknown config key")
+    if message_is_timeout(&lower) {
+        ErrorCode::Runtime
+    } else if lower.contains("unknown config key")
         || lower.contains("unknown permission mode")
         || lower.contains("project path is not a directory")
     {
@@ -190,7 +322,9 @@ pub fn desktop_error_envelope(error: impl std::fmt::Display) -> ErrorEnvelope {
 
 pub fn classify_desktop_error_message(message: &str) -> ErrorCode {
     let lower = message.to_ascii_lowercase();
-    if lower.contains("path escapes project root")
+    if message_is_timeout(&lower) {
+        ErrorCode::Runtime
+    } else if lower.contains("path escapes project root")
         || lower.contains("path is not a file")
         || lower.contains("path is not a directory")
         || lower.contains("project path is not a directory")
@@ -281,5 +415,29 @@ mod tests {
                 .unwrap();
 
         assert_eq!(resolved, override_dir.path().canonicalize().unwrap());
+    }
+
+    #[test]
+    fn timeout_errors_classify_as_runtime() {
+        let cli = cli_error_envelope(&anyhow::anyhow!("run timed out after 300 seconds"));
+        let desktop = desktop_error_envelope("command timeout after 30 seconds");
+
+        assert_eq!(cli.code, ErrorCode::Runtime);
+        assert_eq!(desktop.code, ErrorCode::Runtime);
+    }
+
+    #[cfg(not(feature = "sqlite"))]
+    #[test]
+    fn session_store_reports_sqlite_unavailable_without_feature() {
+        let dir = tempdir().unwrap();
+        let mut config = AppConfig::default();
+        config.session.save_dir = dir.path().display().to_string();
+        config.session.storage = StorageBackend::Sqlite;
+
+        let error = session_store(&config).unwrap_err();
+
+        assert!(error
+            .to_string()
+            .contains("sqlite session storage is not enabled"));
     }
 }

@@ -69,6 +69,49 @@ pub struct FileChange {
     pub diff: Option<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum MutationOperation {
+    Write {
+        content: String,
+    },
+    Replace {
+        old_text: String,
+        new_text: String,
+        #[serde(default)]
+        replace_all: bool,
+    },
+    Patch {
+        patch: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MutationApplyRequest {
+    pub path: String,
+    pub mutation: MutationOperation,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_lines: Option<usize>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MutationPreview {
+    pub path: String,
+    pub changed: bool,
+    pub before_hash: String,
+    pub after_hash: String,
+    pub diff: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MutationApplyResult {
+    pub output: String,
+    pub preview: MutationPreview,
+    pub file_change: FileChange,
+}
+
 impl ToolResult {
     pub fn ok(output: impl Into<String>) -> Self {
         Self {

@@ -14,6 +14,10 @@ path = "src/main.rs"
 name = "opend_cli"
 path = "src/app.rs"
 
+[features]
+default = []
+sqlite = ["opend-app/sqlite", "opend-session/sqlite"]
+
 [dependencies]
 anyhow.workspace = true
 async-trait.workspace = true

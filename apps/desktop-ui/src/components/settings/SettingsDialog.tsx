@@ -1,0 +1,571 @@
+import { useCallback, useEffect, useState } from "react";
+import { X, Bot, Settings, Shield, Plug, Info } from "lucide-react";
+import { t } from "../../i18n";
+import type {
+  ModelProviderKind,
+  ModelSettingsScope,
+  ModelVariantDraft,
+  ProviderDraft,
+  ProviderSettingsInput,
+  ProviderSettingsSnapshot,
+  PermissionMode,
+  ThemeMode,
+  LocaleMode,
+} from "../../types";
+import { ModelForm } from "./ModelForm";
+import { ProviderForm } from "./ProviderForm";
+import { ProviderTree, type TreeSelection } from "./ProviderTree";
+
+export type SettingsCategory =
+  | "general"
+  | "model"
+  | "security"
+  | "plugins"
+  | "about";
+
+interface CategoryItem {
+  id: SettingsCategory;
+  label: string;
+  icon: React.ReactNode;
+}
+
+function categories(): CategoryItem[] {
+  return [
+    { id: "general", label: t("general"), icon: <Settings size={16} /> },
+    { id: "model", label: t("model"), icon: <Bot size={16} /> },
+    { id: "security", label: t("security"), icon: <Shield size={16} /> },
+    { id: "plugins", label: t("plugins"), icon: <Plug size={16} /> },
+    { id: "about", label: t("about"), icon: <Info size={16} /> },
+  ];
+}
+
+export function SettingsDialog({
+  settings,
+  scope,
+  result,
+  busy,
+  error,
+  permissionMode,
+  theme,
+  locale,
+  onScope,
+  onSave,
+  onTest,
+  onClose,
+  onPermissionModeChange,
+  onThemeChange,
+  onLocaleChange,
+}: {
+  settings?: ProviderSettingsSnapshot;
+  scope: ModelSettingsScope;
+  result: string;
+  busy: boolean;
+  error: string;
+  permissionMode: PermissionMode;
+  theme: ThemeMode;
+  locale: LocaleMode;
+  onScope: (scope: ModelSettingsScope) => void;
+  onSave: (input: ProviderSettingsInput) => void;
+  onTest: (input: ProviderSettingsInput) => void;
+  onClose: () => void;
+  onPermissionModeChange: (mode: PermissionMode) => void;
+  onThemeChange: () => void;
+  onLocaleChange: () => void;
+}) {
+  const [activeCategory, setActiveCategory] =
+    useState<SettingsCategory>("general");
+
+  return (
+    <div className="settings-dialog-backdrop" onClick={onClose}>
+      <div
+        className="settings-dialog"
+        onClick={(e) => e.stopPropagation()}
+        role="dialog"
+        aria-label={t("settings")}
+      >
+        <div className="settings-dialog-header">
+          <h2>{t("settings")}</h2>
+          <div className="settings-dialog-scope">
+            <button
+              type="button"
+              className={
+                scope === "global" ? "segmented-active" : "segmented"
+              }
+              onClick={() => onScope("global")}
+            >
+              {t("globalScope")}
+            </button>
+            <button
+              type="button"
+              className={
+                scope === "project" ? "segmented-active" : "segmented"
+              }
+              onClick={() => onScope("project")}
+            >
+              {t("projectScope")}
+            </button>
+          </div>
+          <button
+            type="button"
+            className="dialog-close-btn"
+            onClick={onClose}
+            aria-label={t("close")}
+          >
+            <X size={18} />
+          </button>
+        </div>
+
+        {(error || result) && (
+          <div className={`settings-banner ${error ? "error" : ""}`}>
+            {error || result}
+          </div>
+        )}
+
+        <div className="settings-dialog-body">
+          <nav className="settings-category-nav" aria-label="Settings categories">
+            {categories().map((cat) => (
+              <button
+                key={cat.id}
+                type="button"
+                className={
+                  activeCategory === cat.id
+                    ? "settings-category-item active"
+                    : "settings-category-item"
+                }
+                onClick={() => setActiveCategory(cat.id)}
+              >
+                {cat.icon}
+                <span>{cat.label}</span>
+              </button>
+            ))}
+          </nav>
+
+          <div className="settings-content-panel">
+            {activeCategory === "general" && (
+              <GeneralSettingsPanel
+                permissionMode={permissionMode}
+                theme={theme}
+                locale={locale}
+                onPermissionModeChange={onPermissionModeChange}
+                onThemeChange={onThemeChange}
+                onLocaleChange={onLocaleChange}
+              />
+            )}
+            {activeCategory === "model" && (
+              <ModelSettingsPanel
+                settings={settings}
+                scope={scope}
+                result={result}
+                busy={busy}
+                error={error}
+                onSave={onSave}
+                onTest={onTest}
+              />
+            )}
+            {activeCategory === "security" && <SecuritySettingsPanel />}
+            {activeCategory === "plugins" && <PluginsSettingsPanel />}
+            {activeCategory === "about" && (
+              <AboutSettingsPanel settings={settings} />
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function GeneralSettingsPanel({
+  permissionMode,
+  theme,
+  locale,
+  onPermissionModeChange,
+  onThemeChange,
+  onLocaleChange,
+}: {
+  permissionMode: PermissionMode;
+  theme: ThemeMode;
+  locale: LocaleMode;
+  onPermissionModeChange: (mode: PermissionMode) => void;
+  onThemeChange: () => void;
+  onLocaleChange: () => void;
+}) {
+  return (
+    <div className="settings-panel">
+      <div className="settings-section-title">
+        <h2>{t("general")}</h2>
+      </div>
+
+      <div className="settings-form-grid">
+        <label className="field">
+          <span className="field-label">{t("permissionMode")}</span>
+          <select
+            value={permissionMode}
+            onChange={(e) =>
+              onPermissionModeChange(e.target.value as PermissionMode)
+            }
+          >
+            <option value="ask">{t("permissionAsk")}</option>
+            <option value="plan">{t("permissionPlan")}</option>
+            <option value="auto">{t("permissionAuto")}</option>
+          </select>
+        </label>
+
+        <label className="field">
+          <span className="field-label">{t("theme")}</span>
+          <div className="row">
+            <button
+              type="button"
+              className={
+                theme === "light" ? "segmented-active" : "segmented"
+              }
+              onClick={onThemeChange}
+            >
+              {t("light")}
+            </button>
+            <button
+              type="button"
+              className={
+                theme === "dark" ? "segmented-active" : "segmented"
+              }
+              onClick={onThemeChange}
+            >
+              {t("dark")}
+            </button>
+          </div>
+        </label>
+
+        <label className="field">
+          <span className="field-label">{t("language")}</span>
+          <div className="row">
+            <button
+              type="button"
+              className={
+                locale === "zh-CN" ? "segmented-active" : "segmented"
+              }
+              onClick={onLocaleChange}
+            >
+              中文
+            </button>
+            <button
+              type="button"
+              className={
+                locale === "en-US" ? "segmented-active" : "segmented"
+              }
+              onClick={onLocaleChange}
+            >
+              English
+            </button>
+          </div>
+        </label>
+      </div>
+    </div>
+  );
+}
+
+function ModelSettingsPanel({
+  settings,
+  scope,
+  result,
+  busy,
+  error,
+  onSave,
+  onTest,
+}: {
+  settings?: ProviderSettingsSnapshot;
+  scope: ModelSettingsScope;
+  result: string;
+  busy: boolean;
+  error: string;
+  onSave: (input: ProviderSettingsInput) => void;
+  onTest: (input: ProviderSettingsInput) => void;
+}) {
+  const [providers, setProviders] = useState<ProviderDraft[]>([]);
+  const [activeProvider, setActiveProvider] = useState<string>();
+  const [activeModel, setActiveModel] = useState<string>();
+  const [selection, setSelection] = useState<TreeSelection>();
+  const [expandedProviders, setExpandedProviders] = useState<Set<string>>(
+    new Set(),
+  );
+  const [apiKeyEdits, setApiKeyEdits] = useState<Record<string, string>>({});
+  const [localError, setLocalError] = useState("");
+
+  useEffect(() => {
+    if (!settings) return;
+    setProviders(settings.providers.map((p) => ({ ...p, models: [...p.models] })));
+    setActiveProvider(settings.active_provider);
+    setActiveModel(settings.active_model);
+    setSelection(undefined);
+    setExpandedProviders(new Set(settings.providers.map((p) => p.name)));
+    setApiKeyEdits({});
+    setLocalError("");
+  }, [settings]);
+
+  const toggleExpand = useCallback((name: string) => {
+    setExpandedProviders((prev) => {
+      const next = new Set(prev);
+      if (next.has(name)) next.delete(name);
+      else next.add(name);
+      return next;
+    });
+  }, []);
+
+  function updateProvider(name: string, patch: Partial<ProviderDraft>) {
+    setProviders((prev) =>
+      prev.map((p) => (p.name === name ? { ...p, ...patch } : p)),
+    );
+  }
+
+  function updateModel(
+    providerName: string,
+    modelName: string,
+    patch: Partial<ModelVariantDraft>,
+  ) {
+    setProviders((prev) =>
+      prev.map((p) =>
+        p.name === providerName
+          ? {
+              ...p,
+              models: p.models.map((m) =>
+                m.name === modelName ? { ...m, ...patch } : m,
+              ),
+            }
+          : p,
+      ),
+    );
+  }
+
+  function handleAddProvider() {
+    const name = `provider-${providers.length + 1}`;
+    const newProvider: ProviderDraft = {
+      name,
+      kind: "openai-compatible" as ModelProviderKind,
+      api_key_present: false,
+      models: [],
+    };
+    setProviders((prev) => [...prev, newProvider]);
+    setExpandedProviders((prev) => new Set(prev).add(name));
+    setSelection({ kind: "provider", name });
+    setActiveProvider(name);
+  }
+
+  function handleDeleteProvider(name: string) {
+    setProviders((prev) => prev.filter((p) => p.name !== name));
+    if (activeProvider === name) {
+      setActiveProvider(undefined);
+      setActiveModel(undefined);
+    }
+    if (selection?.kind === "provider" && selection.name === name) {
+      setSelection(undefined);
+    } else if (
+      selection?.kind === "model" &&
+      selection.providerName === name
+    ) {
+      setSelection(undefined);
+    }
+  }
+
+  function handleAddModel(providerName: string) {
+    const provider = providers.find((p) => p.name === providerName);
+    if (!provider) return;
+    const name = `model-${provider.models.length + 1}`;
+    const newModel: ModelVariantDraft = { name };
+    updateProvider(providerName, {
+      models: [...provider.models, newModel],
+    });
+    setSelection({ kind: "model", providerName, modelName: name });
+    setActiveModel(name);
+  }
+
+  function handleDeleteModel(providerName: string, modelName: string) {
+    const provider = providers.find((p) => p.name === providerName);
+    if (!provider) return;
+    updateProvider(providerName, {
+      models: provider.models.filter((m) => m.name !== modelName),
+    });
+    if (activeModel === modelName) {
+      setActiveModel(undefined);
+    }
+    if (selection?.kind === "model" && selection.modelName === modelName) {
+      setSelection(undefined);
+    }
+  }
+
+  function buildInput(testProvider?: string, testModel?: string): ProviderSettingsInput {
+    return {
+      scope,
+      active_provider: testProvider ?? activeProvider,
+      active_model: testModel ?? activeModel,
+      providers: providers.map((p) => ({
+        name: p.name,
+        kind: p.kind,
+        api_base: p.api_base,
+        api_key: apiKeyEdits[p.name] ? apiKeyEdits[p.name] : undefined,
+        credential_provider: p.credential_provider,
+        http: p.http,
+        models: p.models.map((m) => ({
+          name: m.name,
+          temperature: m.temperature,
+          max_tokens: m.max_tokens,
+        })),
+      })),
+    };
+  }
+
+  function handleSave() {
+    onSave(buildInput());
+  }
+
+  function handleTest() {
+    const testProvider =
+      selection?.kind === "provider"
+        ? selection.name
+        : selection?.kind === "model"
+          ? selection.providerName
+          : activeProvider;
+    const testModel =
+      selection?.kind === "model" ? selection.modelName : activeModel;
+    onTest(buildInput(testProvider, testModel));
+  }
+
+  const selectedProvider =
+    selection?.kind === "provider"
+      ? providers.find((p) => p.name === selection.name)
+      : selection?.kind === "model"
+        ? providers.find((p) => p.name === selection.providerName)
+        : undefined;
+
+  const selectedModel =
+    selection?.kind === "model"
+      ? selectedProvider?.models.find((m) => m.name === selection.modelName)
+      : undefined;
+
+  return (
+    <div className="settings-panel model-settings-panel">
+      <div className="model-settings-header">
+        <div className="settings-section-title">
+          <h2>{t("modelConfiguration")}</h2>
+        </div>
+        <div className="settings-actions">
+          <button
+            type="button"
+            className="command"
+            onClick={handleTest}
+            disabled={busy}
+          >
+            {t("testConnection")}
+          </button>
+          <button
+            type="button"
+            className="command"
+            onClick={handleSave}
+            disabled={busy}
+          >
+            {t("save")}
+          </button>
+        </div>
+      </div>
+
+      {(error || localError) && (
+        <div className="settings-banner error">{error || localError}</div>
+      )}
+      {result && <div className="settings-banner">{result}</div>}
+
+      <div className="model-settings-body">
+        <ProviderTree
+          providers={providers}
+          activeProvider={activeProvider}
+          activeModel={activeModel}
+          selection={selection}
+          expandedProviders={expandedProviders}
+          onSelect={setSelection}
+          onToggleExpand={toggleExpand}
+          onAddProvider={handleAddProvider}
+          onAddModel={handleAddModel}
+          onDeleteProvider={handleDeleteProvider}
+          onDeleteModel={handleDeleteModel}
+        />
+        <div className="settings-editor-panel">
+          {selection?.kind === "provider" && selectedProvider ? (
+            <ProviderForm
+              draft={selectedProvider}
+              onChange={(patch) => updateProvider(selectedProvider.name, patch)}
+            />
+          ) : selection?.kind === "model" && selectedModel && selectedProvider ? (
+            <ModelForm
+              draft={selectedModel}
+              onChange={(patch) =>
+                updateModel(selectedProvider.name, selectedModel.name, patch)
+              }
+            />
+          ) : (
+            <div className="settings-placeholder">
+              {t("selectProvider")}
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function SecuritySettingsPanel() {
+  return (
+    <div className="settings-panel">
+      <div className="settings-section-title">
+        <h2>{t("security")}</h2>
+      </div>
+      <div className="settings-placeholder">
+        <p>{t("securitySettingsPlaceholder")}</p>
+      </div>
+    </div>
+  );
+}
+
+function PluginsSettingsPanel() {
+  return (
+    <div className="settings-panel">
+      <div className="settings-section-title">
+        <h2>{t("plugins")}</h2>
+      </div>
+      <div className="settings-placeholder">
+        <p>{t("pluginsSettingsPlaceholder")}</p>
+      </div>
+    </div>
+  );
+}
+
+function AboutSettingsPanel({
+  settings,
+}: {
+  settings?: ProviderSettingsSnapshot;
+}) {
+  return (
+    <div className="settings-panel">
+      <div className="settings-section-title">
+        <h2>{t("about")}</h2>
+      </div>
+      <div className="settings-form-grid">
+        {settings && (
+          <>
+            <div className="field">
+              <span className="field-label">{t("configFile")}</span>
+              <div className="item-meta">{settings.config_path}</div>
+            </div>
+            <div className="field">
+              <span className="field-label">{t("activeProvider")}</span>
+              <div className="item-meta">
+                {settings.active_provider ?? `<${t("none")}>`}
+              </div>
+            </div>
+            <div className="field">
+              <span className="field-label">{t("activeModel")}</span>
+              <div className="item-meta">
+                {settings.active_model ?? `<${t("none")}>`}
+              </div>
+            </div>
+          </>
+        )}
+      </div>
+    </div>
+  );
+}

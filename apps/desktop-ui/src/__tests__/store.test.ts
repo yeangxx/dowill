@@ -63,6 +63,9 @@ describe("workbench state", () => {
   });
 
   it("falls back to matchMedia when no theme override exists", () => {
+    vi.stubGlobal("matchMedia", vi.fn().mockReturnValue({ matches: false }));
+    expect(getInitialTheme()).toBe("light");
+
     vi.stubGlobal("matchMedia", vi.fn().mockReturnValue({ matches: true }));
     expect(getInitialTheme()).toBe("dark");
     vi.unstubAllGlobals();

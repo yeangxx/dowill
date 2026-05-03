@@ -1,6 +1,10 @@
 //! Configuration models and loading helpers.
 
-use opend_protocol::{PermissionMode, ToolDefinition};
+use chrono::{DateTime, Utc};
+use opend_protocol::{
+    Action, PermissionDecision, PermissionMode, PermissionRequest, PermissionRisk, PermissionRule,
+    PermissionRuleAction, PermissionRuleEffect, PermissionRuleScope, ToolDefinition,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::{
@@ -55,81 +59,218 @@ pub struct AppConfig {
     pub session: SessionConfig,
     #[serde(default)]
     pub hooks: HookConfig,
+    #[serde(default)]
+    pub agent: AgentConfig,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct ModelConfig {
-    pub default: String,
-    #[serde(default)]
-    pub api_base: Option<String>,
-    #[serde(default, skip_serializing)]
-    pub api_key: Option<String>,
-    pub temperature: f32,
-    pub max_tokens: u32,
-    #[serde(default)]
-    pub router: BTreeMap<String, String>,
-    #[serde(default)]
-    pub pricing: BTreeMap<String, ModelPricingConfig>,
-    #[serde(default)]
-    pub active_profile: Option<String>,
-    #[serde(default)]
-    pub profiles: BTreeMap<String, ModelProfile>,
+pub struct AgentConfig {
+    /// Maximum number of *productive* tool-execution rounds per agent run.
+    /// Narration retries and invalid-tool-call overhead do not count against this budget.
+    ///
+    /// 100 is sufficient for virtually all real-world tasks.
+    /// For very large codebases or long multi-step automations, increase this value:
+    ///
+    /// ```yaml
+    /// agent:
+    ///   max_iterations: 200
+    /// ```
+    #[serde(default = "default_max_iterations")]
+    pub max_iterations: usize,
 }
 
-impl Default for ModelConfig {
+fn default_max_iterations() -> usize {
+    100
+}
+
+impl Default for AgentConfig {
     fn default() -> Self {
         Self {
-            default: "gpt-4o".to_owned(),
-            api_base: None,
-            api_key: None,
-            temperature: 0.0,
-            max_tokens: 4096,
-            router: BTreeMap::new(),
-            pricing: BTreeMap::new(),
-            active_profile: None,
-            profiles: BTreeMap::new(),
-        }
-    }
-}
-
-impl ModelConfig {
-    pub fn resolved(&self) -> ResolvedModelConfig {
-        let profile = self
-            .active_profile
-            .as_deref()
-            .and_then(|name| self.profiles.get(name));
-        ResolvedModelConfig {
-            default: profile
-                .and_then(|profile| profile.default.clone())
-                .unwrap_or_else(|| self.default.clone()),
-            api_base: profile
-                .and_then(|profile| profile.api_base.clone())
-                .or_else(|| self.api_base.clone()),
-            api_key: profile
-                .and_then(|profile| profile.api_key.clone())
-                .or_else(|| self.api_key.clone()),
-            temperature: profile
-                .and_then(|profile| profile.temperature)
-                .unwrap_or(self.temperature),
-            max_tokens: profile
-                .and_then(|profile| profile.max_tokens)
-                .unwrap_or(self.max_tokens),
+            max_iterations: default_max_iterations(),
         }
     }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct ModelProfile {
+pub struct ModelConfig {
     #[serde(default)]
-    pub default: Option<String>,
+    pub active_provider: Option<String>,
+    #[serde(default)]
+    pub active_model: Option<String>,
+    #[serde(default)]
+    pub providers: BTreeMap<String, ProviderConfig>,
+    #[serde(default)]
+    pub router: BTreeMap<String, String>,
+    #[serde(default)]
+    pub pricing: BTreeMap<String, ModelPricingConfig>,
+}
+
+impl ModelConfig {
+    pub fn resolved(&self) -> ResolvedModelConfig {
+        let provider_name = self
+            .active_provider
+            .as_deref()
+            .or_else(|| self.providers.keys().next().map(|s| s.as_str()))
+            .unwrap_or("");
+        let provider = self.providers.get(provider_name);
+
+        let (provider_cfg, model_name) = match provider {
+            Some(p) => {
+                let mn = self
+                    .active_model
+                    .as_deref()
+                    .or_else(|| p.models.keys().next().map(|s| s.as_str()))
+                    .unwrap_or("");
+                (p, mn.to_owned())
+            }
+            None => (
+                &ProviderConfig::default(),
+                self.active_model.clone().unwrap_or_default(),
+            ),
+        };
+
+        let variant = provider_cfg
+            .models
+            .get(&model_name)
+            .or_else(|| provider_cfg.models.values().next());
+
+        ResolvedModelConfig {
+            default: if model_name.is_empty() {
+                "gpt-4o".to_owned()
+            } else {
+                model_name
+            },
+            provider: provider_cfg.kind.clone(),
+            credential_provider: provider_cfg.credential_provider.clone(),
+            api_base: provider_cfg.api_base.clone(),
+            api_key: provider_cfg.api_key.clone(),
+            temperature: variant.and_then(|v| v.temperature).unwrap_or(0.0),
+            max_tokens: variant.and_then(|v| v.max_tokens).unwrap_or(4096),
+            http: provider_cfg.http.clone(),
+            timeout_secs: provider_cfg.timeout_secs,
+            stream_chunk_timeout_secs: provider_cfg.stream_chunk_timeout_secs,
+            max_retries: provider_cfg.max_retries,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ProviderConfig {
+    #[serde(default)]
+    pub kind: ModelProviderKind,
     #[serde(default)]
     pub api_base: Option<String>,
     #[serde(default, skip_serializing)]
     pub api_key: Option<String>,
     #[serde(default)]
+    pub credential_provider: Option<String>,
+    #[serde(default)]
+    pub http: Option<HttpModelTemplate>,
+    #[serde(default)]
+    pub models: BTreeMap<String, ModelVariant>,
+    /// Overall request timeout in seconds. Defaults to 120.
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+    /// Maximum seconds to wait between stream chunks. Defaults to 120.
+    #[serde(default)]
+    pub stream_chunk_timeout_secs: Option<u64>,
+    /// Maximum number of retry attempts on transient errors. Defaults to 3.
+    #[serde(default)]
+    pub max_retries: Option<usize>,
+}
+
+impl Default for ProviderConfig {
+    fn default() -> Self {
+        Self {
+            kind: ModelProviderKind::OpenAiCompatible,
+            api_base: None,
+            api_key: None,
+            credential_provider: None,
+            http: None,
+            models: BTreeMap::new(),
+            timeout_secs: None,
+            stream_chunk_timeout_secs: None,
+            max_retries: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ModelVariant {
+    #[serde(default)]
     pub temperature: Option<f32>,
     #[serde(default)]
     pub max_tokens: Option<u32>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ModelProviderKind {
+    #[default]
+    #[serde(
+        rename = "openai-compatible",
+        alias = "openai_compatible",
+        alias = "openai"
+    )]
+    OpenAiCompatible,
+    #[serde(rename = "custom-http", alias = "custom_http", alias = "http")]
+    CustomHttp,
+    #[serde(rename = "openai-responses", alias = "openai_responses")]
+    OpenAiResponses,
+}
+
+impl ModelProviderKind {
+    pub fn credential_provider_name(&self) -> &'static str {
+        match self {
+            Self::OpenAiCompatible => "openai-compatible",
+            Self::CustomHttp => "custom-http",
+            Self::OpenAiResponses => "openai-responses",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HttpModelTemplate {
+    #[serde(default = "default_http_method")]
+    pub method: String,
+    pub url: String,
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
+    #[serde(default)]
+    pub body: Value,
+    #[serde(default)]
+    pub response: HttpModelResponseMapping,
+}
+
+impl Default for HttpModelTemplate {
+    fn default() -> Self {
+        Self {
+            method: default_http_method(),
+            url: String::new(),
+            headers: BTreeMap::new(),
+            body: Value::Object(Map::new()),
+            response: HttpModelResponseMapping::default(),
+        }
+    }
+}
+
+fn default_http_method() -> String {
+    "POST".to_owned()
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HttpModelResponseMapping {
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub tool_calls: Option<String>,
+    #[serde(default)]
+    pub finish_reason: Option<String>,
+    #[serde(default)]
+    pub input_tokens: Option<String>,
+    #[serde(default)]
+    pub output_tokens: Option<String>,
+    #[serde(default)]
+    pub total_tokens: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -141,18 +282,32 @@ pub struct ModelPricingConfig {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ResolvedModelConfig {
     pub default: String,
+    pub provider: ModelProviderKind,
+    pub credential_provider: Option<String>,
     pub api_base: Option<String>,
     pub api_key: Option<String>,
     pub temperature: f32,
     pub max_tokens: u32,
+    pub http: Option<HttpModelTemplate>,
+    pub timeout_secs: Option<u64>,
+    pub stream_chunk_timeout_secs: Option<u64>,
+    pub max_retries: Option<usize>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ModelProfileSummary {
+pub struct ProviderSummary {
     pub name: String,
-    pub model: String,
+    pub kind: ModelProviderKind,
+    pub credential_provider: Option<String>,
     pub api_base: Option<String>,
     pub has_api_key: bool,
+    pub active: bool,
+    pub models: Vec<ModelVariantSummary>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelVariantSummary {
+    pub name: String,
     pub active: bool,
 }
 
@@ -174,19 +329,23 @@ pub struct ModelDiagnostic {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelCalibrationPatch {
-    pub active_profile: Option<String>,
+    pub active_provider: Option<String>,
+    pub active_model: Option<String>,
     pub reason: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelDiagnosticReport {
-    pub active_profile: Option<String>,
+    pub active_provider: Option<String>,
+    pub active_model: Option<String>,
+    pub provider: ModelProviderKind,
+    pub credential_provider: Option<String>,
     pub resolved_model: String,
     pub api_base: Option<String>,
     pub temperature: String,
     pub max_tokens: u32,
     pub credential_source: String,
-    pub profiles: Vec<ModelProfileSummary>,
+    pub providers: Vec<ProviderSummary>,
     pub diagnostics: Vec<ModelDiagnostic>,
     pub calibration: Option<ModelCalibrationPatch>,
 }
@@ -203,24 +362,29 @@ pub struct ErrorDiagnostic {
     pub global_config_path: Option<String>,
 }
 
-pub fn model_profile_summaries(config: &AppConfig) -> Vec<ModelProfileSummary> {
-    let active = config.model.active_profile.as_deref();
+pub fn provider_summaries(config: &AppConfig) -> Vec<ProviderSummary> {
+    let active_provider = config.model.active_provider.as_deref();
+    let active_model = config.model.active_model.as_deref();
     config
         .model
-        .profiles
+        .providers
         .iter()
-        .map(|(name, profile)| ModelProfileSummary {
+        .map(|(name, provider)| ProviderSummary {
             name: name.clone(),
-            model: profile
-                .default
-                .clone()
-                .unwrap_or_else(|| config.model.default.clone()),
-            api_base: profile
-                .api_base
-                .clone()
-                .or_else(|| config.model.api_base.clone()),
-            has_api_key: profile.api_key.is_some() || config.model.api_key.is_some(),
-            active: active == Some(name.as_str()),
+            kind: provider.kind.clone(),
+            credential_provider: provider.credential_provider.clone(),
+            api_base: provider.api_base.clone(),
+            has_api_key: provider.api_key.is_some(),
+            active: active_provider == Some(name.as_str()),
+            models: provider
+                .models
+                .keys()
+                .map(|model_name| ModelVariantSummary {
+                    name: model_name.clone(),
+                    active: active_provider == Some(name.as_str())
+                        && active_model == Some(model_name.as_str()),
+                })
+                .collect(),
         })
         .collect()
 }
@@ -231,34 +395,46 @@ pub fn diagnose_model_config(
     tools: &[ToolDefinition],
 ) -> ModelDiagnosticReport {
     let resolved = config.model.resolved();
+    let credential_source = credential_source.into();
     let mut diagnostics = Vec::new();
     let mut calibration = None;
 
-    if let Some(active_profile) = &config.model.active_profile {
-        if !config.model.profiles.contains_key(active_profile) {
-            let suggested = config.model.profiles.keys().next().cloned();
+    if let Some(active_provider) = &config.model.active_provider {
+        if !config.model.providers.contains_key(active_provider) {
+            let suggested = config.model.providers.keys().next().cloned();
             let recommended_fix = suggested
                 .as_ref()
-                .map(|name| format!("set model.active_profile to {name}"))
+                .map(|name| format!("set model.active_provider to {name}"))
                 .unwrap_or_else(|| {
-                    "remove model.active_profile or add a matching profile".to_owned()
+                    "remove model.active_provider or add a matching provider".to_owned()
                 });
             diagnostics.push(ModelDiagnostic {
                 severity: DiagnosticSeverity::Warning,
-                code: "active_profile_missing".to_owned(),
-                summary: format!("active_profile `{active_profile}` does not exist"),
+                code: "active_provider_missing".to_owned(),
+                summary: format!("active_provider `{active_provider}` does not exist"),
                 recommended_fix: recommended_fix.clone(),
             });
-            if let Some(active_profile) = suggested {
+            if let Some(suggested_provider) = suggested {
+                let suggested_model = config
+                    .model
+                    .providers
+                    .get(&suggested_provider)
+                    .and_then(|p| p.models.keys().next().cloned());
                 calibration = Some(ModelCalibrationPatch {
-                    active_profile: Some(active_profile),
-                    reason: "active profile is missing".to_owned(),
+                    active_provider: Some(suggested_provider),
+                    active_model: suggested_model,
+                    reason: "active provider is missing".to_owned(),
                 });
             }
         }
     }
 
-    if resolved.api_key.as_deref().unwrap_or_default().is_empty() {
+    if matches!(
+        resolved.provider,
+        ModelProviderKind::OpenAiCompatible | ModelProviderKind::OpenAiResponses
+    ) && credential_source == "missing"
+        && resolved.api_key.as_deref().unwrap_or_default().is_empty()
+    {
         diagnostics.push(ModelDiagnostic {
             severity: DiagnosticSeverity::Error,
             code: "credential_missing".to_owned(),
@@ -285,13 +461,16 @@ pub fn diagnose_model_config(
     }
 
     ModelDiagnosticReport {
-        active_profile: config.model.active_profile.clone(),
+        active_provider: config.model.active_provider.clone(),
+        active_model: config.model.active_model.clone(),
+        provider: resolved.provider,
+        credential_provider: resolved.credential_provider,
         resolved_model: resolved.default,
         api_base: resolved.api_base,
         temperature: resolved.temperature.to_string(),
         max_tokens: resolved.max_tokens,
-        credential_source: credential_source.into(),
-        profiles: model_profile_summaries(config),
+        credential_source,
+        providers: provider_summaries(config),
         diagnostics,
         calibration,
     }
@@ -311,6 +490,19 @@ pub fn explain_error_text(
             summary: "A run is already in progress for this session.".to_owned(),
             likely_cause: "The previous agent run has not finished yet. Only one run can be active per session at a time.".to_owned(),
             recommended_fix: "Wait for the current run to complete, or cancel it before sending a new message.".to_owned(),
+            config_path,
+            global_config_path,
+        }
+    } else if lower.contains("timed out") || lower.contains("timeout") {
+        ErrorDiagnostic {
+            category: "timeout".to_owned(),
+            summary: "The operation timed out before it finished.".to_owned(),
+            likely_cause:
+                "A model request, local command, permission wait, or agent run exceeded its configured deadline."
+                    .to_owned(),
+            recommended_fix:
+                "Retry the run, then inspect the latest session logs for the slow step if it repeats."
+                    .to_owned(),
             config_path,
             global_config_path,
         }
@@ -369,19 +561,7 @@ pub fn explain_error_text(
             category: "model_not_found".to_owned(),
             summary: "The configured model was not found.".to_owned(),
             likely_cause: "The model name is wrong for the active api_base/profile.".to_owned(),
-            recommended_fix: "Run `opend model profiles` and set model.default or model.active_profile to a known working value.".to_owned(),
-            config_path,
-            global_config_path: global_config_path.clone(),
-        }
-    } else if lower.contains("active_profile") || lower.contains("profile") {
-        ErrorDiagnostic {
-            category: "profile".to_owned(),
-            summary: "Model profile configuration looks inconsistent.".to_owned(),
-            likely_cause:
-                "The active profile may not exist or may be missing model/api_base settings."
-                    .to_owned(),
-            recommended_fix:
-                "Run `opend model calibrate --apply` to apply the suggested profile fix.".to_owned(),
+            recommended_fix: "Run `opend model providers` and set model.active_provider/active_model to a known working value.".to_owned(),
             config_path,
             global_config_path: global_config_path.clone(),
         }
@@ -398,12 +578,52 @@ pub fn explain_error_text(
             config_path,
             global_config_path: global_config_path.clone(),
         }
+    } else if lower.contains("active_provider") || lower.contains("provider") {
+        ErrorDiagnostic {
+            category: "provider".to_owned(),
+            summary: "Model provider configuration looks inconsistent.".to_owned(),
+            likely_cause:
+                "The active provider may not exist or may be missing model/api_base settings."
+                    .to_owned(),
+            recommended_fix:
+                "Run `opend model calibrate --apply` to apply the suggested provider fix."
+                    .to_owned(),
+            config_path,
+            global_config_path: global_config_path.clone(),
+        }
     } else if lower.contains("permission denied") {
         ErrorDiagnostic {
             category: "permission".to_owned(),
             summary: "A tool call was denied by permissions.".to_owned(),
             likely_cause: "The requested action needs explicit approval or is classified as dangerous.".to_owned(),
             recommended_fix: "Review the permission prompt, use session allow when appropriate, or change permission mode intentionally.".to_owned(),
+            config_path,
+            global_config_path: global_config_path.clone(),
+        }
+    } else if lower.contains("max iterations") || lower.contains("max_iterations") {
+        ErrorDiagnostic {
+            category: "max_iterations".to_owned(),
+            summary: "The agent ran out of allowed tool-call iterations.".to_owned(),
+            likely_cause: "The model kept calling tools without completing the task within the iteration limit. This can happen when tools keep failing, the model is confused about available tools, or the task is too complex for one run.".to_owned(),
+            recommended_fix: "Check the session timeline for the failing tool calls. If the model was calling unknown or empty-named tools, try a different model provider. If the task is genuinely complex, consider breaking it into smaller steps.".to_owned(),
+            config_path,
+            global_config_path: global_config_path.clone(),
+        }
+    } else if lower.contains("failed") && lower.contains("identical arguments") {
+        ErrorDiagnostic {
+            category: "repeated_tool_failure".to_owned(),
+            summary: "The same tool call with identical arguments failed repeatedly.".to_owned(),
+            likely_cause: "The tool keeps failing for the same reason — the model is not adapting its approach.".to_owned(),
+            recommended_fix: "Check the session timeline for the specific error. The tool arguments or the target path/command may be fundamentally incorrect.".to_owned(),
+            config_path,
+            global_config_path: global_config_path.clone(),
+        }
+    } else if lower.contains("malformed") || lower.contains("empty name") {
+        ErrorDiagnostic {
+            category: "malformed_response".to_owned(),
+            summary: "The model returned an invalid tool call.".to_owned(),
+            likely_cause: "The model provider returned a tool call without a function name, possibly because it does not fully support function calling or the response was truncated.".to_owned(),
+            recommended_fix: "Try a different model provider that fully supports OpenAI function calling, or switch to a model with better tool-use capabilities.".to_owned(),
             config_path,
             global_config_path: global_config_path.clone(),
         }
@@ -438,6 +658,8 @@ pub struct PermissionConfig {
     pub auto_allow: Vec<String>,
     #[serde(default)]
     pub denied_commands: Vec<String>,
+    #[serde(default)]
+    pub rules: Vec<PermissionRule>,
 }
 
 impl Default for PermissionConfig {
@@ -457,8 +679,173 @@ impl Default for PermissionConfig {
                 "mkfs".to_owned(),
                 "dd if=".to_owned(),
             ],
+            rules: Vec::new(),
         }
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PermissionRuleMatch {
+    pub rule_id: String,
+    pub effect: PermissionRuleEffect,
+    pub scope: PermissionRuleScope,
+    pub decision: PermissionDecision,
+}
+
+pub fn evaluate_permission_rules(
+    request: &PermissionRequest,
+    rules: &[PermissionRule],
+    now: DateTime<Utc>,
+) -> Option<PermissionRuleMatch> {
+    let mut allow_match = None;
+    for rule in rules {
+        if !permission_rule_matches(request, rule, now) {
+            continue;
+        }
+        let matched = PermissionRuleMatch {
+            rule_id: rule.id.clone(),
+            effect: rule.effect,
+            scope: rule.scope,
+            decision: match rule.effect {
+                PermissionRuleEffect::Allow => PermissionDecision::Allow,
+                PermissionRuleEffect::Deny => PermissionDecision::Deny,
+            },
+        };
+        if rule.effect == PermissionRuleEffect::Deny {
+            return Some(matched);
+        }
+        allow_match.get_or_insert(matched);
+    }
+    allow_match
+}
+
+fn permission_rule_matches(
+    request: &PermissionRequest,
+    rule: &PermissionRule,
+    now: DateTime<Utc>,
+) -> bool {
+    if rule.expires_at.is_some_and(|expires_at| expires_at <= now) {
+        return false;
+    }
+    if let Some(tool) = &rule.tool {
+        if tool_name(request).as_deref() != Some(tool.as_str()) {
+            return false;
+        }
+    }
+    if let Some(action) = rule.action {
+        if action_kind(&request.action) != action {
+            return false;
+        }
+    }
+    if let Some(risk_max) = rule.risk_max {
+        if risk_rank(request.risk) > risk_rank(risk_max) {
+            return false;
+        }
+    }
+    if let Some(pattern) = &rule.path_pattern {
+        let Some(path) = action_path(&request.action) else {
+            return false;
+        };
+        if !pattern_matches(pattern, &path) {
+            return false;
+        }
+    }
+    if let Some(pattern) = &rule.command_pattern {
+        let Some(command) = action_command(&request.action) else {
+            return false;
+        };
+        if !pattern_matches(pattern, &command) {
+            return false;
+        }
+    }
+    true
+}
+
+fn action_kind(action: &Action) -> PermissionRuleAction {
+    match action {
+        Action::Read { .. } => PermissionRuleAction::Read,
+        Action::Write { .. } => PermissionRuleAction::Write,
+        Action::Patch { .. } => PermissionRuleAction::Patch,
+        Action::Shell { .. } => PermissionRuleAction::Shell,
+        Action::Plugin { .. } => PermissionRuleAction::Plugin,
+        Action::ToolCall { .. } => PermissionRuleAction::ToolCall,
+        Action::FileWrite { .. } => PermissionRuleAction::FileWrite,
+        Action::Command { .. } => PermissionRuleAction::Command,
+    }
+}
+
+fn action_path(action: &Action) -> Option<String> {
+    match action {
+        Action::Read { target } => Some(target.clone()),
+        Action::Write { path } | Action::Patch { path } | Action::FileWrite { path } => {
+            Some(path.clone())
+        }
+        _ => None,
+    }
+}
+
+fn action_command(action: &Action) -> Option<String> {
+    match action {
+        Action::Shell { command } => Some(command.clone()),
+        Action::Command { command, .. } => Some(command.join(" ")),
+        _ => None,
+    }
+}
+
+fn tool_name(request: &PermissionRequest) -> Option<String> {
+    request
+        .context
+        .get("tool_name")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned)
+}
+
+fn risk_rank(risk: PermissionRisk) -> u8 {
+    match risk {
+        PermissionRisk::Read => 0,
+        PermissionRisk::Write => 1,
+        PermissionRisk::Execute => 2,
+        PermissionRisk::Dangerous => 3,
+    }
+}
+
+fn pattern_matches(pattern: &str, value: &str) -> bool {
+    if pattern == "*" {
+        return true;
+    }
+    if !pattern.contains('*') {
+        return pattern == value || value.contains(pattern);
+    }
+
+    let mut rest = value;
+    let mut parts = pattern.split('*').peekable();
+    let starts_with_wildcard = pattern.starts_with('*');
+    let ends_with_wildcard = pattern.ends_with('*');
+    let first = parts.next().unwrap_or_default();
+    if !starts_with_wildcard {
+        if !rest.starts_with(first) {
+            return false;
+        }
+        rest = &rest[first.len()..];
+    } else if let Some(index) = rest.find(first) {
+        rest = &rest[index + first.len()..];
+    } else {
+        return false;
+    }
+
+    let mut last_non_empty = first;
+    for part in parts {
+        if part.is_empty() {
+            continue;
+        }
+        last_non_empty = part;
+        let Some(index) = rest.find(part) else {
+            return false;
+        };
+        rest = &rest[index + part.len()..];
+    }
+
+    ends_with_wildcard || value.ends_with(last_non_empty)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -539,11 +926,11 @@ impl ConfigLoader {
 
         let paths = Self::paths(project_path)?;
         merge_value(&mut merged, load_optional_config(&paths.global)?);
+        if let Some(project_config) = paths.project.as_deref() {
+            merge_value(&mut merged, load_optional_config(project_config)?);
+        }
 
-        // Project config disabled — all settings come from global config only.
-        // if let Some(project_config) = paths.project.as_deref() {
-        //     merge_value(&mut merged, load_optional_config(project_config)?);
-        // }
+        migrate_model_config(&mut merged);
 
         merge_value(&mut merged, parse_env_overrides());
 
@@ -560,6 +947,237 @@ impl ConfigLoader {
             project_path.map(|path| normalize_config_path(path.join(PROJECT_CONFIG_RELATIVE_PATH)));
         Ok(ConfigPaths { global, project })
     }
+}
+
+/// Migrate old `model` config format (flat + profiles) to new provider → model hierarchy.
+/// Old: `{ default, provider, api_base, ..., active_profile, profiles: { ... } }`
+/// New: `{ active_provider, active_model, providers: { ... } }`
+fn migrate_model_config(merged: &mut Value) {
+    let model = match merged.get_mut("model") {
+        Some(m) => m,
+        None => return,
+    };
+
+    // Already in new format if "providers" key exists AND no old keys present
+    let has_providers = model
+        .get("providers")
+        .and_then(Value::as_object)
+        .is_some_and(|m| !m.is_empty());
+    let has_old_default = model.get("default").is_some();
+    let has_old_profiles = model
+        .get("profiles")
+        .and_then(Value::as_object)
+        .is_some_and(|m| !m.is_empty());
+    let has_old_active_profile = model.get("active_profile").is_some();
+
+    if has_providers && !has_old_default && !has_old_profiles && !has_old_active_profile {
+        return;
+    }
+
+    // If providers already exist alongside old keys, preserve providers and only clean old keys
+    if has_providers {
+        if let Some(model) = merged.get_mut("model").and_then(|m| m.as_object_mut()) {
+            // Derive active_provider from old active_profile if not already set
+            if !model.contains_key("active_provider")
+                || model
+                    .get("active_provider")
+                    .and_then(Value::as_str)
+                    .is_none()
+            {
+                if let Some(ap) = model.get("active_profile").and_then(Value::as_str) {
+                    model.insert("active_provider".to_owned(), Value::from(ap.to_owned()));
+                } else if let Some(first) = model
+                    .get("providers")
+                    .and_then(Value::as_object)
+                    .and_then(|m| m.keys().next())
+                {
+                    model.insert("active_provider".to_owned(), Value::from(first.to_owned()));
+                }
+            }
+            // Derive active_model from the active provider's first model if not already set
+            if !model.contains_key("active_model")
+                || model.get("active_model").and_then(Value::as_str).is_none()
+            {
+                let provider_name = model
+                    .get("active_provider")
+                    .and_then(Value::as_str)
+                    .map(|s| s.to_owned());
+                let first_model = provider_name.as_deref().and_then(|pn| {
+                    model
+                        .get("providers")
+                        .and_then(Value::as_object)
+                        .and_then(|p| p.get(pn))
+                        .and_then(Value::as_object)
+                        .and_then(|p| p.get("models"))
+                        .and_then(Value::as_object)
+                        .and_then(|m| m.keys().next())
+                });
+                if let Some(fm) = first_model {
+                    model.insert("active_model".to_owned(), Value::from(fm.to_owned()));
+                }
+            }
+            // Remove old-format keys
+            for key in [
+                "default",
+                "provider",
+                "api_base",
+                "api_key",
+                "credential_provider",
+                "temperature",
+                "max_tokens",
+                "http",
+                "active_profile",
+                "profiles",
+            ] {
+                model.remove(key);
+            }
+        }
+        return;
+    }
+
+    if !has_old_default && !has_old_profiles && !has_old_active_profile {
+        return;
+    }
+
+    let default = model
+        .get("default")
+        .and_then(Value::as_str)
+        .unwrap_or("gpt-4o");
+    let provider = model
+        .get("provider")
+        .and_then(Value::as_str)
+        .unwrap_or("openai-compatible");
+    let api_base = model.get("api_base").and_then(Value::as_str);
+    let api_key = model.get("api_key").and_then(Value::as_str);
+    let credential_provider = model.get("credential_provider").and_then(Value::as_str);
+    let temperature = model.get("temperature").and_then(|v| v.as_f64());
+    let max_tokens = model.get("max_tokens").and_then(|v| v.as_u64());
+    let http = model.get("http").cloned().filter(|v| !v.is_null());
+    let active_profile = model
+        .get("active_profile")
+        .and_then(Value::as_str)
+        .map(|s| s.to_owned());
+
+    let profiles = model
+        .get("profiles")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+
+    let mut providers = Map::new();
+
+    // Create "default" provider from root-level settings
+    let mut root_models = Map::new();
+    let mut root_variant = Map::new();
+    if let Some(t) = temperature {
+        root_variant.insert("temperature".to_owned(), Value::from(t));
+    }
+    if let Some(t) = max_tokens {
+        root_variant.insert("max_tokens".to_owned(), Value::from(t));
+    }
+    root_models.insert(default.to_owned(), Value::Object(root_variant));
+
+    let mut root_provider = Map::new();
+    root_provider.insert("kind".to_owned(), Value::from(provider));
+    if let Some(v) = api_base {
+        root_provider.insert("api_base".to_owned(), Value::from(v));
+    }
+    if let Some(v) = api_key {
+        root_provider.insert("api_key".to_owned(), Value::from(v));
+    }
+    if let Some(v) = credential_provider {
+        root_provider.insert("credential_provider".to_owned(), Value::from(v));
+    }
+    if let Some(ref v) = http {
+        root_provider.insert("http".to_owned(), v.clone());
+    }
+    root_provider.insert("models".to_owned(), Value::Object(root_models));
+    providers.insert("default".to_owned(), Value::Object(root_provider));
+
+    // Migrate each old profile as a new provider
+    for (profile_name, profile_value) in &profiles {
+        let p = match profile_value {
+            Value::Object(m) => m,
+            _ => continue,
+        };
+
+        let profile_default = p.get("default").and_then(Value::as_str).unwrap_or(default);
+        let profile_provider = p
+            .get("provider")
+            .and_then(Value::as_str)
+            .unwrap_or(provider);
+        let profile_api_base = p.get("api_base").and_then(Value::as_str).or(api_base);
+        let profile_api_key = p.get("api_key").and_then(Value::as_str).or(api_key);
+        let profile_credential = p
+            .get("credential_provider")
+            .and_then(Value::as_str)
+            .or(credential_provider);
+        let profile_temp = p
+            .get("temperature")
+            .and_then(|v| v.as_f64())
+            .or(temperature);
+        let profile_max = p.get("max_tokens").and_then(|v| v.as_u64()).or(max_tokens);
+        let profile_http = p
+            .get("http")
+            .cloned()
+            .filter(|v| !v.is_null())
+            .or_else(|| http.clone());
+
+        let mut m = Map::new();
+        let mut variant = Map::new();
+        if let Some(t) = profile_temp {
+            variant.insert("temperature".to_owned(), Value::from(t));
+        }
+        if let Some(t) = profile_max {
+            variant.insert("max_tokens".to_owned(), Value::from(t));
+        }
+        m.insert(profile_default.to_owned(), Value::Object(variant));
+
+        let mut prov = Map::new();
+        prov.insert("kind".to_owned(), Value::from(profile_provider));
+        if let Some(v) = profile_api_base {
+            prov.insert("api_base".to_owned(), Value::from(v));
+        }
+        if let Some(v) = profile_api_key {
+            prov.insert("api_key".to_owned(), Value::from(v));
+        }
+        if let Some(v) = profile_credential {
+            prov.insert("credential_provider".to_owned(), Value::from(v));
+        }
+        if let Some(v) = profile_http {
+            prov.insert("http".to_owned(), v);
+        }
+        prov.insert("models".to_owned(), Value::Object(m));
+
+        providers.insert(profile_name.clone(), Value::Object(prov));
+    }
+
+    let active_provider_name = active_profile.as_deref().unwrap_or("default");
+    // Derive active_model from old default field
+    let active_model_name = providers
+        .get(active_provider_name)
+        .and_then(|v| v.get("models"))
+        .and_then(|v| v.as_object())
+        .and_then(|m| m.keys().next())
+        .cloned()
+        .unwrap_or_else(|| default.to_owned());
+
+    // Replace old model section with new, preserving router and pricing
+    let mut new_model = Map::new();
+    new_model.insert(
+        "active_provider".to_owned(),
+        Value::from(active_provider_name),
+    );
+    new_model.insert("active_model".to_owned(), Value::from(active_model_name));
+    new_model.insert("providers".to_owned(), Value::Object(providers));
+    if let Some(router) = model.get("router").cloned() {
+        new_model.insert("router".to_owned(), router);
+    }
+    if let Some(pricing) = model.get("pricing").cloned() {
+        new_model.insert("pricing".to_owned(), pricing);
+    }
+
+    *model = Value::Object(new_model);
 }
 
 pub fn load_project_config(path: impl AsRef<Path>) -> ConfigResult<AppConfig> {
@@ -585,6 +1203,7 @@ fn load_optional_config(path: &Path) -> ConfigResult<Value> {
 fn parse_config_text(path: &Path, text: &str) -> ConfigResult<AppConfig> {
     let mut merged = serde_json::to_value(AppConfig::default())?;
     merge_value(&mut merged, parse_config_value(path, text)?);
+    migrate_model_config(&mut merged);
     serde_json::from_value(merged).map_err(ConfigError::Decode)
 }
 
@@ -626,7 +1245,7 @@ fn parse_env_overrides() -> Value {
 
         let config_key = key[ENV_PREFIX.len()..].to_ascii_lowercase();
         if config_key == "model" {
-            insert_path(&mut root, &["model", "default"], Value::String(value));
+            insert_path(&mut root, &["model", "active_model"], Value::String(value));
             continue;
         }
 
@@ -757,6 +1376,11 @@ fn display_path(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::env;
+    use std::sync::Mutex;
+    use tempfile::tempdir;
+
+    static ENV_GUARD: Mutex<()> = Mutex::new(());
 
     #[test]
     fn parses_yaml_project_config() {
@@ -774,8 +1398,8 @@ context:
         )
         .unwrap();
 
-        assert_eq!(config.model.default, "gpt-test");
-        assert_eq!(config.model.api_key.as_deref(), None);
+        assert_eq!(config.model.active_provider.as_deref(), Some("default"));
+        assert_eq!(config.model.active_model.as_deref(), Some("gpt-test"));
         assert_eq!(config.permissions.mode, PermissionMode::Auto);
         assert_eq!(config.context.max_output_lines, 50);
     }
@@ -793,27 +1417,40 @@ model:
         )
         .unwrap();
 
-        assert_eq!(config.model.api_key.as_deref(), Some("sk-test"));
+        let provider = config.model.providers.get("default").unwrap();
+        assert_eq!(provider.api_key.as_deref(), Some("sk-test"));
         let serialized = serde_json::to_value(&config).unwrap();
-        assert!(serialized["model"].get("api_key").is_none());
+        assert!(serialized["model"]["providers"]["default"]
+            .get("api_key")
+            .is_none());
     }
 
     #[test]
-    fn resolves_active_model_profile() {
+    fn resolves_active_model_from_provider() {
         let path = Path::new("config.yaml");
         let config = parse_config_text(
             path,
             r#"
 model:
-  default: gpt-base
-  api_base: https://base.example/v1
-  api_key: sk-base
-  active_profile: relay
-  profiles:
+  active_provider: relay
+  active_model: gpt-relay
+  providers:
+    default:
+      kind: openai-compatible
+      api_base: https://base.example/v1
+      api_key: sk-base
+      models:
+        gpt-base:
+          temperature: 0.0
+          max_tokens: 4096
     relay:
-      default: gpt-relay
+      kind: openai-compatible
       api_base: https://relay.example/v1
       api_key: sk-relay
+      models:
+        gpt-relay:
+          temperature: 0.0
+          max_tokens: 4096
 "#,
         )
         .unwrap();
@@ -827,7 +1464,7 @@ model:
         assert_eq!(resolved.api_key.as_deref(), Some("sk-relay"));
 
         let serialized = serde_json::to_value(&config).unwrap();
-        assert!(serialized["model"]["profiles"]["relay"]
+        assert!(serialized["model"]["providers"]["relay"]
             .get("api_key")
             .is_none());
     }
@@ -853,17 +1490,31 @@ model:
     }
 
     #[test]
-    fn model_diagnostics_detect_missing_active_profile_and_tool_schema() {
+    fn model_diagnostics_detect_missing_active_provider_and_tool_schema() {
         let mut config = AppConfig::default();
-        config.model.active_profile = Some("missing".to_owned());
-        config.model.profiles.insert(
+        config.model.active_provider = Some("missing".to_owned());
+        config.model.providers.insert(
             "local".to_owned(),
-            ModelProfile {
-                default: Some("gpt-test".to_owned()),
+            ProviderConfig {
+                kind: ModelProviderKind::OpenAiCompatible,
                 api_base: Some("http://localhost/v1".to_owned()),
                 api_key: Some("sk-test".to_owned()),
-                temperature: None,
-                max_tokens: None,
+                credential_provider: None,
+                http: None,
+                models: {
+                    let mut m = BTreeMap::new();
+                    m.insert(
+                        "gpt-test".to_owned(),
+                        ModelVariant {
+                            temperature: None,
+                            max_tokens: None,
+                        },
+                    );
+                    m
+                },
+                timeout_secs: None,
+                stream_chunk_timeout_secs: None,
+                max_retries: None,
             },
         );
 
@@ -881,13 +1532,13 @@ model:
         assert!(report
             .diagnostics
             .iter()
-            .any(|item| item.code == "active_profile_missing"));
+            .any(|item| item.code == "active_provider_missing"));
         assert!(report
             .diagnostics
             .iter()
             .any(|item| item.code == "tool_schema_invalid"));
         assert_eq!(
-            report.calibration.unwrap().active_profile.as_deref(),
+            report.calibration.unwrap().active_provider.as_deref(),
             Some("local")
         );
     }
@@ -918,6 +1569,19 @@ model:
     }
 
     #[test]
+    fn explain_error_detects_timeout() {
+        let diagnostic = explain_error_text(
+            "agent run timed out after 300 seconds",
+            Some("config.yaml".to_owned()),
+            Some("/home/.opend/config.yaml".to_owned()),
+        );
+
+        assert_eq!(diagnostic.category, "timeout");
+        assert!(diagnostic.summary.contains("timed out"));
+        assert!(diagnostic.recommended_fix.contains("logs"));
+    }
+
+    #[test]
     fn deep_merge_keeps_nested_defaults() {
         let mut base = serde_json::json!({
             "model": {"default": "gpt-4o", "max_tokens": 4096},
@@ -933,5 +1597,151 @@ model:
         assert_eq!(base["model"]["default"], "gpt-test");
         assert_eq!(base["model"]["max_tokens"], 4096);
         assert_eq!(base["permissions"]["mode"], "ask");
+    }
+
+    #[test]
+    fn permission_rules_prioritize_deny_and_skip_expired_rules() {
+        let request = PermissionRequest {
+            id: opend_protocol::RequestId::from("request-1"),
+            action: Action::Write {
+                path: "src/main.rs".to_owned(),
+            },
+            mode: PermissionMode::Ask,
+            risk: PermissionRisk::Write,
+            dangerous: false,
+            reason: None,
+            context: serde_json::json!({"tool_name": "write_file"}),
+        };
+        let now = Utc::now();
+        let rules = vec![
+            PermissionRule {
+                id: "expired-allow".to_owned(),
+                effect: PermissionRuleEffect::Allow,
+                scope: PermissionRuleScope::Session,
+                expires_at: Some(now - chrono::Duration::seconds(1)),
+                tool: Some("write_file".to_owned()),
+                action: None,
+                path_pattern: Some("src/*".to_owned()),
+                command_pattern: None,
+                risk_max: Some(PermissionRisk::Write),
+            },
+            PermissionRule {
+                id: "allow-src".to_owned(),
+                effect: PermissionRuleEffect::Allow,
+                scope: PermissionRuleScope::Session,
+                expires_at: None,
+                tool: Some("write_file".to_owned()),
+                action: Some(PermissionRuleAction::Write),
+                path_pattern: Some("src/*".to_owned()),
+                command_pattern: None,
+                risk_max: Some(PermissionRisk::Write),
+            },
+            PermissionRule {
+                id: "deny-main".to_owned(),
+                effect: PermissionRuleEffect::Deny,
+                scope: PermissionRuleScope::Global,
+                expires_at: None,
+                tool: None,
+                action: Some(PermissionRuleAction::Write),
+                path_pattern: Some("*main.rs".to_owned()),
+                command_pattern: None,
+                risk_max: Some(PermissionRisk::Dangerous),
+            },
+        ];
+
+        let matched = evaluate_permission_rules(&request, &rules, now).unwrap();
+
+        assert_eq!(matched.rule_id, "deny-main");
+        assert_eq!(matched.decision, PermissionDecision::Deny);
+    }
+
+    #[test]
+    fn permission_rule_risk_max_rejects_higher_risk_requests() {
+        let request = PermissionRequest {
+            id: opend_protocol::RequestId::from("request-danger"),
+            action: Action::Shell {
+                command: "rm -rf target".to_owned(),
+            },
+            mode: PermissionMode::Auto,
+            risk: PermissionRisk::Dangerous,
+            dangerous: true,
+            reason: None,
+            context: serde_json::Value::Null,
+        };
+        let rule = PermissionRule {
+            id: "allow-commands".to_owned(),
+            effect: PermissionRuleEffect::Allow,
+            scope: PermissionRuleScope::Session,
+            expires_at: None,
+            tool: None,
+            action: Some(PermissionRuleAction::Shell),
+            path_pattern: None,
+            command_pattern: Some("*target".to_owned()),
+            risk_max: Some(PermissionRisk::Execute),
+        };
+
+        assert!(evaluate_permission_rules(&request, &[rule], Utc::now()).is_none());
+    }
+
+    #[test]
+    fn config_loader_merges_global_project_and_env_in_order() {
+        let _guard = ENV_GUARD.lock().unwrap();
+
+        let original_userprofile = env::var_os("USERPROFILE");
+        let original_home = env::var_os("HOME");
+        let original_model = env::var_os("OPEND_MODEL");
+        let original_reserved = env::var_os("OPEND_CONTEXT__RESERVED_TOKENS");
+
+        let home = tempdir().unwrap();
+        let project = tempdir().unwrap();
+        std::fs::create_dir_all(home.path().join(".opend")).unwrap();
+        std::fs::create_dir_all(project.path().join(".opend")).unwrap();
+        std::fs::write(
+            home.path().join(".opend").join("config.yaml"),
+            r#"
+model:
+  default: gpt-global
+  temperature: 0.4
+permissions:
+  mode: ask
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            project.path().join(".opend").join("config.yaml"),
+            r#"
+model:
+  default: gpt-project
+context:
+  max_tokens: 256000
+"#,
+        )
+        .unwrap();
+
+        env::set_var("USERPROFILE", home.path());
+        env::set_var("HOME", home.path());
+        env::set_var("OPEND_MODEL", "gpt-env");
+        env::set_var("OPEND_CONTEXT__RESERVED_TOKENS", "1024");
+
+        let loaded = ConfigLoader::load(Some(project.path())).unwrap();
+
+        let resolved = loaded.model.resolved();
+        assert_eq!(resolved.default, "gpt-env");
+        assert_eq!(resolved.temperature, 0.4);
+        assert_eq!(loaded.context.max_tokens, 256000);
+        assert_eq!(loaded.context.reserved_tokens, 1024);
+        assert_eq!(loaded.permissions.mode, PermissionMode::Ask);
+
+        restore_env("USERPROFILE", original_userprofile);
+        restore_env("HOME", original_home);
+        restore_env("OPEND_MODEL", original_model);
+        restore_env("OPEND_CONTEXT__RESERVED_TOKENS", original_reserved);
+    }
+
+    fn restore_env(key: &str, value: Option<std::ffi::OsString>) {
+        match value {
+            Some(value) => env::set_var(key, value),
+            None => env::remove_var(key),
+        }
     }
 }

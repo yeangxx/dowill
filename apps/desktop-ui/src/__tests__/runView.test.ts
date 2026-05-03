@@ -1,12 +1,14 @@
 import { describe, expect, it } from "vitest";
 import {
+  deriveAgentPhase,
   deriveAgentRunView,
   derivePermissionReview,
   deriveRunTimeline,
   deriveVerificationSummary,
+  mergeAssistantTurns,
   safeSummary,
 } from "../runView";
-import type { RuntimeEvent } from "../types";
+import type { RuntimeEvent, SessionMessage } from "../types";
 
 function event(type: string, payload: Record<string, unknown>): RuntimeEvent {
   return { type, sequence: 1, timestamp: "2026-05-01T00:00:00Z", payload };
@@ -77,5 +79,114 @@ describe("run view derivation", () => {
     expect(review?.request_id).toBe("perm-1");
     expect(review?.dangerous).toBe(true);
     expect(review?.affected).toBe("src/App.tsx");
+  });
+});
+
+describe("deriveAgentPhase", () => {
+  it("extracts input from run_started payload", () => {
+    const phase = deriveAgentPhase([event("run_started", { input: "hello" })]);
+    expect(phase.label).toBe("hello");
+  });
+
+  it("extracts content from assistant_message_completed payload", () => {
+    const phase = deriveAgentPhase([event("assistant_message_completed", { message: { content: "draft text" } })]);
+    expect(phase.label).toBe("draft text");
+  });
+
+  it("extracts command from tool_call_start payload", () => {
+    const phase = deriveAgentPhase([
+      event("tool_call_start", { tool_call: { name: "read_file", arguments: { command: "cat src/main.rs" } } }),
+    ]);
+    expect(phase.label).toContain("cat src/main.rs");
+  });
+
+  it("falls back to agentWorking when tool_result has no summary-level fields", () => {
+    const phase = deriveAgentPhase([event("tool_result", { result: { output: "raw output" } })]);
+    expect(phase.label).toContain("working");
+  });
+
+  it("extracts context summary for file_change events with summary", () => {
+    const phase = deriveAgentPhase([
+      event("file_change", { change: { path: "src/main.rs" }, summary: "updated main entry" }),
+    ]);
+    expect(phase.label).toBe("updated main entry");
+  });
+
+  it("extracts permission summary for pending permission", () => {
+    const phase = deriveAgentPhase(
+      [],
+      event("permission_request", { id: "p1", reason: "edit file", context: { summary: "src/App.tsx" } }),
+    );
+    expect(phase.label).toContain("approval");
+    expect(phase.detail).toContain("src/App.tsx");
+  });
+
+  it("skips usage_updated and uses the previous meaningful event", () => {
+    const phase = deriveAgentPhase([
+      event("run_started", { input: "refactor code" }),
+      event("usage_updated", { total_tokens: 100 }),
+    ]);
+    expect(phase.label).toBe("refactor code");
+  });
+
+  it("falls back to agentWorking when no events", () => {
+    const phase = deriveAgentPhase([]);
+    expect(phase.label).toContain("working");
+  });
+});
+
+describe("mergeAssistantTurns", () => {
+  function msg(role: string, content: string, timestamp = "2026-05-01T00:00:00Z"): SessionMessage {
+    return { role, content, timestamp, tool_calls: 0 };
+  }
+
+  it("passes through a single assistant message unchanged", () => {
+    const result = mergeAssistantTurns([msg("user", "hi"), msg("assistant", "hello")]);
+    expect(result).toHaveLength(2);
+    expect(result[1].content).toBe("hello");
+  });
+
+  it("merges consecutive assistant messages", () => {
+    const result = mergeAssistantTurns([
+      msg("user", "hi"),
+      msg("assistant", "part 1"),
+      msg("assistant", "part 2"),
+    ]);
+    expect(result).toHaveLength(2);
+    expect(result[1].role).toBe("assistant");
+    expect(result[1].content).toBe("part 1\n\npart 2");
+  });
+
+  it("merges each group of assistant messages between user messages independently", () => {
+    const result = mergeAssistantTurns([
+      msg("user", "a"),
+      msg("assistant", "a1"),
+      msg("assistant", "a2"),
+      msg("user", "b"),
+      msg("assistant", "b1"),
+    ]);
+    expect(result).toHaveLength(4);
+    expect(result[1].content).toBe("a1\n\na2");
+    expect(result[3].content).toBe("b1");
+  });
+
+  it("skips empty assistant messages during merge", () => {
+    const result = mergeAssistantTurns([
+      msg("user", "hi"),
+      msg("assistant", "part 1"),
+      msg("assistant", ""),
+      msg("assistant", "part 2"),
+    ]);
+    expect(result).toHaveLength(2);
+    expect(result[1].content).toBe("part 1\n\npart 2");
+  });
+
+  it("preserves the timestamp of the first message in a merged group", () => {
+    const result = mergeAssistantTurns([
+      msg("user", "hi"),
+      msg("assistant", "first", "2026-05-01T00:00:01Z"),
+      msg("assistant", "second", "2026-05-01T00:00:02Z"),
+    ]);
+    expect(result[1].timestamp).toBe("2026-05-01T00:00:01Z");
   });
 });

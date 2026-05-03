@@ -4,6 +4,9 @@ use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, fs, path::Path};
 use thiserror::Error;
 
+const CHARS_PER_TOKEN_ESTIMATE: usize = 4;
+const CONTEXT_TRIM_MARKER: &str = "\n... trimmed to fit context budget ...";
+
 #[derive(Debug, Error)]
 pub enum ContextError {
     #[error("project root is not a directory: {0}")]
@@ -32,6 +35,130 @@ impl Default for ContextAssemblyOptions {
             max_project_map_entries: 200,
             max_file_size: 1_000_000,
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextTrimStrategy {
+    #[default]
+    SlidingWindow,
+    Summary,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextBudget {
+    pub max_tokens: u32,
+    pub reserved_tokens: u32,
+}
+
+impl ContextBudget {
+    pub fn available_tokens(self) -> u32 {
+        self.max_tokens.saturating_sub(self.reserved_tokens)
+    }
+}
+
+impl Default for ContextBudget {
+    fn default() -> Self {
+        Self {
+            max_tokens: 128_000,
+            reserved_tokens: 4096,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextAssemblerOptions {
+    pub project: ContextAssemblyOptions,
+    pub budget: ContextBudget,
+    #[serde(default)]
+    pub trim_strategy: ContextTrimStrategy,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextFileInput {
+    pub path: String,
+    pub content: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextAssemblyRequest {
+    pub base_prompt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub selected_files: Vec<ContextFileInput>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextBudgetReport {
+    pub available_tokens: u32,
+    pub estimated_tokens: u32,
+    pub trimmed: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextAssemblyOutput {
+    pub prompt: String,
+    pub project_context: ProjectContext,
+    pub budget: ContextBudgetReport,
+}
+
+#[derive(Clone, Debug)]
+pub struct ContextAssembler {
+    options: ContextAssemblerOptions,
+}
+
+impl ContextAssembler {
+    pub fn new(options: ContextAssemblerOptions) -> Self {
+        Self { options }
+    }
+
+    pub fn options(&self) -> &ContextAssemblerOptions {
+        &self.options
+    }
+
+    pub fn assemble(
+        &self,
+        root: impl AsRef<Path>,
+        request: ContextAssemblyRequest,
+    ) -> ContextResult<ContextAssemblyOutput> {
+        let project_context = assemble_project_context(root, self.options.project.clone())?;
+        let mut prompt = render_runtime_context(&request.base_prompt, &project_context);
+
+        if let Some(summary) = request.session_summary {
+            prompt.push_str("\n\nConversation summary:\n");
+            prompt.push_str(summary.trim());
+        }
+
+        if !request.selected_files.is_empty() {
+            prompt.push_str("\n\nSelected files:\n");
+            for file in request.selected_files {
+                prompt.push_str("- ");
+                prompt.push_str(&file.path);
+                prompt.push_str("\n```text\n");
+                prompt.push_str(&file.content);
+                prompt.push_str("\n```\n");
+            }
+        }
+
+        let available_tokens = self.options.budget.available_tokens();
+        let budget_chars = available_tokens as usize * CHARS_PER_TOKEN_ESTIMATE;
+        let trimmed = prompt.chars().count() > budget_chars && budget_chars > 0;
+        if trimmed {
+            prompt = truncate_to_budget(&prompt, budget_chars);
+        }
+        let estimated_tokens = estimate_tokens(&prompt);
+
+        Ok(ContextAssemblyOutput {
+            prompt,
+            project_context,
+            budget: ContextBudgetReport {
+                available_tokens,
+                estimated_tokens,
+                trimmed,
+            },
+        })
     }
 }
 
@@ -242,6 +369,31 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
     output
 }
 
+fn truncate_to_budget(text: &str, budget_chars: usize) -> String {
+    if budget_chars == 0 {
+        return String::new();
+    }
+    if text.chars().count() <= budget_chars {
+        return text.to_owned();
+    }
+    let marker_len = CONTEXT_TRIM_MARKER.chars().count();
+    if budget_chars <= marker_len {
+        return text.chars().take(budget_chars).collect();
+    }
+    let keep = budget_chars - marker_len;
+    let mut output = text.chars().take(keep).collect::<String>();
+    output.push_str(CONTEXT_TRIM_MARKER);
+    output
+}
+
+fn estimate_tokens(text: &str) -> u32 {
+    text.chars()
+        .count()
+        .div_ceil(CHARS_PER_TOKEN_ESTIMATE)
+        .try_into()
+        .unwrap_or(u32::MAX)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -285,5 +437,67 @@ mod tests {
         let rendered = render_runtime_context("base", &context);
         assert!(rendered.contains("Project instructions from OPEND.md"));
         assert!(rendered.contains("src/lib.rs"));
+    }
+
+    #[test]
+    fn context_assembler_includes_summary_and_budget_report() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("OPEND.md"), "Use local rules.").unwrap();
+        fs::write(dir.path().join("main.rs"), "fn main() {}\n").unwrap();
+
+        let assembler = ContextAssembler::new(ContextAssemblerOptions {
+            budget: ContextBudget {
+                max_tokens: 256,
+                reserved_tokens: 16,
+            },
+            ..ContextAssemblerOptions::default()
+        });
+        let output = assembler
+            .assemble(
+                dir.path(),
+                ContextAssemblyRequest {
+                    base_prompt: "base".to_owned(),
+                    session_summary: Some("Older conversation context.".to_owned()),
+                    selected_files: vec![ContextFileInput {
+                        path: "main.rs".to_owned(),
+                        content: "fn main() {}".to_owned(),
+                    }],
+                },
+            )
+            .unwrap();
+
+        assert!(output.prompt.contains("Project instructions from OPEND.md"));
+        assert!(output.prompt.contains("Conversation summary"));
+        assert!(output.prompt.contains("Selected files"));
+        assert_eq!(output.budget.available_tokens, 240);
+        assert!(!output.budget.trimmed);
+    }
+
+    #[test]
+    fn context_assembler_trims_to_token_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("OPEND.md"), "Use local rules.").unwrap();
+        fs::write(dir.path().join("large.txt"), "x".repeat(1000)).unwrap();
+
+        let assembler = ContextAssembler::new(ContextAssemblerOptions {
+            budget: ContextBudget {
+                max_tokens: 20,
+                reserved_tokens: 0,
+            },
+            ..ContextAssemblerOptions::default()
+        });
+        let output = assembler
+            .assemble(
+                dir.path(),
+                ContextAssemblyRequest {
+                    base_prompt: "base".to_owned(),
+                    session_summary: Some("summary ".repeat(100)),
+                    selected_files: Vec::new(),
+                },
+            )
+            .unwrap();
+
+        assert!(output.budget.trimmed);
+        assert!(output.budget.estimated_tokens <= output.budget.available_tokens);
     }
 }

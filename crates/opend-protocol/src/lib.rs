@@ -18,17 +18,19 @@ pub use cloud::{
 };
 pub use error::{ErrorCode, ErrorEnvelope, ProtocolError, ProtocolResult};
 pub use event::{
-    AssistantMessageCompletedPayload, CancelledPayload, CheckpointCreatedPayload, DonePayload,
-    ErrorPayload, EventPayload, FileChangePayload, InterruptedPayload, PermissionResolvedPayload,
-    RunStartedPayload, RuntimeEvent, RuntimeEventType, TextDeltaPayload, ToolCallCompletedPayload,
-    ToolCallDeltaPayload, ToolCallStartPayload, ToolResultPayload, UsageUpdatedPayload,
+    AssistantMessageCompletedPayload, CancelledPayload, CheckpointCreatedPayload,
+    ContextCompactedPayload, DonePayload, ErrorPayload, EventPayload, FileChangePayload,
+    InterruptedPayload, PermissionResolvedPayload, RunStartedPayload, RuntimeEvent,
+    RuntimeEventType, TextDeltaPayload, ToolCallCompletedPayload, ToolCallDeltaPayload,
+    ToolCallStartPayload, ToolResultPayload, UsageUpdatedPayload,
 };
 pub use ids::{ChangeId, CheckpointId, EventId, RequestId, RunId, SessionId, ToolCallId};
 pub use mcp::{McpAdapterConfig, McpServerConfig};
 pub use message::{Message, MessageRole, ToolCallInfo};
 pub use permission::{
-    Action, AllowScope, PermissionDecision, PermissionMode, PermissionRequest,
-    PermissionRequestPayload, PermissionRisk,
+    Action, AllowScope, PermissionDecision, PermissionDecisionRecord, PermissionMode,
+    PermissionRequest, PermissionRequestPayload, PermissionRisk, PermissionRule,
+    PermissionRuleAction, PermissionRuleEffect, PermissionRuleScope,
 };
 pub use plugin::{
     PluginEntrypoint, PluginManifest, PluginPermission, PluginToolManifest, ToolProviderKind,
@@ -40,6 +42,7 @@ pub use session::{
     TaskPlan, TaskPlanStatus, TaskPlanStep,
 };
 pub use tool::{
-    CommandOutput, FileChange, PermissionLevel, ToolCall, ToolContext, ToolDefinition, ToolResult,
+    CommandOutput, FileChange, MutationApplyRequest, MutationApplyResult, MutationOperation,
+    MutationPreview, PermissionLevel, ToolCall, ToolContext, ToolDefinition, ToolResult,
 };
 pub use usage::TokenUsage;

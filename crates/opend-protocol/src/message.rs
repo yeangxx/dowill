@@ -14,6 +14,10 @@ pub enum MessageRole {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolCallInfo {
     pub id: ToolCallId,
+    /// The call_id used to correlate function_call with function_call_output.
+    /// For OpenAI Responses API, this is separate from the item id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_id: Option<String>,
     pub name: String,
     pub arguments: String,
 }

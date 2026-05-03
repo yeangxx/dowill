@@ -6,11 +6,16 @@ license.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 
+[features]
+default = []
+sqlite = ["dep:rusqlite"]
+
 [dependencies]
 async-trait.workspace = true
 chrono.workspace = true
 opend-core = { path = "../opend-core" }
 opend-protocol = { path = "../opend-protocol" }
+rusqlite = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

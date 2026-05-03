@@ -16,6 +16,10 @@ name = "opend-desktop"
 path = "src/main.rs"
 test = false
 
+[features]
+default = []
+sqlite = ["opend-app/sqlite", "opend-session/sqlite"]
+
 [dependencies]
 anyhow.workspace = true
 async-trait.workspace = true

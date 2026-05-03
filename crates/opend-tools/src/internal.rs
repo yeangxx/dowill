@@ -5,8 +5,9 @@ use opend_core::ToolRegistry;
 use opend_credentials::redact_text;
 use opend_protocol::{
     path_escapes_project_root, ChangeId, CommandOutput, FileChange, McpAdapterConfig,
-    McpServerConfig, PermissionLevel, PluginEntrypoint, PluginManifest, ToolCall, ToolContext,
-    ToolDefinition, ToolResult,
+    McpServerConfig, MutationApplyRequest, MutationApplyResult, MutationOperation, MutationPreview,
+    PermissionLevel, PluginEntrypoint, PluginManifest, ToolCall, ToolContext, ToolDefinition,
+    ToolResult,
 };
 use regex::Regex;
 use serde_json::{json, Value};
@@ -281,6 +282,14 @@ struct LoadedMcpServer {
     tools: BTreeMap<String, ToolDefinition>,
 }
 
+#[derive(Clone, Debug)]
+struct PreparedMutation {
+    path: PathBuf,
+    updated: String,
+    output: String,
+    preview: MutationPreview,
+}
+
 impl ProjectToolRegistry {
     pub async fn new(config: ToolRuntimeConfig) -> ToolsResult<Self> {
         let built_in = BuiltInToolRegistry::new(config.clone())?;
@@ -308,6 +317,12 @@ impl ProjectToolRegistry {
     }
 
     pub async fn execute_named(&self, name: &str, arguments: Value) -> ToolResult {
+        if name.is_empty() {
+            return ToolResult::fail(
+                "tool name is empty — the model response may be malformed. \
+                 This usually means the model provider did not include the function name in its tool call response."
+            );
+        }
         if self.built_in.definitions.contains_key(name) {
             return self.built_in.execute_named(name, arguments).await;
         }
@@ -374,12 +389,48 @@ impl BuiltInToolRegistry {
             "find_files" => self.find_files(&arguments),
             "search_files" => self.search_files(&arguments),
             "show_diff" => self.show_diff(&arguments),
+            "preview_mutation" => self.preview_mutation_tool(&arguments),
+            "apply_mutation" => self.apply_mutation_tool(&arguments),
             "write_file" => self.write_file(&arguments),
             "edit_file" => self.edit_file(&arguments),
             "apply_patch" => self.apply_patch(&arguments),
             "run_command" => self.run_command(&arguments).await,
             _ => ToolResult::fail(format!("Tool not found: {name}")),
         }
+    }
+
+    pub fn preview_mutation_request(
+        &self,
+        request: &MutationApplyRequest,
+    ) -> Result<MutationPreview, String> {
+        self.prepare_mutation(request)
+            .map(|prepared| prepared.preview)
+    }
+
+    pub fn apply_mutation_request(
+        &self,
+        request: &MutationApplyRequest,
+    ) -> Result<MutationApplyResult, String> {
+        let prepared = self.prepare_mutation(request)?;
+        let preview = prepared.preview.clone();
+        if let Some(parent) = prepared.path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|error| format!("failed to create parent directory: {error}"))?;
+        }
+        fs::write(&prepared.path, &prepared.updated)
+            .map_err(|error| format!("failed to write file: {error}"))?;
+
+        Ok(MutationApplyResult {
+            output: prepared.output,
+            preview: preview.clone(),
+            file_change: FileChange {
+                id: ChangeId::new(),
+                path: prepared.path.display().to_string(),
+                before_hash: Some(preview.before_hash.clone()),
+                after_hash: Some(preview.after_hash.clone()),
+                diff: Some(preview.diff.clone()),
+            },
+        })
     }
 
     fn read_file(&self, arguments: &Value) -> ToolResult {
@@ -722,12 +773,12 @@ impl BuiltInToolRegistry {
             Ok(path) => path,
             Err(error) => return ToolResult::fail(format!("path safety check failed: {error}")),
         };
-        let old = match fs::read_to_string(&path) {
+        let _old = match fs::read_to_string(&path) {
             Ok(content) => content,
             Err(error) => return ToolResult::fail(format!("failed to read file: {error}")),
         };
-        let (new_label, new_content) = if let Some(new_text) = new_text {
-            (path_arg.to_owned(), new_text.to_owned())
+        let new_content = if let Some(new_text) = new_text {
+            new_text.to_owned()
         } else if let Some(new_path_arg) = new_path_arg {
             let new_path = match self.validator.validate(new_path_arg, true) {
                 Ok(path) => path,
@@ -741,17 +792,35 @@ impl BuiltInToolRegistry {
                     return ToolResult::fail(format!("failed to read comparison file: {error}"))
                 }
             };
-            (new_path_arg.to_owned(), new_content)
+            new_content
         } else {
             return ToolResult::fail("new_text or new_path is required");
         };
-
-        let diff = unified_diff(&old, &new_content, path_arg, &new_label, context_lines);
-        if diff.is_empty() {
-            ToolResult::ok("no differences")
-        } else {
-            let (added, removed) = diff_stats(&diff);
-            ok_with_metadata(diff, json!({"added": added, "removed": removed}))
+        let request = MutationApplyRequest {
+            path: path_arg.to_owned(),
+            mutation: MutationOperation::Write {
+                content: new_content,
+            },
+            expected_hash: None,
+            context_lines: Some(context_lines),
+        };
+        match self.preview_mutation_request(&request) {
+            Ok(preview) if preview.diff.is_empty() => ToolResult::ok("no differences"),
+            Ok(preview) => {
+                let (added, removed) = diff_stats(&preview.diff);
+                ok_with_metadata(
+                    preview.diff,
+                    json!({
+                        "added": added,
+                        "removed": removed,
+                        "before_hash": preview.before_hash,
+                        "after_hash": preview.after_hash,
+                        "changed": preview.changed,
+                        "path": path.display().to_string(),
+                    }),
+                )
+            }
+            Err(error) => ToolResult::fail(error),
         }
     }
 
@@ -764,37 +833,15 @@ impl BuiltInToolRegistry {
             Ok(value) => value,
             Err(result) => return *result,
         };
-
-        let path = match self.validator.validate_for_write(path_arg) {
-            Ok(path) => path,
-            Err(error) => return ToolResult::fail(format!("path safety check failed: {error}")),
+        let request = MutationApplyRequest {
+            path: path_arg.to_owned(),
+            mutation: MutationOperation::Write {
+                content: content.to_owned(),
+            },
+            expected_hash: optional_str(arguments, "expected_hash").map(ToOwned::to_owned),
+            context_lines: Some(3),
         };
-        if path.is_dir() {
-            return ToolResult::fail(format!("path is a directory: {path_arg}"));
-        }
-
-        let original = fs::read_to_string(&path).unwrap_or_default();
-        let before_hash = sha256_hex(original.as_bytes());
-        let after_hash = sha256_hex(content.as_bytes());
-        let diff = unified_diff(&original, content, path_arg, path_arg, 3);
-
-        if let Some(parent) = path.parent() {
-            if let Err(error) = fs::create_dir_all(parent) {
-                return ToolResult::fail(format!("failed to create parent directory: {error}"));
-            }
-        }
-        if let Err(error) = fs::write(&path, content) {
-            return ToolResult::fail(format!("failed to write file: {error}"));
-        }
-
-        change_result(
-            format!("wrote file\n\n{diff}"),
-            path.display().to_string(),
-            before_hash,
-            after_hash,
-            diff,
-            json!({"path": path.display().to_string()}),
-        )
+        self.apply_mutation_tool_result(&request)
     }
 
     fn edit_file(&self, arguments: &Value) -> ToolResult {
@@ -811,45 +858,17 @@ impl BuiltInToolRegistry {
             Err(result) => return *result,
         };
         let replace_all = optional_bool(arguments, "replace_all").unwrap_or(false);
-
-        let path = match self.validator.validate(path_arg, true) {
-            Ok(path) => path,
-            Err(error) => return ToolResult::fail(format!("path safety check failed: {error}")),
+        let request = MutationApplyRequest {
+            path: path_arg.to_owned(),
+            mutation: MutationOperation::Replace {
+                old_text: old_text.to_owned(),
+                new_text: new_text.to_owned(),
+                replace_all,
+            },
+            expected_hash: optional_str(arguments, "expected_hash").map(ToOwned::to_owned),
+            context_lines: Some(3),
         };
-        if path.is_dir() {
-            return ToolResult::fail(format!("path is a directory: {path_arg}"));
-        }
-
-        let original = match fs::read_to_string(&path) {
-            Ok(content) => content,
-            Err(error) => return ToolResult::fail(format!("failed to read file: {error}")),
-        };
-        let before_hash = sha256_hex(original.as_bytes());
-        let count = original.matches(old_text).count();
-        if count == 0 {
-            return ToolResult::fail("old_text was not found");
-        }
-
-        let updated = if replace_all {
-            original.replace(old_text, new_text)
-        } else {
-            original.replacen(old_text, new_text, 1)
-        };
-        let after_hash = sha256_hex(updated.as_bytes());
-        let diff = unified_diff(&original, &updated, path_arg, path_arg, 3);
-        if let Err(error) = fs::write(&path, &updated) {
-            return ToolResult::fail(format!("failed to write file: {error}"));
-        }
-
-        let replacements = if replace_all { count } else { 1 };
-        change_result(
-            format!("replaced {replacements} occurrence(s)\n\n{diff}"),
-            path.display().to_string(),
-            before_hash,
-            after_hash,
-            diff,
-            json!({"path": path.display().to_string(), "replacements": replacements}),
-        )
+        self.apply_mutation_tool_result(&request)
     }
 
     fn apply_patch(&self, arguments: &Value) -> ToolResult {
@@ -864,49 +883,159 @@ impl BuiltInToolRegistry {
         let dry_run = optional_bool(arguments, "dry_run").unwrap_or(false);
         let expected_hash = optional_str(arguments, "expected_hash")
             .or_else(|| optional_str(arguments, "before_hash"));
+        let request = MutationApplyRequest {
+            path: path_arg.to_owned(),
+            mutation: MutationOperation::Patch {
+                patch: patch.to_owned(),
+            },
+            expected_hash: expected_hash.map(ToOwned::to_owned),
+            context_lines: Some(3),
+        };
+        if dry_run {
+            return self.preview_mutation_tool(&json!(request));
+        }
+        self.apply_mutation_tool_result(&request)
+    }
 
-        let path = match self.validator.validate(path_arg, true) {
-            Ok(path) => path,
-            Err(error) => return ToolResult::fail(format!("path safety check failed: {error}")),
+    fn preview_mutation_tool(&self, arguments: &Value) -> ToolResult {
+        let request = match mutation_request_from_value(arguments) {
+            Ok(request) => request,
+            Err(result) => return *result,
         };
-        let original = match fs::read_to_string(&path) {
-            Ok(content) => content,
-            Err(error) => return ToolResult::fail(format!("failed to read file: {error}")),
+        match self.preview_mutation_request(&request) {
+            Ok(preview) => ok_with_metadata(
+                if preview.diff.is_empty() {
+                    "no differences".to_owned()
+                } else {
+                    preview.diff.clone()
+                },
+                json!({
+                    "path": preview.path,
+                    "changed": preview.changed,
+                    "before_hash": preview.before_hash,
+                    "after_hash": preview.after_hash,
+                    "diff": preview.diff,
+                }),
+            ),
+            Err(error) => ToolResult::fail(error),
+        }
+    }
+
+    fn apply_mutation_tool(&self, arguments: &Value) -> ToolResult {
+        let request = match mutation_request_from_value(arguments) {
+            Ok(request) => request,
+            Err(result) => return *result,
         };
+        self.apply_mutation_tool_result(&request)
+    }
+
+    fn apply_mutation_tool_result(&self, request: &MutationApplyRequest) -> ToolResult {
+        match self.apply_mutation_request(request) {
+            Ok(result) => ToolResult {
+                success: true,
+                output: result.output,
+                error: None,
+                metadata: json!({
+                    "path": result.preview.path,
+                    "changed": result.preview.changed,
+                    "before_hash": result.preview.before_hash,
+                    "after_hash": result.preview.after_hash,
+                    "diff": result.preview.diff,
+                }),
+                command: None,
+                file_changes: vec![result.file_change],
+            },
+            Err(error) => ToolResult::fail(error),
+        }
+    }
+
+    fn prepare_mutation(&self, request: &MutationApplyRequest) -> Result<PreparedMutation, String> {
+        let path = match request.mutation {
+            MutationOperation::Write { .. } => self
+                .validator
+                .validate_for_write(&request.path)
+                .map_err(|error| format!("path safety check failed: {error}"))?,
+            MutationOperation::Replace { .. } | MutationOperation::Patch { .. } => self
+                .validator
+                .validate(&request.path, true)
+                .map_err(|error| format!("path safety check failed: {error}"))?,
+        };
+        if path.is_dir() {
+            return Err(format!("path is a directory: {}", request.path));
+        }
+
+        let original = if path.exists() {
+            fs::read_to_string(&path).map_err(|error| format!("failed to read file: {error}"))?
+        } else {
+            match request.mutation {
+                MutationOperation::Write { .. } => String::new(),
+                MutationOperation::Replace { .. } | MutationOperation::Patch { .. } => {
+                    return Err(format!("file does not exist: {}", request.path));
+                }
+            }
+        };
+
         let before_hash = sha256_hex(original.as_bytes());
-        if let Some(expected_hash) = expected_hash {
+        if let Some(expected_hash) = request.expected_hash.as_deref() {
             if expected_hash != before_hash {
-                return ToolResult::fail(format!(
+                return Err(format!(
                     "hash mismatch: expected {expected_hash}, actual {before_hash}"
                 ));
             }
         }
-        let updated = match apply_unified_patch(&original, patch) {
-            Ok(updated) => updated,
-            Err(message) => return ToolResult::fail(message),
+
+        let context_lines = request.context_lines.unwrap_or(3);
+        let (updated, output) = match &request.mutation {
+            MutationOperation::Write { content } => (content.clone(), "wrote file".to_owned()),
+            MutationOperation::Replace {
+                old_text,
+                new_text,
+                replace_all,
+            } => {
+                let count = original.matches(old_text).count();
+                if count == 0 {
+                    return Err("old_text was not found".to_owned());
+                }
+                let updated = if *replace_all {
+                    original.replace(old_text, new_text)
+                } else {
+                    original.replacen(old_text, new_text, 1)
+                };
+                let replacements = if *replace_all { count } else { 1 };
+                (updated, format!("replaced {replacements} occurrence(s)"))
+            }
+            MutationOperation::Patch { patch } => (
+                apply_unified_patch(&original, patch)?,
+                "patch applied".to_owned(),
+            ),
         };
+
+        let diff = unified_diff(
+            &original,
+            &updated,
+            &request.path,
+            &request.path,
+            context_lines,
+        );
         let after_hash = sha256_hex(updated.as_bytes());
-        let diff = unified_diff(&original, &updated, path_arg, path_arg, 3);
-
-        if dry_run {
-            return ok_with_metadata(
-                "patch can be applied".to_owned(),
-                json!({"path": path.display().to_string()}),
-            );
-        }
-
-        if let Err(error) = fs::write(&path, &updated) {
-            return ToolResult::fail(format!("failed to write file: {error}"));
-        }
-
-        change_result(
-            format!("patch applied\n\n{diff}"),
-            path.display().to_string(),
+        let preview = MutationPreview {
+            path: request.path.clone(),
+            changed: original != updated,
             before_hash,
             after_hash,
             diff,
-            json!({"path": path.display().to_string()}),
-        )
+        };
+
+        Ok(PreparedMutation {
+            path,
+            updated,
+            output: if preview.diff.is_empty() {
+                output
+            } else {
+                format!("{output}\n\n{}", preview.diff)
+            },
+            preview,
+        })
     }
 
     async fn run_command(&self, arguments: &Value) -> ToolResult {
@@ -936,6 +1065,7 @@ impl BuiltInToolRegistry {
         };
         command.current_dir(&cwd);
         command.kill_on_drop(true);
+        command.stdin(std::process::Stdio::null());
         command.stdout(std::process::Stdio::piped());
         command.stderr(std::process::Stdio::piped());
 
@@ -971,7 +1101,15 @@ impl BuiltInToolRegistry {
                     text.push_str("(no output)\n");
                 }
                 text.push_str(&format!("[exit code: {}]", exit_code.unwrap_or(-1)));
-                (output.status.success(), text, None, command_output)
+                let success = output.status.success();
+                let error_hint = if !success
+                    && (stdout_raw.contains("?") || stderr_raw.contains("?"))
+                {
+                    Some("Hint: This command may require interactive input. Use non-interactive flags (e.g., --yes, -y, --template) or provide answers via stdin.".to_owned())
+                } else {
+                    None
+                };
+                (success, text, error_hint, command_output)
             }
             Ok(Err(error)) => {
                 return ToolResult::fail(format!("failed to execute command: {error}"));
@@ -1510,6 +1648,14 @@ fn optional_usize(arguments: &Value, key: &str) -> Option<usize> {
     optional_u64(arguments, key).and_then(|value| usize::try_from(value).ok())
 }
 
+fn mutation_request_from_value(arguments: &Value) -> Result<MutationApplyRequest, Box<ToolResult>> {
+    serde_json::from_value(arguments.clone()).map_err(|error| {
+        Box::new(ToolResult::fail(format!(
+            "invalid mutation request: {error}"
+        )))
+    })
+}
+
 fn ok_with_metadata(output: String, metadata: Value) -> ToolResult {
     ToolResult {
         success: true,
@@ -1518,30 +1664,6 @@ fn ok_with_metadata(output: String, metadata: Value) -> ToolResult {
         metadata,
         command: None,
         file_changes: Vec::new(),
-    }
-}
-
-fn change_result(
-    output: String,
-    path: String,
-    before_hash: String,
-    after_hash: String,
-    diff: String,
-    metadata: Value,
-) -> ToolResult {
-    ToolResult {
-        success: true,
-        output,
-        error: None,
-        metadata,
-        command: None,
-        file_changes: vec![FileChange {
-            id: ChangeId::new(),
-            path,
-            before_hash: Some(before_hash),
-            after_hash: Some(after_hash),
-            diff: Some(diff),
-        }],
     }
 }
 
@@ -2156,6 +2278,42 @@ fn core_tool_definitions() -> Vec<ToolDefinition> {
             }),
         ),
         tool_definition(
+            "preview_mutation",
+            "Preview a file mutation and return diff plus hashes without writing.",
+            PermissionLevel::Write,
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "mutation": {
+                        "type": "object",
+                        "description": "Tagged mutation request with write, replace, or patch operation."
+                    },
+                    "expected_hash": {"type": "string"},
+                    "context_lines": {"type": "integer", "minimum": 0}
+                },
+                "required": ["path", "mutation"]
+            }),
+        ),
+        tool_definition(
+            "apply_mutation",
+            "Apply a file mutation with hash validation and return diff plus hashes.",
+            PermissionLevel::Write,
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "mutation": {
+                        "type": "object",
+                        "description": "Tagged mutation request with write, replace, or patch operation."
+                    },
+                    "expected_hash": {"type": "string"},
+                    "context_lines": {"type": "integer", "minimum": 0}
+                },
+                "required": ["path", "mutation"]
+            }),
+        ),
+        tool_definition(
             "write_file",
             "Write a UTF-8 file and record file hashes and diff.",
             PermissionLevel::Write,
@@ -2202,12 +2360,18 @@ fn core_tool_definitions() -> Vec<ToolDefinition> {
         ),
         tool_definition(
             "run_command",
-            "Run a command with timeout, cwd boundary, and captured output.",
+            "Run a non-interactive command with timeout, cwd boundary, and captured output.",
             PermissionLevel::Execute,
             json!({
                 "type": "object",
                 "properties": {
-                    "command": {"type": "string"},
+                    "command": {
+                        "description": "Shell command text or an argv array.",
+                        "anyOf": [
+                            {"type": "string"},
+                            {"type": "array", "items": {"type": "string"}}
+                        ]
+                    },
                     "shell": {"type": "boolean"},
                     "cwd": {"type": "string"},
                     "timeout": {"type": "integer", "minimum": 1}
@@ -2244,7 +2408,7 @@ mod tests {
     #[test]
     fn built_in_tool_schemas_include_properties() {
         let definitions = core_tool_definitions();
-        for definition in definitions {
+        for definition in &definitions {
             assert_eq!(definition.parameters_schema["type"], "object");
             assert!(
                 definition
@@ -2256,6 +2420,17 @@ mod tests {
                 definition.name
             );
         }
+
+        let run_command = definitions
+            .iter()
+            .find(|definition| definition.name == "run_command")
+            .unwrap();
+        let command_schema = &run_command.parameters_schema["properties"]["command"];
+        let variants = command_schema["anyOf"].as_array().unwrap();
+        assert_eq!(variants.len(), 2);
+        assert_eq!(variants[0]["type"], "string");
+        assert_eq!(variants[1]["type"], "array");
+        assert_eq!(variants[1]["items"]["type"], "string");
     }
 
     #[cfg(windows)]
@@ -2434,6 +2609,65 @@ mod tests {
         assert!(result.success, "{result:?}");
         assert!(result.output.contains("-hello"));
         assert!(result.output.contains("+world"));
+    }
+
+    #[tokio::test]
+    async fn preview_mutation_returns_hashes_and_diff_without_writing() {
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join("a.txt"), "hello\n").unwrap();
+        let registry = registry(dir.path());
+
+        let result = registry
+            .execute_named(
+                "preview_mutation",
+                json!({
+                    "path": "a.txt",
+                    "mutation": {
+                        "kind": "write",
+                        "content": "world\n"
+                    }
+                }),
+            )
+            .await;
+
+        assert!(result.success, "{result:?}");
+        assert!(result.output.contains("-hello"));
+        assert!(result.output.contains("+world"));
+        assert!(result.metadata["before_hash"].is_string());
+        assert!(result.metadata["after_hash"].is_string());
+        assert_eq!(
+            fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+            "hello\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn apply_mutation_writes_file_and_records_change() {
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join("a.txt"), "hello\n").unwrap();
+        let registry = registry(dir.path());
+
+        let result = registry
+            .execute_named(
+                "apply_mutation",
+                json!({
+                    "path": "a.txt",
+                    "mutation": {
+                        "kind": "replace",
+                        "old_text": "hello",
+                        "new_text": "world"
+                    }
+                }),
+            )
+            .await;
+
+        assert!(result.success, "{result:?}");
+        assert_eq!(
+            fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+            "world\n"
+        );
+        assert_eq!(result.file_changes.len(), 1);
+        assert!(result.output.contains("replaced 1 occurrence"));
     }
 
     #[tokio::test]

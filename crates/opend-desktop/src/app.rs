@@ -2,31 +2,38 @@
 
 use anyhow::{Context, Result};
 use opend_app::{
-    action_summary, build_model_provider as build_shared_model_provider, cost_ledger,
-    credential_source as shared_credential_source, desktop_error_envelope as to_error_envelope,
-    parse_config_cli_value, resolve_project_root_with_env, set_nested_value, tool_runtime_config,
-    CredentialScopeMode, PROJECT_ROOT_ENV,
+    action_summary, build_model_provider as build_shared_model_provider, context_assembler_options,
+    cost_ledger, credential_source as shared_credential_source,
+    desktop_error_envelope as to_error_envelope, parse_config_cli_value,
+    resolve_project_root_with_env, session_store as build_session_store, set_nested_value,
+    tool_runtime_config, CredentialScopeMode, PROJECT_ROOT_ENV,
 };
 use opend_config::{
-    diagnose_model_config, explain_error_text, AppConfig, ConfigLoader, ErrorDiagnostic,
-    ModelDiagnosticReport,
+    diagnose_model_config, evaluate_permission_rules, explain_error_text, load_project_config,
+    AppConfig, ConfigLoader, ErrorDiagnostic, HttpModelTemplate, ModelDiagnosticReport,
+    ModelProviderKind, ModelVariant,
 };
 use opend_core::{
-    AgentRuntime, CoreError, CoreResult, EventTransport, PermissionEngine, RunAgentRequest,
-    RuntimeConfig, SessionStore, ToolRegistry,
+    permission_decision_record, AgentRuntime, CoreError, CoreResult, EventTransport,
+    PermissionEngine, PermissionResolution, RunAgentRequest, RuntimeConfig, ToolRegistry,
 };
 use opend_credentials::{redact_json, redact_text};
-use opend_model::OpenAICompatibleProvider;
+use opend_model::ModelProvider;
 use opend_protocol::{
     path_risk_reason, Action, CheckpointCreatedPayload, CheckpointId, CreateSession, ErrorCode,
-    ErrorEnvelope, ErrorPayload, EventPayload, FileChangePayload, MessageRole, PermissionDecision,
-    PermissionMode, PermissionRequest, PermissionResolvedPayload, PermissionRisk, RequestId, RunId,
-    RuntimeEvent, SessionId, SessionQuery, TaskPlan, TaskPlanStatus, TaskPlanStep,
+    ErrorEnvelope, ErrorPayload, EventPayload, FileChangePayload, MessageRole,
+    MutationApplyRequest, MutationApplyResult, MutationOperation, MutationPreview,
+    PermissionDecision, PermissionMode, PermissionRequest, PermissionResolvedPayload,
+    PermissionRisk, PermissionRule, PermissionRuleScope, RequestId, RunId, RuntimeEvent,
+    RuntimeEventType, SessionId, SessionQuery, TaskPlan, TaskPlanStatus, TaskPlanStep,
 };
-use opend_session::{CheckpointTrigger, LocalSessionStore, SessionEventQuery, SessionHistoryQuery};
-use opend_tools::{BuiltInToolRegistry, ProjectToolRegistry};
+use opend_session::{
+    CheckpointTrigger, ConfiguredSessionStore, SessionEventDiagnostic, SessionEventLogRepair,
+    SessionEventQuery, SessionHistoryQuery,
+};
+use opend_tools::{BuiltInToolRegistry, GitService, ProjectToolRegistry};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
@@ -35,7 +42,7 @@ use std::{
     panic::PanicHookInfo,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::oneshot;
@@ -44,6 +51,7 @@ use tokio_util::sync::CancellationToken;
 pub const APP_NAME: &str = "OpenD";
 pub const APP_IDENTIFIER: &str = "dev.opend.desktop";
 pub const APP_DESCRIPTION: &str = "Local-first coding agent runtime";
+const PERMISSION_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Clone)]
 pub struct DesktopState {
@@ -53,7 +61,7 @@ pub struct DesktopState {
 struct DesktopStateInner {
     config: Mutex<AppConfig>,
     project_path: Mutex<PathBuf>,
-    session_store: Mutex<LocalSessionStore>,
+    session_store: Mutex<ConfiguredSessionStore>,
     current_session: Mutex<Option<SessionId>>,
     current_cancel: Mutex<Option<CancellationToken>>,
     permissions: Arc<DesktopPermissionEngine>,
@@ -65,12 +73,13 @@ impl DesktopState {
     pub fn new(project_path: impl Into<PathBuf>) -> Result<Self> {
         let project_path = project_path.into().canonicalize()?;
         let config = ConfigLoader::load(Some(&project_path))?;
-        let session_store = LocalSessionStore::new(&config.session.save_dir)?;
+        let session_store = build_session_store(&config)?;
         let runtime_paths = DesktopRuntimePaths::new()?;
         runtime_paths.ensure()?;
         let permissions = Arc::new(DesktopPermissionEngine::new(
             config.permissions.mode,
             config.permissions.auto_allow.clone(),
+            config.permissions.rules.clone(),
         ));
         let events = Arc::new(DesktopEventTransport::default());
         let _ = append_app_log(
@@ -99,7 +108,7 @@ impl DesktopState {
         self.inner.events.set_app_handle(app);
     }
 
-    fn session_store(&self) -> LocalSessionStore {
+    fn session_store(&self) -> ConfiguredSessionStore {
         self.inner.session_store.lock().unwrap().clone()
     }
 }
@@ -122,6 +131,7 @@ pub fn run() {
             list_project_sessions,
             new_session,
             resume_session,
+            delete_session,
             send_message,
             stop_generation,
             respond_permission,
@@ -130,20 +140,31 @@ pub fn run() {
             list_checkpoints,
             list_files,
             read_file,
+            preview_mutation,
+            apply_mutation,
             preview_diff,
             save_file,
             revert_checkpoint,
             get_settings,
             update_settings,
+            get_provider_settings,
+            save_provider_settings,
+            test_provider_settings,
+            set_active_model,
             get_model_diagnostics,
-            test_model_profile,
             apply_model_calibration,
             explain_error,
             get_task_plan,
             create_task_plan,
             clear_task_plan,
             list_logs,
-            read_log_file
+            read_log_file,
+            git_status,
+            git_diff,
+            git_add,
+            git_commit,
+            git_restore,
+            git_log
         ])
         .run(tauri::generate_context!())
         .expect("failed to run OpenD desktop");
@@ -210,6 +231,10 @@ pub struct SessionSnapshotDto {
     pub checkpoints: Vec<CheckpointDto>,
     pub events: Vec<RuntimeEvent>,
     pub plan: Option<TaskPlanDto>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub event_log_diagnostics: Vec<SessionEventDiagnostic>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_log_repair: Option<SessionEventLogRepair>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -253,8 +278,111 @@ pub struct PermissionResponseInput {
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct SettingsInput {
-    pub model: Option<String>,
     pub permission_mode: Option<PermissionMode>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct GitAddInput {
+    pub path: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct GitCommitInput {
+    pub message: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct GitDiffInput {
+    pub path: Option<String>,
+    #[serde(default)]
+    pub staged: bool,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct GitRestoreInput {
+    pub path: String,
+    #[serde(default)]
+    pub staged: bool,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelSettingsScope {
+    Global,
+    Project,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ProviderSettingsSnapshot {
+    pub scope: ModelSettingsScope,
+    pub config_path: String,
+    pub global_config_path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_config_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_provider: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_model: Option<String>,
+    pub providers: Vec<ProviderDraft>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ProviderDraft {
+    pub name: String,
+    pub kind: ModelProviderKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_base: Option<String>,
+    pub api_key_present: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub credential_provider: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub http: Option<HttpModelTemplate>,
+    pub models: Vec<ModelVariantDraft>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ModelVariantDraft {
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u32>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct ProviderSettingsInput {
+    pub scope: ModelSettingsScope,
+    #[serde(default)]
+    pub active_provider: Option<String>,
+    #[serde(default)]
+    pub active_model: Option<String>,
+    #[serde(default)]
+    pub providers: Vec<ProviderInput>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct ProviderInput {
+    pub name: String,
+    pub kind: ModelProviderKind,
+    #[serde(default)]
+    pub api_base: Option<String>,
+    #[serde(default)]
+    pub api_key: Option<Option<String>>,
+    #[serde(default)]
+    pub credential_provider: Option<String>,
+    #[serde(default)]
+    pub http: Option<HttpModelTemplate>,
+    #[serde(default)]
+    pub models: Vec<ModelVariantInput>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct ModelVariantInput {
+    pub name: String,
+    #[serde(default)]
+    pub temperature: Option<f32>,
+    #[serde(default)]
+    pub max_tokens: Option<u32>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -279,6 +407,12 @@ pub struct CreateTaskPlanInput {
 #[derive(Clone, Debug, Deserialize)]
 pub struct ExplainErrorInput {
     pub text: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct SetActiveModelInput {
+    pub provider: String,
+    pub model: String,
 }
 
 #[tauri::command]
@@ -315,6 +449,11 @@ async fn new_session(state: State<'_, DesktopState>) -> Result<String, String> {
 #[tauri::command]
 async fn resume_session(id: String, state: State<'_, DesktopState>) -> Result<String, String> {
     state.resume_session(&id).map_err(to_error)
+}
+
+#[tauri::command]
+async fn delete_session(id: String, state: State<'_, DesktopState>) -> Result<(), String> {
+    state.delete_session(&id).map_err(to_error)
 }
 
 #[tauri::command]
@@ -383,6 +522,22 @@ async fn read_file(
 }
 
 #[tauri::command]
+async fn preview_mutation(
+    request: MutationApplyRequest,
+    state: State<'_, DesktopState>,
+) -> Result<MutationPreview, String> {
+    state.preview_mutation(&request).await.map_err(to_error)
+}
+
+#[tauri::command]
+async fn apply_mutation(
+    request: MutationApplyRequest,
+    state: State<'_, DesktopState>,
+) -> Result<MutationApplyResult, String> {
+    state.apply_mutation(&request).await.map_err(to_error)
+}
+
+#[tauri::command]
 async fn preview_diff(
     path: String,
     content: String,
@@ -423,18 +578,42 @@ async fn update_settings(
 }
 
 #[tauri::command]
+async fn get_provider_settings(
+    scope: ModelSettingsScope,
+    state: State<'_, DesktopState>,
+) -> Result<ProviderSettingsSnapshot, String> {
+    state.provider_settings(scope).map_err(to_error)
+}
+
+#[tauri::command]
+async fn save_provider_settings(
+    input: ProviderSettingsInput,
+    state: State<'_, DesktopState>,
+) -> Result<DesktopAppState, String> {
+    state.save_provider_settings(input).await.map_err(to_error)
+}
+
+#[tauri::command]
+async fn test_provider_settings(
+    input: ProviderSettingsInput,
+    state: State<'_, DesktopState>,
+) -> Result<String, String> {
+    state.test_provider_settings(input).await.map_err(to_error)
+}
+
+#[tauri::command]
+async fn set_active_model(
+    input: SetActiveModelInput,
+    state: State<'_, DesktopState>,
+) -> Result<DesktopAppState, String> {
+    state.set_active_model(input).await.map_err(to_error)
+}
+
+#[tauri::command]
 async fn get_model_diagnostics(
     state: State<'_, DesktopState>,
 ) -> Result<ModelDiagnosticReport, String> {
     state.model_diagnostics().await.map_err(to_error)
-}
-
-#[tauri::command]
-async fn test_model_profile(
-    profile: Option<String>,
-    state: State<'_, DesktopState>,
-) -> Result<String, String> {
-    state.test_model_profile(profile).await.map_err(to_error)
 }
 
 #[tauri::command]
@@ -486,9 +665,55 @@ async fn read_log_file(
         .map_err(to_error)
 }
 
+#[tauri::command]
+async fn git_status(state: State<'_, DesktopState>) -> Result<opend_tools::GitStatus, String> {
+    state.git_status().await.map_err(to_error)
+}
+
+#[tauri::command]
+async fn git_diff(
+    input: GitDiffInput,
+    state: State<'_, DesktopState>,
+) -> Result<opend_tools::GitDiffResult, String> {
+    state
+        .git_diff(input.path.as_deref(), input.staged)
+        .await
+        .map_err(to_error)
+}
+
+#[tauri::command]
+async fn git_add(input: GitAddInput, state: State<'_, DesktopState>) -> Result<String, String> {
+    state.git_add(&input.path).await.map_err(to_error)
+}
+
+#[tauri::command]
+async fn git_commit(
+    input: GitCommitInput,
+    state: State<'_, DesktopState>,
+) -> Result<opend_tools::GitCommitResult, String> {
+    state.git_commit(&input.message).await.map_err(to_error)
+}
+
+#[tauri::command]
+async fn git_restore(
+    input: GitRestoreInput,
+    state: State<'_, DesktopState>,
+) -> Result<String, String> {
+    state
+        .git_restore(&input.path, input.staged)
+        .await
+        .map_err(to_error)
+}
+
+#[tauri::command]
+async fn git_log(state: State<'_, DesktopState>) -> Result<String, String> {
+    state.git_log().await.map_err(to_error)
+}
+
 impl DesktopState {
     fn snapshot(&self) -> DesktopAppState {
         let config = self.inner.config.lock().unwrap().clone();
+        let resolved_model = config.model.resolved().default;
         DesktopAppState {
             app_name: APP_NAME.to_owned(),
             app_version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -508,7 +733,7 @@ impl DesktopState {
                 .as_ref()
                 .map(|id| id.as_str().to_owned()),
             active_run: self.has_active_run(),
-            model: config.model.default,
+            model: resolved_model,
             permission_mode: config.permissions.mode,
             logs_dir: self.inner.runtime_paths.logs_dir.display().to_string(),
             crash_dir: self.inner.runtime_paths.crash_dir.display().to_string(),
@@ -522,10 +747,11 @@ impl DesktopState {
         }
         *self.inner.project_path.lock().unwrap() = path.clone();
         let config = ConfigLoader::load(Some(&path))?;
-        let session_store = LocalSessionStore::new(&config.session.save_dir)?;
+        let session_store = build_session_store(&config)?;
         self.inner.permissions.set_policy(
             config.permissions.mode,
             config.permissions.auto_allow.clone(),
+            config.permissions.rules.clone(),
         );
         *self.inner.config.lock().unwrap() = config;
         *self.inner.session_store.lock().unwrap() = session_store;
@@ -582,7 +808,7 @@ impl DesktopState {
         }
         let project_path = path.display().to_string();
         let config = ConfigLoader::load(Some(&path))?;
-        let session_store = LocalSessionStore::new(&config.session.save_dir)?;
+        let session_store = build_session_store(&config)?;
         let sessions = session_store
             .list_sessions(SessionQuery {
                 project_path: Some(project_path),
@@ -612,7 +838,7 @@ impl DesktopState {
             .unwrap()
             .display()
             .to_string();
-        let model_name = self.inner.config.lock().unwrap().model.default.clone();
+        let model_name = self.inner.config.lock().unwrap().model.resolved().default;
         let session = self
             .session_store()
             .create_session(CreateSession {
@@ -634,6 +860,19 @@ impl DesktopState {
         Ok(id)
     }
 
+    fn delete_session(&self, id: &str) -> Result<()> {
+        let session_id = opend_protocol::SessionId::from(id);
+        {
+            let current = self.inner.current_session.lock().unwrap();
+            if current.as_ref().is_some_and(|s| s.as_str() == id) {
+                drop(current);
+                *self.inner.current_session.lock().unwrap() = None;
+            }
+        }
+        self.session_store().delete_session(&session_id)?;
+        Ok(())
+    }
+
     fn session_snapshot(&self) -> Result<SessionSnapshotDto> {
         let Some(session_id) = self.inner.current_session.lock().unwrap().clone() else {
             return Ok(SessionSnapshotDto {
@@ -642,6 +881,8 @@ impl DesktopState {
                 checkpoints: Vec::new(),
                 events: Vec::new(),
                 plan: None,
+                event_log_diagnostics: Vec::new(),
+                event_log_repair: None,
             });
         };
         self.session_history(Some(session_id.as_str()), 200)
@@ -665,6 +906,8 @@ impl DesktopState {
                     checkpoints: Vec::new(),
                     events: Vec::new(),
                     plan: None,
+                    event_log_diagnostics: Vec::new(),
+                    event_log_repair: None,
                 });
             };
             session_id
@@ -695,6 +938,8 @@ impl DesktopState {
                 .collect(),
             events: history.events.into_iter().map(redacted_event).collect(),
             plan,
+            event_log_diagnostics: history.event_log_diagnostics,
+            event_log_repair: history.event_log_repair,
         })
     }
 
@@ -717,11 +962,10 @@ impl DesktopState {
         }
         let project_path = self.inner.project_path.lock().unwrap().clone();
         let config = self.inner.config.lock().unwrap().clone();
-        let model = Arc::new(build_model_provider(&project_path, &config).await?);
+        let model = build_model_provider(&project_path, &config).await?;
         let tools =
             Arc::new(ProjectToolRegistry::new(tool_runtime_config(&project_path, &config)).await?);
         let cancel = CancellationToken::new();
-        *self.inner.current_cancel.lock().unwrap() = Some(cancel.clone());
         let resolved_model = config.model.resolved();
 
         let runtime = AgentRuntime::new(
@@ -732,10 +976,11 @@ impl DesktopState {
             self.inner.events.clone(),
             RuntimeConfig {
                 permission_mode: config.permissions.mode,
+                max_iterations: config.agent.max_iterations,
                 temperature: Some(resolved_model.temperature),
                 max_tokens: Some(resolved_model.max_tokens),
                 cost_ledger: cost_ledger(&config),
-                ..RuntimeConfig::default()
+                context_options: context_assembler_options(&config),
             },
         );
 
@@ -747,14 +992,18 @@ impl DesktopState {
         let session_store = self.session_store();
         let events = self.inner.events.clone();
         let inner = self.inner.clone();
-        tokio::spawn(async move {
-            if let Err(error) = runtime.run_agent(request, cancel).await {
-                let _ = save_last_error_file(&project_path, &config, &error.to_string());
-                let _ = publish_runtime_error_fallback(&session_store, &events, session_id, error)
-                    .await;
-            }
-            let _ = inner.current_cancel.lock().unwrap().take();
-        });
+        *self.inner.current_cancel.lock().unwrap() = Some(cancel.clone());
+        tokio::spawn(run_agent_task(RunAgentTask {
+            runtime,
+            request,
+            cancel,
+            project_path,
+            config,
+            session_store,
+            events,
+            session_id,
+            inner,
+        }));
         Ok(())
     }
 
@@ -818,60 +1067,61 @@ impl DesktopState {
     }
 
     async fn preview_diff(&self, path: &str, content: &str) -> Result<DiffPreviewDto> {
-        let root = self.inner.project_path.lock().unwrap().clone();
-        let config = self.inner.config.lock().unwrap().clone();
-        let tools = BuiltInToolRegistry::new(tool_runtime_config(&root, &config))?;
-        let result = tools
-            .execute_named("show_diff", json!({"path": path, "new_text": content}))
-            .await;
-        if !result.success {
-            anyhow::bail!(
-                "{}",
-                result
-                    .error
-                    .unwrap_or_else(|| "failed to preview diff".to_owned())
-            );
-        }
+        let request = MutationApplyRequest {
+            path: path.to_owned(),
+            mutation: MutationOperation::Write {
+                content: content.to_owned(),
+            },
+            expected_hash: None,
+            context_lines: Some(3),
+        };
+        let preview = self.preview_mutation(&request).await?;
         Ok(DiffPreviewDto {
             path: path.to_owned(),
-            diff: result.output,
+            diff: preview.diff,
         })
     }
 
-    async fn save_file(
-        &self,
-        path: &str,
-        content: &str,
-        expected_hash: Option<&str>,
-    ) -> Result<()> {
+    async fn preview_mutation(&self, request: &MutationApplyRequest) -> Result<MutationPreview> {
+        let root = self.inner.project_path.lock().unwrap().clone();
+        let config = self.inner.config.lock().unwrap().clone();
+        let tools = BuiltInToolRegistry::new(tool_runtime_config(&root, &config))?;
+        tools
+            .preview_mutation_request(request)
+            .map_err(|error| anyhow::anyhow!(error))
+    }
+
+    async fn apply_mutation(&self, request: &MutationApplyRequest) -> Result<MutationApplyResult> {
         let Some(session_id) = self.inner.current_session.lock().unwrap().clone() else {
             anyhow::bail!("cannot save without an active session");
         };
-        if let Some(expected_hash) = expected_hash {
-            let root = self.inner.project_path.lock().unwrap().clone();
-            let path_on_disk = safe_project_path(&root, path)?;
-            let current = if path_on_disk.exists() {
-                fs::read_to_string(&path_on_disk)?
-            } else {
-                String::new()
-            };
-            let current_hash = sha256_hex(current.as_bytes());
-            if current_hash != expected_hash {
-                anyhow::bail!(
-                    "hash mismatch while saving {path}: expected {expected_hash}, actual {current_hash}"
-                );
-            }
-        }
+        let root = self.inner.project_path.lock().unwrap().clone();
+        let config = self.inner.config.lock().unwrap().clone();
+        let tools = BuiltInToolRegistry::new(tool_runtime_config(&root, &config))?;
+        let preview = tools
+            .preview_mutation_request(request)
+            .map_err(|error| anyhow::anyhow!(error))?;
+
         let run_id = RunId::new();
         let mut sequence = 1u64;
-        let risk_reason = path_risk_reason("write", path);
+        let risk_reason = match &request.mutation {
+            MutationOperation::Write { .. } => path_risk_reason("write", &request.path),
+            MutationOperation::Replace { .. } => path_risk_reason("write", &request.path),
+            MutationOperation::Patch { .. } => path_risk_reason("patch", &request.path),
+        };
         let dangerous = risk_reason.is_some();
+        let action = match &request.mutation {
+            MutationOperation::Patch { .. } => Action::Patch {
+                path: request.path.clone(),
+            },
+            MutationOperation::Write { .. } | MutationOperation::Replace { .. } => Action::Write {
+                path: request.path.clone(),
+            },
+        };
         let permission_request = PermissionRequest {
             id: RequestId::new(),
-            action: Action::Write {
-                path: path.to_owned(),
-            },
-            mode: self.inner.config.lock().unwrap().permissions.mode,
+            action,
+            mode: config.permissions.mode,
             risk: if dangerous {
                 PermissionRisk::Dangerous
             } else {
@@ -880,8 +1130,15 @@ impl DesktopState {
             dangerous,
             reason: risk_reason,
             context: json!({
-                "summary": format!("write {path}"),
-                "permission_key": format!("Write:write {path}"),
+                "summary": if preview.changed {
+                    format!("mutation {}", request.path)
+                } else {
+                    format!("mutation {} (no diff)", request.path)
+                },
+                "permission_key": format!("Write:{}", request.path),
+                "mutation": &request.mutation,
+                "before_hash": preview.before_hash,
+                "after_hash": preview.after_hash,
             }),
         };
         self.emit_runtime_event(
@@ -891,23 +1148,27 @@ impl DesktopState {
             EventPayload::PermissionRequest(permission_request.clone()),
         )
         .await?;
-        let decision = self
+        let resolution = self
             .inner
             .permissions
             .check(permission_request.clone())
             .await;
+        let decision = resolution.decision;
+        let record =
+            permission_decision_record(&permission_request, &resolution, &run_id, &session_id);
         self.emit_runtime_event(
             &run_id,
             &session_id,
             &mut sequence,
             EventPayload::PermissionResolved(PermissionResolvedPayload {
-                request_id: permission_request.id,
+                request_id: permission_request.id.clone(),
                 decision,
+                record: Some(record),
             }),
         )
         .await?;
         if decision == PermissionDecision::Deny {
-            anyhow::bail!("permission denied for saving {path}");
+            anyhow::bail!("permission denied for saving {}", request.path);
         }
 
         let session_store = self.session_store();
@@ -916,7 +1177,7 @@ impl DesktopState {
             &session,
             "pre-file-save",
             CheckpointTrigger::PreEdit,
-            format!("before saving {path}"),
+            format!("before saving {}", request.path),
         )?;
         self.emit_runtime_event(
             &run_id,
@@ -928,31 +1189,36 @@ impl DesktopState {
         )
         .await?;
 
-        let root = self.inner.project_path.lock().unwrap().clone();
-        let config = self.inner.config.lock().unwrap().clone();
-        let tools = BuiltInToolRegistry::new(tool_runtime_config(&root, &config))?;
         let result = tools
-            .execute_named("write_file", json!({"path": path, "content": content}))
-            .await;
-        if !result.success {
-            anyhow::bail!(
-                "{}",
-                result
-                    .error
-                    .unwrap_or_else(|| "failed to save file".to_owned())
-            );
-        }
+            .apply_mutation_request(request)
+            .map_err(|error| anyhow::anyhow!(error))?;
+        self.emit_runtime_event(
+            &run_id,
+            &session_id,
+            &mut sequence,
+            EventPayload::FileChange(FileChangePayload {
+                change: result.file_change.clone(),
+            }),
+        )
+        .await?;
+        Ok(result)
+    }
 
-        for change in result.file_changes {
-            self.emit_runtime_event(
-                &run_id,
-                &session_id,
-                &mut sequence,
-                EventPayload::FileChange(FileChangePayload { change }),
-            )
-            .await?;
-        }
-        Ok(())
+    async fn save_file(
+        &self,
+        path: &str,
+        content: &str,
+        expected_hash: Option<&str>,
+    ) -> Result<()> {
+        let request = MutationApplyRequest {
+            path: path.to_owned(),
+            mutation: MutationOperation::Write {
+                content: content.to_owned(),
+            },
+            expected_hash: expected_hash.map(ToOwned::to_owned),
+            context_lines: Some(3),
+        };
+        self.apply_mutation(&request).await.map(|_| ())
     }
 
     async fn emit_runtime_event(
@@ -982,17 +1248,82 @@ impl DesktopState {
     }
 
     fn update_settings(&self, input: SettingsInput) -> Result<DesktopAppState> {
-        let mut config = self.inner.config.lock().unwrap();
-        if let Some(model) = input.model {
-            config.model.default = model;
-        }
         if let Some(permission_mode) = input.permission_mode {
+            let project_path = self.inner.project_path.lock().unwrap().clone();
+            persist_project_config(&project_path, &input)?;
+            let mut config = self.inner.config.lock().unwrap();
             config.permissions.mode = permission_mode;
-            self.inner
-                .permissions
-                .set_policy(permission_mode, config.permissions.auto_allow.clone());
+            self.inner.permissions.set_policy(
+                permission_mode,
+                config.permissions.auto_allow.clone(),
+                config.permissions.rules.clone(),
+            );
+            drop(config);
         }
-        drop(config);
+        Ok(self.snapshot())
+    }
+
+    fn provider_settings(&self, scope: ModelSettingsScope) -> Result<ProviderSettingsSnapshot> {
+        let project_path = self.inner.project_path.lock().unwrap().clone();
+        let paths = ConfigLoader::paths(Some(&project_path))?;
+        let path = model_settings_path(&paths, scope)?;
+        let config = load_scoped_config(&path)?;
+        Ok(build_provider_settings_snapshot(
+            scope, &paths, &path, &config,
+        ))
+    }
+
+    async fn save_provider_settings(
+        &self,
+        input: ProviderSettingsInput,
+    ) -> Result<DesktopAppState> {
+        let project_path = self.inner.project_path.lock().unwrap().clone();
+        persist_provider_settings(&project_path, &input)?;
+        let config = ConfigLoader::load(Some(&project_path))?;
+        self.inner.permissions.set_policy(
+            config.permissions.mode,
+            config.permissions.auto_allow.clone(),
+            config.permissions.rules.clone(),
+        );
+        *self.inner.config.lock().unwrap() = config;
+        Ok(self.snapshot())
+    }
+
+    async fn test_provider_settings(&self, input: ProviderSettingsInput) -> Result<String> {
+        let project_path = self.inner.project_path.lock().unwrap().clone();
+        let mut config = self.inner.config.lock().unwrap().clone();
+        apply_provider_settings(&mut config, &input);
+        let provider = build_model_provider(&project_path, &config).await?;
+        let tools =
+            BuiltInToolRegistry::new(tool_runtime_config(&project_path, &config))?.list_tools();
+        let resolved = config.model.resolved();
+        let provider_name = input
+            .active_provider
+            .unwrap_or_else(|| "default".to_owned());
+        let model_name = resolved.default;
+        match provider.smoke_test(tools).await {
+            Ok(()) => Ok(format!(
+                "{} / {} — {}",
+                provider_name, model_name, "model.test=ok"
+            )),
+            Err(error) => {
+                self.save_last_error(&error.to_string())?;
+                Err(error.into())
+            }
+        }
+    }
+
+    async fn set_active_model(&self, input: SetActiveModelInput) -> Result<DesktopAppState> {
+        let project_path = self.inner.project_path.lock().unwrap().clone();
+        set_global_config_string(&project_path, "model.active_provider", &input.provider)?;
+        set_global_config_string(&project_path, "model.active_model", &input.model)?;
+        let config = ConfigLoader::load(Some(&project_path))?;
+        self.inner.permissions.set_policy(
+            config.permissions.mode,
+            config.permissions.auto_allow.clone(),
+            config.permissions.rules.clone(),
+        );
+        *self.inner.config.lock().unwrap() = config;
         Ok(self.snapshot())
     }
 
@@ -1005,40 +1336,21 @@ impl DesktopState {
         Ok(diagnose_model_config(&config, credential_source, &tools))
     }
 
-    async fn test_model_profile(&self, profile: Option<String>) -> Result<String> {
-        let project_path = self.inner.project_path.lock().unwrap().clone();
-        let mut config = self.inner.config.lock().unwrap().clone();
-        if let Some(profile) = profile {
-            if !config.model.profiles.contains_key(&profile) {
-                anyhow::bail!("model profile not found: {profile}");
-            }
-            config.model.active_profile = Some(profile);
-        }
-        let provider = build_model_provider(&project_path, &config).await?;
-        let tools =
-            BuiltInToolRegistry::new(tool_runtime_config(&project_path, &config))?.list_tools();
-        match provider.smoke_test(tools).await {
-            Ok(()) => Ok("model.test=ok".to_owned()),
-            Err(error) => {
-                self.save_last_error(&error.to_string())?;
-                Err(error.into())
-            }
-        }
-    }
-
     async fn apply_model_calibration(&self) -> Result<ModelDiagnosticReport> {
         let report = self.model_diagnostics().await?;
-        if let Some(active_profile) = report
-            .calibration
-            .as_ref()
-            .and_then(|calibration| calibration.active_profile.clone())
-        {
+        if let Some(calibration) = report.calibration.as_ref() {
             let project_path = self.inner.project_path.lock().unwrap().clone();
-            set_global_config_value(&project_path, "model.active_profile", &active_profile)?;
+            if let Some(active_provider) = &calibration.active_provider {
+                set_global_config_value(&project_path, "model.active_provider", active_provider)?;
+            }
+            if let Some(active_model) = &calibration.active_model {
+                set_global_config_value(&project_path, "model.active_model", active_model)?;
+            }
             let config = ConfigLoader::load(Some(&project_path))?;
             self.inner.permissions.set_policy(
                 config.permissions.mode,
                 config.permissions.auto_allow.clone(),
+                config.permissions.rules.clone(),
             );
             *self.inner.config.lock().unwrap() = config;
         }
@@ -1096,6 +1408,48 @@ impl DesktopState {
         let project_path = self.inner.project_path.lock().unwrap().clone();
         let config = self.inner.config.lock().unwrap().clone();
         save_last_error_file(&project_path, &config, error)
+    }
+
+    async fn git_status(&self) -> Result<opend_tools::GitStatus> {
+        let project_path = self.inner.project_path.lock().unwrap().clone();
+        let git = GitService::new(&project_path);
+        git.status().await.map_err(|e| anyhow::anyhow!(e))
+    }
+
+    async fn git_diff(
+        &self,
+        path: Option<&str>,
+        staged: bool,
+    ) -> Result<opend_tools::GitDiffResult> {
+        let project_path = self.inner.project_path.lock().unwrap().clone();
+        let git = GitService::new(&project_path);
+        git.diff(path, staged).await.map_err(|e| anyhow::anyhow!(e))
+    }
+
+    async fn git_add(&self, path: &str) -> Result<String> {
+        let project_path = self.inner.project_path.lock().unwrap().clone();
+        let git = GitService::new(&project_path);
+        git.add(path).await.map_err(|e| anyhow::anyhow!(e))
+    }
+
+    async fn git_commit(&self, message: &str) -> Result<opend_tools::GitCommitResult> {
+        let project_path = self.inner.project_path.lock().unwrap().clone();
+        let git = GitService::new(&project_path);
+        git.commit(message).await.map_err(|e| anyhow::anyhow!(e))
+    }
+
+    async fn git_restore(&self, path: &str, staged: bool) -> Result<String> {
+        let project_path = self.inner.project_path.lock().unwrap().clone();
+        let git = GitService::new(&project_path);
+        git.restore(path, staged)
+            .await
+            .map_err(|e| anyhow::anyhow!(e))
+    }
+
+    async fn git_log(&self) -> Result<String> {
+        let project_path = self.inner.project_path.lock().unwrap().clone();
+        let git = GitService::new(&project_path);
+        git.log(10).await.map_err(|e| anyhow::anyhow!(e))
     }
 
     fn list_logs(&self) -> Result<Vec<LogEntryDto>> {
@@ -1387,15 +1741,21 @@ fn current_epoch_seconds() -> u64 {
 }
 
 async fn publish_runtime_error_fallback(
-    session_store: &LocalSessionStore,
+    session_store: &ConfiguredSessionStore,
     events: &DesktopEventTransport,
     session_id: SessionId,
     error: CoreError,
 ) -> CoreResult<()> {
     if matches!(
         error,
-        CoreError::PermissionDenied(_) | CoreError::MaxIterationsExceeded(_)
+        CoreError::PermissionDenied(_)
+            | CoreError::MaxIterationsExceeded(_)
+            | CoreError::ToolFailure(_)
     ) {
+        return Ok(());
+    }
+    if let Ok(Some((_run_id, Some(_terminal_event)))) = latest_run_state(session_store, &session_id)
+    {
         return Ok(());
     }
     let (run_id, sequence) = session_store
@@ -1423,10 +1783,73 @@ async fn publish_runtime_error_fallback(
     events.publish(event).await
 }
 
+fn latest_run_state(
+    session_store: &ConfiguredSessionStore,
+    session_id: &SessionId,
+) -> Result<Option<(RunId, Option<RuntimeEventType>)>> {
+    let events = session_store
+        .session_events(SessionEventQuery {
+            session_id: session_id.clone(),
+            tail: None,
+        })?
+        .events;
+    let Some(run_id) = events
+        .iter()
+        .rev()
+        .find(|event| matches!(event.payload, EventPayload::RunStarted(_)))
+        .map(|event| event.run_id.clone())
+    else {
+        return Ok(None);
+    };
+    let terminal_event = events
+        .iter()
+        .rev()
+        .find(|event| event.run_id == run_id && event.event_type.is_terminal())
+        .map(|event| event.event_type);
+    Ok(Some((run_id, terminal_event)))
+}
+
+struct RunAgentTask {
+    runtime: AgentRuntime,
+    request: RunAgentRequest,
+    cancel: CancellationToken,
+    project_path: PathBuf,
+    config: AppConfig,
+    session_store: ConfiguredSessionStore,
+    events: Arc<DesktopEventTransport>,
+    session_id: SessionId,
+    inner: Arc<DesktopStateInner>,
+}
+
+async fn run_agent_task(task: RunAgentTask) {
+    let RunAgentTask {
+        runtime,
+        request,
+        cancel,
+        project_path,
+        config,
+        session_store,
+        events,
+        session_id,
+        inner,
+    } = task;
+
+    match runtime.run_agent(request, cancel.clone()).await {
+        Ok(_) => {}
+        Err(error) => {
+            let _ = save_last_error_file(&project_path, &config, &error.to_string());
+            let _ =
+                publish_runtime_error_fallback(&session_store, &events, session_id, error).await;
+        }
+    }
+    let _ = inner.current_cancel.lock().unwrap().take();
+}
+
 fn runtime_error_code(error: &CoreError) -> ErrorCode {
     match error {
         CoreError::SessionNotFound(_) => ErrorCode::Session,
         CoreError::ToolNotFound(_) => ErrorCode::Tool,
+        CoreError::ToolFailure(_) => ErrorCode::Tool,
         CoreError::Model(_) => ErrorCode::Model,
         CoreError::Runtime(_) => ErrorCode::Runtime,
         CoreError::PermissionDenied(_) => ErrorCode::PermissionDenied,
@@ -1458,90 +1881,234 @@ impl EventTransport for DesktopEventTransport {
 struct DesktopPermissionEngine {
     mode: Mutex<PermissionMode>,
     auto_allow: Mutex<HashSet<String>>,
+    rules: Mutex<Vec<PermissionRule>>,
     pending: Mutex<HashMap<String, PendingPermission>>,
+    early_responses: Mutex<HashMap<String, PermissionResponse>>,
     session_allow: Mutex<HashSet<String>>,
 }
 
 struct PendingPermission {
     request: PermissionRequest,
-    sender: oneshot::Sender<PermissionDecision>,
+    sender: oneshot::Sender<PermissionResolution>,
+}
+
+#[derive(Clone, Copy)]
+struct PermissionResponse {
+    allow: bool,
+    always_allow_session: bool,
 }
 
 impl DesktopPermissionEngine {
-    fn new(mode: PermissionMode, auto_allow: Vec<String>) -> Self {
+    fn new(mode: PermissionMode, auto_allow: Vec<String>, rules: Vec<PermissionRule>) -> Self {
         Self {
             mode: Mutex::new(mode),
             auto_allow: Mutex::new(auto_allow.into_iter().collect()),
+            rules: Mutex::new(rules),
             pending: Mutex::new(HashMap::new()),
+            early_responses: Mutex::new(HashMap::new()),
             session_allow: Mutex::new(HashSet::new()),
         }
     }
 
-    fn set_policy(&self, mode: PermissionMode, auto_allow: Vec<String>) {
+    fn set_policy(
+        &self,
+        mode: PermissionMode,
+        auto_allow: Vec<String>,
+        rules: Vec<PermissionRule>,
+    ) {
         *self.mode.lock().unwrap() = mode;
         *self.auto_allow.lock().unwrap() = auto_allow.into_iter().collect();
+        *self.rules.lock().unwrap() = rules;
     }
 
     fn respond(&self, request_id: &str, allow: bool, always_allow_session: bool) -> Result<()> {
-        let Some(pending) = self.pending.lock().unwrap().remove(request_id) else {
-            anyhow::bail!("permission request not found: {request_id}");
+        let response = PermissionResponse {
+            allow,
+            always_allow_session,
         };
-        if allow && always_allow_session {
-            self.session_allow
+        if let Some(pending) = self.pending.lock().unwrap().remove(request_id) {
+            self.resolve_pending(pending, response);
+        } else {
+            self.early_responses
                 .lock()
                 .unwrap()
-                .insert(permission_key(&pending.request));
+                .insert(request_id.to_owned(), response);
         }
-        let decision = if allow {
-            PermissionDecision::Allow
-        } else {
-            PermissionDecision::Deny
-        };
-        let _ = pending.sender.send(decision);
         Ok(())
     }
 
+    fn take_early_response(&self, request_id: &str) -> Option<PermissionResponse> {
+        self.early_responses.lock().unwrap().remove(request_id)
+    }
+
+    fn resolve_pending(&self, pending: PendingPermission, response: PermissionResponse) {
+        let resolution = self.resolution_from_response(&pending.request, response);
+        let _ = pending.sender.send(resolution);
+    }
+
+    fn resolution_from_response(
+        &self,
+        request: &PermissionRequest,
+        response: PermissionResponse,
+    ) -> PermissionResolution {
+        if response.allow && response.always_allow_session {
+            self.session_allow
+                .lock()
+                .unwrap()
+                .insert(permission_key(request));
+        }
+        if response.allow {
+            PermissionResolution::allow()
+                .with_scope(if response.always_allow_session {
+                    PermissionRuleScope::Session
+                } else {
+                    PermissionRuleScope::Once
+                })
+                .with_reason(if response.always_allow_session {
+                    "allowed for this session"
+                } else {
+                    "allowed once"
+                })
+        } else {
+            PermissionResolution::deny()
+                .with_scope(PermissionRuleScope::Once)
+                .with_reason("denied from permission panel")
+        }
+    }
+
     fn deny_all_pending(&self) {
+        self.early_responses.lock().unwrap().clear();
         let pending = std::mem::take(&mut *self.pending.lock().unwrap());
         for (_, pending) in pending {
-            let _ = pending.sender.send(PermissionDecision::Deny);
+            let _ = pending
+                .sender
+                .send(PermissionResolution::deny().with_reason("generation stopped"));
         }
     }
 }
 
 #[async_trait::async_trait]
 impl PermissionEngine for DesktopPermissionEngine {
-    async fn check(&self, mut request: PermissionRequest) -> PermissionDecision {
+    fn needs_user_prompt(&self, request: &PermissionRequest) -> bool {
+        let mode = *self.mode.lock().unwrap();
+        // A matching permission rule auto-resolves the request without a prompt.
+        if evaluate_permission_rules(request, &self.rules.lock().unwrap(), chrono::Utc::now())
+            .is_some()
+        {
+            return false;
+        }
+        // Operations that the current mode auto-approves never need a prompt.
+        match mode {
+            PermissionMode::Auto if !request.dangerous => return false,
+            PermissionMode::Plan if request.risk == PermissionRisk::Read => return false,
+            _ => {}
+        }
+        // Non-dangerous tools in the auto-allow list are approved without a prompt.
+        if !request.dangerous
+            && self
+                .auto_allow
+                .lock()
+                .unwrap()
+                .contains(&tool_name(request))
+        {
+            return false;
+        }
+        // Session-allowed keys never need a prompt.
+        if self
+            .session_allow
+            .lock()
+            .unwrap()
+            .contains(&permission_key(request))
+        {
+            return false;
+        }
+        // A pre-answered early response is already in the queue — no prompt needed.
+        if self
+            .early_responses
+            .lock()
+            .unwrap()
+            .contains_key(request.id.as_str())
+        {
+            return false;
+        }
+        true
+    }
+
+    async fn check(&self, mut request: PermissionRequest) -> PermissionResolution {
         let mode = *self.mode.lock().unwrap();
         request.mode = mode;
+        // Explicit permission rules take highest priority.
+        if let Some(matched) =
+            evaluate_permission_rules(&request, &self.rules.lock().unwrap(), chrono::Utc::now())
+        {
+            return PermissionResolution::new(matched.decision)
+                .with_scope(matched.scope)
+                .with_matched_rule(matched.rule_id.clone())
+                .with_reason(format!("matched permission rule {}", matched.rule_id));
+        }
+        // Auto-approve operations that the current mode considers safe.
+        // Nothing is ever auto-denied here — only auto-approved or forwarded to the user.
         match mode {
-            PermissionMode::Auto if request.dangerous => PermissionDecision::Deny,
-            PermissionMode::Auto => PermissionDecision::Allow,
-            PermissionMode::Plan if request.risk == PermissionRisk::Read => {
-                PermissionDecision::Allow
+            PermissionMode::Auto if !request.dangerous => {
+                return PermissionResolution::allow()
+                    .with_scope(PermissionRuleScope::Global)
+                    .with_reason("allowed by auto mode");
             }
-            PermissionMode::Plan => PermissionDecision::Deny,
-            PermissionMode::Ask => {
-                if !request.dangerous
-                    && self
-                        .auto_allow
-                        .lock()
-                        .unwrap()
-                        .contains(&tool_name(&request))
-                {
-                    return PermissionDecision::Allow;
-                }
-                let key = permission_key(&request);
-                if self.session_allow.lock().unwrap().contains(&key) {
-                    return PermissionDecision::Allow;
-                }
-                let id = request.id.as_str().to_owned();
-                let (sender, receiver) = oneshot::channel();
-                self.pending
-                    .lock()
-                    .unwrap()
-                    .insert(id, PendingPermission { request, sender });
-                receiver.await.unwrap_or(PermissionDecision::Deny)
+            PermissionMode::Plan if request.risk == PermissionRisk::Read => {
+                return PermissionResolution::allow()
+                    .with_scope(PermissionRuleScope::Global)
+                    .with_reason("allowed by plan mode for read-only requests");
+            }
+            _ => {}
+        }
+        // All remaining operations — dangerous in Auto, non-read in Plan, everything in Ask —
+        // require an explicit user decision. Check fast-path caches before blocking.
+        //
+        // Non-dangerous tools in the auto-allow list are approved without a prompt.
+        if !request.dangerous
+            && self
+                .auto_allow
+                .lock()
+                .unwrap()
+                .contains(&tool_name(&request))
+        {
+            return PermissionResolution::allow()
+                .with_scope(PermissionRuleScope::Global)
+                .with_reason("allowed by configured auto-allow tool list");
+        }
+        // Session-allowed key — user already said “always allow this session”.
+        let key = permission_key(&request);
+        if self.session_allow.lock().unwrap().contains(&key) {
+            return PermissionResolution::allow()
+                .with_scope(PermissionRuleScope::Session)
+                .with_reason("allowed by session permission");
+        }
+        let id = request.id.as_str().to_owned();
+        // Early response — frontend answered before the backend started waiting.
+        if let Some(response) = self.take_early_response(&id) {
+            return self.resolution_from_response(&request, response);
+        }
+        // Block waiting for the user to respond in the UI.
+        let (sender, receiver) = oneshot::channel();
+        self.pending.lock().unwrap().insert(
+            id.clone(),
+            PendingPermission {
+                request: request.clone(),
+                sender,
+            },
+        );
+        // Re-check for a race between inserting and the frontend responding.
+        if let Some(response) = self.take_early_response(&id) {
+            if let Some(pending) = self.pending.lock().unwrap().remove(&id) {
+                self.resolve_pending(pending, response);
+            }
+        }
+        match tokio::time::timeout(PERMISSION_REQUEST_TIMEOUT, receiver).await {
+            Ok(Ok(resolution)) => resolution,
+            Ok(Err(_)) => PermissionResolution::deny().with_reason("permission request cancelled"),
+            Err(_) => {
+                self.pending.lock().unwrap().remove(&id);
+                PermissionResolution::deny().with_reason("permission request timed out")
             }
         }
     }
@@ -1568,7 +2135,7 @@ fn tool_name(request: &PermissionRequest) -> String {
 async fn build_model_provider(
     project_path: &Path,
     config: &AppConfig,
-) -> Result<OpenAICompatibleProvider> {
+) -> Result<Arc<dyn ModelProvider>> {
     build_shared_model_provider(project_path, config, CredentialScopeMode::Global, || {}).await
 }
 
@@ -1576,20 +2143,338 @@ async fn credential_source(project_path: &Path, config: &AppConfig) -> String {
     shared_credential_source(project_path, config, CredentialScopeMode::Global).await
 }
 
+fn model_settings_path(
+    paths: &opend_config::ConfigPaths,
+    scope: ModelSettingsScope,
+) -> Result<PathBuf> {
+    match scope {
+        ModelSettingsScope::Global => Ok(paths.global.clone()),
+        ModelSettingsScope::Project => paths
+            .project
+            .clone()
+            .context("project config path is unavailable"),
+    }
+}
+
+fn load_scoped_config(path: &Path) -> Result<AppConfig> {
+    if path.exists() {
+        load_project_config(path).map_err(Into::into)
+    } else {
+        Ok(AppConfig::default())
+    }
+}
+
+fn build_provider_settings_snapshot(
+    scope: ModelSettingsScope,
+    paths: &opend_config::ConfigPaths,
+    config_path: &Path,
+    config: &AppConfig,
+) -> ProviderSettingsSnapshot {
+    let model = &config.model;
+    ProviderSettingsSnapshot {
+        scope,
+        config_path: config_path.display().to_string(),
+        global_config_path: paths.global.display().to_string(),
+        project_config_path: paths
+            .project
+            .as_ref()
+            .map(|path| path.display().to_string()),
+        active_provider: model.active_provider.clone(),
+        active_model: model.active_model.clone(),
+        providers: model
+            .providers
+            .iter()
+            .map(|(name, provider)| ProviderDraft {
+                name: name.clone(),
+                kind: provider.kind.clone(),
+                api_base: provider.api_base.clone(),
+                api_key_present: provider
+                    .api_key
+                    .as_deref()
+                    .is_some_and(|value| !value.trim().is_empty()),
+                credential_provider: provider.credential_provider.clone(),
+                http: provider.http.clone(),
+                models: provider
+                    .models
+                    .iter()
+                    .map(|(model_name, variant)| ModelVariantDraft {
+                        name: model_name.clone(),
+                        temperature: variant.temperature,
+                        max_tokens: variant.max_tokens,
+                    })
+                    .collect(),
+            })
+            .collect(),
+    }
+}
+
+fn apply_provider_settings(config: &mut AppConfig, input: &ProviderSettingsInput) {
+    config.model.active_provider =
+        valid_input_active_provider(&input.active_provider, &input.providers);
+    config.model.active_model = input.active_model.clone();
+    let existing_providers = config.model.providers.clone();
+    config.model.providers = input
+        .providers
+        .iter()
+        .filter(|provider| !provider.name.trim().is_empty())
+        .map(|provider_input| {
+            let mut next = existing_providers
+                .get(&provider_input.name)
+                .cloned()
+                .unwrap_or_default();
+            next.kind = provider_input.kind.clone();
+            next.api_base = blank_to_none(provider_input.api_base.clone());
+            next.credential_provider = blank_to_none(provider_input.credential_provider.clone());
+            apply_secret(&mut next.api_key, &provider_input.api_key);
+            next.http = provider_input.http.clone();
+            next.models = provider_input
+                .models
+                .iter()
+                .map(|model_input| {
+                    (
+                        model_input.name.clone(),
+                        ModelVariant {
+                            temperature: model_input.temperature,
+                            max_tokens: model_input.max_tokens,
+                        },
+                    )
+                })
+                .collect();
+            (provider_input.name.clone(), next)
+        })
+        .collect();
+}
+
+fn apply_secret(current: &mut Option<String>, update: &Option<Option<String>>) {
+    match update {
+        Some(Some(value)) if !value.trim().is_empty() => *current = Some(value.clone()),
+        Some(_) => *current = None,
+        None => {}
+    }
+}
+
+fn blank_to_none(value: Option<String>) -> Option<String> {
+    value.and_then(|value| {
+        let trimmed = value.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    })
+}
+
 fn set_global_config_value(project_path: &Path, key: &str, raw_value: &str) -> Result<()> {
     let paths = ConfigLoader::paths(Some(project_path))?;
     let path = paths.global;
     let mut value = if path.exists() {
         let text = fs::read_to_string(&path)?;
-        serde_yaml::from_str::<serde_json::Value>(&text)?
+        serde_yaml::from_str::<Value>(&text)?
     } else {
-        serde_json::Value::Object(Default::default())
+        Value::Object(Default::default())
     };
     set_nested_value(&mut value, key, parse_config_cli_value(raw_value));
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
     fs::write(&path, serde_yaml::to_string(&value)?)?;
+    Ok(())
+}
+
+fn set_global_config_string(project_path: &Path, key: &str, value: &str) -> Result<()> {
+    let paths = ConfigLoader::paths(Some(project_path))?;
+    let path = paths.global;
+    let mut config_value = if path.exists() {
+        let text = fs::read_to_string(&path)?;
+        serde_yaml::from_str::<Value>(&text)?
+    } else {
+        Value::Object(Default::default())
+    };
+    set_nested_value(&mut config_value, key, Value::String(value.to_owned()));
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(&path, serde_yaml::to_string(&config_value)?)?;
+    Ok(())
+}
+
+fn persist_provider_settings(project_path: &Path, input: &ProviderSettingsInput) -> Result<()> {
+    let paths = ConfigLoader::paths(Some(project_path))?;
+    let path = model_settings_path(&paths, input.scope)?;
+    let mut value = read_config_value(&path)?;
+    let existing_providers = value
+        .get("model")
+        .and_then(|model| model.get("providers"))
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+
+    set_nested_value(
+        &mut value,
+        "model.active_provider",
+        json!(valid_input_active_provider(
+            &input.active_provider,
+            &input.providers
+        )),
+    );
+    set_nested_value(&mut value, "model.active_model", json!(input.active_model));
+    set_nested_value(
+        &mut value,
+        "model.providers",
+        providers_to_json_value(existing_providers, &input.providers),
+    );
+    // Remove old-format keys to prevent mixed state on next load
+    if let Some(model) = value.get_mut("model").and_then(|m| m.as_object_mut()) {
+        for key in [
+            "default",
+            "provider",
+            "api_base",
+            "api_key",
+            "credential_provider",
+            "temperature",
+            "max_tokens",
+            "http",
+            "active_profile",
+            "profiles",
+        ] {
+            model.remove(key);
+        }
+    }
+    write_config_value(&path, &value)
+}
+
+fn read_config_value(path: &Path) -> Result<Value> {
+    if path.exists() {
+        let text = fs::read_to_string(path)
+            .with_context(|| format!("failed to read {}", path.display()))?;
+        serde_yaml::from_str::<Value>(&text)
+            .with_context(|| format!("failed to parse {}", path.display()))
+    } else {
+        Ok(Value::Object(Map::new()))
+    }
+}
+
+fn write_config_value(path: &Path, value: &Value) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create {}", parent.display()))?;
+    }
+    let mut clean_value = value.clone();
+    prune_null_values(&mut clean_value);
+    let text = serde_yaml::to_string(&clean_value)?;
+    fs::write(path, text).with_context(|| format!("failed to write {}", path.display()))?;
+    Ok(())
+}
+
+fn providers_to_json_value(
+    existing_providers: Map<String, Value>,
+    providers: &[ProviderInput],
+) -> Value {
+    let mut providers_map = Map::new();
+    for provider in providers {
+        let name = provider.name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let mut provider_value = existing_providers
+            .get(name)
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        provider_value.insert("kind".to_owned(), json!(provider.kind));
+        provider_value.insert(
+            "api_base".to_owned(),
+            json!(blank_to_none(provider.api_base.clone())),
+        );
+        if let Some(api_key) = secret_update_value(&provider.api_key) {
+            provider_value.insert("api_key".to_owned(), api_key);
+        }
+        provider_value.insert(
+            "credential_provider".to_owned(),
+            json!(blank_to_none(provider.credential_provider.clone())),
+        );
+        provider_value.insert("http".to_owned(), json!(provider.http));
+        let mut models_map = Map::new();
+        for model in &provider.models {
+            let model_name = model.name.trim();
+            if model_name.is_empty() {
+                continue;
+            }
+            let mut variant = Map::new();
+            if let Some(t) = model.temperature {
+                variant.insert("temperature".to_owned(), json!(t));
+            }
+            if let Some(t) = model.max_tokens {
+                variant.insert("max_tokens".to_owned(), json!(t));
+            }
+            models_map.insert(model_name.to_owned(), Value::Object(variant));
+        }
+        provider_value.insert("models".to_owned(), Value::Object(models_map));
+        providers_map.insert(name.to_owned(), Value::Object(provider_value));
+    }
+    Value::Object(providers_map)
+}
+
+fn secret_update_value(update: &Option<Option<String>>) -> Option<Value> {
+    match update {
+        Some(Some(value)) if !value.trim().is_empty() => Some(json!(value)),
+        Some(_) => Some(Value::Null),
+        None => None,
+    }
+}
+
+fn valid_input_active_provider(
+    active_provider: &Option<String>,
+    providers: &[ProviderInput],
+) -> Option<String> {
+    let active_provider = active_provider.as_deref()?.trim();
+    if active_provider.is_empty() {
+        return None;
+    }
+    providers
+        .iter()
+        .map(|provider| provider.name.trim())
+        .any(|name| name == active_provider)
+        .then(|| active_provider.to_owned())
+}
+
+fn prune_null_values(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            for value in map.values_mut() {
+                prune_null_values(value);
+            }
+            map.retain(|_, value| !value.is_null());
+        }
+        Value::Array(items) => {
+            for item in items {
+                prune_null_values(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn persist_project_config(project_path: &Path, input: &SettingsInput) -> Result<()> {
+    let path = project_path.join(".opend").join("config.yaml");
+    let mut value = if path.exists() {
+        let text = fs::read_to_string(&path)
+            .with_context(|| format!("failed to read {}", path.display()))?;
+        serde_yaml::from_str::<Value>(&text)
+            .with_context(|| format!("failed to parse {}", path.display()))?
+    } else {
+        Value::Object(Default::default())
+    };
+    let mut updated = false;
+    if let Some(permission_mode) = input.permission_mode {
+        set_nested_value(&mut value, "permissions.mode", json!(permission_mode));
+        updated = true;
+    }
+    if !updated {
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create {}", parent.display()))?;
+    }
+    let text = serde_yaml::to_string(&value)?;
+    fs::write(&path, text).with_context(|| format!("failed to write {}", path.display()))?;
     Ok(())
 }
 
@@ -1641,7 +2526,10 @@ fn to_error(error: impl std::fmt::Display) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use opend_protocol::ErrorCode;
+    use opend_protocol::{
+        Action, ErrorCode, PermissionRuleAction, PermissionRuleEffect, RunStartedPayload,
+    };
+    use std::collections::BTreeMap;
     use tempfile::tempdir;
 
     #[test]
@@ -1657,9 +2545,11 @@ mod tests {
     #[test]
     fn desktop_error_envelope_classifies_ipc_errors() {
         let envelope = to_error_envelope("path escapes project root: C:\\outside.txt");
+        let timeout = to_error_envelope("agent run timed out after 300 seconds");
 
         assert_eq!(envelope.code, ErrorCode::InvalidInput);
         assert!(envelope.message.contains("path escapes project root"));
+        assert_eq!(timeout.code, ErrorCode::Runtime);
     }
 
     #[tokio::test]
@@ -1670,7 +2560,7 @@ mod tests {
         let mut config = AppConfig::default();
         config.session.save_dir = sessions.path().display().to_string();
         config.permissions.mode = PermissionMode::Auto;
-        let session_store = LocalSessionStore::new(&config.session.save_dir).unwrap();
+        let session_store = ConfiguredSessionStore::json(&config.session.save_dir).unwrap();
         let session = session_store
             .create_session(CreateSession {
                 project_path: project.path().display().to_string(),
@@ -1687,6 +2577,7 @@ mod tests {
                 current_cancel: Mutex::new(None),
                 permissions: Arc::new(DesktopPermissionEngine::new(
                     PermissionMode::Auto,
+                    Vec::new(),
                     Vec::new(),
                 )),
                 events: Arc::new(DesktopEventTransport::default()),
@@ -1734,7 +2625,7 @@ mod tests {
         let runtime = tempdir().unwrap();
         let mut config = AppConfig::default();
         config.session.save_dir = sessions.path().display().to_string();
-        let session_store = LocalSessionStore::new(&config.session.save_dir).unwrap();
+        let session_store = ConfiguredSessionStore::json(&config.session.save_dir).unwrap();
         let session = session_store
             .create_session(CreateSession {
                 project_path: project.path().display().to_string(),
@@ -1751,6 +2642,7 @@ mod tests {
                 current_cancel: Mutex::new(None),
                 permissions: Arc::new(DesktopPermissionEngine::new(
                     PermissionMode::Auto,
+                    Vec::new(),
                     Vec::new(),
                 )),
                 events: Arc::new(DesktopEventTransport::default()),
@@ -1773,7 +2665,7 @@ mod tests {
         let mut config = AppConfig::default();
         config.session.save_dir = sessions.path().display().to_string();
         config.permissions.mode = PermissionMode::Auto;
-        let session_store = LocalSessionStore::new(&config.session.save_dir).unwrap();
+        let session_store = ConfiguredSessionStore::json(&config.session.save_dir).unwrap();
         let session = session_store
             .create_session(CreateSession {
                 project_path: project.path().display().to_string(),
@@ -1790,6 +2682,7 @@ mod tests {
                 current_cancel: Mutex::new(None),
                 permissions: Arc::new(DesktopPermissionEngine::new(
                     PermissionMode::Auto,
+                    Vec::new(),
                     Vec::new(),
                 )),
                 events: Arc::new(DesktopEventTransport::default()),
@@ -1820,7 +2713,7 @@ mod tests {
         let runtime = tempdir().unwrap();
         let mut config = AppConfig::default();
         config.session.save_dir = sessions.path().display().to_string();
-        let session_store = LocalSessionStore::new(&config.session.save_dir).unwrap();
+        let session_store = ConfiguredSessionStore::json(&config.session.save_dir).unwrap();
         let session = session_store
             .create_session(CreateSession {
                 project_path: project.path().display().to_string(),
@@ -1837,6 +2730,7 @@ mod tests {
                 current_cancel: Mutex::new(Some(CancellationToken::new())),
                 permissions: Arc::new(DesktopPermissionEngine::new(
                     PermissionMode::Auto,
+                    Vec::new(),
                     Vec::new(),
                 )),
                 events: Arc::new(DesktopEventTransport::default()),
@@ -1857,7 +2751,7 @@ mod tests {
     async fn runtime_error_fallback_persists_terminal_error_event() {
         let project = tempdir().unwrap();
         let sessions = tempdir().unwrap();
-        let store = LocalSessionStore::new(sessions.path()).unwrap();
+        let store = ConfiguredSessionStore::json(sessions.path()).unwrap();
         let session = store
             .create_session(CreateSession {
                 project_path: project.path().display().to_string(),
@@ -1893,6 +2787,110 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn runtime_error_fallback_skips_existing_terminal_event() {
+        let project = tempdir().unwrap();
+        let sessions = tempdir().unwrap();
+        let store = ConfiguredSessionStore::json(sessions.path()).unwrap();
+        let session = store
+            .create_session(CreateSession {
+                project_path: project.path().display().to_string(),
+                model_name: "gpt-test".to_owned(),
+            })
+            .await
+            .unwrap();
+        let run_id = RunId::new();
+        store
+            .append_event(RuntimeEvent::new(
+                run_id.clone(),
+                session.id.clone(),
+                1,
+                EventPayload::RunStarted(RunStartedPayload { input: None }),
+            ))
+            .await
+            .unwrap();
+        store
+            .append_event(RuntimeEvent::new(
+                run_id,
+                session.id.clone(),
+                2,
+                EventPayload::Error(ErrorPayload {
+                    error: "existing error".to_owned(),
+                    envelope: Some(ErrorEnvelope::new(
+                        ErrorCode::Runtime,
+                        "existing error".to_owned(),
+                    )),
+                }),
+            ))
+            .await
+            .unwrap();
+
+        publish_runtime_error_fallback(
+            &store,
+            &DesktopEventTransport::default(),
+            session.id.clone(),
+            CoreError::Runtime("duplicate fallback".to_owned()),
+        )
+        .await
+        .unwrap();
+
+        let events = store
+            .session_events(SessionEventQuery {
+                session_id: session.id,
+                tail: None,
+            })
+            .unwrap()
+            .events;
+        assert_eq!(events.len(), 2);
+        assert!(matches!(
+            &events.last().unwrap().payload,
+            EventPayload::Error(payload) if payload.error == "existing error"
+        ));
+    }
+
+    #[tokio::test]
+    async fn latest_run_state_detects_terminal_event() {
+        let project = tempdir().unwrap();
+        let sessions = tempdir().unwrap();
+        let store = ConfiguredSessionStore::json(sessions.path()).unwrap();
+        let session = store
+            .create_session(CreateSession {
+                project_path: project.path().display().to_string(),
+                model_name: "gpt-test".to_owned(),
+            })
+            .await
+            .unwrap();
+        let run_id = RunId::new();
+        store
+            .append_event(RuntimeEvent::new(
+                run_id.clone(),
+                session.id.clone(),
+                1,
+                EventPayload::RunStarted(opend_protocol::RunStartedPayload { input: None }),
+            ))
+            .await
+            .unwrap();
+        store
+            .append_event(RuntimeEvent::new(
+                run_id.clone(),
+                session.id.clone(),
+                2,
+                EventPayload::Done(opend_protocol::DonePayload {
+                    message: None,
+                    usage: None,
+                    finish_reason: Some("stop".to_owned()),
+                }),
+            ))
+            .await
+            .unwrap();
+
+        let (state_run_id, terminal_event) =
+            latest_run_state(&store, &session.id).unwrap().unwrap();
+
+        assert_eq!(state_run_id, run_id);
+        assert_eq!(terminal_event, Some(RuntimeEventType::Done));
+    }
+
+    #[tokio::test]
     async fn open_project_rebuilds_session_store_from_project_config() {
         let project_one = tempdir().unwrap();
         let project_two = tempdir().unwrap();
@@ -1918,11 +2916,14 @@ mod tests {
             inner: Arc::new(DesktopStateInner {
                 config: Mutex::new(config),
                 project_path: Mutex::new(project_one.path().canonicalize().unwrap()),
-                session_store: Mutex::new(LocalSessionStore::new(sessions_one.path()).unwrap()),
+                session_store: Mutex::new(
+                    ConfiguredSessionStore::json(sessions_one.path()).unwrap(),
+                ),
                 current_session: Mutex::new(None),
                 current_cancel: Mutex::new(None),
                 permissions: Arc::new(DesktopPermissionEngine::new(
                     PermissionMode::Auto,
+                    Vec::new(),
                     Vec::new(),
                 )),
                 events: Arc::new(DesktopEventTransport::default()),
@@ -1937,6 +2938,257 @@ mod tests {
 
         assert!(sessions_two.path().join("index.json").exists());
         assert!(!sessions_one.path().join("index.json").exists());
+    }
+
+    #[tokio::test]
+    async fn update_settings_persists_permission_mode() {
+        let project = tempdir().unwrap();
+        let sessions = tempdir().unwrap();
+        let runtime = tempdir().unwrap();
+        fs::create_dir_all(project.path().join(".opend")).unwrap();
+        fs::write(
+            project.path().join(".opend").join("config.yaml"),
+            r#"
+model:
+  default: gpt-original
+context:
+  max_tokens: 1234
+permissions:
+  mode: ask
+"#,
+        )
+        .unwrap();
+        let mut config = AppConfig::default();
+        config.model.active_model = Some("gpt-original".to_owned());
+        config.session.save_dir = sessions.path().display().to_string();
+        let state = DesktopState {
+            inner: Arc::new(DesktopStateInner {
+                config: Mutex::new(config),
+                project_path: Mutex::new(project.path().canonicalize().unwrap()),
+                session_store: Mutex::new(ConfiguredSessionStore::json(sessions.path()).unwrap()),
+                current_session: Mutex::new(None),
+                current_cancel: Mutex::new(None),
+                permissions: Arc::new(DesktopPermissionEngine::new(
+                    PermissionMode::Ask,
+                    Vec::new(),
+                    Vec::new(),
+                )),
+                events: Arc::new(DesktopEventTransport::default()),
+                runtime_paths: DesktopRuntimePaths::from_base(runtime.path()),
+            }),
+        };
+
+        let snapshot = state
+            .update_settings(SettingsInput {
+                permission_mode: Some(PermissionMode::Auto),
+            })
+            .unwrap();
+        let persisted = serde_yaml::from_str::<serde_json::Value>(
+            &fs::read_to_string(project.path().join(".opend").join("config.yaml")).unwrap(),
+        )
+        .unwrap();
+
+        assert_eq!(snapshot.model, "gpt-original");
+        assert_eq!(snapshot.permission_mode, PermissionMode::Auto);
+        assert_eq!(persisted["model"]["default"], "gpt-original");
+        assert_eq!(persisted["permissions"]["mode"], "auto");
+        assert_eq!(persisted["context"]["max_tokens"], 1234);
+    }
+
+    #[tokio::test]
+    async fn save_provider_settings_persists_project_scope_and_redacts_snapshot_secret() {
+        let project = tempdir().unwrap();
+        let sessions = tempdir().unwrap();
+        let runtime = tempdir().unwrap();
+        fs::create_dir_all(project.path().join(".opend")).unwrap();
+        fs::write(
+            project.path().join(".opend").join("config.yaml"),
+            r#"
+model:
+  active_provider: default
+  active_model: gpt-original
+  providers:
+    default:
+      kind: openai-compatible
+      models:
+        gpt-original:
+          temperature: 0.0
+          max_tokens: 4096
+context:
+  max_tokens: 1234
+"#,
+        )
+        .unwrap();
+        let mut config = AppConfig::default();
+        config.session.save_dir = sessions.path().display().to_string();
+        let state = DesktopState {
+            inner: Arc::new(DesktopStateInner {
+                config: Mutex::new(config),
+                project_path: Mutex::new(project.path().canonicalize().unwrap()),
+                session_store: Mutex::new(ConfiguredSessionStore::json(sessions.path()).unwrap()),
+                current_session: Mutex::new(None),
+                current_cancel: Mutex::new(None),
+                permissions: Arc::new(DesktopPermissionEngine::new(
+                    PermissionMode::Ask,
+                    Vec::new(),
+                    Vec::new(),
+                )),
+                events: Arc::new(DesktopEventTransport::default()),
+                runtime_paths: DesktopRuntimePaths::from_base(runtime.path()),
+            }),
+        };
+
+        let snapshot = state
+            .save_provider_settings(ProviderSettingsInput {
+                scope: ModelSettingsScope::Project,
+                active_provider: Some("relay".to_owned()),
+                active_model: Some("gpt-profile".to_owned()),
+                providers: vec![
+                    ProviderInput {
+                        name: "default".to_owned(),
+                        kind: ModelProviderKind::CustomHttp,
+                        credential_provider: Some("relay".to_owned()),
+                        api_base: Some("https://relay.example/v1".to_owned()),
+                        api_key: Some(Some("sk-secret123456789".to_owned())),
+                        http: Some(HttpModelTemplate {
+                            method: "POST".to_owned(),
+                            url: "{{api_base}}/generate".to_owned(),
+                            headers: BTreeMap::new(),
+                            body: json!({"model": "{{model}}", "messages": "{{messages}}"}),
+                            response: opend_config::HttpModelResponseMapping {
+                                text: Some("choices.0.text".to_owned()),
+                                ..Default::default()
+                            },
+                        }),
+                        models: vec![ModelVariantInput {
+                            name: "gpt-updated".to_owned(),
+                            temperature: Some(0.2),
+                            max_tokens: Some(8192),
+                        }],
+                    },
+                    ProviderInput {
+                        name: "relay".to_owned(),
+                        kind: ModelProviderKind::CustomHttp,
+                        credential_provider: Some("relay-profile".to_owned()),
+                        api_base: Some("https://profile.example/v1".to_owned()),
+                        api_key: Some(None),
+                        http: None,
+                        models: vec![ModelVariantInput {
+                            name: "gpt-profile".to_owned(),
+                            temperature: Some(0.1),
+                            max_tokens: Some(4096),
+                        }],
+                    },
+                ],
+            })
+            .await
+            .unwrap();
+        let persisted = serde_yaml::from_str::<Value>(
+            &fs::read_to_string(project.path().join(".opend").join("config.yaml")).unwrap(),
+        )
+        .unwrap();
+        let settings = state
+            .provider_settings(ModelSettingsScope::Project)
+            .unwrap();
+
+        assert_eq!(snapshot.model, "gpt-profile");
+        assert_eq!(
+            persisted["model"]["providers"]["default"]["kind"],
+            "custom-http"
+        );
+        assert_eq!(
+            persisted["model"]["providers"]["default"]["api_key"],
+            "sk-secret123456789"
+        );
+        assert_eq!(
+            persisted["model"]["providers"]["relay"]["models"]["gpt-profile"]["temperature"],
+            0.1
+        );
+        assert!(persisted["context"]["max_tokens"].as_i64().is_some());
+        assert!(settings
+            .providers
+            .iter()
+            .any(|p| p.name == "default" && p.api_key_present));
+    }
+
+    #[tokio::test]
+    async fn save_provider_settings_drops_missing_active_provider_and_null_fields() {
+        let project = tempdir().unwrap();
+        let sessions = tempdir().unwrap();
+        let runtime = tempdir().unwrap();
+        fs::create_dir_all(project.path().join(".opend")).unwrap();
+        fs::write(
+            project.path().join(".opend").join("config.yaml"),
+            r#"
+model:
+  active_provider: default
+  active_model: gpt-original
+  providers:
+    default:
+      kind: openai-compatible
+      models:
+        gpt-original:
+          temperature: 0.0
+          max_tokens: 4096
+"#,
+        )
+        .unwrap();
+        let mut config = AppConfig::default();
+        config.session.save_dir = sessions.path().display().to_string();
+        let state = DesktopState {
+            inner: Arc::new(DesktopStateInner {
+                config: Mutex::new(config),
+                project_path: Mutex::new(project.path().canonicalize().unwrap()),
+                session_store: Mutex::new(ConfiguredSessionStore::json(sessions.path()).unwrap()),
+                current_session: Mutex::new(None),
+                current_cancel: Mutex::new(None),
+                permissions: Arc::new(DesktopPermissionEngine::new(
+                    PermissionMode::Ask,
+                    Vec::new(),
+                    Vec::new(),
+                )),
+                events: Arc::new(DesktopEventTransport::default()),
+                runtime_paths: DesktopRuntimePaths::from_base(runtime.path()),
+            }),
+        };
+
+        let snapshot = state
+            .save_provider_settings(ProviderSettingsInput {
+                scope: ModelSettingsScope::Project,
+                active_provider: Some("missing".to_owned()),
+                active_model: Some("gpt-updated".to_owned()),
+                providers: vec![ProviderInput {
+                    name: "relay".to_owned(),
+                    kind: ModelProviderKind::OpenAiCompatible,
+                    credential_provider: Some(String::new()),
+                    api_base: Some(String::new()),
+                    api_key: Some(None),
+                    http: None,
+                    models: vec![ModelVariantInput {
+                        name: "gpt-relay".to_owned(),
+                        temperature: None,
+                        max_tokens: None,
+                    }],
+                }],
+            })
+            .await
+            .unwrap();
+        let persisted = serde_yaml::from_str::<Value>(
+            &fs::read_to_string(project.path().join(".opend").join("config.yaml")).unwrap(),
+        )
+        .unwrap();
+
+        assert_eq!(snapshot.model, "gpt-updated");
+        assert!(persisted["model"].get("active_provider").is_none());
+        assert!(persisted["model"]["providers"]["relay"]
+            .get("credential_provider")
+            .is_none());
+        assert!(persisted["model"]["providers"]["relay"]
+            .get("api_base")
+            .is_none());
+        assert!(persisted["model"]["providers"]["relay"]
+            .get("api_key")
+            .is_none());
     }
 
     #[tokio::test]
@@ -1965,18 +3217,21 @@ mod tests {
             inner: Arc::new(DesktopStateInner {
                 config: Mutex::new(config),
                 project_path: Mutex::new(project_one.path().canonicalize().unwrap()),
-                session_store: Mutex::new(LocalSessionStore::new(sessions_one.path()).unwrap()),
+                session_store: Mutex::new(
+                    ConfiguredSessionStore::json(sessions_one.path()).unwrap(),
+                ),
                 current_session: Mutex::new(Some(SessionId::from("current-one"))),
                 current_cancel: Mutex::new(None),
                 permissions: Arc::new(DesktopPermissionEngine::new(
                     PermissionMode::Auto,
+                    Vec::new(),
                     Vec::new(),
                 )),
                 events: Arc::new(DesktopEventTransport::default()),
                 runtime_paths: DesktopRuntimePaths::from_base(runtime.path()),
             }),
         };
-        let target_store = LocalSessionStore::new(sessions_two.path()).unwrap();
+        let target_store = ConfiguredSessionStore::json(sessions_two.path()).unwrap();
         let target_session = target_store
             .create_session(CreateSession {
                 project_path: project_two
@@ -2027,11 +3282,12 @@ mod tests {
             inner: Arc::new(DesktopStateInner {
                 config: Mutex::new(config),
                 project_path: Mutex::new(project.path().canonicalize().unwrap()),
-                session_store: Mutex::new(LocalSessionStore::new(sessions.path()).unwrap()),
+                session_store: Mutex::new(ConfiguredSessionStore::json(sessions.path()).unwrap()),
                 current_session: Mutex::new(None),
                 current_cancel: Mutex::new(None),
                 permissions: Arc::new(DesktopPermissionEngine::new(
                     PermissionMode::Auto,
+                    Vec::new(),
                     Vec::new(),
                 )),
                 events: Arc::new(DesktopEventTransport::default()),
@@ -2050,7 +3306,7 @@ mod tests {
 
     #[test]
     fn permission_response_uses_action_key_for_allow_session() {
-        let engine = DesktopPermissionEngine::new(PermissionMode::Ask, Vec::new());
+        let engine = DesktopPermissionEngine::new(PermissionMode::Ask, Vec::new(), Vec::new());
         let request = PermissionRequest {
             id: RequestId::from("request-1"),
             action: Action::Write {
@@ -2077,8 +3333,131 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn session_allow_response_sets_session_scope_for_followup_requests() {
+        let engine = Arc::new(DesktopPermissionEngine::new(
+            PermissionMode::Ask,
+            Vec::new(),
+            Vec::new(),
+        ));
+        let request = PermissionRequest {
+            id: RequestId::from("request-2"),
+            action: Action::Write {
+                path: "src/main.rs".to_owned(),
+            },
+            mode: PermissionMode::Ask,
+            risk: PermissionRisk::Write,
+            dangerous: false,
+            reason: None,
+            context: json!({"permission_key": "Write:write src/main.rs"}),
+        };
+
+        let pending = {
+            let engine = engine.clone();
+            let request = request.clone();
+            tokio::spawn(async move { engine.check(request).await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        engine
+            .respond(request.id.as_str(), true, true)
+            .expect("permission response should succeed");
+
+        let resolution = pending.await.unwrap();
+        assert_eq!(resolution.decision, PermissionDecision::Allow);
+        assert_eq!(resolution.scope, PermissionRuleScope::Session);
+        assert!(engine.pending.lock().unwrap().is_empty());
+
+        let follow_up = engine.check(request).await;
+        assert_eq!(follow_up.decision, PermissionDecision::Allow);
+        assert_eq!(follow_up.scope, PermissionRuleScope::Session);
+    }
+
+    #[tokio::test]
+    async fn early_permission_allow_response_is_consumed_when_check_starts() {
+        let engine = DesktopPermissionEngine::new(PermissionMode::Ask, Vec::new(), Vec::new());
+        let request = permission_test_request("request-early-allow", "src/lib.rs");
+
+        engine
+            .respond(request.id.as_str(), true, false)
+            .expect("permission response should be queued");
+
+        let resolution =
+            tokio::time::timeout(std::time::Duration::from_millis(100), engine.check(request))
+                .await
+                .expect("queued response should resolve immediately");
+
+        assert_eq!(resolution.decision, PermissionDecision::Allow);
+        assert_eq!(resolution.scope, PermissionRuleScope::Once);
+        assert!(engine.pending.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn early_permission_session_allow_response_updates_session_allow_list() {
+        let engine = DesktopPermissionEngine::new(PermissionMode::Ask, Vec::new(), Vec::new());
+        let request = permission_test_request("request-early-session", "src/lib.rs");
+
+        engine
+            .respond(request.id.as_str(), true, true)
+            .expect("permission response should be queued");
+
+        let resolution = engine.check(request.clone()).await;
+        assert_eq!(resolution.decision, PermissionDecision::Allow);
+        assert_eq!(resolution.scope, PermissionRuleScope::Session);
+        assert!(engine.pending.lock().unwrap().is_empty());
+        assert!(engine
+            .session_allow
+            .lock()
+            .unwrap()
+            .contains("Write:write src/lib.rs"));
+
+        let follow_up = permission_test_request("request-early-session-follow-up", "src/lib.rs");
+        let follow_up_resolution = tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            engine.check(follow_up),
+        )
+        .await
+        .expect("session allowance should bypass a second prompt");
+
+        assert_eq!(follow_up_resolution.decision, PermissionDecision::Allow);
+        assert_eq!(follow_up_resolution.scope, PermissionRuleScope::Session);
+        assert!(engine.pending.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn early_permission_deny_response_is_consumed_when_check_starts() {
+        let engine = DesktopPermissionEngine::new(PermissionMode::Ask, Vec::new(), Vec::new());
+        let request = permission_test_request("request-early-deny", "src/lib.rs");
+
+        engine
+            .respond(request.id.as_str(), false, false)
+            .expect("permission response should be queued");
+
+        let resolution = engine.check(request).await;
+        assert_eq!(resolution.decision, PermissionDecision::Deny);
+        assert_eq!(resolution.scope, PermissionRuleScope::Once);
+        assert!(engine.pending.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn deny_all_pending_clears_queued_permission_responses() {
+        let engine = DesktopPermissionEngine::new(PermissionMode::Ask, Vec::new(), Vec::new());
+
+        engine
+            .respond("request-clear", true, true)
+            .expect("permission response should be queued");
+        assert!(!engine.early_responses.lock().unwrap().is_empty());
+
+        engine.deny_all_pending();
+
+        assert!(engine.early_responses.lock().unwrap().is_empty());
+    }
+
+    /// Mode controls what is auto-approved, never what is auto-denied.
+    /// Dangerous requests in Auto mode and write requests in Plan mode
+    /// must block until the user responds — they must not be silently denied.
+    #[tokio::test]
     async fn desktop_permission_modes_respect_risk() {
-        let engine = DesktopPermissionEngine::new(PermissionMode::Plan, Vec::new());
+        // Plan mode: reads are auto-approved without prompting.
+        let engine = DesktopPermissionEngine::new(PermissionMode::Plan, Vec::new(), Vec::new());
         let read = PermissionRequest {
             id: RequestId::from("request-read"),
             action: Action::Read {
@@ -2091,15 +3470,38 @@ mod tests {
             context: serde_json::Value::Null,
         };
         let mut write = read.clone();
+        write.id = RequestId::from("request-write");
         write.action = Action::Write {
             path: "README.md".to_owned(),
         };
         write.risk = PermissionRisk::Write;
 
-        assert_eq!(engine.check(read).await, PermissionDecision::Allow);
-        assert_eq!(engine.check(write).await, PermissionDecision::Deny);
+        assert_eq!(engine.check(read).await.decision, PermissionDecision::Allow);
 
-        engine.set_policy(PermissionMode::Auto, Vec::new());
+        // Plan+write: requires user input; pre-register a deny response so
+        // check() resolves via early_response without blocking the test.
+        engine
+            .respond(write.id.as_str(), false, false)
+            .expect("queuing early deny response must succeed");
+        let write_resolution =
+            tokio::time::timeout(std::time::Duration::from_millis(100), engine.check(write))
+                .await
+                .expect("early response must resolve plan-mode write immediately");
+        assert_eq!(write_resolution.decision, PermissionDecision::Deny);
+
+        // Auto mode: non-dangerous operations are auto-approved.
+        engine.set_policy(PermissionMode::Auto, Vec::new(), Vec::new());
+        let safe = PermissionRequest {
+            id: RequestId::from("request-safe"),
+            action: Action::Read {
+                target: "README.md".to_owned(),
+            },
+            mode: PermissionMode::Ask,
+            risk: PermissionRisk::Read,
+            dangerous: false,
+            reason: None,
+            context: serde_json::Value::Null,
+        };
         let dangerous = PermissionRequest {
             id: RequestId::from("request-danger"),
             action: Action::Shell {
@@ -2111,7 +3513,56 @@ mod tests {
             reason: Some("shell execution".to_owned()),
             context: serde_json::Value::Null,
         };
-        assert_eq!(engine.check(dangerous).await, PermissionDecision::Deny);
+
+        assert_eq!(engine.check(safe).await.decision, PermissionDecision::Allow);
+
+        // Auto+dangerous: requires user input; pre-register an allow response.
+        engine
+            .respond(dangerous.id.as_str(), true, false)
+            .expect("queuing early allow response must succeed");
+        let danger_resolution = tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            engine.check(dangerous),
+        )
+        .await
+        .expect("early response must resolve auto-mode dangerous request immediately");
+        assert_eq!(danger_resolution.decision, PermissionDecision::Allow);
+    }
+
+    #[tokio::test]
+    async fn desktop_permission_rule_resolution_records_metadata() {
+        let engine = DesktopPermissionEngine::new(
+            PermissionMode::Ask,
+            Vec::new(),
+            vec![PermissionRule {
+                id: "allow-read".to_owned(),
+                effect: PermissionRuleEffect::Allow,
+                scope: PermissionRuleScope::Global,
+                expires_at: None,
+                tool: None,
+                action: Some(PermissionRuleAction::Read),
+                path_pattern: None,
+                command_pattern: None,
+                risk_max: None,
+            }],
+        );
+        let request = PermissionRequest {
+            id: RequestId::from("request-read"),
+            action: Action::Read {
+                target: "README.md".to_owned(),
+            },
+            mode: PermissionMode::Ask,
+            risk: PermissionRisk::Read,
+            dangerous: false,
+            reason: None,
+            context: serde_json::Value::Null,
+        };
+
+        let resolution = engine.check(request).await;
+
+        assert_eq!(resolution.decision, PermissionDecision::Allow);
+        assert_eq!(resolution.scope, PermissionRuleScope::Global);
+        assert_eq!(resolution.matched_rule.as_deref(), Some("allow-read"));
     }
 
     #[tokio::test]
@@ -2119,6 +3570,7 @@ mod tests {
         let engine = DesktopPermissionEngine::new(
             PermissionMode::Ask,
             vec!["read_file".to_owned(), "list_directory".to_owned()],
+            Vec::new(),
         );
         let request = PermissionRequest {
             id: RequestId::from("request-read"),
@@ -2135,13 +3587,30 @@ mod tests {
             }),
         };
 
-        let decision =
+        let resolution =
             tokio::time::timeout(std::time::Duration::from_millis(100), engine.check(request))
                 .await
                 .expect("configured read tool should not block for UI permission");
 
-        assert_eq!(decision, PermissionDecision::Allow);
+        assert_eq!(resolution.decision, PermissionDecision::Allow);
         assert!(engine.pending.lock().unwrap().is_empty());
+    }
+
+    fn permission_test_request(id: &'static str, path: &'static str) -> PermissionRequest {
+        PermissionRequest {
+            id: RequestId::from(id),
+            action: Action::Write {
+                path: path.to_owned(),
+            },
+            mode: PermissionMode::Ask,
+            risk: PermissionRisk::Write,
+            dangerous: false,
+            reason: None,
+            context: json!({
+                "permission_key": format!("Write:write {path}"),
+                "tool_name": "write_file",
+            }),
+        }
     }
 
     #[test]

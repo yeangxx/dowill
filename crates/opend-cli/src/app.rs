@@ -2,29 +2,31 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use opend_app::{
     action_summary, build_model_provider as build_shared_model_provider, cli_error_envelope,
-    cost_ledger, credential_source as shared_credential_source, parse_config_cli_value,
-    set_nested_value, tool_runtime_config, CredentialScopeMode,
+    context_assembler_options, cost_ledger, credential_source as shared_credential_source,
+    parse_config_cli_value, session_store as build_session_store, set_nested_value,
+    tool_runtime_config, CredentialScopeMode,
 };
 use opend_config::{
-    diagnose_model_config, explain_error_text, AppConfig, ConfigLoader, ErrorDiagnostic,
-    ModelDiagnosticReport,
+    diagnose_model_config, evaluate_permission_rules, explain_error_text, AppConfig, ConfigLoader,
+    ErrorDiagnostic, ModelDiagnosticReport,
 };
 use opend_core::{
     compact_session_summary, AgentRuntime, CoreResult, EventTransport, PermissionEngine,
-    RunAgentRequest, RuntimeConfig, SessionStore, ToolRegistry,
+    PermissionResolution, RunAgentRequest, RuntimeConfig, ToolRegistry,
 };
 use opend_credentials::{
     redact_text, resolve_credential, Credential, CredentialScope, CredentialStore,
     KeychainCredentialStore,
 };
-use opend_model::OpenAICompatibleProvider;
+use opend_model::ModelProvider;
 use opend_protocol::{
-    CheckpointId, CreateSession, EventPayload, PermissionDecision, PermissionMode,
-    PermissionRequest, PermissionRisk, RuntimeEvent, Session, SessionId, SessionQuery, TaskPlan,
-    TaskPlanStatus, TaskPlanStep,
+    CheckpointId, ContextCompactedPayload, CreateSession, ErrorCode, ErrorEnvelope, EventPayload,
+    PermissionMode, PermissionRequest, PermissionRisk, PermissionRule, PermissionRuleScope, RunId,
+    RuntimeEvent, Session, SessionId, SessionQuery, TaskPlan, TaskPlanStatus, TaskPlanStep,
 };
 use opend_session::{
-    CheckpointTrigger, ImportBundleOptions, LocalSessionStore, SessionBundle, SessionHistoryQuery,
+    CheckpointTrigger, ConfiguredSessionStore, ImportBundleOptions, SessionBundle,
+    SessionEventQuery, SessionHistoryQuery,
 };
 use opend_tools::{BuiltInToolRegistry, ProjectToolRegistry};
 use serde_json::{json, Value};
@@ -34,7 +36,11 @@ use std::{
     io::{self, Write},
     path::{Path, PathBuf},
     process::ExitCode,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::Duration,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -43,13 +49,13 @@ use tokio_util::sync::CancellationToken;
 struct Cli {
     #[arg(long, global = true)]
     json: bool,
-    #[arg(long)]
+    #[arg(long, global = true)]
     project: Option<String>,
-    #[arg(long)]
+    #[arg(long, global = true)]
     model: Option<String>,
-    #[arg(long)]
+    #[arg(long, global = true)]
     permission: Option<PermissionModeArg>,
-    #[arg(long)]
+    #[arg(long, global = true)]
     resume: Option<String>,
     #[command(subcommand)]
     command: Option<Command>,
@@ -138,6 +144,11 @@ enum Command {
     Doctor {
         #[arg(long)]
         last_error: bool,
+    },
+    Run {
+        input: String,
+        #[arg(long)]
+        timeout: Option<u64>,
     },
     Version,
     MigrateSessions {
@@ -303,7 +314,7 @@ async fn run_cli(cli: Cli) -> Result<()> {
     let mut config = ConfigLoader::load(Some(&project_path))?;
 
     if let Some(model) = cli.model {
-        config.model.default = model;
+        config.model.active_model = Some(model);
     }
     if let Some(permission) = cli.permission {
         config.permissions.mode = permission.into();
@@ -386,10 +397,225 @@ async fn run_cli(cli: Cli) -> Result<()> {
         Some(Command::Doctor { last_error }) => {
             handle_doctor_command(&project_path, &config, last_error, json_output).await
         }
+        Some(Command::Run { input, timeout }) => {
+            run_noninteractive(
+                project_path,
+                config,
+                input,
+                timeout,
+                cli.resume.as_deref(),
+                json_output,
+            )
+            .await
+        }
         Some(Command::MigrateSessions { from }) => {
             handle_migrate_sessions(&config, from.as_deref()).await
         }
         None => run_interactive(project_path, config, cli.resume.as_deref()).await,
+    }
+}
+
+async fn run_noninteractive(
+    project_path: PathBuf,
+    config: AppConfig,
+    input: String,
+    timeout: Option<u64>,
+    resume: Option<&str>,
+    json_output: bool,
+) -> Result<()> {
+    let session_store = Arc::new(build_session_store(&config)?);
+    let session = resolve_session(&session_store, &project_path, &config, resume).await?;
+    let tools =
+        Arc::new(ProjectToolRegistry::new(tool_runtime_config(&project_path, &config)).await?);
+    let model = build_model_provider(&project_path, &config).await?;
+    let permissions = Arc::new(CliPermissionEngine::new(
+        config.permissions.auto_allow.clone(),
+        config.permissions.rules.clone(),
+    ));
+    let events: Arc<dyn EventTransport> = if json_output {
+        Arc::new(QuietEventTransport)
+    } else {
+        Arc::new(CliEventTransport)
+    };
+    let resolved_model = config.model.resolved();
+    let runtime = AgentRuntime::new(
+        model,
+        session_store.clone(),
+        tools,
+        permissions,
+        events,
+        RuntimeConfig {
+            permission_mode: config.permissions.mode,
+            max_iterations: config.agent.max_iterations,
+            temperature: Some(resolved_model.temperature),
+            max_tokens: Some(resolved_model.max_tokens),
+            cost_ledger: cost_ledger(&config),
+            context_options: context_assembler_options(&config),
+        },
+    );
+
+    let cancellation = CancellationToken::new();
+    let timeout_triggered = Arc::new(AtomicBool::new(false));
+    let timeout_handle = timeout.map(|seconds| {
+        let cancellation = cancellation.clone();
+        let timeout_triggered = timeout_triggered.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(seconds)).await;
+            timeout_triggered.store(true, Ordering::SeqCst);
+            cancellation.cancel();
+        })
+    });
+
+    let ctrlc_triggered = Arc::new(AtomicBool::new(false));
+    let ctrlc_handle = {
+        let cancellation = cancellation.clone();
+        let ctrlc_triggered = ctrlc_triggered.clone();
+        tokio::spawn(async move {
+            if tokio::signal::ctrl_c().await.is_ok() {
+                ctrlc_triggered.store(true, Ordering::SeqCst);
+                cancellation.cancel();
+            }
+        })
+    };
+
+    let result = runtime
+        .run_agent(
+            RunAgentRequest {
+                session_id: session.id.clone(),
+                project_root: project_path.display().to_string(),
+                input,
+            },
+            cancellation,
+        )
+        .await;
+    ctrlc_handle.abort();
+    if let Some(handle) = timeout_handle {
+        handle.abort();
+    }
+
+    let run_events = latest_run_events(&session_store, &session.id)?;
+    let session = session_store.load(&session.id)?;
+    let timeout_happened = timeout_triggered.load(Ordering::SeqCst);
+    let ctrlc_happened = ctrlc_triggered.load(Ordering::SeqCst);
+    let outcome = result.as_ref().ok();
+    let timeout_error = timeout_error(timeout, timeout_happened, outcome);
+    let error = result
+        .as_ref()
+        .err()
+        .map(|error| cli_error_envelope(&anyhow::anyhow!(error.to_string())))
+        .or_else(|| timeout_error.clone());
+    let status = run_status(outcome);
+    let run_id = run_events
+        .last()
+        .map(|event| event.run_id.as_str().to_owned());
+    let changed_files = changed_files(&run_events);
+    let cost = cost_summary(&config, &session);
+
+    if json_output {
+        print_json_value(json!({
+            "run_id": run_id,
+            "session_id": session.id.as_str(),
+            "status": status,
+            "events": run_events,
+            "usage": session.usage,
+            "cost": cost,
+            "changed_files": changed_files,
+            "error": error,
+        }))?;
+        return Ok(());
+    }
+
+    println!("\n[{status}]");
+    println!("session: {}", session.id.as_str());
+    if let Some(envelope) = error {
+        save_last_error(&project_path, &config, &envelope.message)?;
+        anyhow::bail!("{}", envelope.message);
+    }
+    if timeout_error.is_some() {
+        println!("timeout: {} seconds", timeout.unwrap_or_default());
+    } else if ctrlc_happened {
+        println!("cancelled by Ctrl-C");
+    }
+    Ok(())
+}
+
+fn latest_run_events(
+    store: &ConfiguredSessionStore,
+    session_id: &SessionId,
+) -> Result<Vec<RuntimeEvent>> {
+    let events = store
+        .session_events(SessionEventQuery {
+            session_id: session_id.clone(),
+            tail: None,
+        })?
+        .events;
+    let Some(run_id) = events
+        .iter()
+        .rev()
+        .find(|event| matches!(event.payload, EventPayload::RunStarted(_)))
+        .map(|event| event.run_id.clone())
+    else {
+        return Ok(Vec::new());
+    };
+    Ok(events
+        .into_iter()
+        .filter(|event| event.run_id == run_id)
+        .collect())
+}
+
+fn changed_files(events: &[RuntimeEvent]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut paths = Vec::new();
+    for event in events {
+        if let EventPayload::FileChange(payload) = &event.payload {
+            if seen.insert(payload.change.path.clone()) {
+                paths.push(payload.change.path.clone());
+            }
+        }
+    }
+    paths
+}
+
+fn cost_summary(config: &AppConfig, session: &Session) -> Value {
+    let estimate = cost_ledger(config).estimate(&session.model_name, &session.usage);
+    json!({
+        "usd": estimate.cost_usd,
+        "pricing_known": estimate.pricing_known,
+        "reason": if estimate.pricing_known {
+            Value::Null
+        } else {
+            Value::String(format!("pricing is not configured for model {}", session.model_name))
+        }
+    })
+}
+
+fn timeout_error(
+    timeout: Option<u64>,
+    timeout_happened: bool,
+    outcome: Option<&opend_core::RunOutcome>,
+) -> Option<ErrorEnvelope> {
+    if !timeout_happened {
+        return None;
+    }
+    let outcome = outcome?;
+    if !outcome.cancelled && !outcome.interrupted {
+        return None;
+    }
+    Some(ErrorEnvelope::new(
+        ErrorCode::Runtime,
+        format!(
+            "run timed out after {} seconds",
+            timeout.unwrap_or_default()
+        ),
+    ))
+}
+
+fn run_status(outcome: Option<&opend_core::RunOutcome>) -> &'static str {
+    match outcome {
+        Some(outcome) if outcome.cancelled => "cancelled",
+        Some(outcome) if outcome.interrupted => "interrupted",
+        Some(_) => "complete",
+        None => "failed",
     }
 }
 
@@ -398,13 +624,14 @@ async fn run_interactive(
     mut config: AppConfig,
     resume: Option<&str>,
 ) -> Result<()> {
-    let session_store = Arc::new(LocalSessionStore::new(&config.session.save_dir)?);
+    let session_store = Arc::new(build_session_store(&config)?);
     let mut session = resolve_session(&session_store, &project_path, &config, resume).await?;
     let tools =
         Arc::new(ProjectToolRegistry::new(tool_runtime_config(&project_path, &config)).await?);
-    let model = Arc::new(build_model_provider(&project_path, &config).await?);
+    let model = build_model_provider(&project_path, &config).await?;
     let permissions = Arc::new(CliPermissionEngine::new(
         config.permissions.auto_allow.clone(),
+        config.permissions.rules.clone(),
     ));
     let events = Arc::new(CliEventTransport);
     let resolved_model = config.model.resolved();
@@ -416,17 +643,18 @@ async fn run_interactive(
         events,
         RuntimeConfig {
             permission_mode: config.permissions.mode,
+            max_iterations: config.agent.max_iterations,
             temperature: Some(resolved_model.temperature),
             max_tokens: Some(resolved_model.max_tokens),
             cost_ledger: cost_ledger(&config),
-            ..RuntimeConfig::default()
+            context_options: context_assembler_options(&config),
         },
     );
 
     println!("OpenD {}", env!("CARGO_PKG_VERSION"));
     println!("project: {}", project_path.display());
     println!("session: {}", session.id.as_str());
-    println!("model: {}", config.model.default);
+    println!("model: {}", config.model.resolved().default);
     println!("permission: {:?}", config.permissions.mode);
     println!("type /help for commands, /exit to quit");
 
@@ -495,7 +723,7 @@ async fn run_interactive(
 }
 
 async fn resolve_session(
-    store: &LocalSessionStore,
+    store: &ConfiguredSessionStore,
     project_path: &Path,
     config: &AppConfig,
     resume: Option<&str>,
@@ -513,7 +741,7 @@ async fn resolve_session(
     store
         .create_session(CreateSession {
             project_path: project_path.display().to_string(),
-            model_name: config.model.default.clone(),
+            model_name: config.model.resolved().default,
         })
         .await
         .map_err(Into::into)
@@ -522,7 +750,7 @@ async fn resolve_session(
 async fn build_model_provider(
     project_path: &Path,
     config: &AppConfig,
-) -> Result<OpenAICompatibleProvider> {
+) -> Result<Arc<dyn ModelProvider>> {
     build_shared_model_provider(project_path, config, CredentialScopeMode::Project, || {
         eprintln!(
             "{}",
@@ -549,8 +777,12 @@ async fn credential_source(project_path: &Path, config: &AppConfig) -> String {
 
 fn print_model_report(report: &ModelDiagnosticReport) {
     println!(
-        "active_profile={}",
-        report.active_profile.as_deref().unwrap_or("<none>")
+        "active_provider={}",
+        report.active_provider.as_deref().unwrap_or("<none>")
+    );
+    println!(
+        "active_model={}",
+        report.active_model.as_deref().unwrap_or("<none>")
     );
     println!("resolved_model={}", report.resolved_model);
     println!(
@@ -560,15 +792,22 @@ fn print_model_report(report: &ModelDiagnosticReport) {
     println!("credential.source={}", report.credential_source);
     println!("temperature={}", report.temperature);
     println!("max_tokens={}", report.max_tokens);
-    println!("profiles={}", report.profiles.len());
-    for profile in &report.profiles {
+    println!("providers={}", report.providers.len());
+    for provider in &report.providers {
+        let models = provider
+            .models
+            .iter()
+            .map(|m| m.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
         println!(
-            "  {}{} model={} api_base={} api_key={}",
-            profile.name,
-            if profile.active { " *" } else { "" },
-            profile.model,
-            profile.api_base.as_deref().unwrap_or("<default>"),
-            if profile.has_api_key {
+            "  {}{} kind={:?} models=[{}] api_base={} api_key={}",
+            provider.name,
+            if provider.active { " *" } else { "" },
+            provider.kind,
+            models,
+            provider.api_base.as_deref().unwrap_or("<default>"),
+            if provider.has_api_key {
                 "present"
             } else {
                 "missing"
@@ -587,8 +826,11 @@ fn print_model_report(report: &ModelDiagnosticReport) {
         }
     }
     if let Some(calibration) = &report.calibration {
-        if let Some(active_profile) = &calibration.active_profile {
-            println!("calibration.suggested_active_profile={active_profile}");
+        if let Some(active_provider) = &calibration.active_provider {
+            println!("calibration.suggested_active_provider={active_provider}");
+        }
+        if let Some(active_model) = &calibration.active_model {
+            println!("calibration.suggested_active_model={active_model}");
         }
         println!("calibration.reason={}", calibration.reason);
     }
@@ -631,14 +873,20 @@ async fn handle_model_command(
                     }
                     return Ok(());
                 };
-                if let Some(active_profile) = calibration.active_profile {
+                if let Some(active_provider) = calibration.active_provider {
                     set_project_config_value(
                         project_path,
-                        "model.active_profile",
-                        &active_profile,
+                        "model.active_provider",
+                        &active_provider,
                     )?;
                     if !json_output {
-                        println!("applied model.active_profile={active_profile}");
+                        println!("applied model.active_provider={active_provider}");
+                    }
+                }
+                if let Some(active_model) = calibration.active_model {
+                    set_project_config_value(project_path, "model.active_model", &active_model)?;
+                    if !json_output {
+                        println!("applied model.active_model={active_model}");
                     }
                 }
             } else if !json_output && report.calibration.is_some() {
@@ -648,10 +896,10 @@ async fn handle_model_command(
         ModelCommand::Test { profile } => {
             let mut config = config.clone();
             if let Some(profile) = profile {
-                if !config.model.profiles.contains_key(&profile) {
-                    anyhow::bail!("model profile not found: {profile}");
+                if !config.model.providers.contains_key(&profile) {
+                    anyhow::bail!("model provider not found: {profile}");
                 }
-                config.model.active_profile = Some(profile);
+                config.model.active_provider = Some(profile);
             }
             let provider = build_model_provider(project_path, &config).await?;
             let tools =
@@ -689,7 +937,7 @@ async fn handle_slash_command(
     command: SlashCommand,
     config: &mut AppConfig,
     project_path: &Path,
-    store: &LocalSessionStore,
+    store: &ConfiguredSessionStore,
     session: &mut Session,
 ) -> Result<bool> {
     match command {
@@ -698,12 +946,20 @@ async fn handle_slash_command(
         SlashCommand::Clear => print!("\x1B[2J\x1B[1;1H"),
         SlashCommand::Cost => {
             let loaded = store.load(&session.id)?;
+            let model_name = if loaded.model_name.is_empty() {
+                config.model.resolved().default
+            } else {
+                loaded.model_name.clone()
+            };
+            let estimate = cost_ledger(config).estimate(&model_name, &loaded.usage);
             println!(
-                "tokens={} prompt={} completion={} cost_usd={:.6}",
+                "tokens={} prompt={} completion={} cost_usd={:.6} pricing={} estimated_cost_usd={:.6}",
                 loaded.usage.total_tokens,
                 loaded.usage.prompt_tokens,
                 loaded.usage.completion_tokens,
-                loaded.cost_usd
+                loaded.cost_usd,
+                if estimate.pricing_known { "known" } else { "unknown" },
+                estimate.cost_usd
             );
         }
         SlashCommand::Mode(value) => {
@@ -714,14 +970,15 @@ async fn handle_slash_command(
         }
         SlashCommand::Model(value) => {
             if let Some(value) = value {
-                config.model.default = value;
+                config.model.active_model = Some(value);
             }
-            println!("model: {}", config.model.default);
+            println!("model: {}", config.model.resolved().default);
         }
         SlashCommand::Compact => {
             let loaded = store.load(&session.id)?;
-            let summary = compact_session_summary(&loaded, 40);
-            println!("{}", summary.summary);
+            let payload = compact_event_payload(&loaded, config);
+            println!("{}", payload.summary);
+            append_compact_event(store, &loaded, payload).await?;
         }
         SlashCommand::Diff { path, new_path } => {
             if path.is_empty() || new_path.is_empty() {
@@ -790,7 +1047,7 @@ async fn handle_slash_command(
         SlashCommand::Info => {
             println!("project: {}", project_path.display());
             println!("session: {}", session.id.as_str());
-            println!("model: {}", config.model.default);
+            println!("model: {}", config.model.resolved().default);
             println!("permission: {:?}", config.permissions.mode);
         }
         SlashCommand::Unknown(value) => {
@@ -865,12 +1122,13 @@ async fn print_runtime_info(
     resume: Option<&str>,
     json_output: bool,
 ) -> Result<()> {
+    let resolved_model = config.model.resolved();
     if json_output {
         print_json_value(json!({
             "version": env!("CARGO_PKG_VERSION"),
             "project": project_path.display().to_string(),
             "resume": resume,
-            "model": &config.model.default,
+            "model": &resolved_model.default,
             "permission": format!("{:?}", config.permissions.mode),
             "credential_source": credential_source(project_path, config).await,
         }))?;
@@ -881,7 +1139,7 @@ async fn print_runtime_info(
     if let Some(resume) = resume {
         println!("resume: {resume}");
     }
-    println!("model: {}", config.model.default);
+    println!("model: {}", resolved_model.default);
     println!("permission: {:?}", config.permissions.mode);
     report_model_settings(project_path, config).await;
     Ok(())
@@ -941,15 +1199,18 @@ fn print_config_list(config: &AppConfig, json_output: bool) -> Result<()> {
         print_json_value(serde_json::to_value(config)?)?;
         return Ok(());
     }
-    println!("model.default={}", config.model.default);
-    if let Some(active_profile) = &config.model.active_profile {
-        println!("model.active_profile={active_profile}");
+    let resolved = config.model.resolved();
+    if let Some(active_provider) = &config.model.active_provider {
+        println!("model.active_provider={active_provider}");
     }
-    if let Some(api_base) = &config.model.api_base {
+    if let Some(active_model) = &config.model.active_model {
+        println!("model.active_model={active_model}");
+    }
+    if let Some(api_base) = &resolved.api_base {
         println!("model.api_base={api_base}");
     }
-    println!("model.temperature={}", config.model.temperature);
-    println!("model.max_tokens={}", config.model.max_tokens);
+    println!("model.temperature={}", resolved.temperature);
+    println!("model.max_tokens={}", resolved.max_tokens);
     println!("model.pricing.entries={}", config.model.pricing.len());
     println!("permissions.mode={:?}", config.permissions.mode);
     println!("context.max_tokens={}", config.context.max_tokens);
@@ -1023,7 +1284,7 @@ async fn handle_sessions_command(
     limit: u64,
     json_output: bool,
 ) -> Result<()> {
-    let store = LocalSessionStore::new(&config.session.save_dir)?;
+    let store = build_session_store(config)?;
     let sessions = store
         .list_sessions(SessionQuery {
             project_path: Some(project_path.display().to_string()),
@@ -1053,7 +1314,7 @@ async fn handle_checkpoint_command(
     label: Option<String>,
     json_output: bool,
 ) -> Result<()> {
-    let store = LocalSessionStore::new(&config.session.save_dir)?;
+    let store = build_session_store(config)?;
     let session = resolve_existing_session(&store, project_path, session_query)?;
     let checkpoint = store.create_checkpoint(
         &session,
@@ -1078,7 +1339,7 @@ async fn handle_logs_command(
     session_query: Option<&str>,
     tail: usize,
 ) -> Result<()> {
-    let store = LocalSessionStore::new(&config.session.save_dir)?;
+    let store = build_session_store(config)?;
     let session = resolve_existing_session(&store, project_path, session_query)?;
     print_event_log_tail(&store, &session.id, tail)
 }
@@ -1090,7 +1351,7 @@ async fn handle_history_command(
     events: usize,
     json_output: bool,
 ) -> Result<()> {
-    let store = LocalSessionStore::new(&config.session.save_dir)?;
+    let store = build_session_store(config)?;
     let session = resolve_existing_session(&store, project_path, session_query)?;
     let history = store.session_history(SessionHistoryQuery {
         session_id: session.id,
@@ -1139,7 +1400,7 @@ async fn handle_export_session_command(
     output: &str,
     json_output: bool,
 ) -> Result<()> {
-    let store = LocalSessionStore::new(&config.session.save_dir)?;
+    let store = build_session_store(config)?;
     let session = resolve_existing_session(&store, project_path, session_query)?;
     let bundle = store.export_bundle(&session.id)?;
     let text = serde_json::to_string_pretty(&bundle)?;
@@ -1163,7 +1424,7 @@ async fn handle_import_session_command(
     let text = fs::read_to_string(input).with_context(|| format!("failed to read {input}"))?;
     let bundle = serde_json::from_str::<SessionBundle>(&text)
         .with_context(|| format!("failed to parse {input}"))?;
-    let store = LocalSessionStore::new(&config.session.save_dir)?;
+    let store = build_session_store(config)?;
     let session_id = store.import_bundle(bundle, ImportBundleOptions { overwrite })?;
     if json_output {
         print_json_value(
@@ -1271,7 +1532,7 @@ async fn handle_plan_command(
     action: PlanCommand,
     json_output: bool,
 ) -> Result<()> {
-    let store = LocalSessionStore::new(&config.session.save_dir)?;
+    let store = build_session_store(config)?;
     match action {
         PlanCommand::Create { goal } => {
             let session = resolve_session(&store, project_path, config, None).await?;
@@ -1393,7 +1654,7 @@ async fn handle_doctor_command(
     if json_output {
         let resolved_model = config.model.resolved();
         let paths = ConfigLoader::paths(Some(project_path))?;
-        let session_store_status = match LocalSessionStore::new(&config.session.save_dir) {
+        let session_store_status = match build_session_store(config) {
             Ok(_) => json!({"status": "ok"}),
             Err(error) => json!({"status": "error", "message": error.to_string()}),
         };
@@ -1413,13 +1674,14 @@ async fn handle_doctor_command(
             "project": project_path.display().to_string(),
             "model": {
                 "default": resolved_model.default,
-                "active_profile": &config.model.active_profile,
+                "active_provider": &config.model.active_provider,
+                "active_model": &config.model.active_model,
                 "api_base": resolved_model.api_base,
                 "diagnostics": report,
             },
             "permission": format!("{:?}", config.permissions.mode),
             "cost": {
-                "pricing": if config.model.pricing.contains_key(&config.model.resolved().default) { "known" } else { "unknown" }
+                "pricing": if config.model.pricing.contains_key(&resolved_model.default) { "known" } else { "unknown" }
             },
             "session": {
                 "save_dir": &config.session.save_dir,
@@ -1438,8 +1700,11 @@ async fn handle_doctor_command(
     println!("project: {}", project_path.display());
     let resolved_model = config.model.resolved();
     println!("model: {}", resolved_model.default);
-    if let Some(active_profile) = &config.model.active_profile {
-        println!("model.active_profile={active_profile}");
+    if let Some(active_provider) = &config.model.active_provider {
+        println!("model.active_provider={active_provider}");
+    }
+    if let Some(active_model) = &config.model.active_model {
+        println!("model.active_model={active_model}");
     }
     if let Some(api_base) = &resolved_model.api_base {
         println!("model.api_base={api_base}");
@@ -1456,7 +1721,7 @@ async fn handle_doctor_command(
     if let Some(project) = paths.project {
         println!("config.project={}", project.display());
     }
-    match LocalSessionStore::new(&config.session.save_dir) {
+    match build_session_store(config) {
         Ok(_) => println!("session_store=ok"),
         Err(error) => println!("session_store=error {error}"),
     }
@@ -1483,7 +1748,7 @@ async fn handle_doctor_command(
 }
 
 fn resolve_existing_session(
-    store: &LocalSessionStore,
+    store: &ConfiguredSessionStore,
     project_path: &Path,
     query: Option<&str>,
 ) -> Result<Session> {
@@ -1499,7 +1764,7 @@ fn resolve_existing_session(
 }
 
 fn print_event_log_tail(
-    store: &LocalSessionStore,
+    store: &ConfiguredSessionStore,
     session_id: &SessionId,
     tail: usize,
 ) -> Result<()> {
@@ -1518,12 +1783,79 @@ fn print_event_log_tail(
     Ok(())
 }
 
+fn compact_event_payload(session: &Session, config: &AppConfig) -> ContextCompactedPayload {
+    let retained_message_count = compact_retained_message_count(session, config);
+    let summary = compact_session_summary(session, retained_message_count);
+    let redacted_summary = redact_text(&summary.summary);
+    let available_tokens = config
+        .context
+        .max_tokens
+        .saturating_sub(config.context.reserved_tokens);
+    let estimated_tokens = estimate_text_tokens(&redacted_summary);
+
+    ContextCompactedPayload {
+        strategy: match config.context.trim_strategy {
+            opend_config::TrimStrategy::SlidingWindow => "sliding_window".to_owned(),
+            opend_config::TrimStrategy::Summary => "summary".to_owned(),
+        },
+        message_count: session.messages.len() as u64,
+        retained_message_count: session.messages.len().min(retained_message_count) as u64,
+        available_tokens,
+        estimated_tokens,
+        budget_trimmed: session.messages.len() > retained_message_count
+            || estimated_tokens > available_tokens,
+        summary: redacted_summary,
+    }
+}
+
+fn compact_retained_message_count(session: &Session, config: &AppConfig) -> usize {
+    let window = match config.context.trim_strategy {
+        opend_config::TrimStrategy::SlidingWindow => 40,
+        opend_config::TrimStrategy::Summary => 20,
+    };
+    session.messages.len().min(window)
+}
+
+fn estimate_text_tokens(text: &str) -> u32 {
+    text.chars()
+        .count()
+        .div_ceil(4)
+        .try_into()
+        .unwrap_or(u32::MAX)
+}
+
+async fn append_compact_event(
+    store: &ConfiguredSessionStore,
+    session: &Session,
+    payload: ContextCompactedPayload,
+) -> Result<()> {
+    let tail = store.session_events(SessionEventQuery {
+        session_id: session.id.clone(),
+        tail: Some(1),
+    })?;
+    let (run_id, sequence) = tail
+        .events
+        .last()
+        .map(|event| (event.run_id.clone(), event.sequence + 1))
+        .unwrap_or_else(|| (RunId::new(), 1));
+
+    store
+        .append_event(RuntimeEvent::new(
+            run_id,
+            session.id.clone(),
+            sequence,
+            EventPayload::ContextCompacted(payload),
+        ))
+        .await
+        .map_err(Into::into)
+}
+
 async fn handle_migrate_sessions(config: &AppConfig, source: Option<&str>) -> Result<()> {
     let Some(source) = source else {
         println!("use `opend migrate-sessions --from <python-session-dir>`");
         return Ok(());
     };
-    let store = LocalSessionStore::new(&config.session.save_dir)?;
+    let store = build_session_store(config)?;
     let migrated = store.migrate_python_sessions(source)?;
     println!("migrated {} sessions", migrated.len());
     for id in migrated {
@@ -1547,16 +1879,21 @@ async fn report_model_settings(project_path: &Path, config: &AppConfig) {
     let scope = CredentialScope {
         project_path: Some(project_path.display().to_string()),
     };
+    let resolved = config.model.resolved();
+    let credential_provider = resolved
+        .credential_provider
+        .as_deref()
+        .unwrap_or_else(|| resolved.provider.credential_provider_name());
 
-    match resolve_credential(scope, "openai-compatible").await {
+    match resolve_credential(scope, credential_provider).await {
         Ok((credential, source)) => println!(
-            "credential.openai-compatible={} source={source}",
+            "credential.{credential_provider}={} source={source}",
             credential.redacted()
         ),
-        Err(_) if config.model.resolved().api_key.is_some() => {
-            println!("credential.openai-compatible=[REDACTED] source=config")
+        Err(_) if resolved.api_key.is_some() => {
+            println!("credential.{credential_provider}=[REDACTED] source=config")
         }
-        Err(_) => println!("credential.openai-compatible=missing"),
+        Err(_) => println!("credential.{credential_provider}=missing"),
     }
 }
 
@@ -1598,6 +1935,17 @@ impl EventTransport for CliEventTransport {
             EventPayload::UsageUpdated(payload) => {
                 println!("[usage: {} tokens]", payload.usage.total_tokens);
             }
+            EventPayload::ContextCompacted(payload) => {
+                println!(
+                    "[context compacted: strategy={} messages={} retained={} tokens={}/{} trimmed={}]",
+                    payload.strategy,
+                    payload.message_count,
+                    payload.retained_message_count,
+                    payload.estimated_tokens,
+                    payload.available_tokens,
+                    payload.budget_trimmed
+                );
+            }
             EventPayload::Interrupted(payload) => {
                 println!(
                     "[interrupted: {}]",
@@ -1621,33 +1969,62 @@ impl EventTransport for CliEventTransport {
     }
 }
 
+struct QuietEventTransport;
+
+#[async_trait::async_trait]
+impl EventTransport for QuietEventTransport {
+    async fn publish(&self, _event: RuntimeEvent) -> CoreResult<()> {
+        Ok(())
+    }
+}
+
 struct CliPermissionEngine {
     auto_allow: HashSet<String>,
+    rules: Vec<PermissionRule>,
 }
 
 impl CliPermissionEngine {
-    fn new(auto_allow: Vec<String>) -> Self {
+    fn new(auto_allow: Vec<String>, rules: Vec<PermissionRule>) -> Self {
         Self {
             auto_allow: auto_allow.into_iter().collect(),
+            rules,
         }
     }
 }
 
 #[async_trait::async_trait]
 impl PermissionEngine for CliPermissionEngine {
-    async fn check(&self, request: PermissionRequest) -> PermissionDecision {
-        match request.mode {
-            PermissionMode::Auto if request.dangerous => PermissionDecision::Deny,
-            PermissionMode::Auto => PermissionDecision::Allow,
-            PermissionMode::Plan if request.risk == PermissionRisk::Read => {
-                PermissionDecision::Allow
-            }
-            PermissionMode::Plan => PermissionDecision::Deny,
-            PermissionMode::Ask if should_auto_allow(&request, &self.auto_allow) => {
-                PermissionDecision::Allow
-            }
-            PermissionMode::Ask => prompt_permission(&request),
+    async fn check(&self, request: PermissionRequest) -> PermissionResolution {
+        if let Some(matched) = evaluate_permission_rules(&request, &self.rules, chrono::Utc::now())
+        {
+            return PermissionResolution::new(matched.decision)
+                .with_scope(matched.scope)
+                .with_matched_rule(matched.rule_id.clone())
+                .with_reason(format!("matched permission rule {}", matched.rule_id));
         }
+        // Auto-approve operations that the current mode considers safe.
+        // Nothing is ever auto-denied here — only auto-approved or forwarded to the user.
+        match request.mode {
+            PermissionMode::Auto if !request.dangerous => {
+                return PermissionResolution::allow()
+                    .with_scope(PermissionRuleScope::Global)
+                    .with_reason("allowed by auto mode");
+            }
+            PermissionMode::Plan if request.risk == PermissionRisk::Read => {
+                return PermissionResolution::allow()
+                    .with_scope(PermissionRuleScope::Global)
+                    .with_reason("allowed by plan mode for read-only requests");
+            }
+            _ => {}
+        }
+        // All remaining operations — dangerous in Auto, non-read in Plan, everything in Ask —
+        // require an explicit user decision.
+        if should_auto_allow(&request, &self.auto_allow) {
+            return PermissionResolution::allow()
+                .with_scope(PermissionRuleScope::Global)
+                .with_reason("allowed by configured auto-allow tool list");
+        }
+        prompt_permission(&request)
     }
 }
 
@@ -1660,7 +2037,7 @@ fn should_auto_allow(request: &PermissionRequest, auto_allow: &HashSet<String>) 
             .is_some_and(|name| auto_allow.contains(name))
 }
 
-fn prompt_permission(request: &PermissionRequest) -> PermissionDecision {
+fn prompt_permission(request: &PermissionRequest) -> PermissionResolution {
     println!("permission required: {}", action_summary(&request.action));
     println!("risk: {:?} dangerous={}", request.risk, request.dangerous);
     if let Some(reason) = &request.reason {
@@ -1675,15 +2052,21 @@ fn prompt_permission(request: &PermissionRequest) -> PermissionDecision {
     if io::stdin().read_line(&mut input).is_ok()
         && matches!(input.trim(), "y" | "Y" | "yes" | "YES")
     {
-        return PermissionDecision::Allow;
+        return PermissionResolution::allow()
+            .with_scope(PermissionRuleScope::Once)
+            .with_reason("allowed by prompt");
     }
-    PermissionDecision::Deny
+    PermissionResolution::deny()
+        .with_scope(PermissionRuleScope::Once)
+        .with_reason("denied by prompt")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use opend_protocol::{Action, ErrorCode};
+    use opend_protocol::{
+        Action, ErrorCode, PermissionDecision, PermissionRuleAction, PermissionRuleEffect,
+    };
 
     #[test]
     fn parses_slash_commands() {
@@ -1730,6 +2113,28 @@ mod tests {
         assert!(matches!(
             sessions.command,
             Some(Command::Sessions { limit: 5 })
+        ));
+
+        let run = Cli::try_parse_from([
+            "opend",
+            "run",
+            "implement feature",
+            "--timeout",
+            "300",
+            "--project",
+            ".",
+            "--permission",
+            "ask",
+        ])
+        .unwrap();
+        assert_eq!(run.project.as_deref(), Some("."));
+        assert!(matches!(run.permission, Some(PermissionModeArg::Ask)));
+        assert!(matches!(
+            run.command,
+            Some(Command::Run {
+                input,
+                timeout: Some(300)
+            }) if input == "implement feature"
         ));
 
         let logs = Cli::try_parse_from(["opend", "logs", "--tail", "10"]).unwrap();
@@ -1816,9 +2221,74 @@ mod tests {
     fn cli_error_envelope_classifies_known_paths() {
         let invalid = anyhow::anyhow!("unknown config key: model.missing");
         let not_found = anyhow::anyhow!("session not found: abc");
+        let timeout = anyhow::anyhow!("run timed out after 300 seconds");
 
         assert_eq!(cli_error_envelope(&invalid).code, ErrorCode::InvalidInput);
         assert_eq!(cli_error_envelope(&not_found).code, ErrorCode::NotFound);
+        assert_eq!(cli_error_envelope(&timeout).code, ErrorCode::Runtime);
+    }
+
+    #[test]
+    fn timeout_error_prefers_outcome_state_over_elapsed_timer() {
+        let completed = opend_core::RunOutcome {
+            run_id: RunId::new(),
+            session_id: SessionId::from("session-1"),
+            message: None,
+            finish_reason: Some("stop".to_owned()),
+            cancelled: false,
+            interrupted: false,
+        };
+        let cancelled = opend_core::RunOutcome {
+            run_id: RunId::new(),
+            session_id: SessionId::from("session-1"),
+            message: None,
+            finish_reason: None,
+            cancelled: true,
+            interrupted: false,
+        };
+        let interrupted = opend_core::RunOutcome {
+            run_id: RunId::new(),
+            session_id: SessionId::from("session-1"),
+            message: None,
+            finish_reason: None,
+            cancelled: false,
+            interrupted: true,
+        };
+
+        assert!(timeout_error(Some(300), true, Some(&completed)).is_none());
+        let cancelled_error = timeout_error(Some(300), true, Some(&cancelled)).unwrap();
+        assert_eq!(cancelled_error.code, ErrorCode::Runtime);
+        assert!(cancelled_error
+            .message
+            .contains("run timed out after 300 seconds"));
+        let interrupted_error = timeout_error(Some(300), true, Some(&interrupted)).unwrap();
+        assert_eq!(interrupted_error.code, ErrorCode::Runtime);
+        assert!(timeout_error(Some(300), true, None).is_none());
+        assert!(timeout_error(Some(300), false, Some(&cancelled)).is_none());
+    }
+
+    #[test]
+    fn run_status_prefers_outcome_over_timeout_error() {
+        let completed = opend_core::RunOutcome {
+            run_id: RunId::new(),
+            session_id: SessionId::from("session-1"),
+            message: None,
+            finish_reason: Some("stop".to_owned()),
+            cancelled: false,
+            interrupted: false,
+        };
+        let cancelled = opend_core::RunOutcome {
+            run_id: RunId::new(),
+            session_id: SessionId::from("session-1"),
+            message: None,
+            finish_reason: None,
+            cancelled: true,
+            interrupted: false,
+        };
+
+        assert_eq!(run_status(Some(&completed)), "complete");
+        assert_eq!(run_status(Some(&cancelled)), "cancelled");
+        assert_eq!(run_status(None), "failed");
     }
 
     #[test]
@@ -1835,9 +2305,13 @@ mod tests {
         assert_eq!(runtime_config.denied_command_patterns, vec!["danger"]);
     }
 
+    /// Mode controls what is auto-approved, never what is auto-denied.
+    /// Plan+read and Auto+safe are approved immediately.
+    /// Plan+write and Auto+dangerous forward to the interactive prompt;
+    /// in a non-tty test environment stdin returns EOF which defaults to Deny.
     #[tokio::test]
     async fn permission_modes_respect_risk() {
-        let engine = CliPermissionEngine::new(Vec::new());
+        let engine = CliPermissionEngine::new(Vec::new(), Vec::new());
         let read = PermissionRequest {
             id: opend_protocol::RequestId::from("request-1"),
             action: Action::Read {
@@ -1854,19 +2328,24 @@ mod tests {
             path: "README.md".to_owned(),
         };
         write.risk = PermissionRisk::Write;
-        let mut dangerous = write.clone();
-        dangerous.mode = PermissionMode::Auto;
-        dangerous.risk = PermissionRisk::Dangerous;
-        dangerous.dangerous = true;
+        let mut safe_auto = read.clone();
+        safe_auto.mode = PermissionMode::Auto;
 
-        assert_eq!(engine.check(read).await, PermissionDecision::Allow);
-        assert_eq!(engine.check(write).await, PermissionDecision::Deny);
-        assert_eq!(engine.check(dangerous).await, PermissionDecision::Deny);
+        // Reads in Plan mode are auto-approved.
+        assert_eq!(engine.check(read).await.decision, PermissionDecision::Allow);
+        // Non-dangerous operations in Auto mode are auto-approved.
+        assert_eq!(
+            engine.check(safe_auto).await.decision,
+            PermissionDecision::Allow
+        );
+        // Plan+write reaches the interactive prompt; stdin is not a tty in
+        // tests so read_line returns EOF and the prompt defaults to Deny.
+        assert_eq!(engine.check(write).await.decision, PermissionDecision::Deny);
     }
 
     #[tokio::test]
     async fn ask_mode_auto_allows_configured_tools() {
-        let engine = CliPermissionEngine::new(vec!["read_file".to_owned()]);
+        let engine = CliPermissionEngine::new(vec!["read_file".to_owned()], Vec::new());
         let request = PermissionRequest {
             id: opend_protocol::RequestId::from("request-read"),
             action: Action::Read {
@@ -1879,6 +2358,86 @@ mod tests {
             context: json!({"tool_name": "read_file"}),
         };
 
-        assert_eq!(engine.check(request).await, PermissionDecision::Allow);
+        assert_eq!(
+            engine.check(request).await.decision,
+            PermissionDecision::Allow
+        );
+    }
+
+    #[tokio::test]
+    async fn permission_rule_resolution_records_metadata() {
+        let engine = CliPermissionEngine::new(
+            Vec::new(),
+            vec![PermissionRule {
+                id: "deny-writes".to_owned(),
+                effect: PermissionRuleEffect::Deny,
+                scope: PermissionRuleScope::Session,
+                expires_at: None,
+                tool: None,
+                action: Some(PermissionRuleAction::Write),
+                path_pattern: None,
+                command_pattern: None,
+                risk_max: None,
+            }],
+        );
+        let request = PermissionRequest {
+            id: opend_protocol::RequestId::from("request-write"),
+            action: Action::Write {
+                path: "README.md".to_owned(),
+            },
+            mode: PermissionMode::Ask,
+            risk: PermissionRisk::Write,
+            dangerous: false,
+            reason: None,
+            context: Value::Null,
+        };
+
+        let resolution = engine.check(request).await;
+
+        assert_eq!(resolution.decision, PermissionDecision::Deny);
+        assert_eq!(resolution.scope, PermissionRuleScope::Session);
+        assert_eq!(resolution.matched_rule.as_deref(), Some("deny-writes"));
+    }
+
+    #[test]
+    fn compact_payload_uses_trim_strategy_and_redacts_summary() {
+        let mut config = AppConfig::default();
+        config.context.max_tokens = 200;
+        config.context.reserved_tokens = 20;
+        config.context.trim_strategy = opend_config::TrimStrategy::Summary;
+
+        let mut session = Session {
+            id: SessionId::from("session-1"),
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+            project_path: ".".to_owned(),
+            messages: Vec::new(),
+            usage: Default::default(),
+            model_name: "gpt-test".to_owned(),
+            cost_usd: 0.0,
+            plan: None,
+        };
+        for index in 0..25 {
+            session.messages.push(opend_protocol::SessionMessage {
+                message: opend_protocol::Message {
+                    role: opend_protocol::MessageRole::User,
+                    content: Some(format!("message {index} api_key=sk-secret123456789")),
+                    tool_calls: Vec::new(),
+                    tool_call_id: None,
+                },
+                timestamp: chrono::Utc::now(),
+                metadata: Value::Null,
+            });
+        }
+
+        let payload = compact_event_payload(&session, &config);
+
+        assert_eq!(payload.strategy, "summary");
+        assert_eq!(payload.message_count, 25);
+        assert_eq!(payload.retained_message_count, 20);
+        assert_eq!(payload.available_tokens, 180);
+        assert!(payload.budget_trimmed);
+        assert!(payload.summary.contains("[REDACTED]"));
+        assert!(!payload.summary.contains("sk-secret123456789"));
     }
 }

@@ -3,21 +3,27 @@
 use async_trait::async_trait;
 use chrono::Utc;
 use futures_util::StreamExt;
-use opend_context::{assemble_project_context, render_runtime_context, ContextAssemblyOptions};
+use opend_context::{
+    ContextAssembler, ContextAssemblerOptions, ContextAssemblyRequest, ContextTrimStrategy,
+};
 use opend_credentials::{redact_json, redact_text};
-use opend_model::{ModelCompletion, ModelError, ModelEvent, ModelProvider, ModelRequest};
+use opend_model::{
+    ModelCompletion, ModelError, ModelEvent, ModelProvider, ModelRequest, ToolChoice,
+};
 use opend_protocol::{
-    path_risk_reason, Action, AssistantMessageCompletedPayload, CancelledPayload, CreateSession,
-    DonePayload, ErrorCode, ErrorEnvelope, ErrorPayload, EventPayload, InterruptedPayload, Message,
-    MessageRole, PermissionContext, PermissionDecision, PermissionLevel, PermissionMode,
-    PermissionRequest, PermissionResolvedPayload, PermissionRisk, RemoteEndpoint,
-    RemoteEventTransportKind, RequestId, RunId, RunStartedPayload, RuntimeEvent, Session,
-    SessionId, SessionMessage, SessionQuery, SessionSummary, TextDeltaPayload, ToolCall,
-    ToolCallCompletedPayload, ToolCallDeltaPayload, ToolCallStartPayload, ToolContext,
+    path_risk_reason, Action, AssistantMessageCompletedPayload, CancelledPayload,
+    ContextCompactedPayload, CreateSession, DonePayload, ErrorCode, ErrorEnvelope, ErrorPayload,
+    EventPayload, FileChangePayload, InterruptedPayload, Message, MessageRole, PermissionContext,
+    PermissionDecision, PermissionDecisionRecord, PermissionLevel, PermissionMode,
+    PermissionRequest, PermissionResolvedPayload, PermissionRisk, PermissionRuleScope,
+    RemoteEndpoint, RemoteEventTransportKind, RequestId, RunId, RunStartedPayload, RuntimeEvent,
+    Session, SessionId, SessionMessage, SessionQuery, SessionSummary, TextDeltaPayload, ToolCall,
+    ToolCallCompletedPayload, ToolCallDeltaPayload, ToolCallId, ToolCallStartPayload, ToolContext,
     ToolDefinition, ToolProviderKind, ToolResult, ToolResultPayload, UsageUpdatedPayload,
 };
 use serde_json::{json, Value};
-use std::{collections::BTreeMap, sync::Arc};
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::Arc;
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 
@@ -29,6 +35,8 @@ pub enum CoreError {
     SessionNotFound(String),
     #[error("tool not found: {0}")]
     ToolNotFound(String),
+    #[error("tool execution failed: {0}")]
+    ToolFailure(String),
     #[error("permission denied for tool call: {0}")]
     PermissionDenied(String),
     #[error("agent exceeded max iterations: {0}")]
@@ -80,13 +88,13 @@ pub trait ToolProvider: Send + Sync {
 
 #[async_trait]
 pub trait PermissionEngine: Send + Sync {
-    async fn check(&self, request: PermissionRequest) -> PermissionDecision;
+    async fn check(&self, request: PermissionRequest) -> PermissionResolution;
 
     async fn check_action(
         &self,
         request: PermissionRequest,
         _action: Action,
-    ) -> PermissionDecision {
+    ) -> PermissionResolution {
         self.check(request).await
     }
 
@@ -94,8 +102,62 @@ pub trait PermissionEngine: Send + Sync {
         &self,
         request: PermissionRequest,
         _context: PermissionContext,
-    ) -> PermissionDecision {
+    ) -> PermissionResolution {
         self.check(request).await
+    }
+
+    /// Returns `true` when this request will block waiting for a human decision.
+    /// Implementations should mirror the fast-path checks in `check()` so the
+    /// agent loop can decide whether to surface the `PermissionRequest` event to
+    /// the UI before calling `check_action()`.
+    ///
+    /// The default is conservative (`false`) — no event will be emitted.
+    /// Override this in engines that can determine upfront whether user interaction
+    /// is needed (e.g., `DesktopPermissionEngine`).
+    fn needs_user_prompt(&self, _request: &PermissionRequest) -> bool {
+        false
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PermissionResolution {
+    pub decision: PermissionDecision,
+    pub scope: PermissionRuleScope,
+    pub matched_rule: Option<String>,
+    pub reason: Option<String>,
+}
+
+impl PermissionResolution {
+    pub fn new(decision: PermissionDecision) -> Self {
+        Self {
+            decision,
+            scope: PermissionRuleScope::Once,
+            matched_rule: None,
+            reason: None,
+        }
+    }
+
+    pub fn allow() -> Self {
+        Self::new(PermissionDecision::Allow)
+    }
+
+    pub fn deny() -> Self {
+        Self::new(PermissionDecision::Deny)
+    }
+
+    pub fn with_scope(mut self, scope: PermissionRuleScope) -> Self {
+        self.scope = scope;
+        self
+    }
+
+    pub fn with_matched_rule(mut self, rule_id: impl Into<String>) -> Self {
+        self.matched_rule = Some(rule_id.into());
+        self
+    }
+
+    pub fn with_reason(mut self, reason: impl Into<String>) -> Self {
+        self.reason = Some(reason.into());
+        self
     }
 }
 
@@ -192,10 +254,102 @@ pub struct RuntimeConfig {
     pub temperature: Option<f32>,
     pub max_tokens: Option<u32>,
     pub cost_ledger: CostLedger,
+    pub context_options: ContextAssemblerOptions,
 }
 
-const SYSTEM_PROMPT: &str = "You are OpenD, a local-first coding agent. Use the available tools to inspect and modify the workspace. Treat core runtime events, sessions, permissions, and checkpoints as the source of truth. Ask for permission before risky actions and continue from tool failures when useful.";
-const OPEND_CONTEXT_MAX_BYTES: usize = 24_000;
+const SYSTEM_PROMPT: &str = concat!(
+    "You are OpenD, a local-first coding agent. Use the available tools to inspect and modify the workspace. ",
+    "Treat core runtime events, sessions, permissions, and checkpoints as the source of truth. ",
+    "Ask for permission before risky actions and continue from tool failures when useful. ",
+    "For execution tasks, keep using tools until the requested work is complete, explicitly blocked, or waiting on the user. ",
+    "Do not end a run by narrating the next step; call the relevant tool instead. ",
+    "When a tool fails, carefully read the error message and adjust your approach before retrying. ",
+    "For commands that may require interactive input (e.g., npm create, npm init), always use non-interactive flags like --yes, -y, or provide a template. ",
+    "If a file or directory does not exist, create it before trying to use it. ",
+    "Avoid calling the same tool with identical arguments consecutively. ",
+    "If you have already run a verification command (e.g. a build or test) and it succeeded, do not run it again unless you changed something since the last run. ",
+    "Once verification passes and there is nothing left to do, finish with a plain-text summary instead of looping."
+);
+
+// Tool failure detection configuration
+const TOOL_FAILURE_HISTORY_SIZE: usize = 10;
+const IDENTICAL_TOOL_CALL_THRESHOLD: usize = 3;
+/// Stop after this many consecutive identical tool calls regardless of success/failure.
+/// Repeated successful calls with identical arguments mean the model is not making progress.
+const IDENTICAL_CONSECUTIVE_THRESHOLD: usize = 3;
+const PROGRESS_NARRATION_RETRY_LIMIT: usize = 4;
+
+/// Tracks tool call history to detect repetitive failed calls.
+#[derive(Clone, Debug)]
+struct ToolCallHistory {
+    entries: VecDeque<ToolCallEntry>,
+}
+
+#[derive(Clone, Debug)]
+struct ToolCallEntry {
+    tool_name: String,
+    arguments: Value,
+    success: bool,
+    permission_level: PermissionLevel,
+}
+
+impl ToolCallHistory {
+    fn new() -> Self {
+        Self {
+            entries: VecDeque::with_capacity(TOOL_FAILURE_HISTORY_SIZE),
+        }
+    }
+
+    fn record(
+        &mut self,
+        tool_name: String,
+        arguments: Value,
+        success: bool,
+        permission_level: PermissionLevel,
+    ) {
+        if self.entries.len() >= TOOL_FAILURE_HISTORY_SIZE {
+            self.entries.pop_front();
+        }
+        self.entries.push_back(ToolCallEntry {
+            tool_name,
+            arguments,
+            success,
+            permission_level,
+        });
+    }
+
+    /// Count how many times the same tool with identical arguments has failed recently.
+    fn count_identical_failures(&self, tool_name: &str, arguments: &Value) -> usize {
+        self.entries
+            .iter()
+            .filter(|entry| {
+                entry.tool_name == tool_name && entry.arguments == *arguments && !entry.success
+            })
+            .count()
+    }
+
+    /// Count how many of the most-recent consecutive entries are this exact Write/Execute
+    /// tool+arguments. Read-only tools are exempt: re-reading the same path to verify
+    /// state after a mutation is legitimate, not a loop.
+    fn count_consecutive_identical_mutations(
+        &self,
+        tool_name: &str,
+        arguments: &Value,
+        permission_level: &PermissionLevel,
+    ) -> usize {
+        if *permission_level == PermissionLevel::Read {
+            return 0;
+        }
+        self.entries
+            .iter()
+            .rev()
+            .take_while(|entry| {
+                entry.tool_name == tool_name && entry.arguments == *arguments
+            })
+            .count()
+    }
+}
+const PROGRESS_NARRATION_FOLLOWUP: &str = "The previous assistant message was progress narration only. Continue by calling the appropriate tool(s) now. Only finish with plain text when the task is complete, blocked, or needs user confirmation.";
 const SUMMARY_MAX_MESSAGES: usize = 40;
 const SUMMARY_CONTENT_LIMIT: usize = 400;
 
@@ -203,10 +357,11 @@ impl Default for RuntimeConfig {
     fn default() -> Self {
         Self {
             permission_mode: PermissionMode::Ask,
-            max_iterations: 8,
+            max_iterations: 100,
             temperature: None,
             max_tokens: None,
             cost_ledger: CostLedger::default(),
+            context_options: ContextAssemblerOptions::default(),
         }
     }
 }
@@ -312,7 +467,12 @@ impl AgentRuntime {
             .sessions
             .load_session(request.session_id.clone())
             .await?;
-        let mut messages = build_context_messages(&request.project_root, &session);
+        let context = build_context_messages(
+            &request.project_root,
+            &session,
+            &self.config.context_options,
+        );
+        let mut messages = context.messages;
         let user_message = Message {
             role: MessageRole::User,
             content: Some(request.input.clone()),
@@ -337,7 +497,26 @@ impl AgentRuntime {
         )
         .await?;
 
-        for _iteration in 0..self.config.max_iterations {
+        if let Some(payload) = context.compacted {
+            self.emit(
+                &run_id,
+                &request.session_id,
+                &mut sequence,
+                EventPayload::ContextCompacted(payload),
+            )
+            .await?;
+        }
+
+        let mut tool_call_history = ToolCallHistory::new();
+        let mut progress_narration_retries = 0usize;
+        // Counts only productive rounds — those that executed at least one tool call.
+        // Narration retries and invalid-tool-only rounds are overhead; they do not
+        // consume this budget so that the configured limit reflects real agent progress.
+        let mut tool_rounds = 0usize;
+        'run: loop {
+            if tool_rounds >= self.config.max_iterations {
+                break 'run;
+            }
             if cancellation.is_cancelled() {
                 self.emit(
                     &run_id,
@@ -363,6 +542,11 @@ impl AgentRuntime {
                 tools: self.tools.list_tools(),
                 temperature: self.config.temperature,
                 max_tokens: self.config.max_tokens,
+                tool_choice: if progress_narration_retries > 0 {
+                    ToolChoice::Required
+                } else {
+                    ToolChoice::Auto
+                },
             };
             let mut stream = match self
                 .model
@@ -486,7 +670,41 @@ impl AgentRuntime {
             let tool_calls = completion
                 .tool_calls_as_calls()
                 .map_err(|error| CoreError::Model(error.to_string()))?;
+            // Build a lookup from ToolCallId to call_id for correlation
+            let call_id_lookup: std::collections::HashMap<_, _> = completion
+                .message
+                .tool_calls
+                .iter()
+                .map(|info| (info.id.clone(), info.call_id.clone()))
+                .collect();
             if tool_calls.is_empty() {
+                // Narration-retry only applies before any productive tool rounds.
+                // Once the agent has actually done work (tool_rounds > 0), a text-only
+                // response is the final answer, not narration of intent. Without this
+                // guard the loop never terminates: every completion summary triggers
+                // a forced tool call, the counter resets, and the cycle repeats.
+                if tool_rounds == 0 && should_retry_progress_narration(&completion) {
+                    if progress_narration_retries < PROGRESS_NARRATION_RETRY_LIMIT {
+                        progress_narration_retries += 1;
+                        messages.push(progress_narration_followup_message());
+                        continue 'run; // narration overhead — does not count against the productive budget
+                    }
+
+                    let message = format!(
+                        "model returned progress narration without a tool call after {PROGRESS_NARRATION_RETRY_LIMIT} retries"
+                    );
+                    self.emit(
+                        &run_id,
+                        &request.session_id,
+                        &mut sequence,
+                        EventPayload::Error(ErrorPayload {
+                            error: message.clone(),
+                            envelope: Some(ErrorEnvelope::new(ErrorCode::Runtime, message.clone())),
+                        }),
+                    )
+                    .await?;
+                    return Err(CoreError::Runtime(message));
+                }
                 self.emit(
                     &run_id,
                     &request.session_id,
@@ -507,8 +725,118 @@ impl AgentRuntime {
                     interrupted: false,
                 });
             }
+            progress_narration_retries = 0;
+
+            // --- Tool Call Validation Layer ---
+            // Validate tool calls before execution. Invalid calls get an immediate
+            // error result without entering the permission/execution pipeline.
+            let registered_tool_names: Vec<String> = self
+                .tools
+                .list_tools()
+                .iter()
+                .map(|t| t.name.clone())
+                .collect();
+            let mut validated_calls: Vec<ToolCall> = Vec::new();
 
             for call in tool_calls {
+                if call.name.is_empty() {
+                    let error_msg = format!(
+                        "tool call has an empty name — the model response was malformed. \
+                         Available tools: {}",
+                        registered_tool_names.join(", ")
+                    );
+                    self.emit(
+                        &run_id,
+                        &request.session_id,
+                        &mut sequence,
+                        EventPayload::ToolCallStart(ToolCallStartPayload {
+                            tool_call: call.clone(),
+                        }),
+                    )
+                    .await?;
+                    let result = ToolResult::fail(&error_msg);
+                    self.emit(
+                        &run_id,
+                        &request.session_id,
+                        &mut sequence,
+                        EventPayload::ToolResult(ToolResultPayload {
+                            tool_call_id: call.id.clone(),
+                            result: result.clone(),
+                        }),
+                    )
+                    .await?;
+                    tool_call_history.record(call.name.clone(), call.arguments.clone(), false, PermissionLevel::Read);
+                    let tool_message = Message {
+                        role: MessageRole::Tool,
+                        content: Some(error_msg),
+                        tool_calls: Vec::new(),
+                        tool_call_id: Some(call.id.clone()),
+                    };
+                    messages.push(tool_message.clone());
+                    self.sessions
+                        .append_message(
+                            request.session_id.clone(),
+                            session_message(redacted_message(tool_message)),
+                        )
+                        .await?;
+                    continue;
+                }
+
+                if !registered_tool_names.contains(&call.name) {
+                    let error_msg = format!(
+                        "tool '{}' does not exist. Available tools: {}",
+                        call.name,
+                        registered_tool_names.join(", ")
+                    );
+                    self.emit(
+                        &run_id,
+                        &request.session_id,
+                        &mut sequence,
+                        EventPayload::ToolCallStart(ToolCallStartPayload {
+                            tool_call: call.clone(),
+                        }),
+                    )
+                    .await?;
+                    let result = ToolResult::fail(&error_msg);
+                    self.emit(
+                        &run_id,
+                        &request.session_id,
+                        &mut sequence,
+                        EventPayload::ToolResult(ToolResultPayload {
+                            tool_call_id: call.id.clone(),
+                            result: result.clone(),
+                        }),
+                    )
+                    .await?;
+                    tool_call_history.record(call.name.clone(), call.arguments.clone(), false, PermissionLevel::Read);
+                    let tool_message = Message {
+                        role: MessageRole::Tool,
+                        content: Some(error_msg),
+                        tool_calls: Vec::new(),
+                        tool_call_id: Some(call.id.clone()),
+                    };
+                    messages.push(tool_message.clone());
+                    self.sessions
+                        .append_message(
+                            request.session_id.clone(),
+                            session_message(redacted_message(tool_message)),
+                        )
+                        .await?;
+                    continue;
+                }
+
+                validated_calls.push(call);
+            }
+
+            // If ALL tool calls were invalid, continue to next iteration
+            // (the model will see the error results and hopefully correct itself).
+            // This is also overhead — not counted against the productive budget.
+            if validated_calls.is_empty() {
+                continue 'run;
+            }
+
+            // --- Execution Pipeline ---
+            for call in validated_calls {
                 self.emit(
                     &run_id,
                     &request.session_id,
@@ -520,27 +848,41 @@ impl AgentRuntime {
                 .await?;
 
                 let permission_request = self.permission_request(&call);
-                self.emit(
-                    &run_id,
-                    &request.session_id,
-                    &mut sequence,
-                    EventPayload::PermissionRequest(permission_request.clone()),
-                )
-                .await?;
-                let decision = self
+                // Only surface the permission event to the UI when a human decision is
+                // actually required. Auto-resolved permissions (auto mode, plan mode,
+                // session-allowed, auto-allow list) resolve in nanoseconds; emitting
+                // the event for them causes a one-frame dialog flicker with no user value.
+                if self.permissions.needs_user_prompt(&permission_request) {
+                    self.emit(
+                        &run_id,
+                        &request.session_id,
+                        &mut sequence,
+                        EventPayload::PermissionRequest(permission_request.clone()),
+                    )
+                    .await?;
+                }
+                let resolution = self
                     .permissions
                     .check_action(
                         permission_request.clone(),
                         permission_request.action.clone(),
                     )
                     .await;
+                let decision = resolution.decision;
+                let record = permission_decision_record(
+                    &permission_request,
+                    &resolution,
+                    &run_id,
+                    &request.session_id,
+                );
                 self.emit(
                     &run_id,
                     &request.session_id,
                     &mut sequence,
                     EventPayload::PermissionResolved(PermissionResolvedPayload {
-                        request_id: permission_request.id,
+                        request_id: permission_request.id.clone(),
                         decision,
+                        record: Some(record),
                     }),
                 )
                 .await?;
@@ -552,15 +894,20 @@ impl AgentRuntime {
                 }
 
                 if decision == PermissionDecision::Deny {
+                    let reason_text = resolution.reason.as_deref().unwrap_or("no reason provided");
+                    let error_msg = format!(
+                        "permission denied for tool call {}: {}",
+                        call.name, reason_text
+                    );
                     self.emit(
                         &run_id,
                         &request.session_id,
                         &mut sequence,
                         EventPayload::Error(ErrorPayload {
-                            error: format!("permission denied for tool call {}", call.name),
+                            error: error_msg.clone(),
                             envelope: Some(ErrorEnvelope::new(
                                 ErrorCode::PermissionDenied,
-                                format!("permission denied for tool call {}", call.name),
+                                error_msg,
                             )),
                         }),
                     )
@@ -594,12 +941,94 @@ impl AgentRuntime {
                     }),
                 )
                 .await?;
+                for change in &result.file_changes {
+                    self.emit(
+                        &run_id,
+                        &request.session_id,
+                        &mut sequence,
+                        EventPayload::FileChange(FileChangePayload {
+                            change: change.clone(),
+                        }),
+                    )
+                    .await?;
+                }
 
+                // Record tool call in history for pattern detection
+                let call_permission_level = self
+                    .tools
+                    .list_tools()
+                    .into_iter()
+                    .find(|t| t.name == call.name)
+                    .map(|t| t.permission_level)
+                    .unwrap_or(PermissionLevel::Write);
+                tool_call_history.record(
+                    call.name.clone(),
+                    call.arguments.clone(),
+                    result.success,
+                    call_permission_level.clone(),
+                );
+
+                // Check for identical repeated failed calls — hard stop after threshold
+                let identical_failures =
+                    tool_call_history.count_identical_failures(&call.name, &call.arguments);
+                if identical_failures >= IDENTICAL_TOOL_CALL_THRESHOLD {
+                    let message = format!(
+                        "tool '{}' failed {} times with identical arguments",
+                        call.name, identical_failures
+                    );
+                    self.emit(
+                        &run_id,
+                        &request.session_id,
+                        &mut sequence,
+                        EventPayload::Error(ErrorPayload {
+                            error: message.clone(),
+                            envelope: Some(ErrorEnvelope::new(ErrorCode::Tool, message.clone())),
+                        }),
+                    )
+                    .await?;
+                    return Err(CoreError::ToolFailure(message));
+                }
+
+                // Check for repeated Write/Execute calls with identical args — Read tools
+                // (list_directory, read_file, etc.) are exempt because re-reading after
+                // a mutation is normal verification behaviour, not a loop.
+                let consecutive_identical = tool_call_history
+                    .count_consecutive_identical_mutations(
+                        &call.name,
+                        &call.arguments,
+                        &call_permission_level,
+                    );
+                if consecutive_identical >= IDENTICAL_CONSECUTIVE_THRESHOLD {
+                    let message = format!(
+                        "tool '{}' (write/execute) was called {} consecutive times with identical \
+                         arguments; the agent appears to be looping. Stopping run.",
+                        call.name, consecutive_identical
+                    );
+                    self.emit(
+                        &run_id,
+                        &request.session_id,
+                        &mut sequence,
+                        EventPayload::Error(ErrorPayload {
+                            error: message.clone(),
+                            envelope: Some(ErrorEnvelope::new(ErrorCode::Runtime, message.clone())),
+                        }),
+                    )
+                    .await?;
+                    return Err(CoreError::Runtime(message));
+                }
+
+                // For Responses API: use call_id for correlation (matches function_call_output.call_id)
+                // For Chat Completions API: call_id is None, so use id directly
+                let correlation_id = call_id_lookup
+                    .get(&call.id)
+                    .cloned()
+                    .flatten()
+                    .unwrap_or_else(|| call.id.as_str().to_owned());
                 let tool_message = Message {
                     role: MessageRole::Tool,
                     content: Some(tool_message_content(&result)),
                     tool_calls: Vec::new(),
-                    tool_call_id: Some(call.id),
+                    tool_call_id: Some(ToolCallId::from(correlation_id.clone())),
                 };
                 messages.push(tool_message.clone());
                 self.sessions
@@ -609,14 +1038,23 @@ impl AgentRuntime {
                     )
                     .await?;
             }
-        }
+            // All tools in this round completed — this counts as one productive iteration.
+            tool_rounds += 1;
+        } // end 'run loop
 
         self.emit(
             &run_id,
             &request.session_id,
             &mut sequence,
             EventPayload::Error(ErrorPayload {
-                error: format!("max iterations exceeded: {}", self.config.max_iterations),
+                error: format!(
+                    "Agent reached the {max}-round limit ({tool_rounds} productive rounds completed). \
+                     To continue, increase `agent.max_iterations` in `.opend/config.yaml` \
+                     (e.g. `agent: {{max_iterations: {suggested}}}`), then send a follow-up message \
+                     to resume where the agent left off.",
+                    max = self.config.max_iterations,
+                    suggested = self.config.max_iterations * 2,
+                ),
                 envelope: Some(ErrorEnvelope::new(
                     ErrorCode::Runtime,
                     format!("max iterations exceeded: {}", self.config.max_iterations),
@@ -759,6 +1197,27 @@ fn redacted_event(event: RuntimeEvent) -> RuntimeEvent {
     serde_json::from_value(value).unwrap_or(event)
 }
 
+pub fn permission_decision_record(
+    request: &PermissionRequest,
+    resolution: &PermissionResolution,
+    run_id: &RunId,
+    session_id: &SessionId,
+) -> PermissionDecisionRecord {
+    let mut redacted_request = serde_json::to_value(request).unwrap_or(Value::Null);
+    redact_json(&mut redacted_request);
+    PermissionDecisionRecord {
+        request_id: request.id.clone(),
+        session_id: Some(session_id.as_str().to_owned()),
+        run_id: Some(run_id.as_str().to_owned()),
+        decision: resolution.decision,
+        scope: resolution.scope,
+        matched_rule: resolution.matched_rule.clone(),
+        reason: resolution.reason.clone(),
+        timestamp: Utc::now(),
+        redacted_request,
+    }
+}
+
 fn session_message(message: Message) -> SessionMessage {
     SessionMessage {
         message,
@@ -767,11 +1226,31 @@ fn session_message(message: Message) -> SessionMessage {
     }
 }
 
-fn build_context_messages(project_root: &str, session: &Session) -> Vec<Message> {
+struct ContextBuildOutcome {
+    messages: Vec<Message>,
+    compacted: Option<ContextCompactedPayload>,
+}
+
+fn build_context_messages(
+    project_root: &str,
+    session: &Session,
+    options: &ContextAssemblerOptions,
+) -> ContextBuildOutcome {
+    let history_limit = history_window_size(options.trim_strategy);
+    let session_summary = if session.messages.len() > history_limit {
+        Some(compact_session_summary(session, history_limit))
+    } else {
+        None
+    };
+    let compact_summary = session_summary
+        .as_ref()
+        .map(|summary| summary.summary.clone());
+    let context = system_context(project_root, compact_summary.as_deref(), options);
+
     let mut messages = Vec::new();
     messages.push(Message {
         role: MessageRole::System,
-        content: Some(system_context(project_root)),
+        content: Some(context.prompt.clone()),
         tool_calls: Vec::new(),
         tool_call_id: None,
     });
@@ -783,41 +1262,70 @@ fn build_context_messages(project_root: &str, session: &Session) -> Vec<Message>
             tool_call_id: None,
         });
     }
-    if session.messages.len() > SUMMARY_MAX_MESSAGES {
-        let summary = compact_session_summary(session, SUMMARY_MAX_MESSAGES);
-        messages.push(Message {
-            role: MessageRole::System,
-            content: Some(format!(
-                "Runtime compact summary for long session. Preserve the persisted session history as source of truth, but use this summary to recover older context:\n{}",
-                summary.summary
-            )),
-            tool_calls: Vec::new(),
-            tool_call_id: None,
-        });
+
+    let history = recent_context_history(session, history_limit);
+    messages.extend(history.clone());
+
+    let compacted = if context.budget.trimmed || session_summary.is_some() {
+        Some(ContextCompactedPayload {
+            strategy: match options.trim_strategy {
+                ContextTrimStrategy::SlidingWindow => "sliding_window".to_owned(),
+                ContextTrimStrategy::Summary => "summary".to_owned(),
+            },
+            message_count: session.messages.len() as u64,
+            retained_message_count: history.len() as u64,
+            available_tokens: context.budget.available_tokens,
+            estimated_tokens: context.budget.estimated_tokens,
+            budget_trimmed: context.budget.trimmed,
+            summary: compact_summary
+                .unwrap_or_else(|| "Context trimmed to fit the model budget.".to_owned()),
+        })
+    } else {
+        None
+    };
+
+    ContextBuildOutcome {
+        messages,
+        compacted,
     }
-    messages.extend(valid_context_history(session));
-    messages
 }
 
-fn valid_context_history(session: &Session) -> Vec<Message> {
+fn recent_context_history(session: &Session, max_messages: usize) -> Vec<Message> {
+    if session.messages.len() <= max_messages {
+        return valid_context_history(&session.messages);
+    }
+
+    let start = session.messages.len().saturating_sub(max_messages);
+    let mut slice = &session.messages[start..];
+    while matches!(slice.first(), Some(entry) if entry.message.role == MessageRole::Tool) {
+        slice = &slice[1..];
+    }
+    valid_context_history(slice)
+}
+
+fn valid_context_history(messages: &[SessionMessage]) -> Vec<Message> {
     let mut history = Vec::new();
     let mut index = 0;
-    while index < session.messages.len() {
-        let message = session.messages[index].message.clone();
+    while index < messages.len() {
+        let message = messages[index].message.clone();
         if message.role == MessageRole::Assistant && !message.tool_calls.is_empty() {
             let end = index + 1 + message.tool_calls.len();
-            let has_outputs = session.messages.get(index + 1..end).is_some_and(|items| {
+            let has_outputs = messages.get(index + 1..end).is_some_and(|items| {
                 message.tool_calls.iter().all(|call| {
                     items.iter().any(|entry| {
                         entry.message.role == MessageRole::Tool
-                            && entry.message.tool_call_id.as_ref() == Some(&call.id)
+                            && (entry.message.tool_call_id.as_ref() == Some(&call.id)
+                                || call.call_id.as_ref().is_some_and(|cid| {
+                                    entry.message.tool_call_id.as_ref().map(|id| id.as_str())
+                                        == Some(cid.as_str())
+                                }))
                     })
                 })
             });
             if has_outputs {
                 history.push(message);
                 history.extend(
-                    session.messages[index + 1..end]
+                    messages[index + 1..end]
                         .iter()
                         .map(|entry| entry.message.clone()),
                 );
@@ -844,16 +1352,86 @@ fn task_plan_context(plan: &opend_protocol::TaskPlan) -> String {
     lines.join("\n")
 }
 
-fn system_context(project_root: &str) -> String {
-    let options = ContextAssemblyOptions {
-        max_instruction_bytes: OPEND_CONTEXT_MAX_BYTES,
-        max_project_map_entries: 200,
-        max_file_size: 1_000_000,
-    };
-    match assemble_project_context(project_root, options) {
-        Ok(context) => render_runtime_context(SYSTEM_PROMPT, &context),
-        Err(_) => SYSTEM_PROMPT.to_owned(),
+fn system_context(
+    project_root: &str,
+    session_summary: Option<&str>,
+    options: &ContextAssemblerOptions,
+) -> opend_context::ContextAssemblyOutput {
+    let assembler = ContextAssembler::new(options.clone());
+    match assembler.assemble(
+        project_root,
+        ContextAssemblyRequest {
+            base_prompt: SYSTEM_PROMPT.to_owned(),
+            session_summary: session_summary.map(ToOwned::to_owned),
+            selected_files: Vec::new(),
+        },
+    ) {
+        Ok(context) => context,
+        Err(_) => opend_context::ContextAssemblyOutput {
+            prompt: SYSTEM_PROMPT.to_owned(),
+            project_context: opend_context::ProjectContext {
+                root: project_root.to_owned(),
+                instructions: None,
+                ignore_patterns: Vec::new(),
+                project_map: Vec::new(),
+            },
+            budget: opend_context::ContextBudgetReport {
+                available_tokens: options.budget.available_tokens(),
+                estimated_tokens: estimate_tokens(SYSTEM_PROMPT),
+                trimmed: false,
+            },
+        },
     }
+}
+
+fn progress_narration_followup_message() -> Message {
+    Message {
+        role: MessageRole::System,
+        content: Some(PROGRESS_NARRATION_FOLLOWUP.to_owned()),
+        tool_calls: Vec::new(),
+        tool_call_id: None,
+    }
+}
+
+fn should_retry_progress_narration(completion: &ModelCompletion) -> bool {
+    if !completion.message.tool_calls.is_empty() {
+        return false;
+    }
+    let Some(content) = completion.message.content.as_deref() else {
+        return false;
+    };
+    looks_like_progress_narration(content)
+}
+
+/// Detect progress narration using semantic signals instead of keyword lists.
+///
+/// A model response is progress narration when it describes intent or narrates
+/// actions without actually calling a tool. The universal semantic signals are:
+/// - Non-empty text (the model said something).
+/// - No question mark (the model is not asking the user anything).
+/// - No tool calls (caller already checks this before invoking).
+///
+/// Under these conditions the model should have called a tool instead of
+/// describing what it plans to do, so the agent loop retries with a follow-up
+/// hint and switches to `tool_choice=Required`.
+fn looks_like_progress_narration(content: &str) -> bool {
+    let trimmed = content.trim();
+    !trimmed.is_empty() && !trimmed.contains('?') && !trimmed.contains('？')
+}
+
+fn history_window_size(strategy: ContextTrimStrategy) -> usize {
+    match strategy {
+        ContextTrimStrategy::SlidingWindow => SUMMARY_MAX_MESSAGES,
+        ContextTrimStrategy::Summary => (SUMMARY_MAX_MESSAGES / 2).max(8),
+    }
+}
+
+fn estimate_tokens(text: &str) -> u32 {
+    text.chars()
+        .count()
+        .div_ceil(4)
+        .try_into()
+        .unwrap_or(u32::MAX)
 }
 
 pub fn compact_session_summary(session: &Session, max_messages: usize) -> SessionCompactSummary {
@@ -916,6 +1494,12 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
 fn tool_message_content(result: &ToolResult) -> String {
     if result.success {
         result.output.clone()
+    } else if !result.output.is_empty() {
+        let base = match result.error.as_deref() {
+            Some(error) if !error.is_empty() => format!("{}\n\n{error}", result.output),
+            _ => result.output.clone(),
+        };
+        format!("{base}\n\n[ERROR] The tool execution failed. Please carefully analyze the error output above. Common fixes:\n- If the command requires interactive input, add non-interactive flags (e.g., --yes, -y, --template, --force)\n- If a file or directory is missing, create it first\n- If the path is wrong, check the correct relative path from the project root\n- If the command is not found, check if dependencies are installed\nAdjust your approach and retry with corrected parameters.")
     } else {
         result
             .error
@@ -1141,7 +1725,8 @@ mod tests {
     use futures_util::stream;
     use opend_model::{ModelCompletion, ModelEventStream, ToolCallDelta};
     use opend_protocol::{
-        RuntimeEventType, TextDeltaPayload, ToolCallId, ToolCallInfo, ToolResult,
+        ChangeId, FileChange, RuntimeEventType, TextDeltaPayload, ToolCallId, ToolCallInfo,
+        ToolResult,
     };
     use std::{
         fs,
@@ -1177,8 +1762,26 @@ mod tests {
         ) -> opend_model::ModelResult<ModelEventStream> {
             *self.request.lock().unwrap() = Some(request);
             Ok(Box::pin(stream::iter(vec![Ok(ModelEvent::Done(
-                completion("done", "stop", Vec::new()),
+                completion("done?", "stop", Vec::new()),
             ))])))
+        }
+    }
+
+    struct RecordingModel {
+        runs: Mutex<Vec<Vec<ModelEvent>>>,
+        requests: Arc<Mutex<Vec<ModelRequest>>>,
+    }
+
+    #[async_trait]
+    impl ModelProvider for RecordingModel {
+        async fn stream_chat(
+            &self,
+            request: ModelRequest,
+            _cancellation: CancellationToken,
+        ) -> opend_model::ModelResult<ModelEventStream> {
+            self.requests.lock().unwrap().push(request);
+            let events = self.runs.lock().unwrap().remove(0);
+            Ok(Box::pin(stream::iter(events.into_iter().map(Ok))))
         }
     }
 
@@ -1281,12 +1884,88 @@ mod tests {
         }
     }
 
+    struct WritingTools;
+
+    #[async_trait]
+    impl ToolRegistry for WritingTools {
+        fn list_tools(&self) -> Vec<ToolDefinition> {
+            vec![ToolDefinition {
+                name: "write_file".to_owned(),
+                description: "Write a file".to_owned(),
+                parameters_schema: json!({"type": "object"}),
+                permission_level: opend_protocol::PermissionLevel::Write,
+            }]
+        }
+
+        async fn execute(&self, _ctx: ToolContext, call: ToolCall) -> ToolResult {
+            assert_eq!(call.name, "write_file");
+            ToolResult {
+                success: true,
+                output: "wrote file".to_owned(),
+                error: None,
+                metadata: json!({"path": "src/main.rs"}),
+                command: None,
+                file_changes: vec![FileChange {
+                    id: ChangeId::from("change-1"),
+                    path: "src/main.rs".to_owned(),
+                    before_hash: Some("before".to_owned()),
+                    after_hash: Some("after".to_owned()),
+                    diff: Some("@@ -1 +1 @@\n-old\n+new".to_owned()),
+                }],
+            }
+        }
+    }
+
+    struct RunCommandTools {
+        calls: Arc<Mutex<Vec<ToolCall>>>,
+    }
+
+    #[async_trait]
+    impl ToolRegistry for RunCommandTools {
+        fn list_tools(&self) -> Vec<ToolDefinition> {
+            vec![ToolDefinition {
+                name: "run_command".to_owned(),
+                description: "Run a command".to_owned(),
+                parameters_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "command": {"type": "string"}
+                    },
+                    "required": ["command"]
+                }),
+                permission_level: opend_protocol::PermissionLevel::Execute,
+            }]
+        }
+
+        async fn execute(&self, _ctx: ToolContext, call: ToolCall) -> ToolResult {
+            assert_eq!(call.name, "run_command");
+            self.calls.lock().unwrap().push(call);
+            ToolResult::ok("10.0.0")
+        }
+    }
+
     struct AllowPermissions;
 
     #[async_trait]
     impl PermissionEngine for AllowPermissions {
-        async fn check(&self, _request: PermissionRequest) -> PermissionDecision {
-            PermissionDecision::Allow
+        async fn check(&self, _request: PermissionRequest) -> PermissionResolution {
+            PermissionResolution::allow()
+        }
+    }
+
+    /// A permission engine that requires a user prompt but still auto-approves.
+    /// Used to verify that `PermissionRequest` events are emitted when
+    /// `needs_user_prompt` returns `true`.
+    struct AskingPermissions;
+
+    #[async_trait]
+    impl PermissionEngine for AskingPermissions {
+        fn needs_user_prompt(&self, _request: &PermissionRequest) -> bool {
+            true
+        }
+
+        async fn check(&self, _request: PermissionRequest) -> PermissionResolution {
+            PermissionResolution::allow()
         }
     }
 
@@ -1296,9 +1975,9 @@ mod tests {
 
     #[async_trait]
     impl PermissionEngine for CancelledPermissions {
-        async fn check(&self, _request: PermissionRequest) -> PermissionDecision {
+        async fn check(&self, _request: PermissionRequest) -> PermissionResolution {
             self.cancellation.cancel();
-            PermissionDecision::Deny
+            PermissionResolution::deny()
         }
     }
 
@@ -1313,6 +1992,11 @@ mod tests {
             self.events.lock().unwrap().push(event);
             Ok(())
         }
+    }
+
+    #[test]
+    fn runtime_config_default_allows_longer_task_runs() {
+        assert_eq!(RuntimeConfig::default().max_iterations, 100);
     }
 
     #[tokio::test]
@@ -1343,6 +2027,7 @@ mod tests {
         let request = captured.lock().unwrap().clone().unwrap();
         assert_eq!(request.temperature, Some(0.25));
         assert_eq!(request.max_tokens, Some(2048));
+        assert_eq!(request.tool_choice, ToolChoice::Auto);
     }
 
     #[tokio::test]
@@ -1353,7 +2038,7 @@ mod tests {
             vec![vec![
                 ModelEvent::TextDelta("hello".to_owned()),
                 ModelEvent::Done(completion_with_usage(
-                    "hello",
+                    "hello?",
                     "stop",
                     Vec::new(),
                     Some(opend_protocol::TokenUsage {
@@ -1408,12 +2093,217 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn run_agent_retries_progress_narration_without_tool_call() {
+        let session_store = Arc::new(MockSessionStore::default());
+        let transport = Arc::new(CapturingTransport::default());
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let runtime = runtime_with_tools(
+            vec![
+                vec![ModelEvent::Done(completion(
+                    "开始初始化。先检测 npm。",
+                    "stop",
+                    Vec::new(),
+                ))],
+                vec![ModelEvent::Done(completion(
+                    "",
+                    "tool_calls",
+                    vec![ToolCallInfo {
+                        id: ToolCallId::from("call-1"),
+                        call_id: None,
+                        name: "run_command".to_owned(),
+                        arguments: r#"{"command":"npm --version"}"#.to_owned(),
+                    }],
+                ))],
+                vec![ModelEvent::Done(completion(
+                    "npm version: 10.0.0. Anything else?",
+                    "stop",
+                    Vec::new(),
+                ))],
+            ],
+            session_store,
+            transport.clone(),
+            RuntimeConfig::default(),
+            Arc::new(RunCommandTools {
+                calls: calls.clone(),
+            }),
+        );
+
+        let outcome = runtime
+            .run_agent(run_request(), CancellationToken::new())
+            .await
+            .unwrap();
+
+        assert_eq!(outcome.finish_reason.as_deref(), Some("stop"));
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].arguments["command"], "npm --version");
+        let event_types = transport
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|event| event.event_type)
+            .collect::<Vec<_>>();
+        assert!(event_types.contains(&RuntimeEventType::ToolCallStart));
+        assert_eq!(event_types.last(), Some(&RuntimeEventType::Done));
+    }
+
+    #[tokio::test]
+    async fn run_agent_requires_tool_choice_after_progress_narration_without_tool_call() {
+        let session_store = Arc::new(MockSessionStore::default());
+        let transport = Arc::new(CapturingTransport::default());
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let runtime = AgentRuntime::new(
+            Arc::new(RecordingModel {
+                runs: Mutex::new(vec![
+                    vec![ModelEvent::Done(completion(
+                        "根目录看起来为空。先生成基础文件。",
+                        "stop",
+                        Vec::new(),
+                    ))],
+                    vec![ModelEvent::Done(completion(
+                        "",
+                        "tool_calls",
+                        vec![ToolCallInfo {
+                            id: ToolCallId::from("call-1"),
+                            call_id: None,
+                            name: "run_command".to_owned(),
+                            arguments: r#"{"command":"npm --version"}"#.to_owned(),
+                        }],
+                    ))],
+                    vec![ModelEvent::Done(completion(
+                        "npm version: 10.0.0. Anything else?",
+                        "stop",
+                        Vec::new(),
+                    ))],
+                ]),
+                requests: requests.clone(),
+            }),
+            session_store,
+            Arc::new(RunCommandTools {
+                calls: calls.clone(),
+            }),
+            Arc::new(AllowPermissions),
+            transport,
+            RuntimeConfig::default(),
+        );
+
+        runtime
+            .run_agent(run_request(), CancellationToken::new())
+            .await
+            .unwrap();
+
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[0].tool_choice, ToolChoice::Auto);
+        assert_eq!(requests[1].tool_choice, ToolChoice::Required);
+        assert_eq!(requests[2].tool_choice, ToolChoice::Auto);
+        assert_eq!(calls.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn run_agent_does_not_retry_confirmation_request_without_tool_call() {
+        let session_store = Arc::new(MockSessionStore::default());
+        let transport = Arc::new(CapturingTransport::default());
+        let runtime = runtime_with_model(
+            vec![vec![ModelEvent::Done(completion(
+                "请确认是否继续？",
+                "stop",
+                Vec::new(),
+            ))]],
+            session_store,
+            transport.clone(),
+            RuntimeConfig::default(),
+        );
+
+        let outcome = runtime
+            .run_agent(run_request(), CancellationToken::new())
+            .await
+            .unwrap();
+
+        assert_eq!(outcome.finish_reason.as_deref(), Some("stop"));
+        let event_types = transport
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|event| event.event_type)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            event_types,
+            vec![
+                RuntimeEventType::RunStarted,
+                RuntimeEventType::AssistantMessageCompleted,
+                RuntimeEventType::Done,
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn run_agent_errors_after_repeated_progress_narration_without_tool_call() {
+        let session_store = Arc::new(MockSessionStore::default());
+        let transport = Arc::new(CapturingTransport::default());
+        let runtime = runtime_with_model(
+            vec![
+                vec![ModelEvent::Done(completion(
+                    "开始初始化。先检测 npm。",
+                    "stop",
+                    Vec::new(),
+                ))],
+                vec![ModelEvent::Done(completion(
+                    "开始初始化。先检测 npm。",
+                    "stop",
+                    Vec::new(),
+                ))],
+                vec![ModelEvent::Done(completion(
+                    "开始初始化。先检测 npm。",
+                    "stop",
+                    Vec::new(),
+                ))],
+                vec![ModelEvent::Done(completion(
+                    "开始初始化。先检测 npm。",
+                    "stop",
+                    Vec::new(),
+                ))],
+                vec![ModelEvent::Done(completion(
+                    "开始初始化。先检测 npm。",
+                    "stop",
+                    Vec::new(),
+                ))],
+            ],
+            session_store,
+            transport.clone(),
+            RuntimeConfig::default(),
+        );
+
+        let error = runtime
+            .run_agent(run_request(), CancellationToken::new())
+            .await
+            .unwrap_err();
+
+        assert!(matches!(
+            error,
+            CoreError::Runtime(message) if message.contains("progress narration without a tool call")
+        ));
+        let event_types = transport
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|event| event.event_type)
+            .collect::<Vec<_>>();
+        assert_eq!(event_types.last(), Some(&RuntimeEventType::Error));
+        assert!(!event_types.contains(&RuntimeEventType::Done));
+    }
+
+    #[tokio::test]
     async fn run_agent_records_cost_when_pricing_is_known() {
         let session_store = Arc::new(MockSessionStore::default());
         let transport = Arc::new(CapturingTransport::default());
         let runtime = runtime_with_model(
             vec![vec![ModelEvent::Done(completion_with_usage(
-                "priced",
+                "priced?",
                 "stop",
                 Vec::new(),
                 Some(opend_protocol::TokenUsage {
@@ -1459,12 +2349,14 @@ mod tests {
                     "tool_calls",
                     vec![ToolCallInfo {
                         id: ToolCallId::from("call-1"),
+                        call_id: None,
                         name: "read_file".to_owned(),
-                        arguments: r#"{"path":"README.md"}"#.to_owned(),
+                        arguments: r#"{"path":"README.md","api_key":"sk-secret123456789"}"#
+                            .to_owned(),
                     }],
                 ))],
                 vec![ModelEvent::Done(completion(
-                    "read README",
+                    "read README?",
                     "stop",
                     Vec::new(),
                 ))],
@@ -1486,8 +2378,10 @@ mod tests {
                 .iter()
                 .map(|event| event.event_type)
                 .collect::<Vec<_>>();
+            // AllowPermissions never needs a user prompt, so no PermissionRequest
+            // event is emitted — only the resolved record is written.
             assert!(event_types.contains(&RuntimeEventType::ToolCallStart));
-            assert!(event_types.contains(&RuntimeEventType::PermissionRequest));
+            assert!(!event_types.contains(&RuntimeEventType::PermissionRequest));
             assert!(event_types.contains(&RuntimeEventType::PermissionResolved));
             assert!(event_types.contains(&RuntimeEventType::ToolResult));
             assert_eq!(event_types.last(), Some(&RuntimeEventType::Done));
@@ -1507,6 +2401,118 @@ mod tests {
             Some(ToolCallId::from("call-1"))
         );
         assert_eq!(persisted.messages[3].message.role, MessageRole::Assistant);
+
+        let persisted_events = session_store.events.lock().unwrap();
+        let payload = persisted_events
+            .iter()
+            .find_map(|event| match &event.payload {
+                EventPayload::PermissionResolved(payload) => Some(payload),
+                _ => None,
+            })
+            .expect("permission resolved event");
+        let record = payload.record.as_ref().expect("permission audit record");
+        assert_eq!(record.session_id.as_deref(), Some("session-1"));
+        assert_eq!(record.run_id.as_deref(), Some(outcome.run_id.as_str()));
+        assert_eq!(record.decision, PermissionDecision::Allow);
+        assert_eq!(record.scope, PermissionRuleScope::Once);
+        let redacted = record.redacted_request.to_string();
+        assert!(redacted.contains("[REDACTED]"));
+        assert!(!redacted.contains("sk-secret123456789"));
+    }
+
+    /// When `needs_user_prompt` returns `true` the agent loop must emit a
+    /// `PermissionRequest` event so the UI can show a confirmation dialog.
+    #[tokio::test]
+    async fn run_agent_emits_permission_request_when_prompt_required() {
+        let session_store = Arc::new(MockSessionStore::default());
+        let transport = Arc::new(CapturingTransport::default());
+        let runtime = AgentRuntime::new(
+            Arc::new(MockModel {
+                runs: Mutex::new(vec![
+                    vec![ModelEvent::Done(completion(
+                        "",
+                        "tool_calls",
+                        vec![ToolCallInfo {
+                            id: ToolCallId::from("call-1"),
+                            call_id: None,
+                            name: "read_file".to_owned(),
+                            arguments: r#"{"path":"README.md"}"#.to_owned(),
+                        }],
+                    ))],
+                    // Empty content avoids the progress-narration retry path.
+                    vec![ModelEvent::Done(completion("", "stop", Vec::new()))],
+                ]),
+            }),
+            session_store,
+            Arc::new(MockTools),
+            Arc::new(AskingPermissions),
+            transport.clone(),
+            RuntimeConfig::default(),
+        );
+
+        runtime
+            .run_agent(run_request(), CancellationToken::new())
+            .await
+            .unwrap();
+
+        let events = transport.events.lock().unwrap();
+        let event_types = events.iter().map(|e| e.event_type).collect::<Vec<_>>();
+        assert!(
+            event_types.contains(&RuntimeEventType::PermissionRequest),
+            "PermissionRequest must be emitted when needs_user_prompt() returns true"
+        );
+        assert!(event_types.contains(&RuntimeEventType::PermissionResolved));
+    }
+
+    #[tokio::test]
+    async fn run_agent_emits_file_change_events_from_tool_results() {
+        let session_store = Arc::new(MockSessionStore::default());
+        let transport = Arc::new(CapturingTransport::default());
+        let runtime = runtime_with_tools(
+            vec![
+                vec![ModelEvent::Done(completion(
+                    "",
+                    "tool_calls",
+                    vec![ToolCallInfo {
+                        id: ToolCallId::from("call-1"),
+                        call_id: None,
+                        name: "write_file".to_owned(),
+                        arguments: r#"{"path":"src/main.rs","content":"fn main() {}"}"#.to_owned(),
+                    }],
+                ))],
+                vec![ModelEvent::Done(completion("done?", "stop", Vec::new()))],
+            ],
+            session_store,
+            transport.clone(),
+            RuntimeConfig::default(),
+            Arc::new(WritingTools),
+        );
+
+        runtime
+            .run_agent(run_request(), CancellationToken::new())
+            .await
+            .unwrap();
+
+        let events = transport.events.lock().unwrap();
+        let event_types = events
+            .iter()
+            .map(|event| event.event_type)
+            .collect::<Vec<_>>();
+        assert!(event_types.contains(&RuntimeEventType::ToolResult));
+        assert!(event_types.contains(&RuntimeEventType::FileChange));
+        let tool_result_index = event_types
+            .iter()
+            .position(|kind| *kind == RuntimeEventType::ToolResult)
+            .unwrap();
+        let file_change_index = event_types
+            .iter()
+            .position(|kind| *kind == RuntimeEventType::FileChange)
+            .unwrap();
+        assert!(tool_result_index < file_change_index);
+        assert!(matches!(
+            &events[file_change_index].payload,
+            EventPayload::FileChange(payload) if payload.change.path == "src/main.rs"
+        ));
     }
 
     #[tokio::test]
@@ -1521,6 +2527,7 @@ mod tests {
                     "tool_calls",
                     vec![ToolCallInfo {
                         id: ToolCallId::from("call-1"),
+                        call_id: None,
                         name: "read_file".to_owned(),
                         arguments: r#"{"path":"README.md"}"#.to_owned(),
                     }],
@@ -1535,7 +2542,10 @@ mod tests {
             RuntimeConfig::default(),
         );
 
-        let outcome = runtime.run_agent(run_request(), cancellation).await.unwrap();
+        let outcome = runtime
+            .run_agent(run_request(), cancellation)
+            .await
+            .unwrap();
 
         assert!(outcome.cancelled);
         let event_types = transport
@@ -1564,10 +2574,11 @@ mod tests {
                 }),
                 ModelEvent::ToolCallCompleted(ToolCallInfo {
                     id: ToolCallId::from("call-1"),
+                    call_id: None,
                     name: "read_file".to_owned(),
                     arguments: r#"{"path":"README.md"}"#.to_owned(),
                 }),
-                ModelEvent::Done(completion("done", "stop", Vec::new())),
+                ModelEvent::Done(completion("done?", "stop", Vec::new())),
             ]],
             session_store,
             transport.clone(),
@@ -1599,12 +2610,13 @@ mod tests {
                     "tool_calls",
                     vec![ToolCallInfo {
                         id: ToolCallId::from("call-1"),
+                        call_id: None,
                         name: "read_file".to_owned(),
                         arguments: r#"{"path":"README.md"}"#.to_owned(),
                     }],
                 ))],
                 vec![ModelEvent::Done(completion(
-                    "handled failure",
+                    "handled failure?",
                     "stop",
                     Vec::new(),
                 ))],
@@ -1632,8 +2644,52 @@ mod tests {
         );
         assert_eq!(
             persisted.messages[3].message.content.as_deref(),
-            Some("handled failure")
+            Some("handled failure?")
         );
+    }
+
+    #[tokio::test]
+    async fn run_agent_persists_context_compacted_event() {
+        let dir = tempfile::tempdir().unwrap();
+        let session_store = Arc::new(MockSessionStore::default());
+        let mut stored = session("session-1", dir.path().display().to_string(), "gpt-test");
+        for index in 0..(SUMMARY_MAX_MESSAGES + 1) {
+            stored.messages.push(session_message(Message {
+                role: MessageRole::User,
+                content: Some(format!("message {index}")),
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+            }));
+        }
+        *session_store.session.lock().unwrap() = Some(stored);
+
+        let transport = Arc::new(CapturingTransport::default());
+        let runtime = runtime_with_model(
+            vec![vec![ModelEvent::Done(completion(
+                "done?",
+                "stop",
+                Vec::new(),
+            ))]],
+            session_store.clone(),
+            transport,
+            RuntimeConfig::default(),
+        );
+
+        runtime
+            .run_agent(
+                RunAgentRequest {
+                    project_root: dir.path().display().to_string(),
+                    ..run_request()
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        let events = session_store.events.lock().unwrap();
+        assert!(events
+            .iter()
+            .any(|event| matches!(event.payload, EventPayload::ContextCompacted(_))));
     }
 
     #[test]
@@ -1648,7 +2704,12 @@ mod tests {
             tool_call_id: None,
         }));
 
-        let messages = build_context_messages(&dir.path().display().to_string(), &session);
+        let outcome = build_context_messages(
+            &dir.path().display().to_string(),
+            &session,
+            &ContextAssemblerOptions::default(),
+        );
+        let messages = outcome.messages;
 
         assert_eq!(messages[0].role, MessageRole::System);
         assert!(messages[0]
@@ -1668,6 +2729,7 @@ mod tests {
             content: None,
             tool_calls: vec![ToolCallInfo {
                 id: ToolCallId::from("call-missing"),
+                call_id: None,
                 name: "read_file".to_owned(),
                 arguments: r#"{"path":"README.md"}"#.to_owned(),
             }],
@@ -1680,7 +2742,12 @@ mod tests {
             tool_call_id: None,
         }));
 
-        let messages = build_context_messages(&dir.path().display().to_string(), &session);
+        let outcome = build_context_messages(
+            &dir.path().display().to_string(),
+            &session,
+            &ContextAssemblerOptions::default(),
+        );
+        let messages = outcome.messages;
 
         assert_eq!(messages.len(), 2);
         assert_eq!(messages[1].role, MessageRole::User);
@@ -1696,6 +2763,7 @@ mod tests {
             content: None,
             tool_calls: vec![ToolCallInfo {
                 id: ToolCallId::from("call-1"),
+                call_id: None,
                 name: "read_file".to_owned(),
                 arguments: r#"{"path":"README.md"}"#.to_owned(),
             }],
@@ -1708,7 +2776,12 @@ mod tests {
             tool_call_id: Some(ToolCallId::from("call-1")),
         }));
 
-        let messages = build_context_messages(&dir.path().display().to_string(), &session);
+        let outcome = build_context_messages(
+            &dir.path().display().to_string(),
+            &session,
+            &ContextAssemblerOptions::default(),
+        );
+        let messages = outcome.messages;
 
         assert_eq!(messages.len(), 3);
         assert_eq!(messages[1].role, MessageRole::Assistant);
@@ -1728,16 +2801,31 @@ mod tests {
             }));
         }
 
-        let messages = build_context_messages(&dir.path().display().to_string(), &session);
+        let outcome = build_context_messages(
+            &dir.path().display().to_string(),
+            &session,
+            &ContextAssemblerOptions::default(),
+        );
+        let messages = outcome.messages;
 
         assert_eq!(messages[0].role, MessageRole::System);
-        assert_eq!(messages[1].role, MessageRole::System);
-        assert!(messages[1]
+        assert!(messages[0]
             .content
             .as_deref()
             .unwrap()
-            .contains("Runtime compact summary"));
-        assert_eq!(messages.len(), session.messages.len() + 2);
+            .contains("Conversation summary"));
+        assert!(messages[0]
+            .content
+            .as_deref()
+            .unwrap()
+            .contains("Omitted 1 older message"));
+        assert_eq!(messages.len(), SUMMARY_MAX_MESSAGES + 1);
+        let compacted = outcome.compacted.expect("compact event");
+        assert_eq!(compacted.message_count, (SUMMARY_MAX_MESSAGES + 1) as u64);
+        assert_eq!(
+            compacted.retained_message_count,
+            SUMMARY_MAX_MESSAGES as u64
+        );
     }
 
     #[test]
@@ -1754,7 +2842,12 @@ mod tests {
             updated_at: Utc::now(),
         });
 
-        let messages = build_context_messages(&dir.path().display().to_string(), &session);
+        let outcome = build_context_messages(
+            &dir.path().display().to_string(),
+            &session,
+            &ContextAssemblerOptions::default(),
+        );
+        let messages = outcome.messages;
 
         assert!(messages[1]
             .content
@@ -1769,7 +2862,7 @@ mod tests {
         let transport = Arc::new(CapturingTransport::default());
         let runtime = runtime_with_model(
             vec![vec![ModelEvent::Done(completion(
-                "done",
+                "done?",
                 "stop",
                 Vec::new(),
             ))]],
@@ -1790,7 +2883,7 @@ mod tests {
 
         assert_eq!(summary.message_count, 2);
         assert!(summary.summary.contains("Session session-1"));
-        assert!(summary.summary.contains("assistant: done"));
+        assert!(summary.summary.contains("assistant: done?"));
     }
 
     #[tokio::test]
@@ -1802,6 +2895,7 @@ mod tests {
                 "tool_calls",
                 vec![ToolCallInfo {
                     id: ToolCallId::from("call-1"),
+                    call_id: None,
                     name: "read_file".to_owned(),
                     arguments: r#"{"path":"README.md"}"#.to_owned(),
                 }],

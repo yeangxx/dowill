@@ -6,6 +6,7 @@ import type {
   ErrorDiagnostic,
   ErrorEnvelope,
   FileEntry,
+  GitStatus,
   InspectorTab,
   LogEntry,
   ModelDiagnosticReport,
@@ -42,10 +43,19 @@ export interface WorkbenchState {
   activeInspectorTab: InspectorTab;
   theme: ThemeMode;
   busy: boolean;
+  gitStatus?: GitStatus;
 }
 
 export type WorkbenchAction =
-  | { type: "bootstrap"; app: DesktopAppState; snapshot: SessionSnapshot; sessions: SessionSummary[]; files: FileEntry[]; logs: LogEntry[]; modelDiagnostics?: ModelDiagnosticReport }
+  | {
+      type: "bootstrap";
+      app: DesktopAppState;
+      snapshot: SessionSnapshot;
+      sessions: SessionSummary[];
+      files: FileEntry[];
+      logs: LogEntry[];
+      modelDiagnostics?: ModelDiagnosticReport;
+    }
   | { type: "set_app"; app: DesktopAppState }
   | { type: "set_sessions"; sessions: SessionSummary[] }
   | { type: "set_files"; files: FileEntry[]; currentDirectory: string }
@@ -63,7 +73,8 @@ export type WorkbenchAction =
   | { type: "clear_error" }
   | { type: "set_error"; error: unknown }
   | { type: "runtime_event"; event: RuntimeEvent }
-  | { type: "clear_permission" };
+  | { type: "clear_permission" }
+  | { type: "set_git_status"; gitStatus: GitStatus };
 
 export function createInitialState(theme = getInitialTheme()): WorkbenchState {
   return {
@@ -87,7 +98,38 @@ export function createInitialState(theme = getInitialTheme()): WorkbenchState {
   };
 }
 
-export function workbenchReducer(state: WorkbenchState, action: WorkbenchAction): WorkbenchState {
+/**
+ * Scans a timeline of runtime events and returns the most recent
+ * `permission_request` that has no matching `permission_resolved` —
+ * i.e., a permission that is still pending user input.
+ *
+ * Used to restore `pendingPermission` after a snapshot load or app reload.
+ */
+function findUnresolvedPermission(
+  events: RuntimeEvent[],
+): RuntimeEvent | undefined {
+  const resolvedIds = new Set<string>(
+    events
+      .filter((e) => e.type === "permission_resolved")
+      .map((e) => (e.payload as { request_id?: string }).request_id)
+      .filter((id): id is string => typeof id === "string"),
+  );
+  for (let i = events.length - 1; i >= 0; i--) {
+    const e = events[i];
+    if (e.type === "permission_request") {
+      const id = (e.payload as { id?: string }).id;
+      if (id && !resolvedIds.has(id)) {
+        return e;
+      }
+    }
+  }
+  return undefined;
+}
+
+export function workbenchReducer(
+  state: WorkbenchState,
+  action: WorkbenchAction,
+): WorkbenchState {
   switch (action.type) {
     case "bootstrap":
       return {
@@ -101,6 +143,7 @@ export function workbenchReducer(state: WorkbenchState, action: WorkbenchAction)
         checkpoints: action.snapshot.checkpoints,
         timeline: action.snapshot.events,
         plan: action.snapshot.plan,
+        pendingPermission: findUnresolvedPermission(action.snapshot.events),
         error: "",
         errorDiagnostic: undefined,
       };
@@ -109,7 +152,11 @@ export function workbenchReducer(state: WorkbenchState, action: WorkbenchAction)
     case "set_sessions":
       return { ...state, sessions: action.sessions };
     case "set_files":
-      return { ...state, files: action.files, currentDirectory: action.currentDirectory };
+      return {
+        ...state,
+        files: action.files,
+        currentDirectory: action.currentDirectory,
+      };
     case "set_snapshot":
       return {
         ...state,
@@ -117,6 +164,7 @@ export function workbenchReducer(state: WorkbenchState, action: WorkbenchAction)
         checkpoints: action.snapshot.checkpoints,
         timeline: action.snapshot.events,
         plan: action.snapshot.plan,
+        pendingPermission: findUnresolvedPermission(action.snapshot.events),
       };
     case "set_logs":
       return { ...state, logs: action.logs };
@@ -125,7 +173,13 @@ export function workbenchReducer(state: WorkbenchState, action: WorkbenchAction)
     case "set_error_diagnostic":
       return { ...state, errorDiagnostic: action.errorDiagnostic };
     case "set_file":
-      return { ...state, currentFile: action.path, fileContent: action.content, fileHash: action.hash, diffText: "" };
+      return {
+        ...state,
+        currentFile: action.path,
+        fileContent: action.content,
+        fileHash: action.hash,
+        diffText: "",
+      };
     case "clear_review_state":
       return {
         ...state,
@@ -141,7 +195,11 @@ export function workbenchReducer(state: WorkbenchState, action: WorkbenchAction)
     case "set_diff":
       return { ...state, diffText: action.diffText };
     case "set_log_content":
-      return { ...state, selectedLogPath: action.path, logContent: action.content };
+      return {
+        ...state,
+        selectedLogPath: action.path,
+        logContent: action.content,
+      };
     case "set_inspector_tab":
       return { ...state, activeInspectorTab: action.tab };
     case "set_theme":
@@ -151,52 +209,110 @@ export function workbenchReducer(state: WorkbenchState, action: WorkbenchAction)
     case "clear_error":
       return { ...state, error: "", errorDiagnostic: undefined };
     case "set_error":
-      return { ...state, error: formatError(action.error), errorDiagnostic: undefined };
+      return {
+        ...state,
+        error: formatError(action.error),
+        errorDiagnostic: undefined,
+      };
     case "runtime_event":
       return applyRuntimeEvent(state, action.event);
     case "clear_permission":
       return { ...state, pendingPermission: undefined };
+    case "set_git_status":
+      return { ...state, gitStatus: action.gitStatus };
     default:
       return state;
   }
 }
 
-export function applyRuntimeEvent(state: WorkbenchState, event: RuntimeEvent): WorkbenchState {
-  const next: WorkbenchState = { ...state, timeline: [...state.timeline, event].slice(-200) };
+export function applyRuntimeEvent(
+  state: WorkbenchState,
+  event: RuntimeEvent,
+): WorkbenchState {
+  const next: WorkbenchState = {
+    ...state,
+    timeline: [...state.timeline, event].slice(-200),
+  };
   if (event.type === "permission_request") {
-    next.pendingPermission = event;
+    // Suppress the dialog only when we *know* the mode is Auto or Plan —
+    // those permissions are resolved server-side without user input.
+    // An absent mode field (test events, legacy payloads) defaults to Ask
+    // behaviour for backward compatibility.
+    const mode = (event.payload as { mode?: string }).mode;
+    if (mode !== "auto" && mode !== "plan") {
+      next.pendingPermission = event;
+    }
   }
   if (event.type === "permission_resolved") {
     const payload = event.payload as { request_id?: string };
-    const pending = state.pendingPermission?.payload as { id?: string } | undefined;
+    const pending = state.pendingPermission?.payload as
+      | { id?: string }
+      | undefined;
     if (payload.request_id && payload.request_id === pending?.id) {
       next.pendingPermission = undefined;
     }
   }
   if (event.type === "interrupted") {
-    const payload = event.payload as { error?: string; message?: string; envelope?: ErrorEnvelope };
-    next.error = formatError(payload.envelope ?? payload.error ?? payload.message ?? t("runtimeInterrupted"));
+    const payload = event.payload as {
+      error?: string;
+      message?: string;
+      envelope?: ErrorEnvelope;
+    };
+    next.error = formatError(
+      payload.envelope ??
+        payload.error ??
+        payload.message ??
+        t("runtimeInterrupted"),
+    );
   }
   if (event.type === "cancelled") {
     next.error = "";
     next.errorDiagnostic = undefined;
   }
   if (event.type === "error") {
-    const payload = event.payload as { error?: string; envelope?: ErrorEnvelope };
-    next.error = formatError(payload.envelope ?? payload.error ?? t("runtimeError"));
+    const payload = event.payload as {
+      error?: string;
+      envelope?: ErrorEnvelope;
+    };
+    next.error = formatError(
+      payload.envelope ?? payload.error ?? t("runtimeError"),
+    );
   }
   return next;
 }
 
 export function getInitialTheme(): ThemeMode {
-  const stored = typeof localStorage !== "undefined" ? localStorage.getItem(themeStorageKey) : undefined;
+  const stored =
+    typeof localStorage !== "undefined"
+      ? localStorage.getItem(themeStorageKey)
+      : undefined;
   if (stored === "light" || stored === "dark") {
     return stored;
   }
-  return "dark";
+  return getSystemTheme();
 }
 
 export function persistTheme(theme: ThemeMode) {
   localStorage.setItem(themeStorageKey, theme);
   document.documentElement.dataset.theme = theme;
+}
+
+export function hasStoredThemePreference(): boolean {
+  if (typeof localStorage === "undefined") {
+    return false;
+  }
+  const stored = localStorage.getItem(themeStorageKey);
+  return stored === "light" || stored === "dark";
+}
+
+export function getSystemTheme(): ThemeMode {
+  if (
+    typeof window !== "undefined" &&
+    typeof window.matchMedia === "function"
+  ) {
+    return window.matchMedia("(prefers-color-scheme: dark)").matches
+      ? "dark"
+      : "light";
+  }
+  return "dark";
 }

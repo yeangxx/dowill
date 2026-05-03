@@ -304,3 +304,95 @@
     color: var(--muted);
     font-variant-numeric: tabular-nums;
 }
+
+.sidebar-project-actions {
+    display: flex;
+    gap: 2px;
+    flex-shrink: 0;
+    opacity: 0;
+    transition: opacity 200ms ease;
+}
+
+.sidebar-project-header:hover .sidebar-project-actions {
+    opacity: 1;
+}
+
+.sidebar-action-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 20px;
+    height: 20px;
+    border: 0;
+    border-radius: 3px;
+    background: transparent;
+    color: var(--muted);
+    cursor: pointer;
+    padding: 0;
+    flex-shrink: 0;
+    transition: all 160ms ease;
+}
+
+.sidebar-action-btn:hover {
+    background: var(--panel-muted);
+    color: var(--text);
+}
+
+.sidebar-action-btn.danger {
+    color: var(--danger);
+    background: var(--danger-bg);
+}
+
+.sidebar-action-btn.danger:hover {
+    background: var(--danger);
+    color: #fff;
+}
+
+.sidebar-session-row {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    border-radius: var(--radius-sm);
+}
+
+.sidebar-session-row.active {
+    background: var(--panel-muted);
+}
+
+.sidebar-session-row .sidebar-session-item {
+    flex: 1;
+    min-width: 0;
+}
+
+.sidebar-session-delete {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 20px;
+    height: 20px;
+    border: 0;
+    border-radius: 3px;
+    background: transparent;
+    color: var(--muted);
+    cursor: pointer;
+    padding: 0;
+    flex-shrink: 0;
+    opacity: 0;
+    transition: all 160ms ease;
+}
+
+.sidebar-session-row:hover .sidebar-session-delete {
+    opacity: 1;
+}
+
+.sidebar-session-delete:hover {
+    background: var(--danger-bg);
+    color: var(--danger);
+}
+
+.sidebar-delete-confirm {
+    display: flex;
+    gap: 2px;
+    flex-shrink: 0;
+    padding-right: 2px;
+}
