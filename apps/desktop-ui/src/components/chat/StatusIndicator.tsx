@@ -17,66 +17,71 @@ export function StatusIndicator({
     [runView, timelineItems],
   );
 
-  if (!status.show) return null;
-
   const recentItems = timelineItems.slice(-8).reverse();
 
   return (
-    <div className="status-indicator">
-      <button
-        type="button"
-        className="status-indicator-bar"
-        onClick={() => setExpanded((prev) => !prev)}
-        aria-expanded={expanded}
-      >
-        <Loader2 size={14} className="status-spinner" aria-hidden="true" />
-        <span className="status-text">
-          <span className="status-shimmer">{status.label}</span>
-        </span>
-        <span className="status-meta">
-          {timelineItems.length} {t("events")}
-        </span>
-        {expanded ? (
-          <ChevronUp size={14} aria-hidden="true" />
-        ) : (
-          <ChevronDown size={14} aria-hidden="true" />
-        )}
-      </button>
-      {expanded && (
-        <div className="status-details">
-          {recentItems.length === 0 ? (
-            <div className="status-empty">{t("empty")}</div>
+    <div
+      className={`status-indicator${status.show ? " open" : ""}`}
+      aria-hidden={!status.show}
+    >
+      <div className="status-indicator-inner">
+        <button
+          type="button"
+          className="status-indicator-bar"
+          onClick={() => setExpanded((prev) => !prev)}
+          aria-expanded={expanded}
+        >
+          <Loader2 size={14} className="status-spinner" aria-hidden="true" />
+          <span className="status-text">
+            <span className="status-shimmer">{status.label}</span>
+          </span>
+          <span className="status-meta">
+            {timelineItems.length} {t("events")}
+          </span>
+          {expanded ? (
+            <ChevronUp size={14} aria-hidden="true" />
           ) : (
-            <div className="status-timeline">
-              {recentItems.map((item) => (
-                <div
-                  key={item.id}
-                  className={`status-timeline-row ${item.status ?? ""}`}
-                >
-                  <span
-                    className="status-timeline-dot"
-                    data-kind={item.kind}
-                    aria-hidden="true"
-                  />
-                  <div className="status-timeline-content">
-                    <span className="status-timeline-title">{item.title}</span>
-                    {item.detail && (
-                      <span className="status-timeline-detail">
-                        {item.detail}
+            <ChevronDown size={14} aria-hidden="true" />
+          )}
+        </button>
+        {expanded && (
+          <div className="status-details">
+            {recentItems.length === 0 ? (
+              <div className="status-empty">{t("empty")}</div>
+            ) : (
+              <div className="status-timeline">
+                {recentItems.map((item) => (
+                  <div
+                    key={item.id}
+                    className={`status-timeline-row ${item.status ?? ""}`}
+                  >
+                    <span
+                      className="status-timeline-dot"
+                      data-kind={item.kind}
+                      aria-hidden="true"
+                    />
+                    <div className="status-timeline-content">
+                      <span className="status-timeline-title">
+                        {item.title}
+                      </span>
+                      {item.detail && (
+                        <span className="status-timeline-detail">
+                          {item.detail}
+                        </span>
+                      )}
+                    </div>
+                    {item.status && (
+                      <span className={`status-timeline-badge ${item.status}`}>
+                        {item.status}
                       </span>
                     )}
                   </div>
-                  {item.status && (
-                    <span className={`status-timeline-badge ${item.status}`}>
-                      {item.status}
-                    </span>
-                  )}
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
-      )}
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
     </div>
   );
 }

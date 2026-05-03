@@ -38,6 +38,8 @@ import type {
 import { isConversationMessage } from "./components/chat/ChatMessage";
 import {
   loadProjectRegistry,
+  normalizeProjectPath,
+  cleanDisplayPath,
   persistProjectRegistry,
   type ProjectRegistryEntry,
 } from "./projectRegistry";
@@ -226,7 +228,10 @@ export function useWorkbenchController({
         logs,
         modelDiagnostics,
       });
-      rememberProject(app.project_path, sessions, true);
+      // Select the backend's startup project so the UI can function,
+      // but do NOT register it in the sidebar — the sidebar should only
+      // show projects the user deliberately opened.
+      selectProject(app.project_path, sessions);
       await refreshKnownProjectSessions(
         app.project_path,
         sessions,
@@ -383,27 +388,53 @@ export function useWorkbenchController({
     });
   }
 
+  /** Register a project in the sidebar + select it.
+   *  Only call this when the USER explicitly opens or interacts with a project
+   *  (folder picker, resume session, send message, agent action). */
   function rememberProject(
     path: string,
     sessions?: SessionSummary[],
     select = false,
   ) {
     if (!path) return;
-    const entry = { path, updatedAt: new Date().toISOString() };
+    const displayPath = cleanDisplayPath(path);
+    const norm = normalizeProjectPath(path);
+    const entry = { path: displayPath, updatedAt: new Date().toISOString() };
     setProjectRegistry((current) => {
-      const exists = current.some((item) => item.path === path);
+      const exists = current.some(
+        (item) => normalizeProjectPath(item.path) === norm,
+      );
       if (exists) {
-        // Preserve insertion order — only bump updatedAt so persistence stays valid.
-        return current.map((item) => (item.path === path ? entry : item));
+        return current.map((item) =>
+          normalizeProjectPath(item.path) === norm ? entry : item,
+        );
       }
-      // New project goes to the front only on first encounter.
       return [entry, ...current].slice(0, 12);
     });
     if (sessions) {
-      setProjectSessionsByPath((current) => ({ ...current, [path]: sessions }));
+      setProjectSessionsByPath((current) => ({
+        ...current,
+        [displayPath]: sessions,
+      }));
     }
     if (select) {
-      setSelectedProjectPath(path);
+      setSelectedProjectPath(displayPath);
+    }
+  }
+
+  /** Select the active project and load its sessions WITHOUT registering it
+   *  in the sidebar project list.  Used at bootstrap and when the backend
+   *  project changes implicitly — the sidebar should only show projects the
+   *  user deliberately opened. */
+  function selectProject(path: string, sessions?: SessionSummary[]) {
+    if (!path) return;
+    const displayPath = cleanDisplayPath(path);
+    setSelectedProjectPath(displayPath);
+    if (sessions) {
+      setProjectSessionsByPath((current) => ({
+        ...current,
+        [displayPath]: sessions,
+      }));
     }
   }
 
@@ -412,16 +443,24 @@ export function useWorkbenchController({
     activeSessions: SessionSummary[],
     knownProjects = projectRegistry,
   ) {
-    const paths = Array.from(
-      new Set(
-        [...knownProjects.map((project) => project.path), activePath].filter(
-          Boolean,
-        ),
-      ),
+    // Deduplicate by normalized key — the same directory may appear with
+    // different representations (UNC prefix, case, trailing slash).
+    const seen = new Set<string>();
+    const uniquePaths: string[] = [];
+    const allRaw = [...knownProjects.map((p) => p.path), activePath].filter(
+      Boolean,
     );
+    for (const raw of allRaw) {
+      const key = normalizeProjectPath(raw);
+      if (!seen.has(key)) {
+        seen.add(key);
+        uniquePaths.push(cleanDisplayPath(raw));
+      }
+    }
+
     const entries = await Promise.all(
-      paths.map(async (path) => {
-        if (path === activePath) {
+      uniquePaths.map(async (path) => {
+        if (normalizeProjectPath(path) === normalizeProjectPath(activePath)) {
           return [path, activeSessions] as const;
         }
         try {
@@ -431,21 +470,24 @@ export function useWorkbenchController({
         }
       }),
     );
-    setProjectSessionsByPath((current) => {
-      const next = { ...current };
-      for (const entry of entries) {
-        if (entry) {
-          next[entry[0]] = entry[1];
-        }
+    // Replace entirely — stale keys from previous sessions are pruned.
+    const next: Record<string, SessionSummary[]> = {};
+    for (const entry of entries) {
+      if (entry) {
+        next[entry[0]] = entry[1];
       }
-      return next;
-    });
+    }
+    setProjectSessionsByPath(next);
   }
 
   async function activateProjectIfNeeded(projectPath?: string) {
     const targetPath =
       projectPath || selectedProjectPath || stateRef.current.app?.project_path;
-    if (!targetPath || targetPath === stateRef.current.app?.project_path)
+    if (
+      !targetPath ||
+      normalizeProjectPath(targetPath) ===
+        normalizeProjectPath(stateRef.current.app?.project_path ?? "")
+    )
       return false;
     await api.openProject(targetPath);
     dispatch({ type: "clear_review_state" });
@@ -497,15 +539,20 @@ export function useWorkbenchController({
   }
 
   function removeProject(path: string) {
+    const norm = normalizeProjectPath(path);
     setProjectRegistry((current) =>
-      current.filter((item) => item.path !== path),
+      current.filter((item) => normalizeProjectPath(item.path) !== norm),
     );
     setProjectSessionsByPath((current) => {
-      const next = { ...current };
-      delete next[path];
+      const next: Record<string, SessionSummary[]> = {};
+      for (const [key, sessions] of Object.entries(current)) {
+        if (normalizeProjectPath(key) !== norm) {
+          next[key] = sessions;
+        }
+      }
       return next;
     });
-    if (selectedProjectPath === path) {
+    if (normalizeProjectPath(selectedProjectPath) === norm) {
       setSelectedProjectPath("");
     }
   }

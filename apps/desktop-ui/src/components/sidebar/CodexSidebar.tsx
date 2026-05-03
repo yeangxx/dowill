@@ -14,7 +14,12 @@ import {
 import { t } from "../../i18n";
 import type { DesktopAppState, SessionSummary } from "../../types";
 import type { ProjectRegistryEntry } from "../../projectRegistry";
-import { sessionTitle, shortPath } from "../../utils";
+import {
+  normalizeProjectPath,
+  cleanDisplayPath,
+  sessionTitle,
+  shortPath,
+} from "../../utils";
 
 export function CodexSidebar({
   app,
@@ -53,23 +58,48 @@ export function CodexSidebar({
   busy: boolean;
   draftTask: boolean;
 }) {
+  // Resolve the active project to a clean display path from the registry.
+  // The incoming activeProjectPath may be a raw backend path with a UNC prefix
+  // or a previously-selected path. We normalise for comparison and return
+  // the display path from the registry so the UI always shows a clean path.
+  const registryKeys = new Map(
+    projects.map((p) => [normalizeProjectPath(p.path), p.path]),
+  );
+  const backendRaw = app?.project_path ?? "";
+  const backendKey = backendRaw ? normalizeProjectPath(backendRaw) : "";
+  const incomingKey = activeProjectPath
+    ? normalizeProjectPath(activeProjectPath)
+    : "";
+  // Prefer registry display path, then cleaned backend path.
   const activeProject =
-    activeProjectPath || app?.project_path || projects[0]?.path || "";
-  const projectPaths = [
-    ...projects.map((project) => project.path),
-    ...Object.keys(sessionsByPath),
-    ...(app?.project_path ? [app.project_path] : []),
-    ...(activeProject ? [activeProject] : []),
-  ].filter(Boolean);
-  const projectGroups = Array.from(new Set(projectPaths)).map((path) => ({
-    path,
-    sessions: (sessionsByPath[path] ?? [])
+    (registryKeys.get(incomingKey) ??
+      registryKeys.get(backendKey) ??
+      (backendKey ? cleanDisplayPath(backendRaw) : "")) ||
+    projects[0]?.path ||
+    "";
+  // Build the project list from the registry only.
+  // If the backend project is not already registered, add it (cleaned).
+  const allProjectPaths =
+    backendKey && !registryKeys.has(backendKey)
+      ? [cleanDisplayPath(backendRaw), ...projects.map((p) => p.path)]
+      : projects.map((p) => p.path);
+  // Build a lookup from normalized key → sessions so that even if the
+  // registry display path and sessionsByPath key were stored at different
+  // times, the correct sessions are found.
+  const sessionsByNormKey = new Map<string, SessionSummary[]>();
+  for (const [key, sessions] of Object.entries(sessionsByPath)) {
+    sessionsByNormKey.set(normalizeProjectPath(key), sessions);
+  }
+  const projectGroups = allProjectPaths.map((path) => {
+    const norm = normalizeProjectPath(path);
+    const sessions = (sessionsByNormKey.get(norm) ?? [])
       .map((session) => ({
         ...session,
         project_path: session.project_path || path,
       }))
-      .sort((a, b) => b.updated_at.localeCompare(a.updated_at)),
-  }));
+      .sort((a, b) => b.updated_at.localeCompare(a.updated_at));
+    return { path, sessions };
+  });
 
   return (
     <aside

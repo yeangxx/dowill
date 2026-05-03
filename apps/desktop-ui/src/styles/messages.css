@@ -1,14 +1,4 @@
 /* ====== Streaming cursor & rich message content ====== */
-.streaming-cursor {
-    display: inline-block;
-    width: 2px;
-    height: 1em;
-    background: var(--accent);
-    margin-left: 2px;
-    vertical-align: text-bottom;
-    animation: blink 1s step-end infinite;
-}
-
 @keyframes blink {
     50% {
         opacity: 0;
@@ -133,4 +123,43 @@
 .markdown-message th {
     background: var(--panel-muted);
     font-weight: 700;
+}
+
+/* ====== Mermaid diagram rendering ====== */
+.mermaid-diagram {
+    margin: 12px 0;
+    padding: 16px;
+    border-radius: var(--radius-md);
+    background: var(--panel-muted);
+    border: 1px solid var(--border);
+    overflow-x: auto;
+    text-align: center;
+}
+
+.mermaid-diagram svg {
+    max-width: 100%;
+    height: auto;
+}
+
+.mermaid-error-note {
+    display: block;
+    margin-top: 6px;
+    color: var(--danger);
+    font-size: 12px;
+    font-family: inherit;
+}
+
+/* ====== Streaming text body overrides ====== */
+.streaming-text-body {
+    min-height: 1em;
+}
+
+.streaming-text-body .streaming-cursor {
+    display: inline-block;
+    width: 2px;
+    height: 1em;
+    background: var(--accent);
+    margin-left: 2px;
+    vertical-align: text-bottom;
+    animation: blink 1s step-end infinite;
 }

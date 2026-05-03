@@ -1,11 +1,20 @@
 import type { SessionSummary } from "./types";
+import {
+  normalizeProjectPath,
+  cleanDisplayPath,
+  pathToRegistryKey,
+} from "./projectRegistry";
+
+export { normalizeProjectPath, cleanDisplayPath, pathToRegistryKey };
 
 const sessionTitleMaxLength = 42;
 
 export function sessionTitle(session: SessionSummary) {
   const title = cleanSessionTitle(session.first_message);
   if (title) return title;
-  return session.message_count > 0 ? "Untitled conversation" : "New conversation";
+  return session.message_count > 0
+    ? "Untitled conversation"
+    : "New conversation";
 }
 
 function cleanSessionTitle(text?: string) {

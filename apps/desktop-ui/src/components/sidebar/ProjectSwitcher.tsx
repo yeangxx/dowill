@@ -3,7 +3,7 @@ import { X } from "lucide-react";
 import { t } from "../../i18n";
 import type { SessionSummary } from "../../types";
 import type { ProjectRegistryEntry } from "../../projectRegistry";
-import { shortPath } from "../../utils";
+import { normalizeProjectPath, shortPath } from "../../utils";
 
 export function ProjectSwitcher({
   open,
@@ -30,6 +30,14 @@ export function ProjectSwitcher({
   useEffect(() => {
     if (open) setPath(selectedProjectPath || currentPath || "");
   }, [currentPath, open, selectedProjectPath]);
+  const sessionsByNormKey = new Map<string, SessionSummary[]>();
+  for (const [key, sessions] of Object.entries(sessionsByPath)) {
+    sessionsByNormKey.set(normalizeProjectPath(key), sessions);
+  }
+  function getSessionCount(projectPath: string): number {
+    const norm = normalizeProjectPath(projectPath);
+    return sessionsByNormKey.get(norm)?.length ?? 0;
+  }
   if (!open) return null;
   async function submit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -76,7 +84,10 @@ export function ProjectSwitcher({
             key={project.path}
             type="button"
             className={
-              selectedProjectPath === project.path ? "item selected" : "item"
+              normalizeProjectPath(selectedProjectPath) ===
+              normalizeProjectPath(project.path)
+                ? "item selected"
+                : "item"
             }
             disabled={busy}
             onClick={() => {
@@ -87,7 +98,7 @@ export function ProjectSwitcher({
             <span className="item-title">{shortPath(project.path)}</span>
             <span className="item-meta">{project.path}</span>
             <span className="item-meta">
-              {sessionsByPath[project.path]?.length ?? 0} {t("sessions")}
+              {getSessionCount(project.path)} {t("sessions")}
             </span>
           </button>
         ))}
