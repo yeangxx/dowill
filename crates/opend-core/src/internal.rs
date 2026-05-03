@@ -343,9 +343,7 @@ impl ToolCallHistory {
         self.entries
             .iter()
             .rev()
-            .take_while(|entry| {
-                entry.tool_name == tool_name && entry.arguments == *arguments
-            })
+            .take_while(|entry| entry.tool_name == tool_name && entry.arguments == *arguments)
             .count()
     }
 }
@@ -765,7 +763,12 @@ impl AgentRuntime {
                         }),
                     )
                     .await?;
-                    tool_call_history.record(call.name.clone(), call.arguments.clone(), false, PermissionLevel::Read);
+                    tool_call_history.record(
+                        call.name.clone(),
+                        call.arguments.clone(),
+                        false,
+                        PermissionLevel::Read,
+                    );
                     let tool_message = Message {
                         role: MessageRole::Tool,
                         content: Some(error_msg),
@@ -808,7 +811,12 @@ impl AgentRuntime {
                         }),
                     )
                     .await?;
-                    tool_call_history.record(call.name.clone(), call.arguments.clone(), false, PermissionLevel::Read);
+                    tool_call_history.record(
+                        call.name.clone(),
+                        call.arguments.clone(),
+                        false,
+                        PermissionLevel::Read,
+                    );
                     let tool_message = Message {
                         role: MessageRole::Tool,
                         content: Some(error_msg),
@@ -1297,9 +1305,53 @@ fn recent_context_history(session: &Session, max_messages: usize) -> Vec<Message
 
     let start = session.messages.len().saturating_sub(max_messages);
     let mut slice = &session.messages[start..];
+
+    // Skip leading Tool messages whose Assistant tool_call was truncated away.
+    // These orphaned Tool results have no matching function_call and cause
+    // a 400 error from the model provider ("No tool call found for function
+    // call output with call_id ...").
     while matches!(slice.first(), Some(entry) if entry.message.role == MessageRole::Tool) {
         slice = &slice[1..];
     }
+
+    // If the slice now starts with an Assistant message that has tool_calls,
+    // some of those tool_calls may be missing their Tool result messages
+    // (the results were truncated or skipped above). Remove any tool_call
+    // entries whose corresponding Tool result is absent from the slice.
+    //
+    // Without this cleanup the API request would contain a function_call
+    // item without a matching function_call_output, also a 400 error.
+    if let Some(entry) = slice.first() {
+        if entry.message.role == MessageRole::Assistant && !entry.message.tool_calls.is_empty() {
+            let rest = &slice[1..];
+            let mut filtered = entry.message.clone();
+            filtered.tool_calls.retain(|call| {
+                rest.iter().take(entry.message.tool_calls.len()).any(|e| {
+                    e.message.role == MessageRole::Tool
+                        && (e.message.tool_call_id.as_ref() == Some(&call.id)
+                            || call.call_id.as_ref().is_some_and(|cid| {
+                                e.message.tool_call_id.as_ref().map(|id| id.as_str())
+                                    == Some(cid.as_str())
+                            }))
+                })
+            });
+            // If all tool_calls lost their results, drop the empty assistant too.
+            if filtered.tool_calls.is_empty() && filtered.content.as_deref() == Some("") {
+                slice = &slice[1..];
+            } else {
+                // Rebuild with the filtered first message.
+                let mut rebuilt = Vec::with_capacity(slice.len());
+                rebuilt.push(SessionMessage {
+                    message: filtered,
+                    timestamp: entry.timestamp,
+                    metadata: entry.metadata.clone(),
+                });
+                rebuilt.extend(slice[1..].to_vec());
+                return valid_context_history(&rebuilt);
+            }
+        }
+    }
+
     valid_context_history(slice)
 }
 
@@ -1332,12 +1384,59 @@ fn valid_context_history(messages: &[SessionMessage]) -> Vec<Message> {
                 index = end;
                 continue;
             }
+            // Not all tool_calls have matching outputs.
+            // Skip the assistant message AND any following Tool results that
+            // belong to its tool_calls, so they don't appear as orphans.
+            let dropped_tool_calls = message.tool_calls;
             index += 1;
+            while index < messages.len() && messages[index].message.role == MessageRole::Tool {
+                let belongs_to_dropped = dropped_tool_calls.iter().any(|call| {
+                    messages[index].message.tool_call_id.as_ref() == Some(&call.id)
+                        || call.call_id.as_ref().is_some_and(|cid| {
+                            messages[index]
+                                .message
+                                .tool_call_id
+                                .as_ref()
+                                .map(|id| id.as_str())
+                                == Some(cid.as_str())
+                        })
+                });
+                if belongs_to_dropped {
+                    index += 1;
+                } else {
+                    break;
+                }
+            }
             continue;
         }
         history.push(message);
         index += 1;
     }
+    // Safety net: strip any Tool message whose tool_call_id does not
+    // match any Assistant tool_call in the history.  This catches edge
+    // cases such as Tool messages at the start of the history, or Tool
+    // messages that appear between non-tool-call messages.
+    let known_call_ids: std::collections::HashSet<String> = history
+        .iter()
+        .filter(|m| m.role == MessageRole::Assistant)
+        .flat_map(|m| m.tool_calls.iter())
+        .flat_map(|call| {
+            let mut ids = vec![call.id.as_str().to_owned()];
+            if let Some(cid) = &call.call_id {
+                ids.push(cid.clone());
+            }
+            ids
+        })
+        .collect();
+    history.retain(|m| {
+        if m.role != MessageRole::Tool {
+            return true;
+        }
+        m.tool_call_id
+            .as_ref()
+            .map(|id| known_call_ids.contains(id.as_str()))
+            .unwrap_or(false)
+    });
     history
 }
 
@@ -2786,6 +2885,156 @@ mod tests {
         assert_eq!(messages.len(), 3);
         assert_eq!(messages[1].role, MessageRole::Assistant);
         assert_eq!(messages[2].role, MessageRole::Tool);
+    }
+
+    #[test]
+    fn truncated_history_strips_orphaned_tool_results() {
+        // Simulate a long session where truncation cuts mid-tool-round.
+        // After truncation, a Tool result may appear first, with its
+        // Assistant tool_call outside the window. The orphaned Tool result
+        // must be stripped to avoid a 400 error from the model provider.
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = session("session-1", dir.path().display().to_string(), "gpt-test");
+
+        // Fill with messages to exceed the window limit.
+        for index in 0..(SUMMARY_MAX_MESSAGES + 4) {
+            session.messages.push(session_message(Message {
+                role: MessageRole::User,
+                content: Some(format!("padding {index}")),
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+            }));
+        }
+
+        // Add a tool round whose Assistant message will be outside the truncation window.
+        session.messages.push(session_message(Message {
+            role: MessageRole::User,
+            content: Some("do something".to_owned()),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        }));
+        session.messages.push(session_message(Message {
+            role: MessageRole::Assistant,
+            content: None,
+            tool_calls: vec![ToolCallInfo {
+                id: ToolCallId::from("call-orphan"),
+                call_id: Some("call_yjLbyWXT3NtxZerNaiNRD2oQ".to_owned()),
+                name: "read_file".to_owned(),
+                arguments: r#"{"path":"README.md"}"#.to_owned(),
+            }],
+            tool_call_id: None,
+        }));
+        // This Tool result will be first in the truncated slice.
+        session.messages.push(session_message(Message {
+            role: MessageRole::Tool,
+            content: Some("file content".to_owned()),
+            tool_calls: Vec::new(),
+            tool_call_id: Some(ToolCallId::from("call_yjLbyWXT3NtxZerNaiNRD2oQ")),
+        }));
+        // A follow-up user message.
+        session.messages.push(session_message(Message {
+            role: MessageRole::User,
+            content: Some("continue".to_owned()),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        }));
+
+        let outcome = build_context_messages(
+            &dir.path().display().to_string(),
+            &session,
+            &ContextAssemblerOptions::default(),
+        );
+        let messages = outcome.messages;
+
+        // No Tool message without a matching Assistant tool_call should appear.
+        for msg in &messages {
+            if msg.role == MessageRole::Tool {
+                let has_matching_assistant = messages.iter().any(|m| {
+                    m.role == MessageRole::Assistant
+                        && m.tool_calls.iter().any(|tc| {
+                            tc.id == msg.tool_call_id.clone().unwrap_or_default()
+                                || tc.call_id.as_deref()
+                                    == msg.tool_call_id.as_ref().map(|id| id.as_str())
+                        })
+                });
+                assert!(
+                    has_matching_assistant,
+                    "Tool message with tool_call_id {:?} must have a matching Assistant tool_call",
+                    msg.tool_call_id
+                );
+            }
+        }
+
+        // The context should end with the user message, not the orphaned tool result.
+        assert_eq!(messages.last().unwrap().role, MessageRole::User);
+    }
+
+    #[test]
+    fn truncated_history_strips_partial_tool_calls_from_leading_assistant() {
+        // When truncation cuts away Tool results but keeps the Assistant with tool_calls,
+        // unmatched tool_calls should be stripped from the Assistant message.
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = session("session-1", dir.path().display().to_string(), "gpt-test");
+
+        // Fill with padding.
+        for index in 0..(SUMMARY_MAX_MESSAGES + 2) {
+            session.messages.push(session_message(Message {
+                role: MessageRole::User,
+                content: Some(format!("padding {index}")),
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+            }));
+        }
+
+        // Assistant with two tool_calls but only one result fits in the window.
+        session.messages.push(session_message(Message {
+            role: MessageRole::Assistant,
+            content: Some("thinking...".to_owned()),
+            tool_calls: vec![
+                ToolCallInfo {
+                    id: ToolCallId::from("call-kept"),
+                    call_id: None,
+                    name: "read_file".to_owned(),
+                    arguments: r#"{"path":"README.md"}"#.to_owned(),
+                },
+                ToolCallInfo {
+                    id: ToolCallId::from("call-lost"),
+                    call_id: None,
+                    name: "run_command".to_owned(),
+                    arguments: r#"{"command":"ls"}"#.to_owned(),
+                },
+            ],
+            tool_call_id: None,
+        }));
+        // Only one tool result — the second was truncated away.
+        session.messages.push(session_message(Message {
+            role: MessageRole::Tool,
+            content: Some("readme content".to_owned()),
+            tool_calls: Vec::new(),
+            tool_call_id: Some(ToolCallId::from("call-kept")),
+        }));
+        session.messages.push(session_message(Message {
+            role: MessageRole::User,
+            content: Some("continue".to_owned()),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        }));
+
+        let outcome = build_context_messages(
+            &dir.path().display().to_string(),
+            &session,
+            &ContextAssemblerOptions::default(),
+        );
+        let messages = outcome.messages;
+
+        // The Assistant should only have the matched tool_call.
+        let assistant = messages
+            .iter()
+            .find(|m| m.role == MessageRole::Assistant && !m.tool_calls.is_empty());
+        if let Some(ast) = assistant {
+            assert_eq!(ast.tool_calls.len(), 1);
+            assert_eq!(ast.tool_calls[0].id.as_str(), "call-kept");
+        }
     }
 
     #[test]
