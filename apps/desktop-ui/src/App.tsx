@@ -138,7 +138,14 @@ export function App({ api = defaultApi, listenRuntimeEvent }: AppProps) {
       onRefreshGitStatus={refreshGitStatus}
     />
   ) : state.activeInspectorTab === "terminal" ? (
-    <TerminalPanel items={timelineItems} />
+    <TerminalPanel
+      currentDirectory={state.currentDirectory}
+      gitStatus={state.gitStatus}
+      files={state.files}
+      activeRun={hasActiveRun}
+      errorDiagnostic={state.errorDiagnostic}
+      api={api}
+    />
   ) : null;
 
   return (

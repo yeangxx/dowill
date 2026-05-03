@@ -399,6 +399,112 @@ export interface GitCommitFile {
   path: string;
 }
 
+/* ===== Terminal Panel types ===== */
+
+/** A single output line in a terminal session */
+export interface TermOutputLine {
+  id: string;
+  type: "command" | "stdout" | "stderr" | "system" | "divider";
+  text: string;
+  timestamp: number;
+  /** Detected format for rendering */
+  format?: "json" | "csv" | "table" | "diff" | "plain";
+  /** Whether this block is collapsible */
+  collapsible?: boolean;
+  collapsed?: boolean;
+  /** Highlight markers: line ranges with error/warning/info */
+  highlights?: Array<{
+    start: number;
+    end: number;
+    kind: "error" | "warning" | "info";
+  }>;
+}
+
+/** A command that has been executed in a terminal session */
+export interface TermCommandEntry {
+  id: string;
+  command: string;
+  cwd: string;
+  timestamp: number;
+  exitCode: number;
+  durationMs: number;
+  bookmarked: boolean;
+  nlSource?: string;
+}
+
+/** A running background process */
+export interface TermProcess {
+  id: string;
+  pid: number;
+  command: string;
+  cwd: string;
+  startTime: number;
+  status: "running" | "stopping" | "exited";
+  exitCode?: number;
+}
+
+/** A terminal tab (independent session) */
+export interface TermTab {
+  id: string;
+  label: string;
+  cwd: string;
+  lines: TermOutputLine[];
+  history: TermCommandEntry[];
+  process: TermProcess | null;
+  createdAt: number;
+}
+
+/** A split pane containing tabs */
+export interface TermSplit {
+  id: string;
+  tabs: TermTab[];
+  activeTabId: string;
+}
+
+/** Quick command button */
+export interface TermQuickCommand {
+  id: string;
+  label: string;
+  command: string;
+  icon?: string;
+  detected?: boolean;
+}
+
+/** Diagnostic from agent analysis */
+export interface TermDiagnostic {
+  id: string;
+  severity: "error" | "warning" | "info";
+  source: string;
+  message: string;
+  detail?: string;
+  suggestedCommand?: string;
+  timestamp: number;
+}
+
+/** Completion item */
+export interface TermCompletionItem {
+  text: string;
+  kind: "command" | "file" | "flag" | "history" | "path";
+  detail?: string;
+}
+
+/** Workspace bookmark / snapshot */
+export interface TermBookmark {
+  id: string;
+  label: string;
+  cwd: string;
+  commands: string[];
+  environment?: Record<string, string>;
+  createdAt: number;
+}
+
+/** Resource metrics point */
+export interface TermMetrics {
+  timestamp: number;
+  cpuPercent: number;
+  memMB: number;
+}
+
 export interface GitCommitDetail {
   files: GitCommitFile[];
 }

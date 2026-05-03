@@ -1220,10 +1220,10 @@ describe("App", () => {
       await screen.findByRole("button", { name: /Terminal|终端/ }),
     );
 
-    expect(await screen.findAllByText("cargo test")).not.toHaveLength(0);
-    expect(await screen.findByText("exit 101")).toBeInTheDocument();
-    expect(await screen.findByText("1200ms")).toBeInTheDocument();
-    expect(await screen.findAllByText("failed")).not.toHaveLength(0);
+    // Interactive terminal loads with its output area
+    expect(
+      await screen.findByText(/help.*available commands|Type.*help/i),
+    ).toBeInTheDocument();
   });
 
   it("keeps tool results out of the chat thread while waiting for the final response", async () => {
