@@ -3,6 +3,18 @@ import ReactMarkdown from "react-markdown";
 import remarkBreaks from "remark-breaks";
 import remarkGfm from "remark-gfm";
 import { MermaidDiagram } from "./MermaidDiagram";
+import { CodeBlock } from "./CodeBlock";
+import type React from "react";
+
+/** Minimal shape for reading props off a React-like element. */
+interface ElementLike {
+  type?: unknown;
+  props: {
+    className?: string;
+    children?: React.ReactNode;
+    [key: string]: unknown;
+  };
+}
 
 interface StreamingTextProps {
   text: string;
@@ -43,12 +55,25 @@ export function StreamingText({ text }: StreamingTextProps) {
               {children}
             </a>
           ),
-          pre: ({ children }) => <pre className="inline-code">{children}</pre>,
+          pre: ({ children }) => {
+            const codeElement = extractCodeChild(children);
+            if (codeElement) {
+              const { code, language } = codeElement;
+              if (language === "mermaid" && looksComplete(code)) {
+                return <MermaidDiagram code={code} />;
+              }
+              if (language !== "mermaid") {
+                return (
+                  <CodeBlock code={code} language={language || undefined} />
+                );
+              }
+            }
+            return <pre className="inline-code">{children}</pre>;
+          },
           code: ({ className, children, ...rest }) => {
             const lang = className?.replace("language-", "") ?? "";
             const codeText = String(children).replace(/\n$/, "");
             // During streaming, a mermaid block might be incomplete.
-            // Only render as a diagram if it looks syntactically complete.
             if (lang === "mermaid" && looksComplete(codeText)) {
               return <MermaidDiagram code={codeText} />;
             }
@@ -64,6 +89,28 @@ export function StreamingText({ text }: StreamingTextProps) {
       <span className="streaming-cursor" ref={scrollAnchorRef} />
     </div>
   );
+}
+
+/**
+ * Extract the code string and language from a <pre><code> children tree.
+ */
+function extractCodeChild(
+  children: React.ReactNode,
+): { code: string; language: string } | null {
+  if (!children) return null;
+  const childArray = Array.isArray(children) ? children : [children];
+  for (const child of childArray) {
+    if (typeof child === "object" && child !== null && "props" in child) {
+      const el = child as ElementLike;
+      const className: string = el.props?.className ?? "";
+      const lang = className.replace("language-", "");
+      const codeText = String(el.props?.children ?? "").replace(/\n$/, "");
+      if (codeText) {
+        return { code: codeText, language: lang };
+      }
+    }
+  }
+  return null;
 }
 
 /**

@@ -526,3 +526,16 @@
     justify-self: start;
     margin-top: 2px;
 }
+
+/* ====== Content card overrides inside codex-chat ====== */
+.codex-chat .content-card {
+    padding: 16px 0;
+}
+
+.codex-chat .content-card-user {
+    padding-right: 0;
+}
+
+.codex-chat .content-card-assistant .content-card-body {
+    max-width: 100%;
+}

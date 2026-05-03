@@ -214,12 +214,20 @@ export function OverviewView({
                 <ChatMessage key={message.timestamp} message={message} />
               ))}
               {streamingText && (
-                <div className="chat-message chat-message-assistant">
-                  <span className="thread-role">DoWill</span>
-                  <div className="thread-content">
+                <article className="content-card content-card-assistant content-card-streaming">
+                  <div className="content-card-header">
+                    <div
+                      className="content-card-agent-avatar"
+                      aria-hidden="true"
+                    >
+                      D
+                    </div>
+                    <span className="content-card-agent-name">DoWill</span>
+                  </div>
+                  <div className="content-card-body">
                     <StreamingText text={streamingText} />
                   </div>
-                </div>
+                </article>
               )}
             </div>
           </div>

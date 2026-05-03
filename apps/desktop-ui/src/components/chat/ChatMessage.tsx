@@ -1,8 +1,17 @@
 import type React from "react";
 import { MarkdownMessage } from "./MarkdownMessage";
+import { MessageActions } from "./MessageActions";
 import type { SessionMessage } from "../../types";
 
-export function ChatMessage({ message }: { message: SessionMessage }) {
+export function ChatMessage({
+  message,
+  onRegenerate,
+  onContinue,
+}: {
+  message: SessionMessage;
+  onRegenerate?: () => void;
+  onContinue?: () => void;
+}) {
   const isUser = message.role === "user";
   const roleLabel = isUser
     ? "You"
@@ -10,18 +19,51 @@ export function ChatMessage({ message }: { message: SessionMessage }) {
       ? "System"
       : "DoWill";
   const content = normalizeMessageText(message.content);
+
+  if (isUser) {
+    return (
+      <article
+        id={`msg-${message.timestamp}`}
+        className="content-card content-card-user"
+      >
+        <div className="content-card-user-inner">
+          <div className="content-card-user-body">
+            <UserMessageContent text={content} />
+          </div>
+          <div className="content-card-user-actions">
+            <button
+              type="button"
+              className="content-card-hover-btn"
+              onClick={() => copyText(content)}
+              title="Copy"
+            >
+              Copy
+            </button>
+          </div>
+        </div>
+      </article>
+    );
+  }
+
   return (
     <article
       id={`msg-${message.timestamp}`}
-      className={`chat-message ${isUser ? "chat-message-user" : `chat-message-${message.role}`}`}
+      className={`content-card content-card-${message.role}`}
     >
-      <span className="thread-role">{roleLabel}</span>
-      <div className="thread-content">
-        {isUser ? (
-          <MessageContent text={content} />
-        ) : (
-          <MarkdownMessage text={content} />
-        )}
+      <div className="content-card-header">
+        <div className="content-card-agent-avatar" aria-hidden="true">
+          {roleLabel[0]}
+        </div>
+        <span className="content-card-agent-name">{roleLabel}</span>
+        <div className="content-card-header-spacer" />
+        <MessageActions
+          content={content}
+          onRegenerate={onRegenerate}
+          onContinue={onContinue}
+        />
+      </div>
+      <div className="content-card-body">
+        <MarkdownMessage text={content} />
       </div>
     </article>
   );
@@ -37,7 +79,11 @@ function normalizeMessageText(text: string) {
   return text.replaceAll("\\u2022", "\u2022");
 }
 
-function MessageContent({ text }: { text: string }) {
+function copyText(text: string) {
+  navigator.clipboard.writeText(text);
+}
+
+function UserMessageContent({ text }: { text: string }) {
   if (!text) return null;
   const parts: React.ReactNode[] = [];
   let remaining = text;
@@ -62,9 +108,11 @@ function MessageContent({ text }: { text: string }) {
       );
       break;
     }
+    const lang = remaining.slice(codeStart + 3, afterLang).trim();
     const code = remaining.slice(afterLang + 1, closingFence);
     parts.push(
       <pre key={key++} className="inline-code">
+        {lang && <span className="code-lang-hint">{lang}</span>}
         {code}
       </pre>,
     );
@@ -99,7 +147,7 @@ function renderInlineContent(text: string, baseKey: number): React.ReactNode[] {
     } else if (line.startsWith("- ") || line.startsWith("* ")) {
       parts.push(
         <span key={baseKey + i} style={{ display: "block", paddingLeft: 8 }}>
-          \u2022 {line.slice(2)}
+          {"\u2022"} {line.slice(2)}
         </span>,
       );
     } else {
