@@ -1807,6 +1807,12 @@ textarea:focus-visible {
     padding: 0;
 }
 
+.cockpit-workspace {
+    height: 100%;
+    padding: 12px;
+    box-sizing: border-box;
+}
+
 .overview-page {
     display: grid;
     grid-template-rows: auto minmax(0, 1fr) 148px;
@@ -2692,4 +2698,299 @@ textarea:focus-visible {
     border-bottom: 1px solid var(--border);
     font-size: 12px;
     font-weight: 600;
+}
+
+/* File tree panel --------------------------------------------------------- */
+
+.ft-layout {
+    display: flex;
+    height: 100%;
+    min-height: 0;
+    gap: 0;
+}
+
+.ft-tree-pane,
+.ft-editor-pane {
+    display: flex;
+    flex-direction: column;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    background: var(--panel);
+    min-height: 0;
+    overflow: hidden;
+}
+
+.ft-tree-pane {
+    padding: 12px;
+}
+
+.ft-editor-pane {
+    flex: 1 1 0;
+    min-width: 0;
+    padding: 12px;
+}
+
+/* Scrollable region inside tree pane — header and search stay fixed */
+.ft-scroll-region {
+    flex: 1 1 0;
+    min-height: 0;
+    overflow-y: auto;
+}
+
+/* Drag handle between tree and editor */
+.ft-split-handle {
+    flex-shrink: 0;
+    width: 6px;
+    cursor: col-resize;
+    background: transparent;
+    transition: background 0.15s;
+    border-radius: 3px;
+    margin: 4px 2px;
+}
+.ft-split-handle:hover,
+.ft-split-handle:active {
+    background: var(--accent);
+}
+
+.ft-tree-header {
+    display: flex;
+    align-items: baseline;
+    gap: 10px;
+    margin-bottom: 8px;
+}
+
+.ft-tree-header .section-title {
+    margin: 0;
+}
+
+.ft-project-path {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.ft-root {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+}
+
+.ft-children {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+}
+
+.ft-node {
+    min-width: 0;
+}
+
+.ft-row {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    width: 100%;
+    min-height: 28px;
+    border: none;
+    border-radius: var(--radius-sm);
+    background: transparent;
+    color: var(--text);
+    font-size: 13px;
+    padding-top: 2px;
+    padding-bottom: 2px;
+    padding-right: 8px;
+    text-align: left;
+    cursor: pointer;
+    transition: background 0.1s;
+}
+
+.ft-row:hover {
+    background: var(--panel-muted);
+}
+
+.ft-root-row {
+    font-weight: 600;
+}
+
+.ft-chevron {
+    flex-shrink: 0;
+    width: 14px;
+    font-size: 10px;
+    text-align: center;
+    color: var(--muted);
+}
+
+.ft-icon {
+    flex-shrink: 0;
+    min-width: 28px;
+    justify-content: center;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--panel-muted);
+    color: var(--muted);
+    font-size: 9px;
+    font-weight: 700;
+    text-align: center;
+    padding: 1px 3px;
+    text-transform: uppercase;
+}
+
+.ft-dir .ft-icon {
+    border-color: color-mix(in srgb, var(--accent) 28%, var(--border));
+    color: var(--accent-text);
+}
+
+.ft-name {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.ft-name-root {
+    font-weight: 600;
+}
+
+.ft-file.ft-selected > .ft-row {
+    background: color-mix(in srgb, var(--accent) 10%, var(--panel));
+}
+
+.ft-file.ft-selected .ft-icon {
+    background: color-mix(in srgb, var(--accent) 18%, var(--panel));
+}
+
+.ft-loading {
+    font-style: italic;
+}
+
+.ft-empty {
+    color: var(--muted);
+    font-size: 12px;
+    padding: 4px 0;
+}
+
+/* editor pane */
+
+.ft-editor-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 10px;
+}
+
+.ft-editor-file-info {
+    display: flex;
+    align-items: baseline;
+    gap: 4px;
+    min-width: 0;
+    overflow: hidden;
+}
+
+.ft-editor-file-info .item-title {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.ft-dirty {
+    color: #f59e0b;
+    font-weight: 600;
+}
+
+.ft-clean {
+    color: var(--success);
+    font-weight: 600;
+}
+
+.ft-editor-textarea {
+    flex: 1 1 0;
+    min-height: 0;
+    resize: none;
+}
+
+.ft-placeholder {
+    display: grid;
+    place-items: center;
+    flex: 1 1 0;
+    min-height: 0;
+    color: var(--muted);
+}
+
+/* ---- file search ---- */
+.ft-search {
+    position: relative;
+    margin-bottom: 8px;
+}
+.ft-search-input {
+    width: 100%;
+    box-sizing: border-box;
+    padding: 6px 28px 6px 10px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--panel);
+    color: var(--text);
+    font-size: 13px;
+    outline: none;
+}
+.ft-search-input:focus {
+    border-color: var(--accent);
+}
+.ft-search-input::placeholder {
+    color: var(--muted);
+}
+.ft-search-clear {
+    position: absolute;
+    right: 4px;
+    top: 50%;
+    transform: translateY(-50%);
+    border: none;
+    background: none;
+    color: var(--muted);
+    font-size: 16px;
+    cursor: pointer;
+    padding: 2px 6px;
+    line-height: 1;
+}
+.ft-search-clear:hover {
+    color: var(--text);
+}
+.ft-search-item {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    width: 100%;
+    padding: 6px 8px;
+    border: none;
+    border-radius: var(--radius-sm);
+    background: transparent;
+    color: var(--text);
+    font-size: 13px;
+    text-align: left;
+    cursor: pointer;
+}
+.ft-search-item:hover {
+    background: var(--panel-muted);
+}
+.ft-search-item-info {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+}
+.ft-search-item-info .ft-name {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-weight: 500;
+}
+.ft-search-path {
+    font-size: 11px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+.ft-icon-sm {
+    min-width: 22px;
+    font-size: 8px;
+    padding: 2px 0;
 }

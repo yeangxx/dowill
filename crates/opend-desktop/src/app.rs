@@ -140,10 +140,12 @@ pub fn run() {
             get_session_history,
             list_checkpoints,
             list_files,
+            search_project_files,
             read_file,
             preview_mutation,
             apply_mutation,
             preview_diff,
+            direct_save_file,
             save_file,
             revert_checkpoint,
             get_settings,
@@ -518,6 +520,14 @@ async fn list_files(
 }
 
 #[tauri::command]
+async fn search_project_files(
+    query: String,
+    state: State<'_, DesktopState>,
+) -> Result<Vec<FileEntryDto>, String> {
+    state.search_files(&query).map_err(to_error)
+}
+
+#[tauri::command]
 async fn read_file(
     path: String,
     state: State<'_, DesktopState>,
@@ -548,6 +558,25 @@ async fn preview_diff(
     state: State<'_, DesktopState>,
 ) -> Result<DiffPreviewDto, String> {
     state.preview_diff(&path, &content).await.map_err(to_error)
+}
+
+/// Save a file directly from the file panel editor, bypassing the
+/// permission system and session event pipeline.  This is a plain
+/// text-editor-style write — the user explicitly chose to edit the
+/// file, so no permission dialog or checkpoint is needed.
+///
+/// Path safety (traversal check) and optional hash validation are
+/// still enforced so that stale writes are rejected.
+#[tauri::command]
+async fn direct_save_file(
+    path: String,
+    content: String,
+    expected_hash: Option<String>,
+    state: State<'_, DesktopState>,
+) -> Result<FileContentDto, String> {
+    state
+        .direct_save_file(&path, &content, expected_hash.as_deref())
+        .map_err(to_error)
 }
 
 #[tauri::command]
@@ -1055,6 +1084,81 @@ impl DesktopState {
         Ok(entries)
     }
 
+    fn search_files(&self, query: &str) -> Result<Vec<FileEntryDto>> {
+        if query.len() < 2 {
+            return Ok(Vec::new());
+        }
+        let root = self.inner.project_path.lock().unwrap().clone();
+        let query_lower = query.to_lowercase();
+        let skip_dirs: HashSet<&str> = [
+            ".git",
+            ".svn",
+            ".hg",
+            "node_modules",
+            "bower_components",
+            "target",
+            "dist",
+            "build",
+            "out",
+            ".next",
+            ".nuxt",
+            "__pycache__",
+            ".mypy_cache",
+            ".cache",
+            ".parcel-cache",
+            "vendor",
+            ".idea",
+            ".vscode",
+            ".DS_Store",
+        ]
+        .into_iter()
+        .collect();
+        const MAX_DEPTH: u32 = 10;
+        const MAX_RESULTS: usize = 50;
+        let mut results = Vec::new();
+        let mut stack = vec![(root.clone(), 0u32)];
+        while let Some((dir, depth)) = stack.pop() {
+            if depth > MAX_DEPTH {
+                continue;
+            }
+            let Ok(read_dir) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            let mut dir_entries: Vec<_> = read_dir.filter_map(|e| e.ok()).collect();
+            dir_entries.sort_by_key(|a| a.file_name());
+            for entry in dir_entries {
+                let path = entry.path();
+                let file_name = entry.file_name();
+                let file_name_str = file_name.to_string_lossy();
+                if path.is_dir() && skip_dirs.contains(file_name_str.as_ref()) {
+                    continue;
+                }
+                let name_lower = file_name_str.to_lowercase();
+                if name_lower.contains(&query_lower) {
+                    let relative = path
+                        .strip_prefix(&root)
+                        .unwrap_or(&path)
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    results.push(FileEntryDto {
+                        name: file_name_str.to_string(),
+                        path: relative,
+                        directory: path.is_dir(),
+                    });
+                    if results.len() >= MAX_RESULTS {
+                        results.sort_by(|a, b| a.path.cmp(&b.path));
+                        return Ok(results);
+                    }
+                }
+                if path.is_dir() {
+                    stack.push((path, depth + 1));
+                }
+            }
+        }
+        results.sort_by(|a, b| a.path.cmp(&b.path));
+        Ok(results)
+    }
+
     fn read_file(&self, path: &str) -> Result<FileContentDto> {
         let root = self.inner.project_path.lock().unwrap().clone();
         let path = safe_project_path(&root, path)?;
@@ -1237,6 +1341,53 @@ impl DesktopState {
             context_lines: Some(3),
         };
         self.apply_mutation(&request).await.map(|_| ())
+    }
+
+    /// Write a file directly from the file-panel editor without going
+    /// through the permission engine, session event pipeline, or
+    /// checkpoint system.  The user explicitly chose to edit this file,
+    /// so no confirmation dialog is required.
+    ///
+    /// Path safety (traversal check) and optional hash validation are
+    /// still enforced so that stale or malicious writes are rejected.
+    fn direct_save_file(
+        &self,
+        path: &str,
+        content: &str,
+        expected_hash: Option<&str>,
+    ) -> Result<FileContentDto> {
+        let root = self.inner.project_path.lock().unwrap().clone();
+        let path = safe_project_path(&root, path)?;
+
+        // Hash validation — reject stale writes.
+        let original = if path.exists() {
+            std::fs::read_to_string(&path)?
+        } else {
+            String::new()
+        };
+        let before_hash = sha256_hex(original.as_bytes());
+        if let Some(expected) = expected_hash {
+            if expected != before_hash {
+                anyhow::bail!("hash mismatch: expected {expected}, actual {before_hash}");
+            }
+        }
+
+        // Create parent directories if needed.
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&path, content)?;
+
+        let new_hash = sha256_hex(content.as_bytes());
+        Ok(FileContentDto {
+            path: path
+                .strip_prefix(&root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/"),
+            content: content.to_owned(),
+            hash: new_hash,
+        })
     }
 
     async fn emit_runtime_event(

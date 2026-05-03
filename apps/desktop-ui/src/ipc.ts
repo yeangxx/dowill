@@ -32,6 +32,8 @@ export const api = {
   listProjectSessions: (path: string) =>
     invoke<SessionSummary[]>("list_project_sessions", { path }),
   listFiles: (path?: string) => invoke<FileEntry[]>("list_files", { path }),
+  searchProjectFiles: (query: string) =>
+    invoke<FileEntry[]>("search_project_files", { query }),
   getSessionSnapshot: () => invoke<SessionSnapshot>("get_session_snapshot"),
   getSessionHistory: (sessionId?: string, eventTail = 200) =>
     invoke<SessionSnapshot>("get_session_history", {
@@ -53,6 +55,12 @@ export const api = {
     invoke<DiffPreview>("preview_diff", { path, content }),
   saveFile: (path: string, content: string, expectedHash?: string) =>
     invoke<void>("save_file", { path, content, expected_hash: expectedHash }),
+  directSaveFile: (path: string, content: string, expectedHash?: string) =>
+    invoke<FileContent>("direct_save_file", {
+      path,
+      content,
+      expected_hash: expectedHash,
+    }),
   updateSettings: (
     permissionMode?: PermissionMode,
     authorizationLevel?: AuthorizationLevel,

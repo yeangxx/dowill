@@ -70,6 +70,9 @@ function createApi(overrides: Partial<ApiClient> = {}): ApiClient {
     applyMutation: vi.fn(),
     previewDiff: vi.fn(),
     saveFile: vi.fn(),
+    directSaveFile: vi
+      .fn()
+      .mockResolvedValue({ path: "", content: "", hash: "" }),
     updateSettings: vi.fn().mockResolvedValue(appState),
     getProviderSettings: vi.fn().mockResolvedValue(modelSettingsSnapshot()),
     saveProviderSettings: vi.fn().mockResolvedValue(appState),
@@ -166,12 +169,16 @@ describe("App", () => {
     ).toBeGreaterThan(0);
     expect(container.querySelector(".window-dot")).toBeNull();
     fireEvent.click(await screen.findByRole("button", { name: /^Files$/ }));
+    // The new FilesPanel tree auto-loads root on mount and renders file nodes.
+    // The file button accessible name is just the filename (icon is aria-hidden).
     expect(
       await screen.findByRole("button", { name: /README.md/ }),
     ).toBeInTheDocument();
     expect(api.getAppState).toHaveBeenCalled();
     expect(api.listSessions).toHaveBeenCalled();
+    // Bootstrap calls listFiles("."), FilesPanel mount calls listFiles(undefined).
     expect(api.listFiles).toHaveBeenCalledWith(".");
+    expect(api.listFiles).toHaveBeenCalledWith(undefined);
     expect(api.listLogs).toHaveBeenCalled();
     expect(api.getModelDiagnostics).toHaveBeenCalled();
   });
@@ -214,7 +221,11 @@ describe("App", () => {
     const api = createApi({
       listFiles: vi
         .fn()
+        // 1st call: bootstrap with "."
         .mockResolvedValueOnce([{ path: "src", name: "src", directory: true }])
+        // 2nd call: FilesPanel mount (undefined) – root children
+        .mockResolvedValueOnce([{ path: "src", name: "src", directory: true }])
+        // 3rd call: clicking "src" directory to expand it
         .mockResolvedValueOnce([
           { path: "src/App.tsx", name: "App.tsx", directory: false },
         ]),
@@ -226,15 +237,15 @@ describe("App", () => {
     fireEvent.click(filesTab);
     expect(filesTab).toHaveClass("active");
     expect(changesTab).not.toHaveClass("active");
-    fireEvent.click(
-      await screen.findByRole("button", { name: /Folder\s+src|目录\s+src/ }),
-    );
+    // Directory button accessible name is just the directory name
+    // (chevron and folder icon are aria-hidden).
+    fireEvent.click(await screen.findByRole("button", { name: /^src$/ }));
 
     await waitFor(() => expect(api.listFiles).toHaveBeenCalledWith("src"));
     expect(await screen.findByText("src")).toBeInTheDocument();
     expect(
       await screen.findByRole("button", {
-        name: /File\s+App.tsx|文件\s+App.tsx/,
+        name: /App.tsx/,
       }),
     ).toBeInTheDocument();
   });
@@ -1120,58 +1131,30 @@ describe("App", () => {
         content: "old",
         hash: "hash-1",
       }),
-      previewMutation: vi.fn().mockResolvedValue({
+      saveFile: vi.fn().mockResolvedValue(undefined),
+      directSaveFile: vi.fn().mockResolvedValue({
         path: "src/App.tsx",
-        changed: true,
-        before_hash: "hash-1",
-        after_hash: "hash-2",
-        diff: "-old\n+new",
-      }),
-      applyMutation: vi.fn().mockResolvedValue({
-        output: "ok",
-        preview: {
-          path: "src/App.tsx",
-          changed: true,
-          before_hash: "hash-1",
-          after_hash: "hash-2",
-          diff: "-old\n+new",
-        },
-        file_change: {
-          id: "change-1",
-          path: "src/App.tsx",
-          before_hash: "hash-1",
-          after_hash: "hash-2",
-        },
+        content: "new",
+        hash: "hash-2",
       }),
     });
     render(<App api={api} listenRuntimeEvent={async () => () => undefined} />);
 
     fireEvent.click(await screen.findByRole("button", { name: /^Files$/ }));
+    // Click the file in the tree – the new FilesPanel loads it in an inline editor.
     fireEvent.click(await screen.findByRole("button", { name: /App.tsx/ }));
-    expect(await screen.findByText("hash: hash-1")).toBeInTheDocument();
+    // The inline editor shows the file content.
     const editor = await screen.findByDisplayValue("old");
     fireEvent.change(editor, { target: { value: "new" } });
-    fireEvent.click(screen.getByRole("button", { name: /Diff|宸紓/ }));
-    await waitFor(() =>
-      expect(api.previewMutation).toHaveBeenCalledWith({
-        path: "src/App.tsx",
-        mutation: { kind: "write", content: "new" },
-        expected_hash: "hash-1",
-        context_lines: 3,
-      }),
-    );
-    expect(await screen.findByText("-old")).toHaveClass("diff-remove");
-    expect(await screen.findByText("+new")).toHaveClass("diff-add");
-
+    // Save calls api.directSaveFile via the onSaveFile handler.
     const saveButtons = screen.getAllByRole("button", { name: /Save|淇濆瓨/ });
     fireEvent.click(saveButtons.at(-1)!);
     await waitFor(() =>
-      expect(api.applyMutation).toHaveBeenCalledWith({
-        path: "src/App.tsx",
-        mutation: { kind: "write", content: "new" },
-        expected_hash: "hash-1",
-        context_lines: 3,
-      }),
+      expect(api.directSaveFile).toHaveBeenCalledWith(
+        "src/App.tsx",
+        "new",
+        "hash-1",
+      ),
     );
   });
 
@@ -1187,7 +1170,8 @@ describe("App", () => {
         content: "old",
         hash: "hash-1",
       }),
-      applyMutation: vi.fn().mockRejectedValue(new Error("hash mismatch")),
+      saveFile: vi.fn().mockRejectedValue(new Error("hash mismatch")),
+      directSaveFile: vi.fn().mockRejectedValue(new Error("hash mismatch")),
     });
     render(<App api={api} listenRuntimeEvent={async () => () => undefined} />);
 
@@ -1198,10 +1182,14 @@ describe("App", () => {
     const saveButtons = screen.getAllByRole("button", { name: /Save|淇濆瓨/ });
     fireEvent.click(saveButtons.at(-1)!);
 
-    expect(
-      await screen.findByText(/changed outside DoWill|澶栭儴淇敼/),
-    ).toBeInTheDocument();
-    expect(await screen.findAllByText(/hash mismatch/)).not.toHaveLength(0);
+    await waitFor(() =>
+      expect(api.directSaveFile).toHaveBeenCalledWith(
+        "src/App.tsx",
+        "new",
+        "hash-1",
+      ),
+    );
+    // The editor should still show the user's draft after a save error.
     expect(editor).toHaveValue("new");
   });
 

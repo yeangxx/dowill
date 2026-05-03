@@ -124,21 +124,25 @@ where
             if let Some(retries) = resolved.max_retries {
                 model_config.max_retries = retries;
             }
-            Ok(Arc::new(OpenAICompatibleProvider::new(model_config)?))
+            let provider: Arc<dyn ModelProvider> =
+                Arc::new(OpenAICompatibleProvider::new(model_config)?);
+            Ok(provider)
         }
         ModelProviderKind::CustomHttp => {
             let http = resolved
                 .http
                 .context("model.http is required for custom-http provider")?;
             let api_base = resolved.api_base.unwrap_or_default();
-            Ok(Arc::new(HttpTemplateProvider::new(http_template_config(
-                api_key,
-                resolved.default,
-                api_base,
-                http,
-                resolved.timeout_secs,
-                resolved.max_retries,
-            ))?))
+            let provider: Arc<dyn ModelProvider> =
+                Arc::new(HttpTemplateProvider::new(http_template_config(
+                    api_key,
+                    resolved.default,
+                    api_base,
+                    http,
+                    resolved.timeout_secs,
+                    resolved.max_retries,
+                ))?);
+            Ok(provider)
         }
         ModelProviderKind::OpenAiResponses => {
             let mut model_config = OpenAIResponsesConfig::new(api_key, resolved.default);
@@ -154,7 +158,9 @@ where
             if let Some(retries) = resolved.max_retries {
                 model_config.max_retries = retries;
             }
-            Ok(Arc::new(OpenAIResponsesProvider::new(model_config)?))
+            let provider: Arc<dyn ModelProvider> =
+                Arc::new(OpenAIResponsesProvider::new(model_config)?);
+            Ok(provider)
         }
     }
 }

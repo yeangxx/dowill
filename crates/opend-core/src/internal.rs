@@ -290,6 +290,7 @@ struct ToolCallEntry {
     tool_name: String,
     arguments: Value,
     success: bool,
+    #[allow(dead_code)] // stored for future query filtering by permission level
     permission_level: PermissionLevel,
 }
 

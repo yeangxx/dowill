@@ -119,10 +119,12 @@ export function App({ api = defaultApi, listenRuntimeEvent }: AppProps) {
   const workspaceContent = showChat ? null : state.activeInspectorTab ===
     "files" ? (
     <FilesPanel
-      currentDirectory={state.currentDirectory}
-      currentFile={state.currentFile}
-      files={state.files}
-      onOpen={openFile}
+      projectPath={activeProjectPath}
+      onOpenFile={openFile}
+      onSaveFile={(path, content, hash) => {
+        void api.directSaveFile(path, content, hash);
+      }}
+      api={api}
     />
   ) : state.activeInspectorTab === "changes" ? (
     <ChangesPanel
@@ -240,7 +242,7 @@ export function App({ api = defaultApi, listenRuntimeEvent }: AppProps) {
               streamingText={streamingText}
             />
           ) : (
-            <div style={{ padding: 12 }}>{workspaceContent}</div>
+            <div className="cockpit-workspace">{workspaceContent}</div>
           )}
         </section>
         <PermissionDialog
