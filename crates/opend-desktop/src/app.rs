@@ -1,6 +1,7 @@
 //! Tauri backend bridge for the OpenD desktop app.
 
 use anyhow::{Context, Result};
+use futures_util::StreamExt;
 use opend_app::{
     action_summary, build_model_provider as build_shared_model_provider, context_assembler_options,
     cost_ledger, credential_source as shared_credential_source,
@@ -18,7 +19,7 @@ use opend_core::{
     PermissionEngine, PermissionResolution, RunAgentRequest, RuntimeConfig, ToolRegistry,
 };
 use opend_credentials::{redact_json, redact_text};
-use opend_model::ModelProvider;
+use opend_model::{ModelEvent, ModelProvider, ModelRequest};
 use opend_protocol::{
     path_risk_reason, Action, AuthorizationLevel, CheckpointCreatedPayload, CheckpointId,
     CreateSession, ErrorCode, ErrorEnvelope, ErrorPayload, EventPayload, FileChangePayload,
@@ -167,7 +168,12 @@ pub fn run() {
             git_add,
             git_commit,
             git_restore,
-            git_log
+            git_log,
+            git_log_entries,
+            git_show_diff,
+            git_commit_files,
+            git_show_file_diff,
+            generate_commit_message
         ])
         .run(tauri::generate_context!())
         .expect("failed to run OpenD desktop");
@@ -741,6 +747,48 @@ async fn git_restore(
 #[tauri::command]
 async fn git_log(state: State<'_, DesktopState>) -> Result<String, String> {
     state.git_log().await.map_err(to_error)
+}
+
+#[tauri::command]
+async fn git_log_entries(
+    count: Option<usize>,
+    state: State<'_, DesktopState>,
+) -> Result<opend_tools::GitLogResult, String> {
+    let n = count.unwrap_or(50);
+    state.git_log_entries(n).await.map_err(to_error)
+}
+
+#[tauri::command]
+async fn git_show_diff(
+    hash: String,
+    state: State<'_, DesktopState>,
+) -> Result<opend_tools::GitDiffResult, String> {
+    state.git_show_diff(&hash).await.map_err(to_error)
+}
+
+#[tauri::command]
+async fn git_commit_files(
+    hash: String,
+    state: State<'_, DesktopState>,
+) -> Result<opend_tools::GitCommitDetail, String> {
+    state.git_commit_files(&hash).await.map_err(to_error)
+}
+
+#[tauri::command]
+async fn git_show_file_diff(
+    hash: String,
+    path: String,
+    state: State<'_, DesktopState>,
+) -> Result<opend_tools::GitDiffResult, String> {
+    state
+        .git_show_file_diff(&hash, &path)
+        .await
+        .map_err(to_error)
+}
+
+#[tauri::command]
+async fn generate_commit_message(state: State<'_, DesktopState>) -> Result<String, String> {
+    state.generate_commit_message().await.map_err(to_error)
 }
 
 impl DesktopState {
@@ -1638,6 +1686,91 @@ impl DesktopState {
         let project_path = self.inner.project_path.lock().unwrap().clone();
         let git = GitService::new(&project_path);
         git.log(10).await.map_err(|e| anyhow::anyhow!(e))
+    }
+
+    async fn git_log_entries(&self, count: usize) -> Result<opend_tools::GitLogResult> {
+        let project_path = self.inner.project_path.lock().unwrap().clone();
+        let git = GitService::new(&project_path);
+        git.log_entries(count).await.map_err(|e| anyhow::anyhow!(e))
+    }
+
+    async fn git_show_diff(&self, hash: &str) -> Result<opend_tools::GitDiffResult> {
+        let project_path = self.inner.project_path.lock().unwrap().clone();
+        let git = GitService::new(&project_path);
+        git.show_diff(hash).await.map_err(|e| anyhow::anyhow!(e))
+    }
+
+    async fn git_commit_files(&self, hash: &str) -> Result<opend_tools::GitCommitDetail> {
+        let project_path = self.inner.project_path.lock().unwrap().clone();
+        let git = GitService::new(&project_path);
+        git.commit_files(hash).await.map_err(|e| anyhow::anyhow!(e))
+    }
+
+    async fn git_show_file_diff(
+        &self,
+        hash: &str,
+        path: &str,
+    ) -> Result<opend_tools::GitDiffResult> {
+        let project_path = self.inner.project_path.lock().unwrap().clone();
+        let git = GitService::new(&project_path);
+        git.show_file_diff(hash, path)
+            .await
+            .map_err(|e| anyhow::anyhow!(e))
+    }
+
+    async fn generate_commit_message(&self) -> Result<String> {
+        let project_path = self.inner.project_path.lock().unwrap().clone();
+        let config = self.inner.config.lock().unwrap().clone();
+        let git = GitService::new(&project_path);
+
+        // Get staged diff
+        let diff_result = git.diff(None, true).await.map_err(|e| anyhow::anyhow!(e))?;
+        let diff = diff_result.diff;
+        if diff.trim().is_empty() {
+            anyhow::bail!("no staged changes to generate a commit message from");
+        }
+
+        // Build prompt
+        let prompt = format!(
+            "Generate a concise git commit message for the following staged changes. \
+             Use the conventional commits format (type(scope): description). \
+             Output ONLY the commit message text, nothing else. \
+             Keep it under 72 characters for the first line. \
+             If there are multiple logical changes, add a blank line and bullet points.\n\n\
+             ```diff\n{}\n```",
+            if diff.len() > 8000 {
+                &diff[..8000]
+            } else {
+                &diff
+            }
+        );
+
+        // Call model
+        let model = build_model_provider(&project_path, &config).await?;
+        let request = ModelRequest::new(vec![opend_protocol::Message {
+            role: opend_protocol::MessageRole::User,
+            content: Some(prompt),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        }]);
+
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let mut stream = model
+            .stream_chat(request, cancel)
+            .await
+            .map_err(|e| anyhow::anyhow!("model error: {e}"))?;
+
+        let mut text = String::new();
+        while let Some(event) = stream.next().await {
+            match event {
+                Ok(ModelEvent::TextDelta(delta)) => text.push_str(&delta),
+                Ok(ModelEvent::Done(_)) => break,
+                Err(e) => return Err(anyhow::anyhow!("model stream error: {e}")),
+                _ => {}
+            }
+        }
+
+        Ok(text.trim().to_owned())
     }
 
     fn list_logs(&self) -> Result<Vec<LogEntryDto>> {

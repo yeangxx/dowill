@@ -5,9 +5,13 @@ import { ApiKeyField, Field, ProviderSelect } from "./SettingsHelpers";
 export function ProviderForm({
   draft,
   onChange,
+  apiKeyValue,
+  onApiKeyChange,
 }: {
   draft: ProviderDraft;
   onChange: (updated: ProviderDraft) => void;
+  apiKeyValue: string;
+  onApiKeyChange: (v: string) => void;
 }) {
   function update(patch: Partial<ProviderDraft>) {
     onChange({ ...draft, ...patch });
@@ -23,7 +27,6 @@ export function ProviderForm({
           <input
             value={draft.name}
             onChange={(e) => update({ name: e.target.value })}
-            readOnly
           />
         </Field>
         <Field label={t("providerKind")}>
@@ -51,8 +54,8 @@ export function ProviderForm({
         <Field label={t("apiKey")}>
           <ApiKeyField
             present={draft.api_key_present}
-            value={""}
-            onChange={() => {}}
+            value={apiKeyValue}
+            onChange={onApiKeyChange}
           />
         </Field>
       </div>

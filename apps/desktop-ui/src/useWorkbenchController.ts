@@ -213,23 +213,18 @@ export function useWorkbenchController({
     let unlisten: UnlistenFn | undefined;
     let disposed = false;
     void runAction(async () => {
-      const [app, sessions, files, snapshot, logs, modelDiagnostics] =
-        await Promise.all([
-          api.getAppState(),
-          api.listSessions(),
-          api.listFiles("."),
-          api.getSessionSnapshot(),
-          api.listLogs(),
-          api.getModelDiagnostics(),
-        ]);
+      const [app, sessions, files, snapshot] = await Promise.all([
+        api.getAppState(),
+        api.listSessions(),
+        api.listFiles("."),
+        api.getSessionSnapshot(),
+      ]);
       dispatch({
         type: "bootstrap",
         app,
         sessions,
         files,
         snapshot,
-        logs,
-        modelDiagnostics,
       });
       // Select the backend's startup project so the UI can function,
       // but do NOT register it in the sidebar — the sidebar should only
@@ -623,10 +618,6 @@ export function useWorkbenchController({
     await runAction(async () => {
       const app = await api.updateSettings(mode);
       dispatch({ type: "set_app", app });
-      dispatch({
-        type: "set_model_diagnostics",
-        modelDiagnostics: await api.getModelDiagnostics(),
-      });
     });
   }
 
@@ -664,10 +655,6 @@ export function useWorkbenchController({
       dispatch({ type: "set_app", app });
       setModelDraft(app.model);
       setModelSettings(await api.getProviderSettings(input.scope));
-      dispatch({
-        type: "set_model_diagnostics",
-        modelDiagnostics: await api.getModelDiagnostics(),
-      });
       setModelSettingsResult(t("saveState"));
     });
   }
@@ -872,41 +859,6 @@ export function useWorkbenchController({
     return api.gitDiff(path, staged);
   }
 
-  async function openLog(path: string) {
-    setSettingsPageOpen(false);
-    await runAction(async () => {
-      const log = await api.readLogFile(path, 240);
-      dispatch({
-        type: "set_log_content",
-        path: log.path,
-        content: log.content,
-      });
-      dispatch({ type: "set_inspector_tab", tab: "logs" });
-    });
-  }
-
-  async function refreshDiagnostics() {
-    await runAction(async () => {
-      dispatch({
-        type: "set_model_diagnostics",
-        modelDiagnostics: await api.getModelDiagnostics(),
-      });
-    });
-  }
-
-  async function testActiveModelProfile() {
-    return refreshDiagnostics();
-  }
-
-  async function calibrateDiagnostics() {
-    await runAction(async () => {
-      dispatch({
-        type: "set_model_diagnostics",
-        modelDiagnostics: await api.applyModelCalibration(),
-      });
-    });
-  }
-
   function switchTheme() {
     const theme = state.theme === "light" ? "dark" : "light";
     persistTheme(theme);
@@ -1090,10 +1042,6 @@ export function useWorkbenchController({
     gitRestore,
     gitCommit,
     gitDiff,
-    openLog,
-    refreshDiagnostics,
-    testActiveModelProfile,
-    calibrateDiagnostics,
     switchTheme,
     switchLocale,
     switchActiveModel,

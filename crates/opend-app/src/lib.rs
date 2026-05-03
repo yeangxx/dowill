@@ -8,9 +8,9 @@ use opend_context::{
 use opend_core::{CostLedger, ModelPricing};
 use opend_credentials::{resolve_credential, CredentialScope};
 use opend_model::{
-    HttpRequestTemplate, HttpResponseTemplate, HttpTemplateConfig, HttpTemplateProvider,
-    ModelProvider, OpenAICompatibleConfig, OpenAICompatibleProvider, OpenAIResponsesConfig,
-    OpenAIResponsesProvider,
+    AnthropicConfig, AnthropicProvider, HttpRequestTemplate, HttpResponseTemplate,
+    HttpTemplateConfig, HttpTemplateProvider, ModelProvider, OpenAICompatibleConfig,
+    OpenAICompatibleProvider, OpenAIResponsesConfig, OpenAIResponsesProvider,
 };
 use opend_protocol::{Action, ErrorCode, ErrorEnvelope};
 use opend_session::{ConfiguredSessionStore, SessionStorageBackend};
@@ -101,7 +101,9 @@ where
             if api_key.is_empty()
                 && matches!(
                     resolved.provider,
-                    ModelProviderKind::OpenAiCompatible | ModelProviderKind::OpenAiResponses
+                    ModelProviderKind::OpenAiCompatible
+                        | ModelProviderKind::OpenAiResponses
+                        | ModelProviderKind::Anthropic
                 )
             {
                 on_missing_api_key();
@@ -160,6 +162,23 @@ where
             }
             let provider: Arc<dyn ModelProvider> =
                 Arc::new(OpenAIResponsesProvider::new(model_config)?);
+            Ok(provider)
+        }
+        ModelProviderKind::Anthropic => {
+            let mut model_config = AnthropicConfig::new(api_key, resolved.default);
+            if let Some(api_base) = resolved.api_base {
+                model_config.api_base = api_base;
+            }
+            if let Some(secs) = resolved.timeout_secs {
+                model_config.timeout = Duration::from_secs(secs);
+            }
+            if let Some(secs) = resolved.stream_chunk_timeout_secs {
+                model_config.stream_chunk_timeout = Duration::from_secs(secs);
+            }
+            if let Some(retries) = resolved.max_retries {
+                model_config.max_retries = retries;
+            }
+            let provider: Arc<dyn ModelProvider> = Arc::new(AnthropicProvider::new(model_config)?);
             Ok(provider)
         }
     }

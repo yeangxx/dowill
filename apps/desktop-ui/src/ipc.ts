@@ -5,8 +5,10 @@ import type {
   DiffPreview,
   FileContent,
   FileEntry,
+  GitCommitDetail,
   GitCommitResult,
   GitDiffResult,
+  GitLogResult,
   GitStatus,
   LogContent,
   LogEntry,
@@ -114,6 +116,15 @@ export const api = {
   gitRestore: (path: string, staged = false) =>
     invoke<string>("git_restore", { input: { path, staged } }),
   gitLog: () => invoke<string>("git_log"),
+  gitLogEntries: (count?: number) =>
+    invoke<GitLogResult>("git_log_entries", { count }),
+  gitShowDiff: (hash: string) =>
+    invoke<GitDiffResult>("git_show_diff", { hash }),
+  gitCommitFiles: (hash: string) =>
+    invoke<GitCommitDetail>("git_commit_files", { hash }),
+  gitShowFileDiff: (hash: string, path: string) =>
+    invoke<GitDiffResult>("git_show_file_diff", { hash, path }),
+  generateCommitMessage: () => invoke<string>("generate_commit_message"),
 };
 
 export type ApiClient = typeof api;

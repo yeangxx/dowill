@@ -23,7 +23,6 @@ export function ModelForm({
           <input
             value={draft.name}
             onChange={(e) => update({ name: e.target.value })}
-            readOnly
           />
         </Field>
         <Field label="Temperature">
@@ -36,7 +35,10 @@ export function ModelForm({
             placeholder="0.2"
             onChange={(e) =>
               update({
-                temperature: e.target.value === "" ? undefined : parseFloat(e.target.value),
+                temperature:
+                  e.target.value === ""
+                    ? undefined
+                    : parseFloat(e.target.value),
               })
             }
           />
@@ -50,7 +52,10 @@ export function ModelForm({
             placeholder="4096"
             onChange={(e) =>
               update({
-                max_tokens: e.target.value === "" ? undefined : parseInt(e.target.value, 10),
+                max_tokens:
+                  e.target.value === ""
+                    ? undefined
+                    : parseInt(e.target.value, 10),
               })
             }
           />

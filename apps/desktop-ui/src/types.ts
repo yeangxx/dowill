@@ -4,7 +4,8 @@ export type ModelSettingsScope = "global" | "project";
 export type ModelProviderKind =
   | "openai-compatible"
   | "custom-http"
-  | "openai-responses";
+  | "openai-responses"
+  | "anthropic";
 export type AgentRunStatus =
   | "idle"
   | "planning"
@@ -20,9 +21,7 @@ export type InspectorTab =
   | "files"
   | "changes"
   | "terminal"
-  | "logs"
-  | "settings"
-  | "diagnostics";
+  | "settings";
 export type RunTimelineKind =
   | "model"
   | "tool"
@@ -381,6 +380,27 @@ export interface GitDiffResult {
 export interface GitCommitResult {
   success: boolean;
   output: string;
+}
+
+export interface GitLogEntry {
+  hash: string;
+  hash_full: string;
+  author: string;
+  date: string;
+  message: string;
+}
+
+export interface GitLogResult {
+  entries: GitLogEntry[];
+}
+
+export interface GitCommitFile {
+  status: string;
+  path: string;
+}
+
+export interface GitCommitDetail {
+  files: GitCommitFile[];
 }
 
 export interface PermissionReview {

@@ -33,6 +33,31 @@ pub struct GitCommitResult {
     pub output: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GitLogEntry {
+    pub hash: String,
+    pub hash_full: String,
+    pub author: String,
+    pub date: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GitLogResult {
+    pub entries: Vec<GitLogEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GitCommitFile {
+    pub status: String,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GitCommitDetail {
+    pub files: Vec<GitCommitFile>,
+}
+
 #[derive(Debug, Clone)]
 pub struct GitService {
     project_root: PathBuf,
@@ -227,6 +252,114 @@ impl GitService {
             .await
             .map_err(|e| GitError::Io(e.to_string()))?;
         Ok(String::from_utf8_lossy(&output.stdout).to_string())
+    }
+
+    pub async fn log_entries(&self, count: usize) -> GitResult<GitLogResult> {
+        let format = "%H%n%h%n%an%n%aI%n%s";
+        let output = self
+            .git_cmd()
+            .args([
+                "log",
+                &format!("--pretty=format:{format}"),
+                "-n",
+                &count.to_string(),
+            ])
+            .output()
+            .await
+            .map_err(|e| GitError::Io(e.to_string()))?;
+        if !output.status.success() {
+            return Ok(GitLogResult {
+                entries: Vec::new(),
+            });
+        }
+        let text = String::from_utf8_lossy(&output.stdout);
+        let mut entries = Vec::new();
+        let lines: Vec<&str> = text.lines().collect();
+        let mut i = 0;
+        while i + 4 < lines.len() {
+            entries.push(GitLogEntry {
+                hash_full: lines[i].trim().to_owned(),
+                hash: lines[i + 1].trim().to_owned(),
+                author: lines[i + 2].trim().to_owned(),
+                date: lines[i + 3].trim().to_owned(),
+                message: lines[i + 4].trim().to_owned(),
+            });
+            i += 5;
+        }
+        Ok(GitLogResult { entries })
+    }
+
+    pub async fn show_diff(&self, hash: &str) -> GitResult<GitDiffResult> {
+        let output = self
+            .git_cmd()
+            .args(["show", "--format=", "--patch", hash])
+            .output()
+            .await
+            .map_err(|e| GitError::Io(e.to_string()))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(GitError::CommandFailed(format!(
+                "git show failed: {stderr}"
+            )));
+        }
+        let diff = String::from_utf8_lossy(&output.stdout).to_string();
+        Ok(GitDiffResult {
+            diff,
+            path: hash.to_owned(),
+        })
+    }
+
+    /// List files changed in a commit with their status (A/M/D/R etc).
+    pub async fn commit_files(&self, hash: &str) -> GitResult<GitCommitDetail> {
+        let output = self
+            .git_cmd()
+            .args(["diff-tree", "--no-commit-id", "-r", "--name-status", hash])
+            .output()
+            .await
+            .map_err(|e| GitError::Io(e.to_string()))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(GitError::CommandFailed(format!(
+                "git diff-tree failed: {stderr}"
+            )));
+        }
+        let text = String::from_utf8_lossy(&output.stdout);
+        let mut files = Vec::new();
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let parts: Vec<&str> = line.splitn(2, '\t').collect();
+            if parts.len() == 2 {
+                files.push(GitCommitFile {
+                    status: parts[0].trim().to_owned(),
+                    path: parts[1].trim().to_owned(),
+                });
+            }
+        }
+        Ok(GitCommitDetail { files })
+    }
+
+    /// Show diff for a single file in a specific commit.
+    pub async fn show_file_diff(&self, hash: &str, file_path: &str) -> GitResult<GitDiffResult> {
+        let output = self
+            .git_cmd()
+            .args(["show", "--format=", "--patch", hash, "--", file_path])
+            .output()
+            .await
+            .map_err(|e| GitError::Io(e.to_string()))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(GitError::CommandFailed(format!(
+                "git show file diff failed: {stderr}"
+            )));
+        }
+        let diff = String::from_utf8_lossy(&output.stdout).to_string();
+        Ok(GitDiffResult {
+            diff,
+            path: file_path.to_owned(),
+        })
     }
 
     async fn is_git_repo(&self) -> bool {

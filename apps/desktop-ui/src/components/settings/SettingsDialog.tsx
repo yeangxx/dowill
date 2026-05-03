@@ -328,9 +328,40 @@ function ModelSettingsPanel({
   }, []);
 
   function updateProvider(name: string, patch: Partial<ProviderDraft>) {
+    const newName = patch.name;
     setProviders((prev) =>
       prev.map((p) => (p.name === name ? { ...p, ...patch } : p)),
     );
+    if (newName && newName !== name) {
+      setActiveProvider((prev) => (prev === name ? newName : prev));
+      setSelection((prev) => {
+        if (!prev) return prev;
+        if (prev.kind === "provider" && prev.name === name)
+          return { kind: "provider", name: newName };
+        if (prev.kind === "model" && prev.providerName === name)
+          return {
+            kind: "model",
+            providerName: newName,
+            modelName: prev.modelName,
+          };
+        return prev;
+      });
+      setExpandedProviders((prev) => {
+        if (!prev.has(name)) return prev;
+        const next = new Set(prev);
+        next.delete(name);
+        next.add(newName);
+        return next;
+      });
+      setApiKeyEdits((prev) => {
+        const val = prev[name];
+        if (val === undefined) return prev;
+        const next = { ...prev };
+        delete next[name];
+        next[newName] = val;
+        return next;
+      });
+    }
   }
 
   function updateModel(
@@ -338,6 +369,7 @@ function ModelSettingsPanel({
     modelName: string,
     patch: Partial<ModelVariantDraft>,
   ) {
+    const newName = patch.name;
     setProviders((prev) =>
       prev.map((p) =>
         p.name === providerName
@@ -350,6 +382,18 @@ function ModelSettingsPanel({
           : p,
       ),
     );
+    if (newName && newName !== modelName) {
+      setActiveModel((prev) => (prev === modelName ? newName : prev));
+      setSelection((prev) => {
+        if (
+          prev?.kind === "model" &&
+          prev.modelName === modelName &&
+          prev.providerName === providerName
+        )
+          return { kind: "model", providerName, modelName: newName };
+        return prev;
+      });
+    }
   }
 
   function handleAddProvider() {
@@ -507,6 +551,13 @@ function ModelSettingsPanel({
             <ProviderForm
               draft={selectedProvider}
               onChange={(patch) => updateProvider(selectedProvider.name, patch)}
+              apiKeyValue={apiKeyEdits[selectedProvider.name] ?? ""}
+              onApiKeyChange={(v) =>
+                setApiKeyEdits((prev) => ({
+                  ...prev,
+                  [selectedProvider.name]: v,
+                }))
+              }
             />
           ) : selection?.kind === "model" &&
             selectedModel &&

@@ -115,7 +115,6 @@ describe("workbench state", () => {
       },
       sessions: [],
       files: [],
-      logs: [],
     });
     expect(state.pendingPermission).toBeUndefined();
   });
@@ -145,7 +144,6 @@ describe("workbench state", () => {
       },
       sessions: [],
       files: [],
-      logs: [],
     });
     expect(state.pendingPermission).toEqual(request);
   });

@@ -2034,6 +2034,608 @@ fn should_retry_with_compatible_tool_schema(status: StatusCode, body: &str) -> b
     schema_like && tool_like
 }
 
+// ---------------------------------------------------------------------------
+// Anthropic Messages API provider (/v1/messages)
+// ---------------------------------------------------------------------------
+
+const ANTHROPIC_DEFAULT_API_BASE: &str = "https://api.anthropic.com";
+const ANTHROPIC_VERSION: &str = "2023-06-01";
+
+#[derive(Clone)]
+pub struct AnthropicConfig {
+    pub api_key: String,
+    pub api_base: String,
+    pub model: String,
+    pub timeout: Duration,
+    pub stream_chunk_timeout: Duration,
+    pub max_retries: usize,
+}
+
+impl fmt::Debug for AnthropicConfig {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("AnthropicConfig")
+            .field("api_key", &"[REDACTED]")
+            .field("api_base", &self.api_base)
+            .field("model", &self.model)
+            .field("timeout", &self.timeout)
+            .field("stream_chunk_timeout", &self.stream_chunk_timeout)
+            .field("max_retries", &self.max_retries)
+            .finish()
+    }
+}
+
+impl AnthropicConfig {
+    pub fn new(api_key: impl Into<String>, model: impl Into<String>) -> Self {
+        Self {
+            api_key: api_key.into(),
+            api_base: ANTHROPIC_DEFAULT_API_BASE.to_owned(),
+            model: model.into(),
+            timeout: Duration::from_secs(DEFAULT_TIMEOUT_SECS),
+            stream_chunk_timeout: Duration::from_secs(DEFAULT_STREAM_CHUNK_TIMEOUT_SECS),
+            max_retries: DEFAULT_MAX_RETRIES,
+        }
+    }
+
+    fn messages_url(&self) -> String {
+        format!("{}/v1/messages", self.api_base.trim_end_matches('/'))
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct AnthropicProvider {
+    client: reqwest::Client,
+    config: AnthropicConfig,
+}
+
+impl AnthropicProvider {
+    pub fn new(config: AnthropicConfig) -> ModelResult<Self> {
+        let client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(DEFAULT_CONNECT_TIMEOUT_SECS))
+            .timeout(config.timeout)
+            .build()?;
+        Ok(Self { client, config })
+    }
+
+    fn build_request_body(&self, request: &ModelRequest, stream: bool) -> Value {
+        // Anthropic separates system messages from the conversation messages.
+        let mut system_parts: Vec<String> = Vec::new();
+        let mut conversation: Vec<Value> = Vec::new();
+
+        for message in &request.messages {
+            match &message.role {
+                MessageRole::System => {
+                    if let Some(content) = &message.content {
+                        system_parts.push(content.clone());
+                    }
+                }
+                MessageRole::Tool => {
+                    // Anthropic tool results are sent as role=user with tool_result content blocks.
+                    let tool_use_id = message
+                        .tool_call_id
+                        .as_ref()
+                        .map(|id| id.as_str())
+                        .unwrap_or("");
+                    conversation.push(json!({
+                        "role": "user",
+                        "content": vec![json!({
+                            "type": "tool_result",
+                            "tool_use_id": tool_use_id,
+                            "content": message.content.clone().unwrap_or_default(),
+                        })],
+                    }));
+                }
+                MessageRole::Assistant => {
+                    if message.tool_calls.is_empty() {
+                        conversation.push(json!({
+                            "role": "assistant",
+                            "content": message.content.clone().unwrap_or_default(),
+                        }));
+                    } else {
+                        let mut content_blocks: Vec<Value> = Vec::new();
+                        if let Some(text) = &message.content {
+                            if !text.is_empty() {
+                                content_blocks.push(json!({
+                                    "type": "text",
+                                    "text": text,
+                                }));
+                            }
+                        }
+                        for call in &message.tool_calls {
+                            content_blocks.push(json!({
+                                "type": "tool_use",
+                                "id": call.id.as_str(),
+                                "name": &call.name,
+                                "input": call.arguments,
+                            }));
+                        }
+                        conversation.push(json!({
+                            "role": "assistant",
+                            "content": content_blocks,
+                        }));
+                    }
+                }
+                MessageRole::User => {
+                    conversation.push(json!({
+                        "role": "user",
+                        "content": message.content.clone().unwrap_or_default(),
+                    }));
+                }
+            }
+        }
+
+        let mut body = json!({
+            "model": &self.config.model,
+            "max_tokens": request.max_tokens.unwrap_or(4096),
+            "stream": stream,
+            "messages": conversation,
+        });
+
+        if !system_parts.is_empty() {
+            body["system"] = json!(system_parts.join("\n\n"));
+        }
+
+        if !request.tools.is_empty() {
+            body["tools"] = Value::Array(request.tools.iter().map(anthropic_tool).collect());
+            body["tool_choice"] = anthropic_tool_choice(request.tool_choice);
+        }
+
+        if let Some(temperature) = request.temperature {
+            body["temperature"] = json!(temperature);
+        }
+
+        body
+    }
+
+    async fn send_smoke_request(&self, body: Value) -> ModelResult<()> {
+        let builder = self
+            .client
+            .post(self.config.messages_url())
+            .header("x-api-key", &self.config.api_key)
+            .header("anthropic-version", ANTHROPIC_VERSION)
+            .header("content-type", "application/json")
+            .json(&body);
+        let response = builder.send().await?;
+        if response.status().is_success() {
+            Ok(())
+        } else {
+            let status = response.status();
+            let body = response
+                .text()
+                .await
+                .unwrap_or_else(|error| error.to_string());
+            Err(ModelError::HttpStatus { status, body })
+        }
+    }
+
+    async fn send_stream_request(
+        &self,
+        body: Value,
+        cancellation: &CancellationToken,
+    ) -> ModelResult<reqwest::Response> {
+        let mut attempt = 0usize;
+        loop {
+            if cancellation.is_cancelled() {
+                return Err(ModelError::Cancelled);
+            }
+
+            let builder = self
+                .client
+                .post(self.config.messages_url())
+                .header("x-api-key", &self.config.api_key)
+                .header("anthropic-version", ANTHROPIC_VERSION)
+                .header("content-type", "application/json")
+                .json(&body);
+
+            let result = tokio::select! {
+                _ = cancellation.cancelled() => return Err(ModelError::Cancelled),
+                result = builder.send() => result,
+            };
+
+            match result {
+                Ok(response) if response.status().is_success() => return Ok(response),
+                Ok(response)
+                    if is_retryable_status(response.status())
+                        && attempt < self.config.max_retries =>
+                {
+                    attempt += 1;
+                    sleep(retry_delay(attempt)).await;
+                }
+                Ok(response) => {
+                    let status = response.status();
+                    let body = response
+                        .text()
+                        .await
+                        .unwrap_or_else(|error| error.to_string());
+                    return Err(ModelError::HttpStatus { status, body });
+                }
+                Err(error) if error.is_timeout() => return Err(ModelError::Timeout),
+                Err(error) if attempt < self.config.max_retries => {
+                    attempt += 1;
+                    sleep(retry_delay(attempt)).await;
+                    let _ = error;
+                }
+                Err(error) => return Err(ModelError::Http(error)),
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl ModelProvider for AnthropicProvider {
+    async fn smoke_test(&self, tools: Vec<ToolDefinition>) -> ModelResult<()> {
+        let mut request = ModelRequest::new(vec![Message {
+            role: MessageRole::User,
+            content: Some("Reply with ok.".to_owned()),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        }]);
+        request.tools = tools;
+        request.temperature = Some(0.0);
+        request.max_tokens = Some(8);
+        let body = self.build_request_body(&request, false);
+        self.send_smoke_request(body).await
+    }
+
+    async fn stream_chat(
+        &self,
+        request: ModelRequest,
+        cancellation: CancellationToken,
+    ) -> ModelResult<ModelEventStream> {
+        let body = self.build_request_body(&request, true);
+        let response = self.send_stream_request(body, &cancellation).await?;
+        let chunks = Box::pin(
+            response
+                .bytes_stream()
+                .map(|chunk| chunk.map(|bytes| bytes.to_vec())),
+        );
+        Ok(stream_anthropic_chunks(
+            chunks,
+            cancellation,
+            self.config.stream_chunk_timeout,
+        ))
+    }
+}
+
+fn anthropic_tool(tool: &ToolDefinition) -> Value {
+    json!({
+        "name": &tool.name,
+        "description": &tool.description,
+        "input_schema": &tool.parameters_schema,
+    })
+}
+
+fn anthropic_tool_choice(choice: ToolChoice) -> Value {
+    match choice {
+        ToolChoice::Auto => json!({"type": "auto"}),
+        ToolChoice::Required => json!({"type": "any"}),
+    }
+}
+
+fn stream_anthropic_chunks(
+    mut chunks: Pin<Box<dyn Stream<Item = Result<Vec<u8>, reqwest::Error>> + Send>>,
+    cancellation: CancellationToken,
+    chunk_timeout: Duration,
+) -> ModelEventStream {
+    let output = stream! {
+        let mut buffer = String::new();
+        let mut state = AnthropicStreamState::default();
+        let mut current_event = String::new();
+
+        loop {
+            let chunk = tokio::select! {
+                _ = cancellation.cancelled() => {
+                    yield Err(ModelError::Cancelled);
+                    return;
+                }
+                chunk = tokio::time::timeout(chunk_timeout, chunks.next()) => chunk,
+            };
+
+            let chunk = match chunk {
+                Ok(chunk) => chunk,
+                Err(_) => {
+                    yield Err(ModelError::Timeout);
+                    return;
+                }
+            };
+
+            let Some(chunk) = chunk else {
+                break;
+            };
+
+            let bytes = match chunk {
+                Ok(bytes) => bytes,
+                Err(error) if error.is_timeout() => {
+                    yield Err(ModelError::Timeout);
+                    return;
+                }
+                Err(error) => {
+                    yield Err(ModelError::Http(error));
+                    return;
+                }
+            };
+
+            buffer.push_str(&String::from_utf8_lossy(&bytes));
+            while let Some(line_end) = buffer.find('\n') {
+                let line = buffer[..line_end].trim_end_matches('\r').to_owned();
+                buffer.drain(..=line_end);
+
+                if let Some(ev) = line.strip_prefix("event:").map(str::trim) {
+                    current_event = ev.to_owned();
+                    continue;
+                }
+                let Some(data) = line.strip_prefix("data:").map(str::trim) else {
+                    continue;
+                };
+                if data.is_empty() {
+                    continue;
+                }
+
+                match state.apply_event(&current_event, data) {
+                    Ok(events) => {
+                        for event in events {
+                            match event {
+                                ModelEvent::Done(_) => {
+                                    yield Ok(event);
+                                    return;
+                                }
+                                _ => yield Ok(event),
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        yield Err(error);
+                        return;
+                    }
+                }
+                current_event.clear();
+            }
+        }
+
+        yield Ok(ModelEvent::Done(state.finish()));
+    };
+
+    Box::pin(output)
+}
+
+#[derive(Default)]
+struct AnthropicStreamState {
+    content: String,
+    tool_calls: BTreeMap<String, PartialAnthropicToolCall>,
+    emitted_tool_calls: Vec<String>,
+    finish_reason: Option<String>,
+    usage: Option<TokenUsage>,
+}
+
+#[derive(Default)]
+struct PartialAnthropicToolCall {
+    #[allow(dead_code)]
+    id: String,
+    name: String,
+    arguments: String,
+}
+
+impl AnthropicStreamState {
+    fn apply_event(&mut self, event_type: &str, data: &str) -> ModelResult<Vec<ModelEvent>> {
+        let value: Value = match serde_json::from_str(data) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!(
+                    "[opend-model] Warning: failed to parse Anthropic SSE data for event '{}': {}. Data: {}",
+                    event_type, e, data
+                );
+                return Ok(Vec::new());
+            }
+        };
+
+        match event_type {
+            "message_start" => {
+                if let Some(message) = value.get("message") {
+                    if let Some(usage) = message.get("usage") {
+                        let input_tokens = usage
+                            .get("input_tokens")
+                            .and_then(value_to_u64)
+                            .unwrap_or_default();
+                        let output_tokens = usage
+                            .get("output_tokens")
+                            .and_then(value_to_u64)
+                            .unwrap_or_default();
+                        let token_usage = TokenUsage {
+                            prompt_tokens: input_tokens,
+                            completion_tokens: output_tokens,
+                            total_tokens: input_tokens + output_tokens,
+                        };
+                        self.usage = Some(token_usage.clone());
+                        return Ok(vec![ModelEvent::Usage(token_usage)]);
+                    }
+                }
+                Ok(Vec::new())
+            }
+            "content_block_start" => {
+                let mut events = Vec::new();
+                let content_block = value.get("content_block");
+                if let Some(block) = content_block {
+                    let block_type = block.get("type").and_then(Value::as_str);
+                    if let Some("tool_use") = block_type {
+                        let id = block
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned();
+                        let name = block
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned();
+                        if !id.is_empty() {
+                            self.tool_calls.entry(id.clone()).or_insert_with(|| {
+                                PartialAnthropicToolCall {
+                                    id: id.clone(),
+                                    name: name.clone(),
+                                    arguments: String::new(),
+                                }
+                            });
+                            if !name.is_empty() {
+                                if let Some(entry) = self.tool_calls.get_mut(&id) {
+                                    entry.name = name.clone();
+                                }
+                            }
+                            events.push(ModelEvent::ToolCallDelta(ToolCallDelta {
+                                index: 0,
+                                id: Some(id),
+                                name_delta: Some(name),
+                                arguments_delta: None,
+                            }));
+                        }
+                    }
+                }
+                Ok(events)
+            }
+            "content_block_delta" => {
+                let mut events = Vec::new();
+                let index = value.get("index").and_then(Value::as_u64).unwrap_or(0);
+                if let Some(delta) = value.get("delta") {
+                    let delta_type = delta.get("type").and_then(Value::as_str);
+                    match delta_type {
+                        Some("text_delta") => {
+                            let text = delta
+                                .get("text")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_owned();
+                            self.content.push_str(&text);
+                            events.push(ModelEvent::TextDelta(text));
+                        }
+                        Some("input_json_delta") => {
+                            let partial_json = delta
+                                .get("partial_json")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_owned();
+
+                            // Find the most recent tool call that is still accumulating arguments.
+                            let active_id = self
+                                .tool_calls
+                                .iter()
+                                .rev()
+                                .find(|(_, tc)| !tc.name.is_empty())
+                                .map(|(id, _)| id.clone())
+                                .unwrap_or_default();
+
+                            if let Some(entry) = self.tool_calls.get_mut(&active_id) {
+                                entry.arguments.push_str(&partial_json);
+                            }
+
+                            events.push(ModelEvent::ToolCallDelta(ToolCallDelta {
+                                index,
+                                id: if active_id.is_empty() {
+                                    None
+                                } else {
+                                    Some(active_id)
+                                },
+                                name_delta: None,
+                                arguments_delta: Some(partial_json),
+                            }));
+                        }
+                        _ => {}
+                    }
+                }
+                Ok(events)
+            }
+            "content_block_stop" => {
+                // When a tool_use content block stops, finalize it.
+                let index_val = value.get("index").and_then(Value::as_u64);
+                if let Some(_idx) = index_val {
+                    // Check if there's a tool call that needs completing.
+                    // Find tool calls that haven't been emitted yet.
+                    for id in self.tool_calls.keys() {
+                        if self.emitted_tool_calls.contains(id) {
+                            continue;
+                        }
+                    }
+                    Ok(Vec::new())
+                } else {
+                    Ok(Vec::new())
+                }
+            }
+            "message_delta" => {
+                let mut events = Vec::new();
+                if let Some(delta) = value.get("delta") {
+                    if let Some(stop_reason) = delta.get("stop_reason").and_then(Value::as_str) {
+                        self.finish_reason = Some(stop_reason.to_owned());
+                    }
+                }
+                if let Some(usage) = value.get("usage") {
+                    let output_tokens = usage
+                        .get("output_tokens")
+                        .and_then(value_to_u64)
+                        .unwrap_or_default();
+                    if let Some(existing) = &mut self.usage {
+                        existing.completion_tokens = output_tokens;
+                        existing.total_tokens = existing.prompt_tokens + output_tokens;
+                        events.push(ModelEvent::Usage(existing.clone()));
+                    }
+                }
+                Ok(events)
+            }
+            "message_stop" => {
+                // Emit completed tool call events and final Done.
+                let mut events = self.emit_completed_tool_calls();
+                events.push(ModelEvent::Done(self.finish()));
+                Ok(events)
+            }
+            "error" => Err(ModelError::Provider(data.to_owned())),
+            _ => Ok(Vec::new()),
+        }
+    }
+
+    fn emit_completed_tool_calls(&mut self) -> Vec<ModelEvent> {
+        let mut events = Vec::new();
+        for (id, partial) in &self.tool_calls {
+            if self.emitted_tool_calls.contains(id) {
+                continue;
+            }
+            self.emitted_tool_calls.push(id.clone());
+            events.push(ModelEvent::ToolCallCompleted(ToolCallInfo {
+                id: id.clone().into(),
+                call_id: None,
+                name: partial.name.clone(),
+                arguments: partial.arguments.clone(),
+            }));
+        }
+        events
+    }
+
+    fn finish(&self) -> ModelCompletion {
+        let tool_calls: Vec<ToolCallInfo> = self
+            .tool_calls
+            .iter()
+            .filter(|(_, partial)| !partial.name.is_empty())
+            .map(|(id, partial)| ToolCallInfo {
+                id: id.clone().into(),
+                call_id: None,
+                name: partial.name.clone(),
+                arguments: partial.arguments.clone(),
+            })
+            .collect();
+
+        ModelCompletion {
+            message: Message {
+                role: MessageRole::Assistant,
+                content: if self.content.is_empty() {
+                    None
+                } else {
+                    Some(self.content.clone())
+                },
+                tool_calls,
+                tool_call_id: None,
+            },
+            finish_reason: self.finish_reason.clone(),
+            usage: self.usage.clone(),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2316,5 +2918,332 @@ mod tests {
         assert_eq!(calls[0].id, ToolCallId::from("call-1"));
         assert_eq!(calls[0].name, "read_file");
         assert_eq!(calls[0].arguments["path"], "README.md");
+    }
+
+    // -----------------------------------------------------------------------
+    // Anthropic provider tests
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn anthropic_request_body_extracts_system_and_maps_conversation() {
+        let provider = AnthropicProvider::new(AnthropicConfig::new(
+            "sk-ant-test",
+            "claude-sonnet-4-20250514",
+        ))
+        .unwrap();
+        let request = ModelRequest {
+            messages: vec![
+                Message {
+                    role: MessageRole::System,
+                    content: Some("You are helpful.".to_owned()),
+                    tool_calls: Vec::new(),
+                    tool_call_id: None,
+                },
+                Message {
+                    role: MessageRole::User,
+                    content: Some("hello".to_owned()),
+                    tool_calls: Vec::new(),
+                    tool_call_id: None,
+                },
+                Message {
+                    role: MessageRole::Assistant,
+                    content: Some("hi there".to_owned()),
+                    tool_calls: Vec::new(),
+                    tool_call_id: None,
+                },
+            ],
+            tools: Vec::new(),
+            temperature: Some(0.5),
+            max_tokens: Some(1024),
+            tool_choice: ToolChoice::Auto,
+        };
+
+        let body = provider.build_request_body(&request, true);
+
+        assert_eq!(body["model"], "claude-sonnet-4-20250514");
+        assert_eq!(body["max_tokens"], 1024);
+        assert_eq!(body["stream"], true);
+        assert_eq!(body["temperature"], 0.5);
+        // System is extracted separately
+        assert_eq!(body["system"], "You are helpful.");
+        // Messages exclude system role
+        let messages = body["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0]["role"], "user");
+        assert_eq!(messages[0]["content"], "hello");
+        assert_eq!(messages[1]["role"], "assistant");
+        assert_eq!(messages[1]["content"], "hi there");
+    }
+
+    #[test]
+    fn anthropic_request_body_maps_tools_with_input_schema() {
+        let provider = AnthropicProvider::new(AnthropicConfig::new(
+            "sk-ant-test",
+            "claude-sonnet-4-20250514",
+        ))
+        .unwrap();
+        let request = ModelRequest {
+            messages: vec![Message {
+                role: MessageRole::User,
+                content: Some("list files".to_owned()),
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+            }],
+            tools: vec![ToolDefinition {
+                name: "read_file".to_owned(),
+                description: "Read a file".to_owned(),
+                parameters_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"}
+                    },
+                    "required": ["path"]
+                }),
+                permission_level: PermissionLevel::Read,
+            }],
+            temperature: None,
+            max_tokens: None,
+            tool_choice: ToolChoice::Required,
+        };
+
+        let body = provider.build_request_body(&request, true);
+
+        assert_eq!(body["tools"][0]["name"], "read_file");
+        assert_eq!(body["tools"][0]["description"], "Read a file");
+        assert_eq!(body["tools"][0]["input_schema"]["type"], "object");
+        // Anthropic uses {"type": "any"} for required tool choice
+        assert_eq!(body["tool_choice"]["type"], "any");
+    }
+
+    #[test]
+    fn anthropic_request_body_maps_tool_results_as_user_tool_result() {
+        let provider = AnthropicProvider::new(AnthropicConfig::new(
+            "sk-ant-test",
+            "claude-sonnet-4-20250514",
+        ))
+        .unwrap();
+        let request = ModelRequest {
+            messages: vec![
+                Message {
+                    role: MessageRole::User,
+                    content: Some("read README".to_owned()),
+                    tool_calls: Vec::new(),
+                    tool_call_id: None,
+                },
+                Message {
+                    role: MessageRole::Assistant,
+                    content: None,
+                    tool_calls: vec![ToolCallInfo {
+                        id: ToolCallId::from("toolu_123"),
+                        call_id: None,
+                        name: "read_file".to_owned(),
+                        arguments: r#"{"path":"README.md"}"#.to_owned(),
+                    }],
+                    tool_call_id: None,
+                },
+                Message {
+                    role: MessageRole::Tool,
+                    content: Some("file contents here".to_owned()),
+                    tool_calls: Vec::new(),
+                    tool_call_id: Some(ToolCallId::from("toolu_123")),
+                },
+            ],
+            tools: Vec::new(),
+            temperature: None,
+            max_tokens: None,
+            tool_choice: ToolChoice::Auto,
+        };
+
+        let body = provider.build_request_body(&request, false);
+
+        let messages = body["messages"].as_array().unwrap();
+        assert_eq!(messages.len(), 3);
+
+        // User message
+        assert_eq!(messages[0]["role"], "user");
+        assert_eq!(messages[0]["content"], "read README");
+
+        // Assistant with tool_use content block
+        assert_eq!(messages[1]["role"], "assistant");
+        let assistant_content = messages[1]["content"].as_array().unwrap();
+        assert_eq!(assistant_content[0]["type"], "tool_use");
+        assert_eq!(assistant_content[0]["id"], "toolu_123");
+        assert_eq!(assistant_content[0]["name"], "read_file");
+
+        // Tool result mapped as user message with tool_result content block
+        assert_eq!(messages[2]["role"], "user");
+        let tool_result_content = messages[2]["content"].as_array().unwrap();
+        assert_eq!(tool_result_content[0]["type"], "tool_result");
+        assert_eq!(tool_result_content[0]["tool_use_id"], "toolu_123");
+        assert_eq!(tool_result_content[0]["content"], "file contents here");
+    }
+
+    #[test]
+    fn anthropic_config_debug_redacts_api_key() {
+        let debug = format!(
+            "{:?}",
+            AnthropicConfig::new("sk-ant-secret123", "claude-sonnet-4-20250514")
+        );
+
+        assert!(debug.contains("[REDACTED]"));
+        assert!(!debug.contains("sk-ant-secret123"));
+    }
+
+    #[test]
+    fn anthropic_stream_state_accumulates_text_tool_calls_usage_and_finish() {
+        let mut state = AnthropicStreamState::default();
+
+        // message_start with initial usage
+        let events = state
+            .apply_event(
+                "message_start",
+                r#"{"type":"message_start","message":{"id":"msg_123","type":"message","role":"assistant","usage":{"input_tokens":25,"output_tokens":1}}}"#,
+            )
+            .unwrap();
+        assert!(matches!(&events[0], ModelEvent::Usage(u) if u.prompt_tokens == 25));
+
+        // content_block_start with text
+        let events = state
+            .apply_event(
+                "content_block_start",
+                r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
+            )
+            .unwrap();
+        assert!(events.is_empty());
+
+        // content_block_delta with text_delta
+        let events = state
+            .apply_event(
+                "content_block_delta",
+                r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hel"}}"#,
+            )
+            .unwrap();
+        assert_eq!(events, vec![ModelEvent::TextDelta("hel".to_owned())]);
+
+        // content_block_stop for text block
+        let events = state
+            .apply_event(
+                "content_block_stop",
+                r#"{"type":"content_block_stop","index":0}"#,
+            )
+            .unwrap();
+        assert!(events.is_empty());
+
+        // content_block_start for tool_use
+        let events = state
+            .apply_event(
+                "content_block_start",
+                r#"{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"toolu_abc","name":"read_file"}}"#,
+            )
+            .unwrap();
+        assert!(
+            matches!(&events[0], ModelEvent::ToolCallDelta(d) if d.id.as_deref() == Some("toolu_abc") && d.name_delta.as_deref() == Some("read_file"))
+        );
+
+        // content_block_delta with input_json_delta
+        let events = state
+            .apply_event(
+                "content_block_delta",
+                r#"{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"path\":"}}"#,
+            )
+            .unwrap();
+        assert!(
+            matches!(&events[0], ModelEvent::ToolCallDelta(d) if d.arguments_delta.as_deref() == Some("{\"path\":"))
+        );
+
+        let events = state
+            .apply_event(
+                "content_block_delta",
+                r#"{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"\"README.md\"}"}}"#,
+            )
+            .unwrap();
+        assert!(matches!(&events[0], ModelEvent::ToolCallDelta(d) if d.arguments_delta.is_some()));
+
+        // content_block_stop for tool_use block
+        let events = state
+            .apply_event(
+                "content_block_stop",
+                r#"{"type":"content_block_stop","index":1}"#,
+            )
+            .unwrap();
+        assert!(events.is_empty());
+
+        // message_delta with stop_reason and final output_tokens
+        let events = state
+            .apply_event(
+                "message_delta",
+                r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":50}}"#,
+            )
+            .unwrap();
+        assert!(
+            matches!(&events[0], ModelEvent::Usage(u) if u.completion_tokens == 50 && u.prompt_tokens == 25)
+        );
+
+        // message_stop emits completed tool calls and Done
+        let events = state
+            .apply_event("message_stop", r#"{"type":"message_stop"}"#)
+            .unwrap();
+        // Should have: ToolCallCompleted + Done
+        assert!(events.len() >= 2);
+        assert!(
+            matches!(&events[0], ModelEvent::ToolCallCompleted(info) if info.name == "read_file" && info.id.as_str() == "toolu_abc")
+        );
+        assert!(matches!(&events[events.len() - 1], ModelEvent::Done(_)));
+
+        // Verify final state via finish
+        let completion = state.finish();
+        assert_eq!(completion.finish_reason.as_deref(), Some("tool_use"));
+        assert_eq!(completion.message.content.as_deref(), Some("hel"));
+        assert_eq!(completion.message.tool_calls.len(), 1);
+        assert_eq!(completion.message.tool_calls[0].name, "read_file");
+        assert_eq!(
+            completion.message.tool_calls[0].arguments,
+            r#"{"path":"README.md"}"#
+        );
+        let usage = completion.usage.unwrap();
+        assert_eq!(usage.prompt_tokens, 25);
+        assert_eq!(usage.completion_tokens, 50);
+        assert_eq!(usage.total_tokens, 75);
+    }
+
+    #[test]
+    fn anthropic_tool_choice_auto_serializes_correctly() {
+        let provider =
+            AnthropicProvider::new(AnthropicConfig::new("sk-ant-test", "claude-test")).unwrap();
+        let request = ModelRequest {
+            messages: vec![Message {
+                role: MessageRole::User,
+                content: Some("hello".to_owned()),
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+            }],
+            tools: vec![ToolDefinition {
+                name: "read_file".to_owned(),
+                description: "Read".to_owned(),
+                parameters_schema: json!({"type": "object"}),
+                permission_level: PermissionLevel::Read,
+            }],
+            temperature: None,
+            max_tokens: None,
+            tool_choice: ToolChoice::Auto,
+        };
+
+        let body = provider.build_request_body(&request, false);
+        assert_eq!(body["tool_choice"]["type"], "auto");
+    }
+
+    #[test]
+    fn anthropic_non_stream_body_omits_stream_flag_false() {
+        let provider =
+            AnthropicProvider::new(AnthropicConfig::new("sk-ant-test", "claude-test")).unwrap();
+        let request = ModelRequest::new(vec![Message {
+            role: MessageRole::User,
+            content: Some("ping".to_owned()),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        }]);
+
+        let body = provider.build_request_body(&request, false);
+        assert_eq!(body["stream"], false);
     }
 }

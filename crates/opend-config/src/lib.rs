@@ -217,6 +217,8 @@ pub enum ModelProviderKind {
     CustomHttp,
     #[serde(rename = "openai-responses", alias = "openai_responses")]
     OpenAiResponses,
+    #[serde(rename = "anthropic", alias = "Anthropic")]
+    Anthropic,
 }
 
 impl ModelProviderKind {
@@ -225,6 +227,7 @@ impl ModelProviderKind {
             Self::OpenAiCompatible => "openai-compatible",
             Self::CustomHttp => "custom-http",
             Self::OpenAiResponses => "openai-responses",
+            Self::Anthropic => "anthropic",
         }
     }
 }
@@ -432,7 +435,9 @@ pub fn diagnose_model_config(
 
     if matches!(
         resolved.provider,
-        ModelProviderKind::OpenAiCompatible | ModelProviderKind::OpenAiResponses
+        ModelProviderKind::OpenAiCompatible
+            | ModelProviderKind::OpenAiResponses
+            | ModelProviderKind::Anthropic
     ) && credential_source == "missing"
         && resolved.api_key.as_deref().unwrap_or_default().is_empty()
     {

@@ -40,6 +40,7 @@ tauri.workspace = true
 tauri-plugin-dialog.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
+futures-util.workspace = true
 
 [build-dependencies]
 tauri-build.workspace = true

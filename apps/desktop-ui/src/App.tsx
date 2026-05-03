@@ -7,10 +7,8 @@ import { ProjectSwitcher } from "./components/sidebar/ProjectSwitcher";
 import { TaskTopbar as _TaskTopbar } from "./components/topbar/TaskTopbar";
 import { OverviewView } from "./components/chat/OverviewView";
 import { ChangesPanel } from "./components/inspector/ChangesPanel";
-import { DiagnosticsPanel } from "./components/inspector/DiagnosticsPanel";
 import { FilesPanel } from "./components/inspector/FilesPanel";
 import { PermissionDialog } from "./components/inspector/PermissionDialog";
-import { LogsPanel } from "./components/inspector/LogsPanel";
 import { TerminalPanel } from "./components/inspector/TerminalPanel";
 import { SettingsDialog } from "./components/settings/SettingsDialog";
 import type { InspectorTab } from "./types";
@@ -34,8 +32,6 @@ function cockpitTabs(): { label: string; tab: InspectorTab }[] {
     { label: t("files"), tab: "files" },
     { label: t("changes"), tab: "changes" },
     { label: t("terminal"), tab: "terminal" },
-    { label: t("logs"), tab: "logs" },
-    { label: t("reports"), tab: "diagnostics" },
   ];
 }
 
@@ -105,10 +101,7 @@ export function App({ api = defaultApi, listenRuntimeEvent }: AppProps) {
     gitRestore,
     gitCommit,
     gitDiff,
-    openLog,
-    refreshDiagnostics,
-    testActiveModelProfile,
-    calibrateDiagnostics,
+    refreshGitStatus,
     switchTheme,
     switchLocale,
     switchActiveModel,
@@ -142,23 +135,10 @@ export function App({ api = defaultApi, listenRuntimeEvent }: AppProps) {
       onGitRestore={gitRestore}
       onGitCommit={gitCommit}
       onGitDiff={gitDiff}
+      onRefreshGitStatus={refreshGitStatus}
     />
   ) : state.activeInspectorTab === "terminal" ? (
     <TerminalPanel items={timelineItems} />
-  ) : state.activeInspectorTab === "logs" ? (
-    <LogsPanel
-      logs={state.logs}
-      selectedPath={state.selectedLogPath}
-      content={state.logContent}
-      onOpen={openLog}
-    />
-  ) : state.activeInspectorTab === "diagnostics" ? (
-    <DiagnosticsPanel
-      report={state.modelDiagnostics}
-      onRefresh={refreshDiagnostics}
-      onTest={() => testActiveModelProfile()}
-      onCalibrate={() => calibrateDiagnostics()}
-    />
   ) : null;
 
   return (

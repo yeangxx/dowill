@@ -9,8 +9,6 @@ import type {
   FileEntry,
   GitStatus,
   InspectorTab,
-  LogEntry,
-  ModelDiagnosticReport,
   RuntimeEvent,
   SessionMessage,
   SessionSnapshot,
@@ -28,8 +26,6 @@ export interface WorkbenchState {
   messages: SessionMessage[];
   checkpoints: Checkpoint[];
   timeline: RuntimeEvent[];
-  logs: LogEntry[];
-  modelDiagnostics?: ModelDiagnosticReport;
   errorDiagnostic?: ErrorDiagnostic;
   plan?: TaskPlan;
   pendingPermission?: RuntimeEvent;
@@ -38,8 +34,6 @@ export interface WorkbenchState {
   fileContent: string;
   fileHash: string;
   diffText: string;
-  selectedLogPath: string;
-  logContent: string;
   error: string;
   activeInspectorTab: InspectorTab;
   theme: ThemeMode;
@@ -54,20 +48,15 @@ export type WorkbenchAction =
       snapshot: SessionSnapshot;
       sessions: SessionSummary[];
       files: FileEntry[];
-      logs: LogEntry[];
-      modelDiagnostics?: ModelDiagnosticReport;
     }
   | { type: "set_app"; app: DesktopAppState }
   | { type: "set_sessions"; sessions: SessionSummary[] }
   | { type: "set_files"; files: FileEntry[]; currentDirectory: string }
   | { type: "set_snapshot"; snapshot: SessionSnapshot }
-  | { type: "set_logs"; logs: LogEntry[] }
-  | { type: "set_model_diagnostics"; modelDiagnostics?: ModelDiagnosticReport }
   | { type: "set_error_diagnostic"; errorDiagnostic?: ErrorDiagnostic }
   | { type: "set_file"; path: string; content: string; hash: string }
   | { type: "clear_review_state" }
   | { type: "set_diff"; diffText: string }
-  | { type: "set_log_content"; path: string; content: string }
   | { type: "set_inspector_tab"; tab: InspectorTab }
   | { type: "set_theme"; theme: ThemeMode }
   | { type: "set_busy"; busy: boolean }
@@ -89,14 +78,11 @@ export function createInitialState(theme = getInitialTheme()): WorkbenchState {
     messages: [],
     checkpoints: [],
     timeline: [],
-    logs: [],
     currentDirectory: ".",
     currentFile: "",
     fileContent: "",
     fileHash: "",
     diffText: "",
-    selectedLogPath: "",
-    logContent: "",
     error: "",
     activeInspectorTab: "plan",
     theme,
@@ -163,8 +149,6 @@ export function workbenchReducer(
         app: action.app,
         sessions: action.sessions,
         files: action.files,
-        logs: action.logs,
-        modelDiagnostics: action.modelDiagnostics,
         messages: action.snapshot.messages,
         checkpoints: action.snapshot.checkpoints,
         timeline: action.snapshot.events,
@@ -198,10 +182,6 @@ export function workbenchReducer(
           state.app?.authorization_level,
         ),
       };
-    case "set_logs":
-      return { ...state, logs: action.logs };
-    case "set_model_diagnostics":
-      return { ...state, modelDiagnostics: action.modelDiagnostics };
     case "set_error_diagnostic":
       return { ...state, errorDiagnostic: action.errorDiagnostic };
     case "set_file":
@@ -220,18 +200,10 @@ export function workbenchReducer(
         fileContent: "",
         fileHash: "",
         diffText: "",
-        selectedLogPath: "",
-        logContent: "",
         activeInspectorTab: "plan",
       };
     case "set_diff":
       return { ...state, diffText: action.diffText };
-    case "set_log_content":
-      return {
-        ...state,
-        selectedLogPath: action.path,
-        logContent: action.content,
-      };
     case "set_inspector_tab":
       return { ...state, activeInspectorTab: action.tab };
     case "set_theme":
