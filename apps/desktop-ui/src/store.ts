@@ -1,6 +1,7 @@
 import { t } from "./i18n";
 import { formatError } from "./views";
 import type {
+  AuthorizationLevel,
   Checkpoint,
   DesktopAppState,
   ErrorDiagnostic,
@@ -109,10 +110,18 @@ export function createInitialState(theme = getInitialTheme()): WorkbenchState {
  * i.e., a permission that is still pending user input.
  *
  * Used to restore `pendingPermission` after a snapshot load or app reload.
+ *
+ * Returns `undefined` when `authorizationLevel` is `"full"` because
+ * full authorization auto-approves everything — no stale dialog should
+ * ever be surfaced from history.
  */
 function findUnresolvedPermission(
   events: RuntimeEvent[],
+  authorizationLevel?: AuthorizationLevel,
 ): RuntimeEvent | undefined {
+  if (authorizationLevel === "full") {
+    return undefined;
+  }
   const resolvedIds = new Set<string>(
     events
       .filter((e) => e.type === "permission_resolved")
@@ -160,7 +169,10 @@ export function workbenchReducer(
         checkpoints: action.snapshot.checkpoints,
         timeline: action.snapshot.events,
         plan: action.snapshot.plan,
-        pendingPermission: findUnresolvedPermission(action.snapshot.events),
+        pendingPermission: findUnresolvedPermission(
+          action.snapshot.events,
+          action.app.authorization_level,
+        ),
         error: "",
         errorDiagnostic: undefined,
       };
@@ -181,7 +193,10 @@ export function workbenchReducer(
         checkpoints: action.snapshot.checkpoints,
         timeline: action.snapshot.events,
         plan: action.snapshot.plan,
-        pendingPermission: findUnresolvedPermission(action.snapshot.events),
+        pendingPermission: findUnresolvedPermission(
+          action.snapshot.events,
+          state.app?.authorization_level,
+        ),
       };
     case "set_logs":
       return { ...state, logs: action.logs };
@@ -245,7 +260,10 @@ export function workbenchReducer(
         checkpoints: action.snapshot.checkpoints,
         timeline: action.snapshot.events,
         plan: action.snapshot.plan,
-        pendingPermission: findUnresolvedPermission(action.snapshot.events),
+        pendingPermission: findUnresolvedPermission(
+          action.snapshot.events,
+          action.app.authorization_level,
+        ),
       };
     default:
       return state;
