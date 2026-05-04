@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api as defaultApi, type ApiClient } from "../../ipc";
 import { t } from "../../i18n";
-import type { FileEntry } from "../../types";
+import type { FileContent, FileEntry } from "../../types";
 
 type DirRef = {
   expanded: Set<string>;
@@ -140,7 +140,11 @@ export function FilesPanel({
 }: {
   projectPath: string;
   onOpenFile: (file: FileEntry) => void;
-  onSaveFile: (path: string, content: string, hash: string) => void;
+  onSaveFile: (
+    path: string,
+    content: string,
+    hash: string,
+  ) => Promise<FileContent>;
   /** @internal Injected for testing; defaults to the real ipc client. */
   api?: ApiClient;
 }) {
@@ -330,10 +334,25 @@ export function FilesPanel({
   );
 
   /* -- save the current file --------------------------------------------- */
-  const handleSave = useCallback(() => {
+  const handleSave = useCallback(async () => {
     if (!selectedPath || !dirty) return;
-    onSaveFile(selectedPath, fileDraft, fileHash);
-    setFileContent(fileDraft);
+    const seq = loadSeqRef.current;
+    setEditorBusy(true);
+    setEditorError(undefined);
+    try {
+      const result = await onSaveFile(selectedPath, fileDraft, fileHash);
+      if (seq !== loadSeqRef.current) return;
+      setFileContent(result.content);
+      setFileDraft(result.content);
+      setFileHash(result.hash);
+    } catch (err) {
+      if (seq !== loadSeqRef.current) return;
+      setEditorError(String(err));
+    } finally {
+      if (seq === loadSeqRef.current) {
+        setEditorBusy(false);
+      }
+    }
   }, [selectedPath, dirty, fileDraft, fileHash, onSaveFile]);
 
   /* -- close editor ------------------------------------------------------ */

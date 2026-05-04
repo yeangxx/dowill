@@ -36,7 +36,6 @@ import type {
   PermissionMode,
   RuntimeEvent,
   SessionSummary,
-  ThemeMode,
 } from "./types";
 import { isConversationMessage } from "./components/chat/ChatMessage";
 import {
@@ -51,6 +50,13 @@ import {
   type ListenRuntimeEvent,
 } from "./runtimeEvents";
 import { findSessionById } from "./utils";
+import {
+  attachmentFromPath,
+  isActiveRunError,
+  isNearScrollBottom,
+  syncNativeWindowTheme,
+} from "./workbench/controllerUtils";
+import { useRuntimeEvents } from "./workbench/useRuntimeEvents";
 
 interface WorkbenchControllerOptions {
   api?: ApiClient;
@@ -215,6 +221,18 @@ export function useWorkbenchController({
     persistProjectRegistry(projectRegistry);
   }, [projectRegistry]);
 
+  const handleRuntimeEvent = useRuntimeEvents({
+    dispatch,
+    setStreamingText,
+    setSubmittingMessage,
+    setRunActive,
+    refreshRuntimeState,
+    refreshSnapshot,
+    refreshFiles,
+    explainErrorFromEvent,
+    stateRef,
+  });
+
   useEffect(() => {
     let unlisten: UnlistenFn | undefined;
     let disposed = false;
@@ -283,48 +301,6 @@ export function useWorkbenchController({
     el.scrollTop = el.scrollHeight;
   }, [visibleMessages, streamingText]);
 
-  async function handleRuntimeEvent(event: RuntimeEvent) {
-    // text_delta events are handled entirely by local streamingText state.
-    // Dispatching them to the reducer creates a new state.timeline array on
-    // every token (~20/s), causing the entire component tree to re-render.
-    if (event.type === "text_delta") {
-      const payload = event.payload as { text?: string };
-      if (payload.text) setStreamingText((prev) => prev + payload.text);
-      return;
-    }
-    dispatch({ type: "runtime_event", event });
-    if (event.type === "run_started") {
-      setSubmittingMessage(false);
-      setRunActive(true);
-      await refreshRuntimeState();
-    }
-    if (event.type === "permission_request") {
-      setSubmittingMessage(false);
-    }
-    if (
-      [
-        "assistant_message_completed",
-        "tool_result",
-        "usage_updated",
-        "checkpoint_created",
-        "file_change",
-      ].includes(event.type)
-    ) {
-      await refreshSnapshot();
-    }
-    if (event.type === "file_change") {
-      await refreshFiles(stateRef.current.currentDirectory);
-    }
-    if (["error", "interrupted", "cancelled", "done"].includes(event.type)) {
-      setRunActive(false);
-      setStreamingText("");
-      if (["error", "interrupted"].includes(event.type)) {
-        await explainErrorFromEvent(event);
-      }
-      await refreshRuntimeState();
-    }
-  }
-
   async function runAction(action: () => Promise<unknown>) {
     dispatch({ type: "set_busy", busy: true });
     dispatch({ type: "clear_error" });
@@ -360,16 +336,6 @@ export function useWorkbenchController({
   async function explainErrorFromEvent(event: RuntimeEvent) {
     const payload = event.payload as { message?: string; error?: string };
     await explainError(payload.error ?? payload.message ?? event.type);
-  }
-
-  function isActiveRunError(error: unknown) {
-    const message = error instanceof Error ? error.message : String(error);
-    const lower = message.toLowerCase();
-    return (
-      lower.includes("active run") ||
-      lower.includes("already has an active") ||
-      lower.includes("already in progress")
-    );
   }
 
   async function refreshSnapshot() {
@@ -1128,23 +1094,4 @@ export function useWorkbenchController({
     addProject,
     setInspectorTab,
   };
-}
-
-function attachmentFromPath(path: string): PendingAttachment {
-  const normalized = path.replaceAll("\\", "/");
-  const name = normalized.split("/").filter(Boolean).at(-1) ?? path;
-  return { path, name };
-}
-
-async function syncNativeWindowTheme(theme: ThemeMode) {
-  try {
-    const { getCurrentWindow } = await import("@tauri-apps/api/window");
-    await getCurrentWindow().setTheme(theme);
-  } catch {
-    // Browser tests and unsupported shells do not expose Tauri window APIs.
-  }
-}
-
-function isNearScrollBottom(el: HTMLElement, threshold = 160) {
-  return el.scrollHeight - el.scrollTop - el.clientHeight < threshold;
 }

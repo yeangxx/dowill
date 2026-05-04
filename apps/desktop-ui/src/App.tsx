@@ -119,9 +119,9 @@ export function App({ api = defaultApi, listenRuntimeEvent }: AppProps) {
     <FilesPanel
       projectPath={activeProjectPath}
       onOpenFile={openFile}
-      onSaveFile={(path, content, hash) => {
-        void api.directSaveFile(path, content, hash);
-      }}
+      onSaveFile={(path, content, hash) =>
+        api.directSaveFile(path, content, hash)
+      }
       api={api}
     />
   ) : state.activeInspectorTab === "changes" ? (

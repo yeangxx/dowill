@@ -2066,13 +2066,17 @@ fn summary_for(session: &Session) -> SessionSummary {
             .iter()
             .find(|m| m.message.role == MessageRole::User)
             .and_then(|m| m.message.content.clone())
-            .map(|content| {
-                if content.len() > 80 {
-                    format!("{}...", &content[..80])
-                } else {
-                    content
-                }
-            }),
+            .map(|content| truncate_chars_with_ellipsis(&content, 80)),
+    }
+}
+
+fn truncate_chars_with_ellipsis(content: &str, max_chars: usize) -> String {
+    let mut chars = content.chars();
+    let truncated: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{truncated}...")
+    } else {
+        content.to_owned()
     }
 }
 
@@ -2608,6 +2612,33 @@ mod tests {
             .unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].message_count, 1);
+    }
+
+    #[tokio::test]
+    async fn session_summary_truncates_multibyte_first_message_by_chars() {
+        let dir = tempdir().unwrap();
+        let store = LocalSessionStore::new(dir.path()).unwrap();
+        let mut session = store
+            .create_session(CreateSession {
+                project_path: "project-a".to_owned(),
+                model_name: "gpt-test".to_owned(),
+            })
+            .await
+            .unwrap();
+        session.messages.push(user_message(&"你".repeat(81)));
+        store.save_session(&session).unwrap();
+
+        let listed = store
+            .list_sessions(SessionQuery {
+                project_path: Some("project-a".to_owned()),
+                limit: Some(10),
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(listed.len(), 1);
+        let expected = format!("{}...", "你".repeat(80));
+        assert_eq!(listed[0].first_message.as_deref(), Some(expected.as_str()));
     }
 
     #[tokio::test]
