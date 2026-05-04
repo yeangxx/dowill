@@ -1503,20 +1503,51 @@ fn should_retry_progress_narration(completion: &ModelCompletion) -> bool {
     looks_like_progress_narration(content)
 }
 
-/// Detect progress narration using semantic signals instead of keyword lists.
-///
-/// A model response is progress narration when it describes intent or narrates
-/// actions without actually calling a tool. The universal semantic signals are:
-/// - Non-empty text (the model said something).
-/// - No question mark (the model is not asking the user anything).
-/// - No tool calls (caller already checks this before invoking).
-///
-/// Under these conditions the model should have called a tool instead of
-/// describing what it plans to do, so the agent loop retries with a follow-up
-/// hint and switches to `tool_choice=Required`.
+/// Detect progress narration narrowly enough that normal chat answers remain
+/// terminal. The retry path is only for responses that describe an imminent
+/// workspace action without calling a tool.
 fn looks_like_progress_narration(content: &str) -> bool {
     let trimmed = content.trim();
-    !trimmed.is_empty() && !trimmed.contains('?') && !trimmed.contains('？')
+    if trimmed.is_empty() || trimmed.contains('?') || trimmed.contains('？') {
+        return false;
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+    let english_intent = contains_any(
+        &lower,
+        &[
+            "i'll",
+            "i will",
+            "i'm going to",
+            "i am going to",
+            "let me",
+            "starting",
+            "first,",
+            "next,",
+        ],
+    );
+    let english_action = contains_any(
+        &lower,
+        &[
+            "inspect", "check", "read", "open", "list", "search", "run", "execute", "modify",
+            "edit", "write", "create", "update", "test", "build", "look at",
+        ],
+    );
+
+    let chinese_intent = contains_any(trimmed, &["我将", "我先", "先", "接下来", "让我", "开始"]);
+    let chinese_action = contains_any(
+        trimmed,
+        &[
+            "检查", "检测", "查看", "读取", "打开", "搜索", "运行", "执行", "修改", "编辑", "写入",
+            "创建", "更新", "测试", "构建",
+        ],
+    );
+
+    (english_intent && english_action) || (chinese_intent && chinese_action)
+}
+
+fn contains_any(haystack: &str, needles: &[&str]) -> bool {
+    needles.iter().any(|needle| haystack.contains(needle))
 }
 
 fn history_window_size(strategy: ContextTrimStrategy) -> usize {
@@ -2193,6 +2224,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn run_agent_does_not_retry_plain_answer_without_question_mark() {
+        let session_store = Arc::new(MockSessionStore::default());
+        let transport = Arc::new(CapturingTransport::default());
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let runtime = AgentRuntime::new(
+            Arc::new(RecordingModel {
+                runs: Mutex::new(vec![vec![ModelEvent::Done(completion(
+                    "I do not have an age because I am an AI assistant.",
+                    "stop",
+                    Vec::new(),
+                ))]]),
+                requests: requests.clone(),
+            }),
+            session_store.clone(),
+            Arc::new(MockTools),
+            Arc::new(AllowPermissions),
+            transport,
+            RuntimeConfig::default(),
+        );
+
+        let outcome = runtime
+            .run_agent(run_request(), CancellationToken::new())
+            .await
+            .unwrap();
+
+        assert_eq!(
+            outcome
+                .message
+                .as_ref()
+                .and_then(|message| message.content.as_deref()),
+            Some("I do not have an age because I am an AI assistant.")
+        );
+        assert_eq!(requests.lock().unwrap().len(), 1);
+        let persisted = session_store
+            .load_session(SessionId::from("session-1"))
+            .await
+            .unwrap();
+        assert_eq!(persisted.messages.len(), 2);
+        assert_eq!(persisted.messages[0].message.role, MessageRole::User);
+        assert_eq!(persisted.messages[1].message.role, MessageRole::Assistant);
+    }
+
+    #[test]
+    fn progress_narration_detection_allows_plain_answers() {
+        assert!(!looks_like_progress_narration(
+            "I do not have an age because I am an AI assistant."
+        ));
+        assert!(!looks_like_progress_narration(
+            "我没有真实年龄，因为我是一个 AI 助手。"
+        ));
+        assert!(looks_like_progress_narration(
+            "I'll inspect the README first."
+        ));
+        assert!(looks_like_progress_narration("我先检查项目文件。"));
+    }
+
+    #[tokio::test]
     async fn run_agent_retries_progress_narration_without_tool_call() {
         let session_store = Arc::new(MockSessionStore::default());
         let transport = Arc::new(CapturingTransport::default());
@@ -2200,7 +2288,7 @@ mod tests {
         let runtime = runtime_with_tools(
             vec![
                 vec![ModelEvent::Done(completion(
-                    "开始初始化。先检测 npm。",
+                    "I'll inspect the workspace first by checking npm.",
                     "stop",
                     Vec::new(),
                 ))],
@@ -2258,7 +2346,7 @@ mod tests {
             Arc::new(RecordingModel {
                 runs: Mutex::new(vec![
                     vec![ModelEvent::Done(completion(
-                        "根目录看起来为空。先生成基础文件。",
+                        "I'll inspect the project first by checking npm.",
                         "stop",
                         Vec::new(),
                     ))],
@@ -2347,27 +2435,27 @@ mod tests {
         let runtime = runtime_with_model(
             vec![
                 vec![ModelEvent::Done(completion(
-                    "开始初始化。先检测 npm。",
+                    "I'll inspect the workspace first by checking npm.",
                     "stop",
                     Vec::new(),
                 ))],
                 vec![ModelEvent::Done(completion(
-                    "开始初始化。先检测 npm。",
+                    "I'll inspect the workspace first by checking npm.",
                     "stop",
                     Vec::new(),
                 ))],
                 vec![ModelEvent::Done(completion(
-                    "开始初始化。先检测 npm。",
+                    "I'll inspect the workspace first by checking npm.",
                     "stop",
                     Vec::new(),
                 ))],
                 vec![ModelEvent::Done(completion(
-                    "开始初始化。先检测 npm。",
+                    "I'll inspect the workspace first by checking npm.",
                     "stop",
                     Vec::new(),
                 ))],
                 vec![ModelEvent::Done(completion(
-                    "开始初始化。先检测 npm。",
+                    "I'll inspect the workspace first by checking npm.",
                     "stop",
                     Vec::new(),
                 ))],
