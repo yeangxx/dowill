@@ -1,7 +1,7 @@
 import type React from "react";
 import { MarkdownMessage } from "./MarkdownMessage";
 import { MessageActions } from "./MessageActions";
-import type { SessionMessage } from "../../types";
+import type { MessageAttachment, SessionMessage } from "../../types";
 
 export function ChatMessage({
   message,
@@ -21,15 +21,21 @@ export function ChatMessage({
   const content = normalizeMessageText(message.content);
 
   if (isUser) {
+    const attachments = message.attachments ?? [];
     return (
       <article
         id={`msg-${message.timestamp}`}
         className="content-card content-card-user"
       >
         <div className="content-card-user-inner">
-          <div className="content-card-user-body">
-            <UserMessageContent text={content} />
-          </div>
+          {content ? (
+            <div className="content-card-user-body">
+              <UserMessageContent text={content} />
+            </div>
+          ) : null}
+          {attachments.length > 0 ? (
+            <AttachmentList attachments={attachments} align="end" />
+          ) : null}
           <div className="content-card-user-actions">
             <button
               type="button"
@@ -64,6 +70,9 @@ export function ChatMessage({
       </div>
       <div className="content-card-body">
         <MarkdownMessage text={content} />
+        {(message.attachments ?? []).length > 0 ? (
+          <AttachmentList attachments={message.attachments ?? []} />
+        ) : null}
       </div>
     </article>
   );
@@ -120,6 +129,33 @@ function UserMessageContent({ text }: { text: string }) {
     key++;
   }
   return <>{parts}</>;
+}
+
+function AttachmentList({
+  attachments,
+  align = "start",
+}: {
+  attachments: MessageAttachment[];
+  align?: "start" | "end";
+}) {
+  return (
+    <div className={`message-attachments message-attachments-${align}`}>
+      {attachments.map((attachment) => (
+        <span key={attachment.id} className="message-attachment">
+          <span>{attachment.name}</span>
+          <small>
+            {attachment.kind} · {formatBytes(attachment.size)}
+          </small>
+        </span>
+      ))}
+    </div>
+  );
+}
+
+function formatBytes(bytes: number) {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
 function renderInlineContent(text: string, baseKey: number): React.ReactNode[] {

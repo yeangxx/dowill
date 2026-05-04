@@ -2,15 +2,19 @@
 
 use async_stream::stream;
 use async_trait::async_trait;
+use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 use futures_core::Stream;
 use futures_util::{stream as futures_stream, StreamExt};
 use opend_protocol::{
-    Message, MessageRole, TokenUsage, ToolCall, ToolCallId, ToolCallInfo, ToolDefinition,
+    Message, MessageAttachment, MessageAttachmentKind, MessageRole, TokenUsage, ToolCall,
+    ToolCallId, ToolCallInfo, ToolDefinition,
 };
 use reqwest::{Method, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
-use std::{collections::BTreeMap, collections::BTreeSet, fmt, pin::Pin, time::Duration};
+use std::{
+    collections::BTreeMap, collections::BTreeSet, fmt, fs, path::Path, pin::Pin, time::Duration,
+};
 use thiserror::Error;
 use tokio::time::sleep;
 use tokio_util::sync::CancellationToken;
@@ -120,6 +124,7 @@ pub trait ModelProvider: Send + Sync {
         let mut request = ModelRequest::new(vec![Message {
             role: MessageRole::User,
             content: Some("Reply with ok.".to_owned()),
+            attachments: Vec::new(),
             tool_calls: Vec::new(),
             tool_call_id: None,
         }]);
@@ -322,6 +327,7 @@ impl ModelProvider for OpenAICompatibleProvider {
         let mut request = ModelRequest::new(vec![Message {
             role: MessageRole::User,
             content: Some("Reply with ok.".to_owned()),
+            attachments: Vec::new(),
             tool_calls: Vec::new(),
             tool_call_id: None,
         }]);
@@ -552,6 +558,7 @@ impl HttpTemplateProvider {
         let message = Message {
             role: MessageRole::Assistant,
             content: text,
+            attachments: Vec::new(),
             tool_calls,
             tool_call_id: None,
         };
@@ -745,6 +752,7 @@ impl ModelProvider for OpenAIResponsesProvider {
         let mut request = ModelRequest::new(vec![Message {
             role: MessageRole::User,
             content: Some("Reply with ok.".to_owned()),
+            attachments: Vec::new(),
             tool_calls: Vec::new(),
             tool_call_id: None,
         }]);
@@ -835,10 +843,31 @@ fn responses_input_items(message: &Message) -> Vec<Value> {
             };
             vec![json!({
                 "role": role,
-                "content": message.content.clone().unwrap_or_default(),
+                "content": responses_content(message),
             })]
         }
     }
+}
+
+fn responses_content(message: &Message) -> Value {
+    if message.attachments.is_empty() {
+        return Value::String(message.content.clone().unwrap_or_default());
+    }
+    Value::Array(
+        prepared_content_parts(message)
+            .into_iter()
+            .map(|part| match part {
+                PreparedContentPart::Text(text) => json!({"type": "input_text", "text": text}),
+                PreparedContentPart::Image {
+                    mime_type,
+                    data_base64,
+                } => json!({
+                    "type": "input_image",
+                    "image_url": data_url(&mime_type, &data_base64),
+                }),
+            })
+            .collect(),
+    )
 }
 
 fn responses_tool(tool: &ToolDefinition) -> Value {
@@ -1189,6 +1218,7 @@ impl ResponsesStreamState {
                 } else {
                     Some(self.content.clone())
                 },
+                attachments: Vec::new(),
                 tool_calls,
                 tool_call_id: None,
             },
@@ -1608,6 +1638,7 @@ impl OpenAIStreamState {
                 } else {
                     Some(self.content)
                 },
+                attachments: Vec::new(),
                 tool_calls,
                 tool_call_id: None,
             },
@@ -1712,6 +1743,96 @@ fn parse_tool_call_info(info: &ToolCallInfo) -> ModelResult<ToolCall> {
     })
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PreparedContentPart {
+    Text(String),
+    Image {
+        mime_type: String,
+        data_base64: String,
+    },
+}
+
+fn prepared_content_parts(message: &Message) -> Vec<PreparedContentPart> {
+    let mut parts = Vec::new();
+    if let Some(content) = &message.content {
+        if !content.is_empty() {
+            parts.push(PreparedContentPart::Text(content.clone()));
+        }
+    }
+    for attachment in &message.attachments {
+        parts.extend(prepared_attachment_parts(attachment));
+    }
+    if parts.is_empty() {
+        parts.push(PreparedContentPart::Text(String::new()));
+    }
+    parts
+}
+
+fn prepared_attachment_parts(attachment: &MessageAttachment) -> Vec<PreparedContentPart> {
+    match attachment.kind {
+        MessageAttachmentKind::Text => {
+            if let Some(text) = read_attachment_text(attachment) {
+                vec![PreparedContentPart::Text(format!(
+                    "[attachment: {} type={} size={} sha256={}]\n{}",
+                    attachment.name, attachment.mime_type, attachment.size, attachment.sha256, text
+                ))]
+            } else {
+                vec![PreparedContentPart::Text(attachment_metadata_text(
+                    attachment,
+                    Some("text content unavailable"),
+                ))]
+            }
+        }
+        MessageAttachmentKind::Image if is_supported_image_mime(&attachment.mime_type) => {
+            if let Some(bytes) = read_attachment_bytes(attachment) {
+                vec![PreparedContentPart::Image {
+                    mime_type: attachment.mime_type.clone(),
+                    data_base64: BASE64_STANDARD.encode(bytes),
+                }]
+            } else {
+                vec![PreparedContentPart::Text(attachment_metadata_text(
+                    attachment,
+                    Some("image content unavailable"),
+                ))]
+            }
+        }
+        _ => vec![PreparedContentPart::Text(attachment_metadata_text(
+            attachment,
+            Some("binary content omitted"),
+        ))],
+    }
+}
+
+fn read_attachment_bytes(attachment: &MessageAttachment) -> Option<Vec<u8>> {
+    let path = attachment.local_path.as_deref()?;
+    fs::read(Path::new(path)).ok()
+}
+
+fn read_attachment_text(attachment: &MessageAttachment) -> Option<String> {
+    String::from_utf8(read_attachment_bytes(attachment)?).ok()
+}
+
+fn attachment_metadata_text(attachment: &MessageAttachment, note: Option<&str>) -> String {
+    let note = note
+        .map(|value| format!(" note={value}"))
+        .unwrap_or_default();
+    format!(
+        "[attachment: {} type={} size={} sha256={}{}]",
+        attachment.name, attachment.mime_type, attachment.size, attachment.sha256, note
+    )
+}
+
+fn is_supported_image_mime(mime_type: &str) -> bool {
+    matches!(
+        mime_type,
+        "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+    )
+}
+
+fn data_url(mime_type: &str, data_base64: &str) -> String {
+    format!("data:{mime_type};base64,{data_base64}")
+}
+
 fn openai_message(message: &Message) -> Value {
     let role = match &message.role {
         MessageRole::System => "system",
@@ -1722,7 +1843,7 @@ fn openai_message(message: &Message) -> Value {
 
     let mut value = json!({
         "role": role,
-        "content": message.content.clone().unwrap_or_default(),
+        "content": openai_content(message),
     });
 
     if !message.tool_calls.is_empty() {
@@ -1748,6 +1869,27 @@ fn openai_message(message: &Message) -> Value {
     }
 
     value
+}
+
+fn openai_content(message: &Message) -> Value {
+    if message.attachments.is_empty() {
+        return Value::String(message.content.clone().unwrap_or_default());
+    }
+    Value::Array(
+        prepared_content_parts(message)
+            .into_iter()
+            .map(|part| match part {
+                PreparedContentPart::Text(text) => json!({"type": "text", "text": text}),
+                PreparedContentPart::Image {
+                    mime_type,
+                    data_base64,
+                } => json!({
+                    "type": "image_url",
+                    "image_url": {"url": data_url(&mime_type, &data_base64)},
+                }),
+            })
+            .collect(),
+    )
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2158,7 +2300,7 @@ impl AnthropicProvider {
                 MessageRole::User => {
                     conversation.push(json!({
                         "role": "user",
-                        "content": message.content.clone().unwrap_or_default(),
+                        "content": anthropic_content(message),
                     }));
                 }
             }
@@ -2267,6 +2409,7 @@ impl ModelProvider for AnthropicProvider {
         let mut request = ModelRequest::new(vec![Message {
             role: MessageRole::User,
             content: Some("Reply with ok.".to_owned()),
+            attachments: Vec::new(),
             tool_calls: Vec::new(),
             tool_call_id: None,
         }]);
@@ -2310,6 +2453,31 @@ fn anthropic_tool_choice(choice: ToolChoice) -> Value {
         ToolChoice::Auto => json!({"type": "auto"}),
         ToolChoice::Required => json!({"type": "any"}),
     }
+}
+
+fn anthropic_content(message: &Message) -> Value {
+    if message.attachments.is_empty() {
+        return Value::String(message.content.clone().unwrap_or_default());
+    }
+    Value::Array(
+        prepared_content_parts(message)
+            .into_iter()
+            .map(|part| match part {
+                PreparedContentPart::Text(text) => json!({"type": "text", "text": text}),
+                PreparedContentPart::Image {
+                    mime_type,
+                    data_base64,
+                } => json!({
+                    "type": "image",
+                    "source": {
+                        "type": "base64",
+                        "media_type": mime_type,
+                        "data": data_base64,
+                    },
+                }),
+            })
+            .collect(),
+    )
 }
 
 fn stream_anthropic_chunks(
@@ -2627,6 +2795,7 @@ impl AnthropicStreamState {
                 } else {
                     Some(self.content.clone())
                 },
+                attachments: Vec::new(),
                 tool_calls,
                 tool_call_id: None,
             },
@@ -2641,6 +2810,35 @@ mod tests {
     use super::*;
     use opend_protocol::{PermissionLevel, ToolCallId};
 
+    fn user_message(content: &str, attachments: Vec<MessageAttachment>) -> Message {
+        Message {
+            role: MessageRole::User,
+            content: Some(content.to_owned()),
+            attachments,
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        }
+    }
+
+    fn test_attachment(
+        id: &str,
+        name: &str,
+        mime_type: &str,
+        kind: MessageAttachmentKind,
+        local_path: Option<&Path>,
+    ) -> MessageAttachment {
+        MessageAttachment {
+            id: id.to_owned(),
+            name: name.to_owned(),
+            mime_type: mime_type.to_owned(),
+            kind,
+            size: 3,
+            sha256: "abc123".to_owned(),
+            storage_path: format!("attachments/session/{id}/{name}"),
+            local_path: local_path.map(|path| path.display().to_string()),
+        }
+    }
+
     #[test]
     fn request_body_maps_messages_and_tools_to_chat_completions_shape() {
         let provider =
@@ -2651,12 +2849,14 @@ mod tests {
                 Message {
                     role: MessageRole::User,
                     content: Some("hello".to_owned()),
+                    attachments: Vec::new(),
                     tool_calls: Vec::new(),
                     tool_call_id: None,
                 },
                 Message {
                     role: MessageRole::Tool,
                     content: Some("ok".to_owned()),
+                    attachments: Vec::new(),
                     tool_calls: Vec::new(),
                     tool_call_id: Some(ToolCallId::from("call-1")),
                 },
@@ -2683,6 +2883,113 @@ mod tests {
     }
 
     #[test]
+    fn chat_completions_request_body_maps_attachment_content_blocks() {
+        let dir = tempfile::tempdir().unwrap();
+        let image_path = dir.path().join("pixel.png");
+        fs::write(&image_path, [1_u8, 2, 3]).unwrap();
+        let provider =
+            OpenAICompatibleProvider::new(OpenAICompatibleConfig::new("sk-test", "gpt-test"))
+                .unwrap();
+        let request = ModelRequest::new(vec![user_message(
+            "inspect",
+            vec![
+                test_attachment(
+                    "image-1",
+                    "pixel.png",
+                    "image/png",
+                    MessageAttachmentKind::Image,
+                    Some(&image_path),
+                ),
+                test_attachment(
+                    "binary-1",
+                    "report.pdf",
+                    "application/pdf",
+                    MessageAttachmentKind::Binary,
+                    None,
+                ),
+            ],
+        )]);
+
+        let body = provider.request_body(&request);
+        let content = body["messages"][0]["content"].as_array().unwrap();
+
+        assert_eq!(content[0], json!({"type": "text", "text": "inspect"}));
+        assert_eq!(content[1]["type"], "image_url");
+        assert_eq!(content[1]["image_url"]["url"], "data:image/png;base64,AQID");
+        assert_eq!(content[2]["type"], "text");
+        assert!(content[2]["text"]
+            .as_str()
+            .unwrap()
+            .contains("binary content omitted"));
+    }
+
+    #[test]
+    fn responses_request_body_maps_attachment_content_blocks() {
+        let dir = tempfile::tempdir().unwrap();
+        let image_path = dir.path().join("pixel.png");
+        fs::write(&image_path, [1_u8, 2, 3]).unwrap();
+        let provider =
+            OpenAIResponsesProvider::new(OpenAIResponsesConfig::new("sk-test", "gpt-test"))
+                .unwrap();
+        let request = ModelRequest::new(vec![user_message(
+            "inspect",
+            vec![test_attachment(
+                "image-1",
+                "pixel.png",
+                "image/png",
+                MessageAttachmentKind::Image,
+                Some(&image_path),
+            )],
+        )]);
+
+        let body = provider.build_request_body(&request, true);
+        let content = body["input"][0]["content"].as_array().unwrap();
+
+        assert_eq!(content[0], json!({"type": "input_text", "text": "inspect"}));
+        assert_eq!(content[1]["type"], "input_image");
+        assert_eq!(content[1]["image_url"], "data:image/png;base64,AQID");
+    }
+
+    #[test]
+    fn custom_http_messages_placeholder_uses_openai_attachment_shape() {
+        let provider = HttpTemplateProvider::new(HttpTemplateConfig {
+            api_key: "sk-test".to_owned(),
+            model: "custom-test".to_owned(),
+            api_base: "https://example.test/v1".to_owned(),
+            timeout: Duration::from_secs(1),
+            stream_chunk_timeout: Duration::from_secs(1),
+            max_retries: 0,
+            request: HttpRequestTemplate {
+                method: "POST".to_owned(),
+                url: "{{api_base}}/chat".to_owned(),
+                headers: BTreeMap::new(),
+                body: json!({"messages": "{{messages}}"}),
+            },
+            response: HttpResponseTemplate::default(),
+        })
+        .unwrap();
+        let request = ModelRequest::new(vec![user_message(
+            "inspect",
+            vec![test_attachment(
+                "binary-1",
+                "report.pdf",
+                "application/pdf",
+                MessageAttachmentKind::Binary,
+                None,
+            )],
+        )]);
+
+        let rendered = provider.render_request(&request).unwrap();
+        let content = rendered.body["messages"][0]["content"].as_array().unwrap();
+
+        assert_eq!(content[0], json!({"type": "text", "text": "inspect"}));
+        assert!(content[1]["text"]
+            .as_str()
+            .unwrap()
+            .contains("binary content omitted"));
+    }
+
+    #[test]
     fn request_body_serializes_required_tool_choice() {
         let provider =
             OpenAICompatibleProvider::new(OpenAICompatibleConfig::new("sk-test", "gpt-test"))
@@ -2691,6 +2998,7 @@ mod tests {
             messages: vec![Message {
                 role: MessageRole::User,
                 content: Some("hello".to_owned()),
+                attachments: Vec::new(),
                 tool_calls: Vec::new(),
                 tool_call_id: None,
             }],
@@ -2834,6 +3142,7 @@ mod tests {
             messages: vec![Message {
                 role: MessageRole::User,
                 content: Some("ping".to_owned()),
+                attachments: Vec::new(),
                 tool_calls: Vec::new(),
                 tool_call_id: None,
             }],
@@ -2901,6 +3210,7 @@ mod tests {
             message: Message {
                 role: MessageRole::Assistant,
                 content: None,
+                attachments: Vec::new(),
                 tool_calls: vec![ToolCallInfo {
                     id: ToolCallId::from("call-1"),
                     call_id: None,
@@ -2936,18 +3246,21 @@ mod tests {
                 Message {
                     role: MessageRole::System,
                     content: Some("You are helpful.".to_owned()),
+                    attachments: Vec::new(),
                     tool_calls: Vec::new(),
                     tool_call_id: None,
                 },
                 Message {
                     role: MessageRole::User,
                     content: Some("hello".to_owned()),
+                    attachments: Vec::new(),
                     tool_calls: Vec::new(),
                     tool_call_id: None,
                 },
                 Message {
                     role: MessageRole::Assistant,
                     content: Some("hi there".to_owned()),
+                    attachments: Vec::new(),
                     tool_calls: Vec::new(),
                     tool_call_id: None,
                 },
@@ -2976,6 +3289,37 @@ mod tests {
     }
 
     #[test]
+    fn anthropic_request_body_maps_attachment_content_blocks() {
+        let dir = tempfile::tempdir().unwrap();
+        let image_path = dir.path().join("pixel.png");
+        fs::write(&image_path, [1_u8, 2, 3]).unwrap();
+        let provider = AnthropicProvider::new(AnthropicConfig::new(
+            "sk-ant-test",
+            "claude-sonnet-4-20250514",
+        ))
+        .unwrap();
+        let request = ModelRequest::new(vec![user_message(
+            "inspect",
+            vec![test_attachment(
+                "image-1",
+                "pixel.png",
+                "image/png",
+                MessageAttachmentKind::Image,
+                Some(&image_path),
+            )],
+        )]);
+
+        let body = provider.build_request_body(&request, false);
+        let content = body["messages"][0]["content"].as_array().unwrap();
+
+        assert_eq!(content[0], json!({"type": "text", "text": "inspect"}));
+        assert_eq!(content[1]["type"], "image");
+        assert_eq!(content[1]["source"]["type"], "base64");
+        assert_eq!(content[1]["source"]["media_type"], "image/png");
+        assert_eq!(content[1]["source"]["data"], "AQID");
+    }
+
+    #[test]
     fn anthropic_request_body_maps_tools_with_input_schema() {
         let provider = AnthropicProvider::new(AnthropicConfig::new(
             "sk-ant-test",
@@ -2986,6 +3330,7 @@ mod tests {
             messages: vec![Message {
                 role: MessageRole::User,
                 content: Some("list files".to_owned()),
+                attachments: Vec::new(),
                 tool_calls: Vec::new(),
                 tool_call_id: None,
             }],
@@ -3027,12 +3372,14 @@ mod tests {
                 Message {
                     role: MessageRole::User,
                     content: Some("read README".to_owned()),
+                    attachments: Vec::new(),
                     tool_calls: Vec::new(),
                     tool_call_id: None,
                 },
                 Message {
                     role: MessageRole::Assistant,
                     content: None,
+                    attachments: Vec::new(),
                     tool_calls: vec![ToolCallInfo {
                         id: ToolCallId::from("toolu_123"),
                         call_id: None,
@@ -3044,6 +3391,7 @@ mod tests {
                 Message {
                     role: MessageRole::Tool,
                     content: Some("file contents here".to_owned()),
+                    attachments: Vec::new(),
                     tool_calls: Vec::new(),
                     tool_call_id: Some(ToolCallId::from("toolu_123")),
                 },
@@ -3214,6 +3562,7 @@ mod tests {
             messages: vec![Message {
                 role: MessageRole::User,
                 content: Some("hello".to_owned()),
+                attachments: Vec::new(),
                 tool_calls: Vec::new(),
                 tool_call_id: None,
             }],
@@ -3239,6 +3588,7 @@ mod tests {
         let request = ModelRequest::new(vec![Message {
             role: MessageRole::User,
             content: Some("ping".to_owned()),
+            attachments: Vec::new(),
             tool_calls: Vec::new(),
             tool_call_id: None,
         }]);

@@ -12,13 +12,16 @@ sqlite = ["dep:rusqlite"]
 
 [dependencies]
 async-trait.workspace = true
+base64.workspace = true
 chrono.workspace = true
 opend-core = { path = "../opend-core" }
 opend-protocol = { path = "../opend-protocol" }
 rusqlite = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
+uuid.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

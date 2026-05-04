@@ -1,4 +1,11 @@
-import { useCallback, useEffect, useState } from "react";
+import {
+  forwardRef,
+  useCallback,
+  useEffect,
+  useImperativeHandle,
+  useRef,
+  useState,
+} from "react";
 import { X, Bot, Settings, Shield, Plug, Info } from "lucide-react";
 import { t } from "../../i18n";
 import type {
@@ -40,6 +47,34 @@ function categories(): CategoryItem[] {
   ];
 }
 
+function buildInputFromSnapshot(
+  settings: ProviderSettingsSnapshot,
+  scope: ModelSettingsScope,
+): ProviderSettingsInput {
+  return {
+    scope,
+    active_provider: settings.active_provider,
+    active_model: settings.active_model,
+    providers: settings.providers.map((p) => ({
+      name: p.name,
+      kind: p.kind,
+      api_base: p.api_base,
+      api_key: undefined as string | null | undefined,
+      credential_provider: p.credential_provider,
+      http: p.http,
+      models: p.models.map((m) => ({
+        name: m.name,
+        temperature: m.temperature,
+        max_tokens: m.max_tokens,
+      })),
+    })),
+  };
+}
+
+interface ModelSettingsPanelHandle {
+  buildInput: () => ProviderSettingsInput;
+}
+
 export function SettingsDialog({
   settings,
   scope,
@@ -79,6 +114,33 @@ export function SettingsDialog({
 }) {
   const [activeCategory, setActiveCategory] =
     useState<SettingsCategory>("general");
+  const [maxFileSize, setMaxFileSize] = useState("");
+  const modelSettingsRef = useRef<ModelSettingsPanelHandle>(null);
+  const parsedMaxFileSize = Number(maxFileSize);
+  const canSaveSettings =
+    Boolean(settings) &&
+    Number.isSafeInteger(parsedMaxFileSize) &&
+    parsedMaxFileSize > 0 &&
+    !busy;
+
+  useEffect(() => {
+    setMaxFileSize(
+      settings?.context?.max_file_size
+        ? String(settings.context.max_file_size)
+        : "",
+    );
+  }, [settings?.context?.max_file_size]);
+
+  function handleSaveSettings() {
+    if (!settings || !canSaveSettings) return;
+    const input =
+      modelSettingsRef.current?.buildInput() ??
+      buildInputFromSnapshot(settings, scope);
+    onSave({
+      ...input,
+      context: { max_file_size: parsedMaxFileSize },
+    });
+  }
 
   return (
     <div className="settings-dialog-backdrop" onClick={onClose}>
@@ -106,14 +168,24 @@ export function SettingsDialog({
               {t("projectScope")}
             </button>
           </div>
-          <button
-            type="button"
-            className="dialog-close-btn"
-            onClick={onClose}
-            aria-label={t("close")}
-          >
-            <X size={18} />
-          </button>
+          <div className="settings-dialog-actions">
+            <button
+              type="button"
+              className="command"
+              onClick={handleSaveSettings}
+              disabled={!canSaveSettings}
+            >
+              {t("save")}
+            </button>
+            <button
+              type="button"
+              className="dialog-close-btn"
+              onClick={onClose}
+              aria-label={t("close")}
+            >
+              <X size={18} />
+            </button>
+          </div>
         </div>
 
         {(error || result) && (
@@ -145,34 +217,56 @@ export function SettingsDialog({
           </nav>
 
           <div className="settings-content-panel">
-            {activeCategory === "general" && (
+            <div
+              className="settings-tab-panel"
+              hidden={activeCategory !== "general"}
+            >
               <GeneralSettingsPanel
+                maxFileSize={maxFileSize}
+                maxFileSizeDisabled={!settings}
                 permissionMode={permissionMode}
                 authorizationLevel={authorizationLevel}
                 theme={theme}
                 locale={locale}
+                onMaxFileSizeChange={setMaxFileSize}
                 onPermissionModeChange={onPermissionModeChange}
                 onAuthorizationLevelChange={onAuthorizationLevelChange}
                 onThemeChange={onThemeChange}
                 onLocaleChange={onLocaleChange}
               />
-            )}
-            {activeCategory === "model" && (
+            </div>
+            <div
+              className="settings-tab-panel"
+              hidden={activeCategory !== "model"}
+            >
               <ModelSettingsPanel
+                ref={modelSettingsRef}
                 settings={settings}
                 scope={scope}
                 result={result}
                 busy={busy}
                 error={error}
-                onSave={onSave}
                 onTest={onTest}
               />
-            )}
-            {activeCategory === "security" && <SecuritySettingsPanel />}
-            {activeCategory === "plugins" && <PluginsSettingsPanel />}
-            {activeCategory === "about" && (
+            </div>
+            <div
+              className="settings-tab-panel"
+              hidden={activeCategory !== "security"}
+            >
+              <SecuritySettingsPanel />
+            </div>
+            <div
+              className="settings-tab-panel"
+              hidden={activeCategory !== "plugins"}
+            >
+              <PluginsSettingsPanel />
+            </div>
+            <div
+              className="settings-tab-panel"
+              hidden={activeCategory !== "about"}
+            >
               <AboutSettingsPanel settings={settings} />
-            )}
+            </div>
           </div>
         </div>
       </div>
@@ -181,19 +275,25 @@ export function SettingsDialog({
 }
 
 function GeneralSettingsPanel({
+  maxFileSize,
+  maxFileSizeDisabled,
   permissionMode,
   authorizationLevel,
   theme,
   locale,
+  onMaxFileSizeChange,
   onPermissionModeChange,
   onAuthorizationLevelChange,
   onThemeChange,
   onLocaleChange,
 }: {
+  maxFileSize: string;
+  maxFileSizeDisabled: boolean;
   permissionMode: PermissionMode;
   authorizationLevel: AuthorizationLevel;
   theme: ThemeMode;
   locale: LocaleMode;
+  onMaxFileSizeChange: (value: string) => void;
   onPermissionModeChange: (mode: PermissionMode) => void;
   onAuthorizationLevelChange: (level: AuthorizationLevel) => void;
   onThemeChange: () => void;
@@ -273,28 +373,51 @@ function GeneralSettingsPanel({
             </button>
           </div>
         </label>
+
+        <div className="field settings-wide-field">
+          <label className="field-label" htmlFor="settings-max-file-size">
+            {t("attachmentMaxFileSize")}
+          </label>
+          <input
+            id="settings-max-file-size"
+            type="number"
+            min={1}
+            step={1}
+            inputMode="numeric"
+            value={maxFileSize}
+            onChange={(e) => onMaxFileSizeChange(e.target.value)}
+            disabled={maxFileSizeDisabled}
+          />
+          <span className="item-meta">{t("attachmentMaxFileSizeHelp")}</span>
+        </div>
       </div>
     </div>
   );
 }
 
-function ModelSettingsPanel({
-  settings,
-  scope,
-  result,
-  busy,
-  error,
-  onSave,
-  onTest,
-}: {
+interface ModelSettingsPanelProps {
   settings?: ProviderSettingsSnapshot;
   scope: ModelSettingsScope;
   result: string;
   busy: boolean;
   error: string;
-  onSave: (input: ProviderSettingsInput) => void;
   onTest: (input: ProviderSettingsInput) => void;
-}) {
+}
+
+const ModelSettingsPanel = forwardRef<
+  ModelSettingsPanelHandle,
+  ModelSettingsPanelProps
+>(function ModelSettingsPanel(
+  {
+    settings,
+    scope,
+    result,
+    busy,
+    error,
+    onTest,
+  },
+  ref,
+) {
   const [providers, setProviders] = useState<ProviderDraft[]>([]);
   const [activeProvider, setActiveProvider] = useState<string>();
   const [activeModel, setActiveModel] = useState<string>();
@@ -449,11 +572,11 @@ function ModelSettingsPanel({
     }
   }
 
-  function buildInput(
-    testProvider?: string,
-    testModel?: string,
-  ): ProviderSettingsInput {
-    return {
+  const buildInput = useCallback(
+    (
+      testProvider?: string,
+      testModel?: string,
+    ): ProviderSettingsInput => ({
       scope,
       active_provider: testProvider ?? activeProvider,
       active_model: testModel ?? activeModel,
@@ -470,12 +593,11 @@ function ModelSettingsPanel({
           max_tokens: m.max_tokens,
         })),
       })),
-    };
-  }
+    }),
+    [activeModel, activeProvider, apiKeyEdits, providers, scope],
+  );
 
-  function handleSave() {
-    onSave(buildInput());
-  }
+  useImperativeHandle(ref, () => ({ buildInput }), [buildInput]);
 
   function handleTest() {
     const testProvider =
@@ -515,14 +637,6 @@ function ModelSettingsPanel({
             disabled={busy}
           >
             {t("testConnection")}
-          </button>
-          <button
-            type="button"
-            className="command"
-            onClick={handleSave}
-            disabled={busy}
-          >
-            {t("save")}
           </button>
         </div>
       </div>
@@ -575,7 +689,7 @@ function ModelSettingsPanel({
       </div>
     </div>
   );
-}
+});
 
 function SecuritySettingsPanel() {
   return (

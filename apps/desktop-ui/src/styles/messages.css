@@ -89,6 +89,17 @@
     word-break: break-word;
 }
 
+.message-attachments {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: 8px;
+}
+
+.message-attachments-end {
+    justify-content: flex-end;
+}
+
 [data-theme="dark"] .content-card-user-body {
     background: color-mix(in srgb, var(--panel-muted) 80%, transparent);
 }

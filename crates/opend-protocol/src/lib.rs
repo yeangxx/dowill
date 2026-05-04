@@ -26,7 +26,7 @@ pub use event::{
 };
 pub use ids::{ChangeId, CheckpointId, EventId, RequestId, RunId, SessionId, ToolCallId};
 pub use mcp::{McpAdapterConfig, McpServerConfig};
-pub use message::{Message, MessageRole, ToolCallInfo};
+pub use message::{Message, MessageAttachment, MessageAttachmentKind, MessageRole, ToolCallInfo};
 pub use permission::{
     Action, AllowScope, AuthorizationLevel, PermissionDecision, PermissionDecisionRecord,
     PermissionMode, PermissionRequest, PermissionRequestPayload, PermissionRisk, PermissionRule,

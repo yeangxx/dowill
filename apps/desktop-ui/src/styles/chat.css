@@ -448,6 +448,65 @@
     box-shadow: 0 2px 8px rgba(0, 0, 0, 0.06);
 }
 
+.composer-attachments {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-bottom: 8px;
+}
+
+.composer-attachment,
+.message-attachment {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    max-width: min(320px, 100%);
+    min-height: 28px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: var(--surface);
+    color: var(--text);
+    padding: 4px 6px;
+    font-size: 12px;
+}
+
+.composer-attachment span,
+.message-attachment span {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.composer-attachment small,
+.message-attachment small {
+    color: var(--muted);
+    white-space: nowrap;
+}
+
+.composer-attachment button,
+.codex-attach-btn {
+    border: none;
+    background: transparent;
+    color: var(--muted);
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+}
+
+.composer-attachment button {
+    width: 22px;
+    height: 22px;
+    border-radius: 6px;
+}
+
+.composer-attachment button:hover,
+.codex-attach-btn:hover:not(:disabled) {
+    background: var(--panel-muted);
+    color: var(--text);
+}
+
 .codex-composer-form:focus-within {
     border-color: var(--accent);
     box-shadow:
@@ -480,6 +539,19 @@
 .codex-composer textarea::placeholder {
     color: var(--muted);
     font-size: 14px;
+}
+
+.codex-attach-btn {
+    width: 40px;
+    min-width: 40px;
+    height: 40px;
+    border-radius: 10px;
+    flex-shrink: 0;
+}
+
+.codex-attach-btn:disabled {
+    opacity: 0.4;
+    cursor: not-allowed;
 }
 
 .codex-send-btn {

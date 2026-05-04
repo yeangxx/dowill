@@ -13,13 +13,14 @@ use opend_model::{
 use opend_protocol::{
     path_risk_reason, Action, AssistantMessageCompletedPayload, CancelledPayload,
     ContextCompactedPayload, CreateSession, DonePayload, ErrorCode, ErrorEnvelope, ErrorPayload,
-    EventPayload, FileChangePayload, InterruptedPayload, Message, MessageRole, PermissionContext,
-    PermissionDecision, PermissionDecisionRecord, PermissionLevel, PermissionMode,
-    PermissionRequest, PermissionResolvedPayload, PermissionRisk, PermissionRuleScope,
-    RemoteEndpoint, RemoteEventTransportKind, RequestId, RunId, RunStartedPayload, RuntimeEvent,
-    Session, SessionId, SessionMessage, SessionQuery, SessionSummary, TextDeltaPayload, ToolCall,
-    ToolCallCompletedPayload, ToolCallDeltaPayload, ToolCallId, ToolCallStartPayload, ToolContext,
-    ToolDefinition, ToolProviderKind, ToolResult, ToolResultPayload, UsageUpdatedPayload,
+    EventPayload, FileChangePayload, InterruptedPayload, Message, MessageAttachment, MessageRole,
+    PermissionContext, PermissionDecision, PermissionDecisionRecord, PermissionLevel,
+    PermissionMode, PermissionRequest, PermissionResolvedPayload, PermissionRisk,
+    PermissionRuleScope, RemoteEndpoint, RemoteEventTransportKind, RequestId, RunId,
+    RunStartedPayload, RuntimeEvent, Session, SessionId, SessionMessage, SessionQuery,
+    SessionSummary, TextDeltaPayload, ToolCall, ToolCallCompletedPayload, ToolCallDeltaPayload,
+    ToolCallId, ToolCallStartPayload, ToolContext, ToolDefinition, ToolProviderKind, ToolResult,
+    ToolResultPayload, UsageUpdatedPayload,
 };
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, VecDeque};
@@ -58,6 +59,10 @@ pub trait SessionStore: Send + Sync {
     }
     async fn append_event(&self, event: RuntimeEvent) -> CoreResult<()>;
     async fn list_sessions(&self, query: SessionQuery) -> CoreResult<Vec<SessionSummary>>;
+
+    fn resolve_attachment_path(&self, _storage_path: &str) -> Option<String> {
+        None
+    }
 }
 
 #[async_trait]
@@ -408,6 +413,7 @@ pub struct RunAgentRequest {
     pub session_id: SessionId,
     pub project_root: String,
     pub input: String,
+    pub attachments: Vec<MessageAttachment>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -475,10 +481,12 @@ impl AgentRuntime {
         let user_message = Message {
             role: MessageRole::User,
             content: Some(request.input.clone()),
+            attachments: request.attachments.clone(),
             tool_calls: Vec::new(),
             tool_call_id: None,
         };
         messages.push(user_message.clone());
+        resolve_message_attachment_paths(&mut messages, self.sessions.as_ref());
         self.sessions
             .append_message(
                 request.session_id.clone(),
@@ -492,6 +500,7 @@ impl AgentRuntime {
             &mut sequence,
             EventPayload::RunStarted(RunStartedPayload {
                 input: Some(request.input.clone()),
+                attachments: request.attachments.clone(),
             }),
         )
         .await?;
@@ -773,6 +782,7 @@ impl AgentRuntime {
                     let tool_message = Message {
                         role: MessageRole::Tool,
                         content: Some(error_msg),
+                        attachments: Vec::new(),
                         tool_calls: Vec::new(),
                         tool_call_id: Some(call.id.clone()),
                     };
@@ -821,6 +831,7 @@ impl AgentRuntime {
                     let tool_message = Message {
                         role: MessageRole::Tool,
                         content: Some(error_msg),
+                        attachments: Vec::new(),
                         tool_calls: Vec::new(),
                         tool_call_id: Some(call.id.clone()),
                     };
@@ -1036,6 +1047,7 @@ impl AgentRuntime {
                 let tool_message = Message {
                     role: MessageRole::Tool,
                     content: Some(tool_message_content(&result)),
+                    attachments: Vec::new(),
                     tool_calls: Vec::new(),
                     tool_call_id: Some(ToolCallId::from(correlation_id.clone())),
                 };
@@ -1260,6 +1272,7 @@ fn build_context_messages(
     messages.push(Message {
         role: MessageRole::System,
         content: Some(context.prompt.clone()),
+        attachments: Vec::new(),
         tool_calls: Vec::new(),
         tool_call_id: None,
     });
@@ -1267,6 +1280,7 @@ fn build_context_messages(
         messages.push(Message {
             role: MessageRole::System,
             content: Some(task_plan_context(plan)),
+            attachments: Vec::new(),
             tool_calls: Vec::new(),
             tool_call_id: None,
         });
@@ -1488,8 +1502,19 @@ fn progress_narration_followup_message() -> Message {
     Message {
         role: MessageRole::System,
         content: Some(PROGRESS_NARRATION_FOLLOWUP.to_owned()),
+        attachments: Vec::new(),
         tool_calls: Vec::new(),
         tool_call_id: None,
+    }
+}
+
+fn resolve_message_attachment_paths(messages: &mut [Message], store: &dyn SessionStore) {
+    for message in messages {
+        for attachment in &mut message.attachments {
+            if attachment.local_path.is_none() {
+                attachment.local_path = store.resolve_attachment_path(&attachment.storage_path);
+            }
+        }
     }
 }
 
@@ -2159,6 +2184,73 @@ mod tests {
         assert_eq!(request.temperature, Some(0.25));
         assert_eq!(request.max_tokens, Some(2048));
         assert_eq!(request.tool_choice, ToolChoice::Auto);
+    }
+
+    #[tokio::test]
+    async fn run_agent_persists_and_sends_user_attachments() {
+        let session_store = Arc::new(MockSessionStore::default());
+        let transport = Arc::new(CapturingTransport::default());
+        let captured = Arc::new(Mutex::new(None));
+        let runtime = AgentRuntime::new(
+            Arc::new(CapturingModel {
+                request: captured.clone(),
+            }),
+            session_store.clone(),
+            Arc::new(MockTools),
+            Arc::new(AllowPermissions),
+            transport.clone(),
+            RuntimeConfig::default(),
+        );
+        let attachment = MessageAttachment {
+            id: "att-1".to_owned(),
+            name: "notes.txt".to_owned(),
+            mime_type: "text/plain".to_owned(),
+            kind: opend_protocol::MessageAttachmentKind::Text,
+            size: 5,
+            sha256: "abc123".to_owned(),
+            storage_path: "attachments/session-1/att-1/notes.txt".to_owned(),
+            local_path: Some("F:/tmp/notes.txt".to_owned()),
+        };
+
+        runtime
+            .run_agent(
+                RunAgentRequest {
+                    attachments: vec![attachment.clone()],
+                    ..run_request()
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        let model_request = captured.lock().unwrap().clone().unwrap();
+        let model_user_message = model_request
+            .messages
+            .iter()
+            .find(|message| message.role == MessageRole::User)
+            .expect("user message");
+        assert_eq!(model_user_message.attachments, vec![attachment.clone()]);
+
+        let persisted = session_store
+            .load_session(SessionId::from("session-1"))
+            .await
+            .unwrap();
+        assert_eq!(
+            persisted.messages[0].message.attachments,
+            vec![attachment.clone()]
+        );
+
+        let events = transport.events.lock().unwrap();
+        let run_started = events
+            .iter()
+            .find_map(|event| match &event.payload {
+                EventPayload::RunStarted(payload) => Some(payload),
+                _ => None,
+            })
+            .expect("run_started event");
+        assert_eq!(run_started.attachments.len(), 1);
+        assert_eq!(run_started.attachments[0].id, attachment.id);
+        assert!(run_started.attachments[0].local_path.is_none());
     }
 
     #[tokio::test]
@@ -2847,6 +2939,7 @@ mod tests {
                 content: Some(format!("message {index}")),
                 tool_calls: Vec::new(),
                 tool_call_id: None,
+                attachments: Vec::new(),
             }));
         }
         *session_store.session.lock().unwrap() = Some(stored);
@@ -2890,6 +2983,7 @@ mod tests {
             content: Some("hello".to_owned()),
             tool_calls: Vec::new(),
             tool_call_id: None,
+            attachments: Vec::new(),
         }));
 
         let outcome = build_context_messages(
@@ -2922,12 +3016,14 @@ mod tests {
                 arguments: r#"{"path":"README.md"}"#.to_owned(),
             }],
             tool_call_id: None,
+            attachments: Vec::new(),
         }));
         session.messages.push(session_message(Message {
             role: MessageRole::User,
             content: Some("continue".to_owned()),
             tool_calls: Vec::new(),
             tool_call_id: None,
+            attachments: Vec::new(),
         }));
 
         let outcome = build_context_messages(
@@ -2956,12 +3052,14 @@ mod tests {
                 arguments: r#"{"path":"README.md"}"#.to_owned(),
             }],
             tool_call_id: None,
+            attachments: Vec::new(),
         }));
         session.messages.push(session_message(Message {
             role: MessageRole::Tool,
             content: Some("ok".to_owned()),
             tool_calls: Vec::new(),
             tool_call_id: Some(ToolCallId::from("call-1")),
+            attachments: Vec::new(),
         }));
 
         let outcome = build_context_messages(
@@ -2992,6 +3090,7 @@ mod tests {
                 content: Some(format!("padding {index}")),
                 tool_calls: Vec::new(),
                 tool_call_id: None,
+                attachments: Vec::new(),
             }));
         }
 
@@ -3001,6 +3100,7 @@ mod tests {
             content: Some("do something".to_owned()),
             tool_calls: Vec::new(),
             tool_call_id: None,
+            attachments: Vec::new(),
         }));
         session.messages.push(session_message(Message {
             role: MessageRole::Assistant,
@@ -3012,6 +3112,7 @@ mod tests {
                 arguments: r#"{"path":"README.md"}"#.to_owned(),
             }],
             tool_call_id: None,
+            attachments: Vec::new(),
         }));
         // This Tool result will be first in the truncated slice.
         session.messages.push(session_message(Message {
@@ -3019,6 +3120,7 @@ mod tests {
             content: Some("file content".to_owned()),
             tool_calls: Vec::new(),
             tool_call_id: Some(ToolCallId::from("call_yjLbyWXT3NtxZerNaiNRD2oQ")),
+            attachments: Vec::new(),
         }));
         // A follow-up user message.
         session.messages.push(session_message(Message {
@@ -3026,6 +3128,7 @@ mod tests {
             content: Some("continue".to_owned()),
             tool_calls: Vec::new(),
             tool_call_id: None,
+            attachments: Vec::new(),
         }));
 
         let outcome = build_context_messages(
@@ -3072,6 +3175,7 @@ mod tests {
                 content: Some(format!("padding {index}")),
                 tool_calls: Vec::new(),
                 tool_call_id: None,
+                attachments: Vec::new(),
             }));
         }
 
@@ -3094,6 +3198,7 @@ mod tests {
                 },
             ],
             tool_call_id: None,
+            attachments: Vec::new(),
         }));
         // Only one tool result — the second was truncated away.
         session.messages.push(session_message(Message {
@@ -3101,12 +3206,14 @@ mod tests {
             content: Some("readme content".to_owned()),
             tool_calls: Vec::new(),
             tool_call_id: Some(ToolCallId::from("call-kept")),
+            attachments: Vec::new(),
         }));
         session.messages.push(session_message(Message {
             role: MessageRole::User,
             content: Some("continue".to_owned()),
             tool_calls: Vec::new(),
             tool_call_id: None,
+            attachments: Vec::new(),
         }));
 
         let outcome = build_context_messages(
@@ -3142,12 +3249,14 @@ mod tests {
             content: Some("file content".to_owned()),
             tool_calls: Vec::new(),
             tool_call_id: Some(ToolCallId::from("call_yjLbyWXT3NtxZerNaiNRD2oQ")),
+            attachments: Vec::new(),
         }));
         session.messages.push(session_message(Message {
             role: MessageRole::User,
             content: Some("continue".to_owned()),
             tool_calls: Vec::new(),
             tool_call_id: None,
+            attachments: Vec::new(),
         }));
 
         let outcome = build_context_messages(
@@ -3181,6 +3290,7 @@ mod tests {
             content: Some("do things".to_owned()),
             tool_calls: Vec::new(),
             tool_call_id: None,
+            attachments: Vec::new(),
         }));
         session.messages.push(session_message(Message {
             role: MessageRole::Assistant,
@@ -3200,6 +3310,7 @@ mod tests {
                 },
             ],
             tool_call_id: None,
+            attachments: Vec::new(),
         }));
         // Only result for call-A, call-B result is missing
         session.messages.push(session_message(Message {
@@ -3207,12 +3318,14 @@ mod tests {
             content: Some("a content".to_owned()),
             tool_calls: Vec::new(),
             tool_call_id: Some(ToolCallId::from("call-A")),
+            attachments: Vec::new(),
         }));
         session.messages.push(session_message(Message {
             role: MessageRole::User,
             content: Some("continue".to_owned()),
             tool_calls: Vec::new(),
             tool_call_id: None,
+            attachments: Vec::new(),
         }));
 
         let outcome = build_context_messages(
@@ -3235,7 +3348,7 @@ mod tests {
         assert!(
             messages
                 .iter()
-                .all(|m| !(m.role == MessageRole::Assistant && !m.tool_calls.is_empty())),
+                .all(|m| m.role != MessageRole::Assistant || m.tool_calls.is_empty()),
             "Expected no assistant tool_call messages"
         );
         assert_eq!(messages.last().unwrap().role, MessageRole::User);
@@ -3251,6 +3364,7 @@ mod tests {
                 content: Some(format!("message {index}")),
                 tool_calls: Vec::new(),
                 tool_call_id: None,
+                attachments: Vec::new(),
             }));
         }
 
@@ -3713,6 +3827,7 @@ mod tests {
             session_id: SessionId::from("session-1"),
             project_root: ".".to_owned(),
             input: "inspect README".to_owned(),
+            attachments: Vec::new(),
         }
     }
 
@@ -3740,6 +3855,7 @@ mod tests {
                 },
                 tool_calls,
                 tool_call_id: None,
+                attachments: Vec::new(),
             },
             finish_reason: Some(finish_reason.to_owned()),
             usage,

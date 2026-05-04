@@ -23,14 +23,15 @@ use opend_model::{ModelEvent, ModelProvider, ModelRequest};
 use opend_protocol::{
     path_risk_reason, Action, AuthorizationLevel, CheckpointCreatedPayload, CheckpointId,
     CreateSession, ErrorCode, ErrorEnvelope, ErrorPayload, EventPayload, FileChangePayload,
-    MessageRole, MutationApplyRequest, MutationApplyResult, MutationOperation, MutationPreview,
-    PermissionDecision, PermissionMode, PermissionRequest, PermissionResolvedPayload,
-    PermissionRisk, PermissionRule, PermissionRuleScope, RequestId, RunId, RuntimeEvent,
-    RuntimeEventType, SessionId, SessionQuery, TaskPlan, TaskPlanStatus, TaskPlanStep,
+    MessageAttachment, MessageRole, MutationApplyRequest, MutationApplyResult, MutationOperation,
+    MutationPreview, PermissionDecision, PermissionMode, PermissionRequest,
+    PermissionResolvedPayload, PermissionRisk, PermissionRule, PermissionRuleScope, RequestId,
+    RunId, RuntimeEvent, RuntimeEventType, SessionId, SessionQuery, TaskPlan, TaskPlanStatus,
+    TaskPlanStep,
 };
 use opend_session::{
     CheckpointTrigger, ConfiguredSessionStore, SessionEventDiagnostic, SessionEventLogRepair,
-    SessionEventQuery, SessionHistoryQuery,
+    SessionEventQuery, SessionHistoryQuery, StageAttachmentInput,
 };
 use opend_tools::{BuiltInToolRegistry, GitService, ProjectToolRegistry};
 use serde::{Deserialize, Serialize};
@@ -252,6 +253,7 @@ pub struct SessionMessageDto {
     pub role: String,
     pub content: String,
     pub timestamp: String,
+    pub attachments: Vec<MessageAttachment>,
     pub tool_calls: usize,
     pub tool_call_id: Option<String>,
 }
@@ -276,6 +278,13 @@ pub struct LogContentDto {
 #[derive(Clone, Debug, Deserialize)]
 pub struct SendMessageInput {
     pub message: String,
+    #[serde(default)]
+    pub attachments: Vec<AttachmentInput>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct AttachmentInput {
+    pub path: String,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -335,7 +344,13 @@ pub struct ProviderSettingsSnapshot {
     pub active_provider: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub active_model: Option<String>,
+    pub context: ContextSettingsDraft,
     pub providers: Vec<ProviderDraft>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ContextSettingsDraft {
+    pub max_file_size: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -369,7 +384,15 @@ pub struct ProviderSettingsInput {
     #[serde(default)]
     pub active_model: Option<String>,
     #[serde(default)]
+    pub context: Option<ContextSettingsInput>,
+    #[serde(default)]
     pub providers: Vec<ProviderInput>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct ContextSettingsInput {
+    #[serde(default)]
+    pub max_file_size: Option<u64>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -473,7 +496,7 @@ async fn send_message(
     input: SendMessageInput,
     state: State<'_, DesktopState>,
 ) -> Result<(), String> {
-    state.send_message(input.message).await.map_err(to_error)
+    state.send_message(input).await.map_err(to_error)
 }
 
 #[tauri::command]
@@ -1012,6 +1035,7 @@ impl DesktopState {
                     role: message_role_name(&entry.message.role).to_owned(),
                     content: redact_text(&entry.message.content.unwrap_or_default()),
                     timestamp: entry.timestamp.to_rfc3339(),
+                    attachments: entry.message.attachments,
                     tool_calls: entry.message.tool_calls.len(),
                     tool_call_id: entry.message.tool_call_id.map(|id| id.as_str().to_owned()),
                 })
@@ -1040,13 +1064,26 @@ impl DesktopState {
             .collect())
     }
 
-    async fn send_message(&self, message: String) -> Result<()> {
+    async fn send_message(&self, input: SendMessageInput) -> Result<()> {
         let session_id = self.ensure_session().await?;
         if self.has_active_run() {
             anyhow::bail!("session already has an active run");
         }
         let project_path = self.inner.project_path.lock().unwrap().clone();
         let config = self.inner.config.lock().unwrap().clone();
+        let attachment_inputs = input
+            .attachments
+            .iter()
+            .map(|attachment| StageAttachmentInput {
+                path: PathBuf::from(&attachment.path),
+            })
+            .collect::<Vec<_>>();
+        let attachments = self.session_store().stage_attachments(
+            &session_id,
+            &project_path,
+            &attachment_inputs,
+            config.context.max_file_size,
+        )?;
         let model = build_model_provider(&project_path, &config).await?;
         let tools =
             Arc::new(ProjectToolRegistry::new(tool_runtime_config(&project_path, &config)).await?);
@@ -1072,7 +1109,8 @@ impl DesktopState {
         let request = RunAgentRequest {
             session_id: session_id.clone(),
             project_root: project_path.display().to_string(),
-            input: message,
+            input: input.message,
+            attachments,
         };
         let session_store = self.session_store();
         let events = self.inner.events.clone();
@@ -1750,6 +1788,7 @@ impl DesktopState {
         let request = ModelRequest::new(vec![opend_protocol::Message {
             role: opend_protocol::MessageRole::User,
             content: Some(prompt),
+            attachments: Vec::new(),
             tool_calls: Vec::new(),
             tool_call_id: None,
         }]);
@@ -2543,6 +2582,9 @@ fn build_provider_settings_snapshot(
             .map(|path| path.display().to_string()),
         active_provider: model.active_provider.clone(),
         active_model: model.active_model.clone(),
+        context: ContextSettingsDraft {
+            max_file_size: config.context.max_file_size,
+        },
         providers: model
             .providers
             .iter()
@@ -2571,6 +2613,14 @@ fn build_provider_settings_snapshot(
 }
 
 fn apply_provider_settings(config: &mut AppConfig, input: &ProviderSettingsInput) {
+    if let Some(max_file_size) = input
+        .context
+        .as_ref()
+        .and_then(|context| context.max_file_size)
+        .filter(|max_file_size| *max_file_size > 0)
+    {
+        config.context.max_file_size = max_file_size;
+    }
     config.model.active_provider =
         valid_input_active_provider(&input.active_provider, &input.providers);
     config.model.active_model = input.active_model.clone();
@@ -2681,6 +2731,14 @@ fn persist_provider_settings(project_path: &Path, input: &ProviderSettingsInput)
         "model.providers",
         providers_to_json_value(existing_providers, &input.providers),
     );
+    if let Some(max_file_size) = input
+        .context
+        .as_ref()
+        .and_then(|context| context.max_file_size)
+        .filter(|max_file_size| *max_file_size > 0)
+    {
+        set_nested_value(&mut value, "context.max_file_size", json!(max_file_size));
+    }
     // Remove old-format keys to prevent mixed state on next load
     if let Some(model) = value.get_mut("model").and_then(|m| m.as_object_mut()) {
         for key in [
@@ -3112,7 +3170,12 @@ mod tests {
             }),
         };
 
-        let result = state.send_message("second run".to_owned()).await;
+        let result = state
+            .send_message(SendMessageInput {
+                message: "second run".to_owned(),
+                attachments: Vec::new(),
+            })
+            .await;
 
         assert!(result.is_err());
         assert!(result
@@ -3211,7 +3274,10 @@ mod tests {
                 run_id.clone(),
                 session.id.clone(),
                 1,
-                EventPayload::RunStarted(RunStartedPayload { input: None }),
+                EventPayload::RunStarted(RunStartedPayload {
+                    input: None,
+                    attachments: Vec::new(),
+                }),
             ))
             .await
             .unwrap();
@@ -3272,7 +3338,10 @@ mod tests {
                 run_id.clone(),
                 session.id.clone(),
                 1,
-                EventPayload::RunStarted(opend_protocol::RunStartedPayload { input: None }),
+                EventPayload::RunStarted(opend_protocol::RunStartedPayload {
+                    input: None,
+                    attachments: Vec::new(),
+                }),
             ))
             .await
             .unwrap();
@@ -3454,6 +3523,9 @@ context:
                 scope: ModelSettingsScope::Project,
                 active_provider: Some("relay".to_owned()),
                 active_model: Some("gpt-profile".to_owned()),
+                context: Some(ContextSettingsInput {
+                    max_file_size: Some(2_000_000),
+                }),
                 providers: vec![
                     ProviderInput {
                         name: "default".to_owned(),
@@ -3516,6 +3588,8 @@ context:
             0.1
         );
         assert!(persisted["context"]["max_tokens"].as_i64().is_some());
+        assert_eq!(persisted["context"]["max_file_size"], 2_000_000);
+        assert_eq!(settings.context.max_file_size, 2_000_000);
         assert!(settings
             .providers
             .iter()
@@ -3569,6 +3643,7 @@ model:
                 scope: ModelSettingsScope::Project,
                 active_provider: Some("missing".to_owned()),
                 active_model: Some("gpt-updated".to_owned()),
+                context: None,
                 providers: vec![ProviderInput {
                     name: "relay".to_owned(),
                     kind: ModelProviderKind::OpenAiCompatible,

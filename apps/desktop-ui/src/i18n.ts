@@ -48,6 +48,9 @@ const catalog = {
     activeRunDetail:
       "上一条请求还在执行。可以等待它完成，或先停止当前任务后再发送。",
     activeRunTitle: "当前会话正在运行",
+    addAttachment: "添加附件",
+    attachmentMaxFileSize: "附件大小上限（bytes）",
+    attachmentMaxFileSizeHelp: "用于对话附件，文本文件和图片共用该上限。",
     addProject: "添加项目",
     create: "创建",
     currentStep: "当前步骤",
@@ -425,6 +428,10 @@ const catalog = {
     activeRunDetail:
       "The previous request is still running. Wait for it to finish, or stop the current run before sending again.",
     activeRunTitle: "This session is still running",
+    addAttachment: "Add attachment",
+    attachmentMaxFileSize: "Attachment size limit (bytes)",
+    attachmentMaxFileSizeHelp:
+      "Used for conversation attachments. Text files and images share this limit.",
     addProject: "Add project",
     create: "Create",
     currentStep: "Current step",

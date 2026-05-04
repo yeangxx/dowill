@@ -1,6 +1,6 @@
 import type React from "react";
 import { Fragment, useState } from "react";
-import { FileText, Send } from "lucide-react";
+import { FileText, Paperclip, Send, X } from "lucide-react";
 import { t } from "../../i18n";
 import { Panel } from "../common/Panel";
 import { TaskProgress } from "../inspector/TaskProgress";
@@ -11,6 +11,7 @@ import { StatusIndicator } from "./StatusIndicator";
 import type {
   AgentRunView,
   ErrorDiagnostic,
+  PendingAttachment,
   RunTimelineItem,
   SessionMessage,
   TaskPlan,
@@ -28,6 +29,10 @@ export function OverviewView({
   errorDiagnostic,
   onComposerChange,
   onSubmit,
+  onAttachFiles,
+  pendingAttachments,
+  onRemoveAttachment,
+  onDropAttachments,
   onCreatePlan,
   composerRef,
   draftTask,
@@ -46,6 +51,10 @@ export function OverviewView({
   errorDiagnostic: unknown;
   onComposerChange: (value: string) => void;
   onSubmit: (event: React.FormEvent<HTMLFormElement>) => void;
+  onAttachFiles: () => void;
+  pendingAttachments: PendingAttachment[];
+  onRemoveAttachment: (path: string) => void;
+  onDropAttachments: (files: FileList) => void;
   onCreatePlan: (goal: string) => Promise<void>;
   composerRef: React.RefObject<HTMLTextAreaElement | null>;
   draftTask: boolean;
@@ -75,6 +84,8 @@ export function OverviewView({
     userMessageIndexes,
     timelineItems,
   );
+  const canSubmit =
+    composerValue.trim().length > 0 || pendingAttachments.length > 0;
 
   async function submitPlan(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -87,10 +98,16 @@ export function OverviewView({
   function handleKeyDown(event: React.KeyboardEvent<HTMLTextAreaElement>) {
     if (event.key === "Enter" && !event.shiftKey) {
       event.preventDefault();
-      if (composerValue.trim().length > 0 && !busy) {
+      if (canSubmit && !busy) {
         event.currentTarget.form?.requestSubmit();
       }
     }
+  }
+
+  function handleDrop(event: React.DragEvent<HTMLFormElement>) {
+    if (event.dataTransfer.files.length === 0) return;
+    event.preventDefault();
+    onDropAttachments(event.dataTransfer.files);
   }
 
   const threadStatus = (
@@ -277,7 +294,40 @@ export function OverviewView({
       </div>
 
       <div className="codex-composer">
-        <form className="codex-composer-form" onSubmit={onSubmit}>
+        {pendingAttachments.length > 0 ? (
+          <div className="composer-attachments">
+            {pendingAttachments.map((attachment) => (
+              <span key={attachment.path} className="composer-attachment">
+                <FileText size={14} aria-hidden="true" />
+                <span>{attachment.name}</span>
+                <small>{attachmentDetail(attachment)}</small>
+                <button
+                  type="button"
+                  aria-label={`${t("delete")} ${attachment.name}`}
+                  onClick={() => onRemoveAttachment(attachment.path)}
+                >
+                  <X size={13} aria-hidden="true" />
+                </button>
+              </span>
+            ))}
+          </div>
+        ) : null}
+        <form
+          className="codex-composer-form"
+          onSubmit={onSubmit}
+          onDragOver={(event) => event.preventDefault()}
+          onDrop={handleDrop}
+        >
+          <button
+            type="button"
+            className="codex-attach-btn"
+            aria-label={t("addAttachment")}
+            title={t("addAttachment")}
+            disabled={busy}
+            onClick={onAttachFiles}
+          >
+            <Paperclip size={17} aria-hidden="true" />
+          </button>
           <textarea
             ref={composerRef}
             aria-label={t("askOpenD")}
@@ -291,7 +341,7 @@ export function OverviewView({
             type="submit"
             className="codex-send-btn"
             aria-label={t("send")}
-            disabled={busy || composerValue.trim().length === 0}
+            disabled={busy || !canSubmit}
           >
             <Send size={17} aria-hidden="true" />
             <span className="sr-only">{t("send")}</span>
@@ -300,6 +350,19 @@ export function OverviewView({
       </div>
     </div>
   );
+}
+
+function attachmentDetail(attachment: PendingAttachment) {
+  const parts = [];
+  if (attachment.mime_type) parts.push(attachment.mime_type);
+  if (typeof attachment.size === "number") parts.push(formatBytes(attachment.size));
+  return parts.join(" · ") || t("pending");
+}
+
+function formatBytes(bytes: number) {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
 function runOverviewDetail(runView: AgentRunView, plan?: TaskPlan) {

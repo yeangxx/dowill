@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
   AuthorizationLevel,
+  AttachmentInput,
   DesktopAppState,
   DiffPreview,
   FileContent,
@@ -43,8 +44,8 @@ export const api = {
       event_tail: eventTail,
     }),
   listLogs: () => invoke<LogEntry[]>("list_logs"),
-  sendMessage: (message: string) =>
-    invoke<void>("send_message", { input: { message } }),
+  sendMessage: (message: string, attachments: AttachmentInput[] = []) =>
+    invoke<void>("send_message", { input: { message, attachments } }),
   newSession: () => invoke<string>("new_session"),
   resumeSession: (id: string) => invoke<string>("resume_session", { id }),
   deleteSession: (id: string) => invoke<void>("delete_session", { id }),

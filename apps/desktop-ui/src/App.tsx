@@ -93,6 +93,10 @@ export function App({ api = defaultApi, listenRuntimeEvent }: AppProps) {
     testModelSettings,
     sendMessage,
     sendAgentAction,
+    chooseAttachments,
+    pendingAttachments,
+    removePendingAttachment,
+    handleDroppedAttachments,
     stopGeneration,
     respondPermission,
     createPlan,
@@ -223,6 +227,10 @@ export function App({ api = defaultApi, listenRuntimeEvent }: AppProps) {
               errorDiagnostic={state.errorDiagnostic}
               onComposerChange={setComposerValue}
               onSubmit={sendMessage}
+              onAttachFiles={chooseAttachments}
+              pendingAttachments={pendingAttachments}
+              onRemoveAttachment={removePendingAttachment}
+              onDropAttachments={handleDroppedAttachments}
               onCreatePlan={createPlan}
               composerRef={composerRef}
               draftTask={draftTask}

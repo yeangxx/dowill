@@ -1,25 +1,29 @@
 //! Local session storage, checkpoint, restore, undo, and legacy Python migration.
 
 use async_trait::async_trait;
+use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 use chrono::{DateTime, NaiveDateTime, Utc};
 use opend_core::{CoreError, CoreResult, SessionStore};
 #[cfg(feature = "sqlite")]
 use opend_protocol::RuntimeEventType;
 use opend_protocol::{
-    CheckpointId, CheckpointSummary, CreateSession, Message, MessageRole, RuntimeEvent, Session,
-    SessionId, SessionMessage, SessionQuery, SessionSummary, TaskPlan, TaskPlanStatus, TokenUsage,
-    ToolCallId, ToolCallInfo,
+    CheckpointId, CheckpointSummary, CreateSession, Message, MessageAttachment,
+    MessageAttachmentKind, MessageRole, RuntimeEvent, Session, SessionId, SessionMessage,
+    SessionQuery, SessionSummary, TaskPlan, TaskPlanStatus, TokenUsage, ToolCallId, ToolCallInfo,
 };
 #[cfg(feature = "sqlite")]
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeSet,
     fs::{self, OpenOptions},
-    io::Write,
+    io::{Read, Write},
     path::{Path, PathBuf},
 };
 use thiserror::Error;
+use uuid::Uuid;
 
 pub type SessionResult<T> = Result<T, SessionError>;
 
@@ -47,6 +51,8 @@ pub enum SessionError {
     },
     #[error("legacy session is invalid: {0}")]
     InvalidLegacy(String),
+    #[error("attachment is invalid: {0}")]
+    InvalidAttachment(String),
     #[error(
         "sqlite session storage is not enabled; rebuild with the opend-session/sqlite feature"
     )]
@@ -162,7 +168,22 @@ pub struct SessionBundle {
     pub checkpoints: Vec<LocalCheckpoint>,
     #[serde(default)]
     pub events: Vec<RuntimeEvent>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<SessionBundleAttachment>,
 }
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionBundleAttachment {
+    pub storage_path: String,
+    pub data_base64: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StageAttachmentInput {
+    pub path: PathBuf,
+}
+
+pub const MAX_ATTACHMENTS_PER_MESSAGE: usize = 10;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ImportBundleOptions {
@@ -279,6 +300,88 @@ impl LocalSessionStore {
         session.plan = None;
         session.updated_at = Utc::now();
         self.save_session(&session)
+    }
+
+    pub fn stage_attachments(
+        &self,
+        session_id: &SessionId,
+        project_root: &Path,
+        inputs: &[StageAttachmentInput],
+        max_file_size: u64,
+    ) -> SessionResult<Vec<MessageAttachment>> {
+        if inputs.len() > MAX_ATTACHMENTS_PER_MESSAGE {
+            return Err(SessionError::InvalidAttachment(format!(
+                "too many attachments ({}), limit {}",
+                inputs.len(),
+                MAX_ATTACHMENTS_PER_MESSAGE
+            )));
+        }
+
+        let mut attachments = Vec::new();
+        for input in inputs {
+            let source = resolve_stage_source(project_root, &input.path)?;
+            let metadata = fs::metadata(&source).map_err(|source_error| SessionError::Io {
+                path: source.display().to_string(),
+                source: source_error,
+            })?;
+            if !metadata.is_file() {
+                return Err(SessionError::InvalidAttachment(format!(
+                    "{} is not a regular file",
+                    input.path.display()
+                )));
+            }
+            if metadata.len() > max_file_size {
+                return Err(SessionError::InvalidAttachment(format!(
+                    "{} is too large ({} bytes, limit {} bytes)",
+                    input.path.display(),
+                    metadata.len(),
+                    max_file_size
+                )));
+            }
+
+            let name = source
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("attachment")
+                .to_owned();
+            let safe_name = safe_file_name(&name);
+            let id = Uuid::new_v4().to_string();
+            let storage_path = attachment_storage_path(session_id, &id, &safe_name);
+            let destination = self.attachment_path(&storage_path)?;
+            if let Some(parent) = destination.parent() {
+                create_dir_all(parent)?;
+            }
+
+            let mut file = fs::File::open(&source).map_err(|source_error| SessionError::Io {
+                path: source.display().to_string(),
+                source: source_error,
+            })?;
+            let mut bytes = Vec::with_capacity(metadata.len() as usize);
+            file.read_to_end(&mut bytes)
+                .map_err(|source_error| SessionError::Io {
+                    path: source.display().to_string(),
+                    source: source_error,
+                })?;
+            fs::write(&destination, &bytes).map_err(|source_error| SessionError::Io {
+                path: destination.display().to_string(),
+                source: source_error,
+            })?;
+            let sha256 = format!("{:x}", Sha256::digest(&bytes));
+            let mime_type = mime_type_for_path(&source).to_owned();
+            let kind = attachment_kind(&mime_type);
+            attachments.push(MessageAttachment {
+                id,
+                name,
+                mime_type,
+                kind,
+                size: metadata.len(),
+                sha256,
+                storage_path,
+                local_path: Some(destination.display().to_string()),
+            });
+        }
+
+        Ok(attachments)
     }
 
     pub fn load(&self, id: &SessionId) -> SessionResult<Session> {
@@ -506,6 +609,7 @@ impl LocalSessionStore {
             session,
             checkpoints,
             events,
+            attachments: self.bundle_attachments(session_id)?,
         })
     }
 
@@ -524,6 +628,10 @@ impl LocalSessionStore {
         }
 
         let session_id = bundle.session.id.clone();
+        if options.overwrite {
+            self.remove_attachment_dir(&session_id)?;
+        }
+        self.write_bundle_attachments(&bundle.attachments)?;
         self.save_session(&bundle.session)?;
         for checkpoint in bundle.checkpoints {
             self.save_checkpoint(&checkpoint)?;
@@ -563,6 +671,7 @@ impl LocalSessionStore {
         create_dir_all(&self.root)?;
         create_dir_all(&self.events_dir())?;
         create_dir_all(&self.checkpoints_root())?;
+        create_dir_all(&self.attachments_root())?;
         Ok(())
     }
 
@@ -652,6 +761,84 @@ impl LocalSessionStore {
         self.root.join("checkpoints")
     }
 
+    fn attachments_root(&self) -> PathBuf {
+        self.root.join("attachments")
+    }
+
+    fn attachment_dir(&self, session_id: &SessionId) -> PathBuf {
+        self.attachments_root().join(safe_id(session_id.as_str()))
+    }
+
+    pub fn attachment_path(&self, storage_path: &str) -> SessionResult<PathBuf> {
+        let relative = storage_relative_path(storage_path)?;
+        Ok(self.root.join(relative))
+    }
+
+    fn bundle_attachments(
+        &self,
+        session_id: &SessionId,
+    ) -> SessionResult<Vec<SessionBundleAttachment>> {
+        let session = self.load(session_id)?;
+        let mut storage_paths = attachment_paths_from_session(&session);
+        for checkpoint in self.list_checkpoints(session_id)? {
+            let checkpoint = self.load_checkpoint(session_id, &checkpoint.id)?;
+            storage_paths.extend(attachment_paths_from_messages(&checkpoint.messages));
+        }
+
+        let mut attachments = Vec::new();
+        for storage_path in storage_paths {
+            let path = self.attachment_path(&storage_path)?;
+            if !path.exists() {
+                continue;
+            }
+            let bytes = fs::read(&path).map_err(|source| SessionError::Io {
+                path: path.display().to_string(),
+                source,
+            })?;
+            attachments.push(SessionBundleAttachment {
+                storage_path,
+                data_base64: BASE64_STANDARD.encode(bytes),
+            });
+        }
+        Ok(attachments)
+    }
+
+    fn write_bundle_attachments(
+        &self,
+        attachments: &[SessionBundleAttachment],
+    ) -> SessionResult<()> {
+        for attachment in attachments {
+            let path = self.attachment_path(&attachment.storage_path)?;
+            if let Some(parent) = path.parent() {
+                create_dir_all(parent)?;
+            }
+            let bytes = BASE64_STANDARD
+                .decode(&attachment.data_base64)
+                .map_err(|source| {
+                    SessionError::InvalidAttachment(format!(
+                        "attachment {} is not valid base64: {source}",
+                        attachment.storage_path
+                    ))
+                })?;
+            fs::write(&path, bytes).map_err(|source| SessionError::Io {
+                path: path.display().to_string(),
+                source,
+            })?;
+        }
+        Ok(())
+    }
+
+    fn remove_attachment_dir(&self, session_id: &SessionId) -> SessionResult<()> {
+        let path = self.attachment_dir(session_id);
+        if path.exists() {
+            fs::remove_dir_all(&path).map_err(|source| SessionError::Io {
+                path: path.display().to_string(),
+                source,
+            })?;
+        }
+        Ok(())
+    }
+
     fn checkpoint_dir(&self, session_id: &SessionId) -> PathBuf {
         self.checkpoints_root().join(safe_id(session_id.as_str()))
     }
@@ -683,6 +870,7 @@ impl LocalSessionStore {
                 source: e,
             })?;
         }
+        self.remove_attachment_dir(id)?;
         let mut index = self.read_index_or_scan()?;
         let before = index.len();
         index.retain(|s| &s.id != id);
@@ -984,6 +1172,35 @@ impl ConfiguredSessionStore {
             Self::Sqlite(store) => store.delete_session(id),
         }
     }
+
+    pub fn stage_attachments(
+        &self,
+        session_id: &SessionId,
+        project_root: &Path,
+        inputs: &[StageAttachmentInput],
+        max_file_size: u64,
+    ) -> SessionResult<Vec<MessageAttachment>> {
+        match self {
+            Self::Json(store) => {
+                store.stage_attachments(session_id, project_root, inputs, max_file_size)
+            }
+            #[cfg(feature = "sqlite")]
+            Self::Sqlite(store) => {
+                store.stage_attachments(session_id, project_root, inputs, max_file_size)
+            }
+        }
+    }
+
+    pub fn resolve_attachment_path(&self, storage_path: &str) -> Option<String> {
+        match self {
+            Self::Json(store) => store
+                .attachment_path(storage_path)
+                .ok()
+                .map(|path| path.display().to_string()),
+            #[cfg(feature = "sqlite")]
+            Self::Sqlite(store) => store.resolve_attachment_path(storage_path),
+        }
+    }
 }
 
 #[async_trait]
@@ -1016,6 +1233,10 @@ impl SessionStore for ConfiguredSessionStore {
 
     async fn list_sessions(&self, query: SessionQuery) -> CoreResult<Vec<SessionSummary>> {
         ConfiguredSessionStore::list_sessions(self, query).await
+    }
+
+    fn resolve_attachment_path(&self, storage_path: &str) -> Option<String> {
+        ConfiguredSessionStore::resolve_attachment_path(self, storage_path)
     }
 }
 
@@ -1092,6 +1313,24 @@ impl SqliteSessionStore {
         self.json.clear_task_plan(id)?;
         let session = self.json.load(id)?;
         self.upsert_session(&session)
+    }
+
+    pub fn stage_attachments(
+        &self,
+        session_id: &SessionId,
+        project_root: &Path,
+        inputs: &[StageAttachmentInput],
+        max_file_size: u64,
+    ) -> SessionResult<Vec<MessageAttachment>> {
+        self.json
+            .stage_attachments(session_id, project_root, inputs, max_file_size)
+    }
+
+    pub fn resolve_attachment_path(&self, storage_path: &str) -> Option<String> {
+        self.json
+            .attachment_path(storage_path)
+            .ok()
+            .map(|path| path.display().to_string())
     }
 
     pub fn load(&self, id: &SessionId) -> SessionResult<Session> {
@@ -1322,6 +1561,7 @@ impl SqliteSessionStore {
             session,
             checkpoints,
             events,
+            attachments: self.json.bundle_attachments(session_id)?,
         })
     }
 
@@ -1713,6 +1953,10 @@ impl SessionStore for SqliteSessionStore {
         self.list_local_sessions(query.project_path.as_deref(), query.limit)
             .map_err(CoreError::from)
     }
+
+    fn resolve_attachment_path(&self, storage_path: &str) -> Option<String> {
+        SqliteSessionStore::resolve_attachment_path(self, storage_path)
+    }
 }
 
 #[async_trait]
@@ -1799,6 +2043,12 @@ impl SessionStore for LocalSessionStore {
         self.list_local_sessions(query.project_path.as_deref(), query.limit)
             .map_err(CoreError::from)
     }
+
+    fn resolve_attachment_path(&self, storage_path: &str) -> Option<String> {
+        self.attachment_path(storage_path)
+            .ok()
+            .map(|path| path.display().to_string())
+    }
 }
 
 fn summary_for(session: &Session) -> SessionSummary {
@@ -1828,6 +2078,125 @@ fn summary_for(session: &Session) -> SessionSummary {
 
 fn safe_id(id: &str) -> String {
     id.replace(['/', '\\'], "_").replace("..", "_")
+}
+
+fn safe_file_name(name: &str) -> String {
+    let sanitized = name
+        .chars()
+        .map(|ch| match ch {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            ch if ch.is_control() => '_',
+            ch => ch,
+        })
+        .collect::<String>()
+        .replace("..", "_");
+    if sanitized.trim().is_empty() {
+        "attachment".to_owned()
+    } else {
+        sanitized
+    }
+}
+
+fn attachment_storage_path(session_id: &SessionId, attachment_id: &str, name: &str) -> String {
+    format!(
+        "attachments/{}/{}/{}",
+        safe_id(session_id.as_str()),
+        safe_id(attachment_id),
+        safe_file_name(name)
+    )
+}
+
+fn storage_relative_path(storage_path: &str) -> SessionResult<PathBuf> {
+    let path = Path::new(storage_path);
+    if path.is_absolute()
+        || path
+            .components()
+            .any(|component| matches!(component, std::path::Component::ParentDir))
+    {
+        return Err(SessionError::InvalidAttachment(format!(
+            "attachment storage path escapes session root: {storage_path}"
+        )));
+    }
+    Ok(path.to_path_buf())
+}
+
+fn resolve_stage_source(project_root: &Path, input: &Path) -> SessionResult<PathBuf> {
+    let source = if input.is_absolute() {
+        input.to_path_buf()
+    } else {
+        project_root.join(input)
+    };
+    let source = source
+        .canonicalize()
+        .map_err(|source_error| SessionError::Io {
+            path: source.display().to_string(),
+            source: source_error,
+        })?;
+    if !input.is_absolute() {
+        let root = project_root
+            .canonicalize()
+            .map_err(|source_error| SessionError::Io {
+                path: project_root.display().to_string(),
+                source: source_error,
+            })?;
+        if !source.starts_with(root) {
+            return Err(SessionError::InvalidAttachment(format!(
+                "relative attachment path escapes project root: {}",
+                input.display()
+            )));
+        }
+    }
+    Ok(source)
+}
+
+fn mime_type_for_path(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(|extension| extension.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some(
+            "txt" | "md" | "markdown" | "rs" | "toml" | "json" | "yaml" | "yml" | "js" | "jsx"
+            | "ts" | "tsx" | "css" | "html" | "xml" | "csv" | "tsv" | "py" | "java" | "c" | "cc"
+            | "cpp" | "h" | "hpp" | "cs" | "go" | "rb" | "php" | "swift" | "kt" | "kts" | "sh"
+            | "ps1" | "sql" | "lock" | "log",
+        ) => "text/plain",
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("webp") => "image/webp",
+        Some("svg") => "image/svg+xml",
+        Some("pdf") => "application/pdf",
+        Some("zip") => "application/zip",
+        Some("gz") => "application/gzip",
+        Some("tar") => "application/x-tar",
+        _ => "application/octet-stream",
+    }
+}
+
+fn attachment_kind(mime_type: &str) -> MessageAttachmentKind {
+    if mime_type.starts_with("image/") {
+        MessageAttachmentKind::Image
+    } else if mime_type.starts_with("text/") {
+        MessageAttachmentKind::Text
+    } else {
+        MessageAttachmentKind::Binary
+    }
+}
+
+fn attachment_paths_from_session(session: &Session) -> BTreeSet<String> {
+    attachment_paths_from_messages(&session.messages)
+}
+
+fn attachment_paths_from_messages(messages: &[SessionMessage]) -> BTreeSet<String> {
+    let mut paths = BTreeSet::new();
+    for message in messages {
+        for attachment in &message.message.attachments {
+            paths.insert(attachment.storage_path.clone());
+        }
+    }
+    paths
 }
 
 fn create_dir_all(path: &Path) -> SessionResult<()> {
@@ -2086,6 +2455,7 @@ fn parse_legacy_message(data: &Value) -> SessionResult<SessionMessage> {
                 .get("content")
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned),
+            attachments: Vec::new(),
             tool_calls,
             tool_call_id: data
                 .get("tool_call_id")
@@ -2203,6 +2573,7 @@ mod tests {
             message: Message {
                 role: MessageRole::User,
                 content: Some(content.to_owned()),
+                attachments: Vec::new(),
                 tool_calls: Vec::new(),
                 tool_call_id: None,
             },
@@ -2401,6 +2772,124 @@ mod tests {
             .unwrap();
         assert_eq!(imported_history.session.messages.len(), 1);
         assert_eq!(imported_history.events.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn stage_attachments_copy_metadata_and_bundle_round_trip() {
+        let source = tempdir().unwrap();
+        let target = tempdir().unwrap();
+        let project = tempdir().unwrap();
+        fs::write(project.path().join("notes.txt"), "hello").unwrap();
+        let store = LocalSessionStore::new(source.path()).unwrap();
+        let session = store
+            .create_session(CreateSession {
+                project_path: project.path().display().to_string(),
+                model_name: "gpt-test".to_owned(),
+            })
+            .await
+            .unwrap();
+
+        let attachments = store
+            .stage_attachments(
+                &session.id,
+                project.path(),
+                &[StageAttachmentInput {
+                    path: PathBuf::from("notes.txt"),
+                }],
+                1024,
+            )
+            .unwrap();
+
+        assert_eq!(attachments.len(), 1);
+        let attachment = &attachments[0];
+        assert_eq!(attachment.name, "notes.txt");
+        assert_eq!(attachment.mime_type, "text/plain");
+        assert_eq!(attachment.kind, MessageAttachmentKind::Text);
+        assert_eq!(attachment.size, 5);
+        assert_eq!(attachment.sha256, format!("{:x}", Sha256::digest(b"hello")));
+        assert!(attachment
+            .local_path
+            .as_ref()
+            .is_some_and(|path| Path::new(path).exists()));
+        assert_eq!(
+            fs::read_to_string(store.attachment_path(&attachment.storage_path).unwrap()).unwrap(),
+            "hello"
+        );
+
+        let mut message = user_message("see attached");
+        message.message.attachments = attachments.clone();
+        store
+            .append_message(session.id.clone(), message)
+            .await
+            .unwrap();
+
+        let bundle = store.export_bundle(&session.id).unwrap();
+        assert_eq!(bundle.attachments.len(), 1);
+        assert_eq!(bundle.attachments[0].storage_path, attachment.storage_path);
+        assert_eq!(
+            bundle.attachments[0].data_base64,
+            BASE64_STANDARD.encode("hello")
+        );
+
+        let imported_store = LocalSessionStore::new(target.path()).unwrap();
+        imported_store
+            .import_bundle(bundle, ImportBundleOptions::default())
+            .unwrap();
+        let imported_path = imported_store
+            .attachment_path(&attachment.storage_path)
+            .unwrap();
+        assert_eq!(fs::read_to_string(imported_path).unwrap(), "hello");
+        let imported = imported_store.load(&session.id).unwrap();
+        assert_eq!(
+            imported.messages[0].message.attachments[0].name,
+            "notes.txt"
+        );
+    }
+
+    #[test]
+    fn stage_attachments_rejects_limits_size_and_relative_escape() {
+        let root = tempdir().unwrap();
+        let project = root.path().join("project");
+        fs::create_dir_all(&project).unwrap();
+        fs::write(project.join("big.txt"), "hello").unwrap();
+        fs::write(root.path().join("outside.txt"), "outside").unwrap();
+        let store = LocalSessionStore::new(root.path().join("sessions")).unwrap();
+        let session_id = SessionId::from("session-1");
+
+        let too_many = vec![
+            StageAttachmentInput {
+                path: PathBuf::from("big.txt"),
+            };
+            MAX_ATTACHMENTS_PER_MESSAGE + 1
+        ];
+        assert!(matches!(
+            store.stage_attachments(&session_id, &project, &too_many, 1024),
+            Err(SessionError::InvalidAttachment(_))
+        ));
+
+        assert!(matches!(
+            store.stage_attachments(
+                &session_id,
+                &project,
+                &[StageAttachmentInput {
+                    path: PathBuf::from("big.txt"),
+                }],
+                4,
+            ),
+            Err(SessionError::InvalidAttachment(_))
+        ));
+
+        assert!(matches!(
+            store.stage_attachments(
+                &session_id,
+                &project,
+                &[StageAttachmentInput {
+                    path: PathBuf::from("..").join("outside.txt"),
+                }],
+                1024,
+            ),
+            Err(SessionError::InvalidAttachment(_))
+        ));
     }
 
     #[tokio::test]

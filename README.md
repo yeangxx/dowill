@@ -41,7 +41,13 @@ Provide the credential through the platform keychain, `OPENAI_API_KEY`, `OPEND_M
 cargo run -p opend-cli -- --help
 cargo run -p opend-cli -- doctor
 cargo run -p opend-cli -- run "inspect this project" --permission ask
+cargo run -p opend-cli -- run "review these files" --attach README.md --attach assets/screenshot.png
 ```
+
+In interactive mode, use `/attach <path>` to queue files for the next message,
+`/attachments` to list pending files, and `/clear-attachments` to discard them.
+Attached text files and PNG/JPEG/GIF/WebP images are included in model requests;
+other file types are stored with the session and sent as metadata.
 
 Build the CLI binary:
 

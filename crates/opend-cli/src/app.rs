@@ -21,13 +21,13 @@ use opend_credentials::{
 use opend_model::ModelProvider;
 use opend_protocol::{
     AuthorizationLevel, CheckpointId, ContextCompactedPayload, CreateSession, ErrorCode,
-    ErrorEnvelope, EventPayload, PermissionMode, PermissionRequest, PermissionRisk, PermissionRule,
-    PermissionRuleScope, RunId, RuntimeEvent, Session, SessionId, SessionQuery, TaskPlan,
-    TaskPlanStatus, TaskPlanStep,
+    ErrorEnvelope, EventPayload, MessageAttachment, PermissionMode, PermissionRequest,
+    PermissionRisk, PermissionRule, PermissionRuleScope, RunId, RuntimeEvent, Session, SessionId,
+    SessionQuery, TaskPlan, TaskPlanStatus, TaskPlanStep,
 };
 use opend_session::{
     CheckpointTrigger, ConfiguredSessionStore, ImportBundleOptions, SessionBundle,
-    SessionEventQuery, SessionHistoryQuery,
+    SessionEventQuery, SessionHistoryQuery, StageAttachmentInput,
 };
 use opend_tools::{BuiltInToolRegistry, ProjectToolRegistry};
 use serde_json::{json, Value};
@@ -169,6 +169,8 @@ enum Command {
         input: String,
         #[arg(long)]
         timeout: Option<u64>,
+        #[arg(long = "attach", value_name = "PATH")]
+        attach: Vec<String>,
     },
     Version,
     MigrateSessions {
@@ -273,6 +275,9 @@ enum SlashCommand {
     Compact,
     Diff { path: String, new_path: String },
     Log(Option<usize>),
+    Attach(String),
+    Attachments,
+    ClearAttachments,
     Undo,
     Sessions,
     Checkpoint(Option<String>),
@@ -420,11 +425,16 @@ async fn run_cli(cli: Cli) -> Result<()> {
         Some(Command::Doctor { last_error }) => {
             handle_doctor_command(&project_path, &config, last_error, json_output).await
         }
-        Some(Command::Run { input, timeout }) => {
+        Some(Command::Run {
+            input,
+            timeout,
+            attach,
+        }) => {
             run_noninteractive(
                 project_path,
                 config,
                 input,
+                attach,
                 timeout,
                 cli.resume.as_deref(),
                 json_output,
@@ -442,12 +452,20 @@ async fn run_noninteractive(
     project_path: PathBuf,
     config: AppConfig,
     input: String,
+    attach_paths: Vec<String>,
     timeout: Option<u64>,
     resume: Option<&str>,
     json_output: bool,
 ) -> Result<()> {
     let session_store = Arc::new(build_session_store(&config)?);
     let session = resolve_session(&session_store, &project_path, &config, resume).await?;
+    let attachments = stage_cli_attachments(
+        session_store.as_ref(),
+        &session.id,
+        &project_path,
+        &attach_paths,
+        config.context.max_file_size,
+    )?;
     let tools =
         Arc::new(ProjectToolRegistry::new(tool_runtime_config(&project_path, &config)).await?);
     let model = build_model_provider(&project_path, &config).await?;
@@ -508,6 +526,7 @@ async fn run_noninteractive(
                 session_id: session.id.clone(),
                 project_root: project_path.display().to_string(),
                 input,
+                attachments: attachments.clone(),
             },
             cancellation,
         )
@@ -544,6 +563,7 @@ async fn run_noninteractive(
             "usage": session.usage,
             "cost": cost,
             "changed_files": changed_files,
+            "attachments": attachments,
             "error": error,
         }))?;
         return Ok(());
@@ -643,6 +663,24 @@ fn run_status(outcome: Option<&opend_core::RunOutcome>) -> &'static str {
     }
 }
 
+fn stage_cli_attachments(
+    store: &ConfiguredSessionStore,
+    session_id: &SessionId,
+    project_path: &Path,
+    paths: &[String],
+    max_file_size: u64,
+) -> Result<Vec<MessageAttachment>> {
+    let inputs = paths
+        .iter()
+        .map(|path| StageAttachmentInput {
+            path: PathBuf::from(path),
+        })
+        .collect::<Vec<_>>();
+    store
+        .stage_attachments(session_id, project_path, &inputs, max_file_size)
+        .map_err(Into::into)
+}
+
 async fn run_interactive(
     project_path: PathBuf,
     mut config: AppConfig,
@@ -684,6 +722,7 @@ async fn run_interactive(
     println!("type /help for commands, /exit to quit");
 
     let mut input = String::new();
+    let mut pending_attachments: Vec<String> = Vec::new();
     loop {
         input.clear();
         print!("\nopend> ");
@@ -705,6 +744,7 @@ async fn run_interactive(
                 &project_path,
                 &session_store,
                 &mut session,
+                &mut pending_attachments,
             )
             .await?
             {
@@ -713,12 +753,25 @@ async fn run_interactive(
             continue;
         }
 
+        let attachments = stage_cli_attachments(
+            &session_store,
+            &session.id,
+            &project_path,
+            &pending_attachments,
+            config.context.max_file_size,
+        )?;
+        if !attachments.is_empty() {
+            println!("attachments: {}", attachments.len());
+            pending_attachments.clear();
+        }
+
         let outcome = match runtime
             .run_agent(
                 RunAgentRequest {
                     session_id: session.id.clone(),
                     project_root: project_path.display().to_string(),
                     input: text.to_owned(),
+                    attachments,
                 },
                 CancellationToken::new(),
             )
@@ -964,6 +1017,7 @@ async fn handle_slash_command(
     project_path: &Path,
     store: &ConfiguredSessionStore,
     session: &mut Session,
+    pending_attachments: &mut Vec<String>,
 ) -> Result<bool> {
     match command {
         SlashCommand::Help => print_help(),
@@ -1022,6 +1076,27 @@ async fn handle_slash_command(
         }
         SlashCommand::Log(tail) => {
             print_event_log_tail(store, &session.id, tail.unwrap_or(40))?;
+        }
+        SlashCommand::Attach(path) => {
+            if path.trim().is_empty() {
+                println!("usage: /attach <path>");
+            } else {
+                pending_attachments.push(path);
+                println!("pending attachments: {}", pending_attachments.len());
+            }
+        }
+        SlashCommand::Attachments => {
+            if pending_attachments.is_empty() {
+                println!("pending attachments: none");
+            } else {
+                for (index, path) in pending_attachments.iter().enumerate() {
+                    println!("{} {}", index + 1, path);
+                }
+            }
+        }
+        SlashCommand::ClearAttachments => {
+            pending_attachments.clear();
+            println!("pending attachments cleared");
         }
         SlashCommand::Undo => {
             *session = store.undo(&session.id)?;
@@ -1104,6 +1179,9 @@ fn parse_slash_command(input: &str) -> Option<SlashCommand> {
             }
         }
         "log" => SlashCommand::Log(optional_rest.and_then(|value| value.parse::<usize>().ok())),
+        "attach" => SlashCommand::Attach(optional_rest.unwrap_or_default()),
+        "attachments" => SlashCommand::Attachments,
+        "clear-attachments" => SlashCommand::ClearAttachments,
         "undo" => SlashCommand::Undo,
         "sessions" => SlashCommand::Sessions,
         "checkpoint" => SlashCommand::Checkpoint(optional_rest),
@@ -1133,6 +1211,9 @@ fn print_help() {
     println!("/compact");
     println!("/diff <path> <new_path>");
     println!("/log [tail]");
+    println!("/attach <path>");
+    println!("/attachments");
+    println!("/clear-attachments");
     println!("/undo");
     println!("/sessions");
     println!("/checkpoint [label]");
@@ -2128,6 +2209,18 @@ mod tests {
             Some(SlashCommand::Log(Some(10)))
         );
         assert_eq!(
+            parse_slash_command("/attach docs/brief.txt"),
+            Some(SlashCommand::Attach("docs/brief.txt".to_owned()))
+        );
+        assert_eq!(
+            parse_slash_command("/attachments"),
+            Some(SlashCommand::Attachments)
+        );
+        assert_eq!(
+            parse_slash_command("/clear-attachments"),
+            Some(SlashCommand::ClearAttachments)
+        );
+        assert_eq!(
             parse_slash_command("/restore abc"),
             Some(SlashCommand::Restore("abc".to_owned()))
         );
@@ -2173,8 +2266,29 @@ mod tests {
             run.command,
             Some(Command::Run {
                 input,
-                timeout: Some(300)
+                timeout: Some(300),
+                ..
             }) if input == "implement feature"
+        ));
+
+        let run_with_attach = Cli::try_parse_from([
+            "opend",
+            "run",
+            "review attachments",
+            "--attach",
+            "docs/brief.txt",
+            "--attach",
+            "image.png",
+        ])
+        .unwrap();
+        assert!(matches!(
+            run_with_attach.command,
+            Some(Command::Run {
+                input,
+                attach,
+                ..
+            }) if input == "review attachments"
+                && attach == vec!["docs/brief.txt".to_owned(), "image.png".to_owned()]
         ));
 
         let logs = Cli::try_parse_from(["opend", "logs", "--tail", "10"]).unwrap();
@@ -2467,6 +2581,7 @@ mod tests {
                 message: opend_protocol::Message {
                     role: opend_protocol::MessageRole::User,
                     content: Some(format!("message {index} api_key=sk-secret123456789")),
+                    attachments: Vec::new(),
                     tool_calls: Vec::new(),
                     tool_call_id: None,
                 },

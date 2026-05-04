@@ -68,10 +68,34 @@ export interface FileContent {
   hash: string;
 }
 
+export type MessageAttachmentKind = "text" | "image" | "binary";
+
+export interface MessageAttachment {
+  id: string;
+  name: string;
+  mime_type: string;
+  kind: MessageAttachmentKind;
+  size: number;
+  sha256: string;
+  storage_path: string;
+}
+
+export interface PendingAttachment {
+  path: string;
+  name: string;
+  size?: number;
+  mime_type?: string;
+}
+
+export interface AttachmentInput {
+  path: string;
+}
+
 export interface SessionMessage {
   role: string;
   content: string;
   timestamp: string;
+  attachments?: MessageAttachment[];
   tool_calls: number;
   tool_call_id?: string;
 }
@@ -231,7 +255,12 @@ export interface ProviderSettingsSnapshot {
   project_config_path?: string;
   active_provider?: string;
   active_model?: string;
+  context: ContextSettingsDraft;
   providers: ProviderDraft[];
+}
+
+export interface ContextSettingsDraft {
+  max_file_size: number;
 }
 
 export interface ProviderDraft {
@@ -254,7 +283,12 @@ export interface ProviderSettingsInput {
   scope: ModelSettingsScope;
   active_provider?: string;
   active_model?: string;
+  context?: ContextSettingsInput;
   providers: ProviderInput[];
+}
+
+export interface ContextSettingsInput {
+  max_file_size?: number;
 }
 
 export interface ProviderInput {

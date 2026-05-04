@@ -2,9 +2,9 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    CheckpointId, ErrorEnvelope, EventId, FileChange, Message, PermissionDecision,
-    PermissionDecisionRecord, PermissionRequest, ProtocolError, ProtocolResult, RequestId, RunId,
-    SessionId, TokenUsage, ToolCall, ToolCallId, ToolResult,
+    CheckpointId, ErrorEnvelope, EventId, FileChange, Message, MessageAttachment,
+    PermissionDecision, PermissionDecisionRecord, PermissionRequest, ProtocolError, ProtocolResult,
+    RequestId, RunId, SessionId, TokenUsage, ToolCall, ToolCallId, ToolResult,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -153,6 +153,8 @@ impl EventPayload {
 pub struct RunStartedPayload {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<MessageAttachment>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

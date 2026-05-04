@@ -32,6 +32,7 @@ function modelSettingsSnapshot(): ProviderSettingsSnapshot {
     project_config_path: "F:/workspace/home/doWill/.opend/config.yaml",
     active_provider: "default",
     active_model: "gpt-test",
+    context: { max_file_size: 1_000_000 },
     providers: [
       {
         name: "default",
@@ -1351,6 +1352,34 @@ describe("App", () => {
       }),
     );
     expect(api.getModelDiagnostics).toHaveBeenCalled();
+  });
+
+  it("saves the attachment size limit from settings", async () => {
+    const saveProviderSettings = vi.fn().mockResolvedValue(appState);
+    const api = createApi({ saveProviderSettings });
+    render(<App api={api} listenRuntimeEvent={async () => () => undefined} />);
+
+    fireEvent.click(
+      await screen.findByRole("button", { name: /Settings|设置/ }),
+    );
+
+    const dialog = await screen.findByRole("dialog", { name: /Settings|设置/ });
+    expect(
+      within(dialog).getAllByRole("button", { name: /Save|保存/ }),
+    ).toHaveLength(1);
+    const sizeInput = await within(dialog).findByLabelText(
+      /Attachment size limit|附件大小上限/,
+    );
+    fireEvent.change(sizeInput, { target: { value: "2000000" } });
+
+    fireEvent.click(within(dialog).getByRole("button", { name: /Save|保存/ }));
+
+    await waitFor(() => expect(saveProviderSettings).toHaveBeenCalled());
+    expect(saveProviderSettings).toHaveBeenCalledWith(
+      expect.objectContaining({
+        context: { max_file_size: 2_000_000 },
+      }),
+    );
   });
 
   it("opens log files from the logs inspector", async () => {

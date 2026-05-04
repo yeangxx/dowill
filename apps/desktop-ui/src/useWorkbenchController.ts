@@ -28,6 +28,7 @@ import type {
   FileEntry,
   FileReviewState,
   InspectorTab,
+  PendingAttachment,
   ProviderSettingsInput,
   ProviderSettingsSnapshot,
   ModelSettingsScope,
@@ -64,6 +65,9 @@ export function useWorkbenchController({
     createInitialState(),
   );
   const [composerValue, setComposerValue] = useState("");
+  const [pendingAttachments, setPendingAttachments] = useState<
+    PendingAttachment[]
+  >([]);
   const [fileDraft, setFileDraft] = useState("");
   const [modelDraft, setModelDraft] = useState("");
   const [permissionDraft, setPermissionDraft] = useState<PermissionMode>("ask");
@@ -673,7 +677,13 @@ export function useWorkbenchController({
   async function sendMessage(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const message = composerValue.trim();
-    if (!message || submittingMessage || sessionHasActiveRun) return;
+    if (
+      (!message && pendingAttachments.length === 0) ||
+      submittingMessage ||
+      sessionHasActiveRun
+    ) {
+      return;
+    }
     chatStickToBottomRef.current = true;
     setComposerValue("");
     setStreamingText("");
@@ -685,7 +695,15 @@ export function useWorkbenchController({
       if (draftTask || !stateRef.current.app?.current_session_id) {
         await api.newSession();
       }
-      await api.sendMessage(message);
+      const attachments = pendingAttachments.map((attachment) => ({
+        path: attachment.path,
+      }));
+      if (attachments.length > 0) {
+        await api.sendMessage(message, attachments);
+      } else {
+        await api.sendMessage(message);
+      }
+      setPendingAttachments([]);
       // Drop draftTask immediately so that permission dialogs emitted by the
       // agent (which starts running on the backend as soon as sendMessage returns)
       // are visible without waiting for the trailing getAppState/listSessions round-trips.
@@ -711,6 +729,56 @@ export function useWorkbenchController({
     } finally {
       setSubmittingMessage(false);
     }
+  }
+
+  async function chooseAttachments() {
+    const dialogModule = await import("@tauri-apps/plugin-dialog");
+    const selected = await dialogModule.open({
+      multiple: true,
+      directory: false,
+    });
+    const paths = Array.isArray(selected)
+      ? selected
+      : typeof selected === "string"
+        ? [selected]
+        : [];
+    addPendingAttachments(paths.map((path) => attachmentFromPath(path)));
+  }
+
+  function addPendingAttachments(attachments: PendingAttachment[]) {
+    setPendingAttachments((current) => {
+      const next = [...current];
+      for (const attachment of attachments) {
+        if (
+          !attachment.path ||
+          next.some((item) => item.path === attachment.path)
+        ) {
+          continue;
+        }
+        next.push(attachment);
+      }
+      return next.slice(0, 10);
+    });
+  }
+
+  function removePendingAttachment(path: string) {
+    setPendingAttachments((current) =>
+      current.filter((attachment) => attachment.path !== path),
+    );
+  }
+
+  function handleDroppedAttachments(files: FileList) {
+    addPendingAttachments(
+      Array.from(files).map((file) => {
+        const path = (file as File & { path?: string }).path ?? file.name;
+        return {
+          path,
+          name: file.name,
+          size: file.size,
+          mime_type: file.type || undefined,
+        };
+      }),
+    );
   }
 
   async function sendAgentAction(message: string) {
@@ -1040,6 +1108,10 @@ export function useWorkbenchController({
     testModelSettings,
     sendMessage,
     sendAgentAction,
+    chooseAttachments,
+    pendingAttachments,
+    removePendingAttachment,
+    handleDroppedAttachments,
     stopGeneration,
     respondPermission,
     createPlan,
@@ -1056,6 +1128,12 @@ export function useWorkbenchController({
     addProject,
     setInspectorTab,
   };
+}
+
+function attachmentFromPath(path: string): PendingAttachment {
+  const normalized = path.replaceAll("\\", "/");
+  const name = normalized.split("/").filter(Boolean).at(-1) ?? path;
+  return { path, name };
 }
 
 async function syncNativeWindowTheme(theme: ThemeMode) {
