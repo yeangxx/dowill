@@ -32,6 +32,7 @@ export function OverviewView({
   composerRef,
   draftTask,
   chatScrollRef,
+  onChatScroll,
   streamingText,
 }: {
   messages: SessionMessage[];
@@ -49,6 +50,7 @@ export function OverviewView({
   composerRef: React.RefObject<HTMLTextAreaElement | null>;
   draftTask: boolean;
   chatScrollRef: React.RefObject<HTMLDivElement | null>;
+  onChatScroll: (event: React.UIEvent<HTMLDivElement>) => void;
   streamingText: string;
 }) {
   const [goal, setGoal] = useState("");
@@ -80,6 +82,25 @@ export function OverviewView({
       }
     }
   }
+
+  const threadStatus = (
+    <>
+      {error && (
+        <div className="thread-error">
+          <strong>{error}</strong>
+          {isErrorDiagnostic(errorDiagnostic) ? (
+            <ErrorDiagnosticView diagnostic={errorDiagnostic} />
+          ) : null}
+        </div>
+      )}
+      {!error && runView.status === "cancelled" ? (
+        <div className="thread-notice" role="status">
+          <strong>{t("conversationStoppedTitle")}</strong>
+          <span>{runView.summary || t("conversationStoppedDetail")}</span>
+        </div>
+      ) : null}
+    </>
+  );
 
   return (
     <div className="codex-chat overview-shell">
@@ -177,58 +198,54 @@ export function OverviewView({
       </details>
 
       <StatusIndicator runView={runView} timelineItems={timelineItems} />
-      <div className="codex-chat-messages" ref={chatScrollRef}>
-        {error && (
-          <div
-            className="thread-error"
-            style={{ maxWidth: 960, margin: "0 auto 16px" }}
-          >
-            <strong>{error}</strong>
-            {isErrorDiagnostic(errorDiagnostic) ? (
-              <ErrorDiagnosticView diagnostic={errorDiagnostic} />
-            ) : null}
-          </div>
-        )}
-        {!error && runView.status === "cancelled" ? (
-          <div className="thread-notice" role="status">
-            <strong>{t("conversationStoppedTitle")}</strong>
-            <span>{runView.summary || t("conversationStoppedDetail")}</span>
-          </div>
-        ) : null}
+      <div className="codex-chat-messages">
         {messages.length === 0 ? (
-          <div className="codex-chat-empty">
-            <strong>{draftTask ? t("newTask") : t("agentReady")}</strong>
-            <span>{t("askOpenD")}</span>
-            <span className="muted" style={{ fontSize: 12 }}>
-              {activity.title}
-            </span>
+          <div
+            className="msg-bookmarks-content msg-bookmarks-content-empty"
+            ref={chatScrollRef}
+            onScroll={onChatScroll}
+          >
+            <div className="msg-thread-content">
+              {threadStatus}
+              <div className="codex-chat-empty">
+                <strong>{draftTask ? t("newTask") : t("agentReady")}</strong>
+                <span>{t("askOpenD")}</span>
+                <span className="muted" style={{ fontSize: 12 }}>
+                  {activity.title}
+                </span>
+              </div>
+            </div>
           </div>
         ) : (
           <div className="msg-bookmarks-layout">
             <MessageBookmarks messages={messages} />
             <div
               className="msg-bookmarks-content"
-              style={{ maxWidth: 960, margin: "0 auto" }}
+              ref={chatScrollRef}
+              onScroll={onChatScroll}
             >
-              {messages.map((message) => (
-                <ChatMessage key={message.timestamp} message={message} />
-              ))}
-              {streamingText && (
-                <article className="content-card content-card-assistant content-card-streaming">
-                  <div className="content-card-header">
-                    <div
-                      className="content-card-agent-avatar"
-                      aria-hidden="true"
-                    >
-                      D
+              <div className="msg-thread-content">
+                {threadStatus}
+                {messages.map((message) => (
+                  <ChatMessage key={message.timestamp} message={message} />
+                ))}
+                {streamingText && (
+                  <article className="content-card content-card-assistant content-card-streaming">
+                    <div className="content-card-header">
+                      <div
+                        className="content-card-agent-avatar"
+                        aria-hidden="true"
+                      >
+                        D
+                      </div>
+                      <span className="content-card-agent-name">DoWill</span>
                     </div>
-                    <span className="content-card-agent-name">DoWill</span>
-                  </div>
-                  <div className="content-card-body">
-                    <StreamingText text={streamingText} />
-                  </div>
-                </article>
-              )}
+                    <div className="content-card-body">
+                      <StreamingText text={streamingText} />
+                    </div>
+                  </article>
+                )}
+              </div>
             </div>
           </div>
         )}

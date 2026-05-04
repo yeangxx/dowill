@@ -2,6 +2,7 @@ import type React from "react";
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useReducer,
   useRef,
@@ -102,6 +103,7 @@ export function useWorkbenchController({
   const stateRef = useRef(state);
   const composerRef = useRef<HTMLTextAreaElement>(null);
   const chatScrollRef = useRef<HTMLDivElement>(null);
+  const chatStickToBottomRef = useRef(true);
   const runView = useMemo(() => deriveAgentRunView(state), [state, locale]);
   const sessionHasActiveRun =
     state.app?.active_run ??
@@ -263,16 +265,19 @@ export function useWorkbenchController({
     setFileDraft(state.fileContent);
   }, [state.currentFile, state.fileContent]);
 
-  useEffect(() => {
+  const handleChatScroll = useCallback(
+    (event: React.UIEvent<HTMLDivElement>) => {
+      chatStickToBottomRef.current = isNearScrollBottom(event.currentTarget);
+    },
+    [],
+  );
+
+  useLayoutEffect(() => {
     const el = chatScrollRef.current;
     if (!el) return;
-    // Only auto-scroll when the user is already at or near the bottom.
-    // Prevents forcibly scrolling back if the user scrolled up to read context.
-    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
-    if (distanceFromBottom < 120) {
-      el.scrollTop = el.scrollHeight;
-    }
-  }, [state.messages, streamingText]);
+    if (!chatStickToBottomRef.current) return;
+    el.scrollTop = el.scrollHeight;
+  }, [visibleMessages, streamingText]);
 
   async function handleRuntimeEvent(event: RuntimeEvent) {
     // text_delta events are handled entirely by local streamingText state.
@@ -669,6 +674,7 @@ export function useWorkbenchController({
     event.preventDefault();
     const message = composerValue.trim();
     if (!message || submittingMessage || sessionHasActiveRun) return;
+    chatStickToBottomRef.current = true;
     setComposerValue("");
     setStreamingText("");
     setRunActive(false);
@@ -709,6 +715,7 @@ export function useWorkbenchController({
 
   async function sendAgentAction(message: string) {
     if (submittingMessage || sessionHasActiveRun) return;
+    chatStickToBottomRef.current = true;
     dispatch({ type: "clear_error" });
     setSubmittingMessage(true);
     try {
@@ -999,6 +1006,7 @@ export function useWorkbenchController({
     sidebarWidth,
     composerRef,
     chatScrollRef,
+    handleChatScroll,
     visibleMessages,
     visibleRunView,
     visiblePlan,
@@ -1057,4 +1065,8 @@ async function syncNativeWindowTheme(theme: ThemeMode) {
   } catch {
     // Browser tests and unsupported shells do not expose Tauri window APIs.
   }
+}
+
+function isNearScrollBottom(el: HTMLElement, threshold = 160) {
+  return el.scrollHeight - el.scrollTop - el.clientHeight < threshold;
 }

@@ -1,4 +1,5 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import type React from "react";
 import type { SessionMessage } from "../../types";
 
 /**
@@ -7,6 +8,9 @@ import type { SessionMessage } from "../../types";
  */
 export function MessageBookmarks({ messages }: { messages: SessionMessage[] }) {
   const [activeIdx, setActiveIdx] = useState(-1);
+  const bookmarksRef = useRef<HTMLElement>(null);
+  const bookmarkStickToBottomRef = useRef(true);
+  const previousBookmarkCountRef = useRef(0);
 
   const bookmarks = useMemo(
     () =>
@@ -16,7 +20,24 @@ export function MessageBookmarks({ messages }: { messages: SessionMessage[] }) {
     [messages],
   );
 
+  useEffect(() => {
+    const el = bookmarksRef.current;
+    const countIncreased = bookmarks.length > previousBookmarkCountRef.current;
+    previousBookmarkCountRef.current = bookmarks.length;
+    if (!el || !countIncreased || !bookmarkStickToBottomRef.current) return;
+
+    el.scrollTop = el.scrollHeight;
+    const latestBookmark = bookmarks[bookmarks.length - 1];
+    if (latestBookmark) {
+      setActiveIdx(latestBookmark.index);
+    }
+  }, [bookmarks]);
+
   if (bookmarks.length <= 1) return null;
+
+  function handleScroll(event: React.UIEvent<HTMLElement>) {
+    bookmarkStickToBottomRef.current = isNearScrollBottom(event.currentTarget);
+  }
 
   function scrollTo(message: SessionMessage, idx: number) {
     const el = document.getElementById(`msg-${message.timestamp}`);
@@ -30,7 +51,12 @@ export function MessageBookmarks({ messages }: { messages: SessionMessage[] }) {
   }
 
   return (
-    <nav className="msg-bookmarks" aria-label="Message bookmarks">
+    <nav
+      className="msg-bookmarks"
+      aria-label="Message bookmarks"
+      ref={bookmarksRef}
+      onScroll={handleScroll}
+    >
       <div className="msg-bookmarks-inner">
         {bookmarks.map(({ message, index }, i) => (
           <button
@@ -56,4 +82,8 @@ function truncate(text: string, max: number): string {
   const cleaned = first.replace(/^#+\s*/, "").trim();
   if (cleaned.length <= max) return cleaned;
   return cleaned.slice(0, max) + "\u2026";
+}
+
+function isNearScrollBottom(el: HTMLElement, threshold = 48) {
+  return el.scrollHeight - el.scrollTop - el.clientHeight < threshold;
 }

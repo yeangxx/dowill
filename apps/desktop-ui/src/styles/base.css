@@ -144,6 +144,8 @@ textarea {
 
 /* Prevent layout shift from scrollbar appearance */
 .codex-chat-messages,
+.msg-bookmarks,
+.msg-bookmarks-content,
 .cockpit-content,
 .sidebar-project-tree {
     scrollbar-gutter: stable both-edges;
@@ -152,18 +154,24 @@ textarea {
 
 /* Thin custom scrollbar — always visible, never pushes content */
 .codex-chat-messages::-webkit-scrollbar,
+.msg-bookmarks::-webkit-scrollbar,
+.msg-bookmarks-content::-webkit-scrollbar,
 .cockpit-content::-webkit-scrollbar,
 .sidebar-project-tree::-webkit-scrollbar {
     width: 6px;
 }
 
 .codex-chat-messages::-webkit-scrollbar-track,
+.msg-bookmarks::-webkit-scrollbar-track,
+.msg-bookmarks-content::-webkit-scrollbar-track,
 .cockpit-content::-webkit-scrollbar-track,
 .sidebar-project-tree::-webkit-scrollbar-track {
     background: transparent;
 }
 
 .codex-chat-messages::-webkit-scrollbar-thumb,
+.msg-bookmarks::-webkit-scrollbar-thumb,
+.msg-bookmarks-content::-webkit-scrollbar-thumb,
 .cockpit-content::-webkit-scrollbar-thumb,
 .sidebar-project-tree::-webkit-scrollbar-thumb {
     background: var(--border-strong);
@@ -171,6 +179,8 @@ textarea {
 }
 
 .codex-chat-messages::-webkit-scrollbar-thumb:hover,
+.msg-bookmarks::-webkit-scrollbar-thumb:hover,
+.msg-bookmarks-content::-webkit-scrollbar-thumb:hover,
 .cockpit-content::-webkit-scrollbar-thumb:hover,
 .sidebar-project-tree::-webkit-scrollbar-thumb:hover {
     background: var(--muted);

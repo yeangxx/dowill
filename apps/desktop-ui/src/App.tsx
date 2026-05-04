@@ -59,6 +59,7 @@ export function App({ api = defaultApi, listenRuntimeEvent }: AppProps) {
     sidebarWidth,
     composerRef,
     chatScrollRef,
+    handleChatScroll,
     visibleMessages,
     visibleRunView,
     visiblePlan,
@@ -226,6 +227,7 @@ export function App({ api = defaultApi, listenRuntimeEvent }: AppProps) {
               composerRef={composerRef}
               draftTask={draftTask}
               chatScrollRef={chatScrollRef}
+              onChatScroll={handleChatScroll}
               streamingText={streamingText}
             />
           ) : (

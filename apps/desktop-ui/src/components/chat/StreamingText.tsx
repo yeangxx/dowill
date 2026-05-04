@@ -1,4 +1,4 @@
-import { useRef, useEffect, useMemo } from "react";
+import { useMemo } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkBreaks from "remark-breaks";
 import remarkGfm from "remark-gfm";
@@ -32,13 +32,6 @@ interface StreamingTextProps {
  * produce broken output.  The cursor signals "more is coming".
  */
 export function StreamingText({ text }: StreamingTextProps) {
-  const scrollAnchorRef = useRef<HTMLSpanElement>(null);
-
-  // Keep the cursor visible by scrolling it into view as new text arrives.
-  useEffect(() => {
-    scrollAnchorRef.current?.scrollIntoView({ block: "nearest" });
-  }, [text]);
-
   // Strip any trailing unclosed code fence so the markdown parser
   // doesn't choke on a half-written block.
   const renderable = useMemo(() => trimTrailingOpenFence(text), [text]);
@@ -86,7 +79,7 @@ export function StreamingText({ text }: StreamingTextProps) {
       >
         {renderable}
       </ReactMarkdown>
-      <span className="streaming-cursor" ref={scrollAnchorRef} />
+      <span className="streaming-cursor" />
     </div>
   );
 }
