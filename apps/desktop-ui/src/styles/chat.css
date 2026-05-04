@@ -98,6 +98,62 @@
     width: 100%;
 }
 
+.thread-status-indicator {
+    display: block;
+    max-width: min(860px, 100%);
+    margin: 12px auto 0;
+    overflow: hidden;
+    border: 1px solid color-mix(in srgb, var(--border-strong) 45%, var(--border));
+    border-radius: 8px;
+    background: color-mix(in srgb, var(--panel) 92%, var(--panel-muted) 8%);
+    transition: none;
+}
+
+.thread-status-indicator.open {
+    display: block;
+    border-bottom-color: color-mix(in srgb, var(--border-strong) 45%, var(--border));
+}
+
+.thread-status-indicator .status-indicator-bar {
+    min-height: 40px;
+    padding: 8px 12px;
+}
+
+.thread-status-indicator .status-record-icon {
+    flex-shrink: 0;
+    color: var(--muted);
+}
+
+.thread-status-indicator .status-text {
+    display: grid;
+    gap: 2px;
+    min-width: 0;
+    white-space: normal;
+}
+
+.thread-status-indicator .status-record-title,
+.thread-status-indicator .status-record-detail {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.thread-status-indicator .status-record-title {
+    color: var(--text);
+    font-weight: 600;
+}
+
+.thread-status-indicator .status-record-detail {
+    color: var(--muted);
+    font-size: 12px;
+}
+
+.thread-status-indicator .status-details {
+    max-height: 220px;
+    background: color-mix(in srgb, var(--panel) 96%, var(--panel-muted) 4%);
+}
+
 /* Highlight animation when jumping to a bookmarked message */
 @keyframes bookmark-flash {
     0% {

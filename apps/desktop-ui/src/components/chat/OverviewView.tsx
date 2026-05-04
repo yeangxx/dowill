@@ -1,5 +1,5 @@
 import type React from "react";
-import { useState } from "react";
+import { Fragment, useState } from "react";
 import { FileText, Send } from "lucide-react";
 import { t } from "../../i18n";
 import { Panel } from "../common/Panel";
@@ -65,6 +65,16 @@ export function OverviewView({
     .filter((item) => item.kind === "file")
     .slice(-6)
     .reverse();
+  const userMessageIndexes = messages.reduce<number[]>(
+    (indexes, message, index) =>
+      message.role === "user" ? [...indexes, index] : indexes,
+    [],
+  );
+  const currentUserMessageIdx = userMessageIndexes.at(-1) ?? -1;
+  const executionRecordByMessageIndex = buildExecutionRecordMap(
+    userMessageIndexes,
+    timelineItems,
+  );
 
   async function submitPlan(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -197,7 +207,6 @@ export function OverviewView({
         </section>
       </details>
 
-      <StatusIndicator runView={runView} timelineItems={timelineItems} />
       <div className="codex-chat-messages">
         {messages.length === 0 ? (
           <div
@@ -226,8 +235,24 @@ export function OverviewView({
             >
               <div className="msg-thread-content">
                 {threadStatus}
-                {messages.map((message) => (
-                  <ChatMessage key={message.timestamp} message={message} />
+                {messages.map((message, index) => (
+                  <Fragment key={message.timestamp}>
+                    <ChatMessage message={message} />
+                    {(executionRecordByMessageIndex.has(index) ||
+                      (index === currentUserMessageIdx &&
+                        isRunInProgress(runView.status))) && (
+                      <StatusIndicator
+                        timelineItems={
+                          executionRecordByMessageIndex.get(index) ?? []
+                        }
+                        className="thread-status-indicator"
+                        pending={
+                          index === currentUserMessageIdx &&
+                          isRunInProgress(runView.status)
+                        }
+                      />
+                    )}
+                  </Fragment>
                 ))}
                 {streamingText && (
                   <article className="content-card content-card-assistant content-card-streaming">
@@ -332,4 +357,60 @@ function isErrorDiagnostic(value: unknown): value is ErrorDiagnostic {
     typeof (value as ErrorDiagnostic).likely_cause === "string" &&
     typeof (value as ErrorDiagnostic).recommended_fix === "string"
   );
+}
+
+function buildExecutionRecordMap(
+  userMessageIndexes: number[],
+  timelineItems: RunTimelineItem[],
+) {
+  const records = new Map<number, RunTimelineItem[]>();
+  if (userMessageIndexes.length === 0 || timelineItems.length === 0) {
+    return records;
+  }
+
+  const groups = groupTimelineItemsByRun(timelineItems);
+  const alignedGroups =
+    groups.length > userMessageIndexes.length
+      ? groups.slice(groups.length - userMessageIndexes.length)
+      : groups;
+  const firstUserIdx =
+    userMessageIndexes.length - alignedGroups.length;
+
+  alignedGroups.forEach((group, offset) => {
+    const messageIndex = userMessageIndexes[firstUserIdx + offset];
+    if (messageIndex !== undefined) {
+      records.set(messageIndex, group);
+    }
+  });
+
+  return records;
+}
+
+function groupTimelineItemsByRun(timelineItems: RunTimelineItem[]) {
+  const groups: RunTimelineItem[][] = [];
+  for (const item of timelineItems) {
+    if (isRunBoundaryItem(item)) {
+      groups.push([item]);
+      continue;
+    }
+    if (groups.length === 0) {
+      groups.push([]);
+    }
+    groups[groups.length - 1].push(item);
+  }
+  return groups.filter((group) => group.length > 0);
+}
+
+function isRunBoundaryItem(item: RunTimelineItem) {
+  return (
+    item.id.includes("run_started") ||
+    (item.kind === "runtime" &&
+      typeof item.payload.input === "string" &&
+      !item.status &&
+      !item.command)
+  );
+}
+
+function isRunInProgress(status: AgentRunView["status"]) {
+  return status === "running" || status === "planning" || status === "blocked";
 }
