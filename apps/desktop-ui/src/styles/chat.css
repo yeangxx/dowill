@@ -455,6 +455,39 @@
     margin-bottom: 8px;
 }
 
+.composer-run-control {
+    display: inline-flex;
+    gap: 4px;
+    margin-bottom: 8px;
+    padding: 3px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: var(--surface);
+}
+
+.composer-run-control button {
+    min-width: 58px;
+    min-height: 28px;
+    border: none;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--muted);
+    font: inherit;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+}
+
+.composer-run-control button.active {
+    background: var(--accent);
+    color: #fff;
+}
+
+.composer-run-control button:disabled {
+    cursor: not-allowed;
+    opacity: 0.55;
+}
+
 .composer-attachment,
 .message-attachment {
     display: inline-flex;

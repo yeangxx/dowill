@@ -25,6 +25,7 @@ import {
 } from "./runView";
 import type {
   AuthorizationLevel,
+  ExecutionProfileKind,
   FileEntry,
   FileReviewState,
   InspectorTab,
@@ -36,7 +37,6 @@ import type {
   PermissionMode,
   RuntimeEvent,
   SessionSummary,
-  ThemeMode,
 } from "./types";
 import { isConversationMessage } from "./components/chat/ChatMessage";
 import {
@@ -51,6 +51,13 @@ import {
   type ListenRuntimeEvent,
 } from "./runtimeEvents";
 import { findSessionById } from "./utils";
+import {
+  attachmentFromPath,
+  isActiveRunError,
+  isNearScrollBottom,
+  syncNativeWindowTheme,
+} from "./workbench/controllerUtils";
+import { useRuntimeEvents } from "./workbench/useRuntimeEvents";
 
 interface WorkbenchControllerOptions {
   api?: ApiClient;
@@ -71,6 +78,8 @@ export function useWorkbenchController({
   const [fileDraft, setFileDraft] = useState("");
   const [modelDraft, setModelDraft] = useState("");
   const [permissionDraft, setPermissionDraft] = useState<PermissionMode>("ask");
+  const [executionProfile, setExecutionProfile] =
+    useState<ExecutionProfileKind>("normal");
   const [authorizationDraft, setAuthorizationDraft] =
     useState<AuthorizationLevel>("auto");
   const [locale, setLocale] = useState<LocaleMode>(() => getInitialLocale());
@@ -215,6 +224,18 @@ export function useWorkbenchController({
     persistProjectRegistry(projectRegistry);
   }, [projectRegistry]);
 
+  const handleRuntimeEvent = useRuntimeEvents({
+    dispatch,
+    setStreamingText,
+    setSubmittingMessage,
+    setRunActive,
+    refreshRuntimeState,
+    refreshSnapshot,
+    refreshFiles,
+    explainErrorFromEvent,
+    stateRef,
+  });
+
   useEffect(() => {
     let unlisten: UnlistenFn | undefined;
     let disposed = false;
@@ -283,48 +304,6 @@ export function useWorkbenchController({
     el.scrollTop = el.scrollHeight;
   }, [visibleMessages, streamingText]);
 
-  async function handleRuntimeEvent(event: RuntimeEvent) {
-    // text_delta events are handled entirely by local streamingText state.
-    // Dispatching them to the reducer creates a new state.timeline array on
-    // every token (~20/s), causing the entire component tree to re-render.
-    if (event.type === "text_delta") {
-      const payload = event.payload as { text?: string };
-      if (payload.text) setStreamingText((prev) => prev + payload.text);
-      return;
-    }
-    dispatch({ type: "runtime_event", event });
-    if (event.type === "run_started") {
-      setSubmittingMessage(false);
-      setRunActive(true);
-      await refreshRuntimeState();
-    }
-    if (event.type === "permission_request") {
-      setSubmittingMessage(false);
-    }
-    if (
-      [
-        "assistant_message_completed",
-        "tool_result",
-        "usage_updated",
-        "checkpoint_created",
-        "file_change",
-      ].includes(event.type)
-    ) {
-      await refreshSnapshot();
-    }
-    if (event.type === "file_change") {
-      await refreshFiles(stateRef.current.currentDirectory);
-    }
-    if (["error", "interrupted", "cancelled", "done"].includes(event.type)) {
-      setRunActive(false);
-      setStreamingText("");
-      if (["error", "interrupted"].includes(event.type)) {
-        await explainErrorFromEvent(event);
-      }
-      await refreshRuntimeState();
-    }
-  }
-
   async function runAction(action: () => Promise<unknown>) {
     dispatch({ type: "set_busy", busy: true });
     dispatch({ type: "clear_error" });
@@ -360,16 +339,6 @@ export function useWorkbenchController({
   async function explainErrorFromEvent(event: RuntimeEvent) {
     const payload = event.payload as { message?: string; error?: string };
     await explainError(payload.error ?? payload.message ?? event.type);
-  }
-
-  function isActiveRunError(error: unknown) {
-    const message = error instanceof Error ? error.message : String(error);
-    const lower = message.toLowerCase();
-    return (
-      lower.includes("active run") ||
-      lower.includes("already has an active") ||
-      lower.includes("already in progress")
-    );
   }
 
   async function refreshSnapshot() {
@@ -698,10 +667,14 @@ export function useWorkbenchController({
       const attachments = pendingAttachments.map((attachment) => ({
         path: attachment.path,
       }));
-      if (attachments.length > 0) {
-        await api.sendMessage(message, attachments);
+      if (executionProfile === "normal") {
+        if (attachments.length > 0) {
+          await api.sendMessage(message, attachments);
+        } else {
+          await api.sendMessage(message);
+        }
       } else {
-        await api.sendMessage(message);
+        await api.sendMessage(message, attachments, executionProfile);
       }
       setPendingAttachments([]);
       // Drop draftTask immediately so that permission dialogs emitted by the
@@ -791,7 +764,11 @@ export function useWorkbenchController({
       if (draftTask || !stateRef.current.app?.current_session_id) {
         await api.newSession();
       }
-      await api.sendMessage(message);
+      if (executionProfile === "normal") {
+        await api.sendMessage(message);
+      } else {
+        await api.sendMessage(message, [], executionProfile);
+      }
       // Drop draftTask immediately so permission dialogs are visible right away.
       setDraftTask(false);
       const [app, snapshot, sessions] = await Promise.all([
@@ -842,6 +819,16 @@ export function useWorkbenchController({
     // is already correct.
     api.stopGeneration().catch(() => {});
     // Refresh in the background — don't block the caller.
+    refreshRuntimeState().catch(() => {});
+  }
+
+  async function pauseRun() {
+    api.pauseRun().catch((error) => dispatch({ type: "set_error", error }));
+    refreshRuntimeState().catch(() => {});
+  }
+
+  async function resumeRun() {
+    api.resumeRun().catch((error) => dispatch({ type: "set_error", error }));
     refreshRuntimeState().catch(() => {});
   }
 
@@ -1051,6 +1038,8 @@ export function useWorkbenchController({
     state,
     composerValue,
     setComposerValue,
+    executionProfile,
+    setExecutionProfile,
     modelDraft,
     setModelDraft,
     permissionDraft,
@@ -1113,6 +1102,8 @@ export function useWorkbenchController({
     removePendingAttachment,
     handleDroppedAttachments,
     stopGeneration,
+    pauseRun,
+    resumeRun,
     respondPermission,
     createPlan,
     restoreCheckpoint,
@@ -1128,23 +1119,4 @@ export function useWorkbenchController({
     addProject,
     setInspectorTab,
   };
-}
-
-function attachmentFromPath(path: string): PendingAttachment {
-  const normalized = path.replaceAll("\\", "/");
-  const name = normalized.split("/").filter(Boolean).at(-1) ?? path;
-  return { path, name };
-}
-
-async function syncNativeWindowTheme(theme: ThemeMode) {
-  try {
-    const { getCurrentWindow } = await import("@tauri-apps/api/window");
-    await getCurrentWindow().setTheme(theme);
-  } catch {
-    // Browser tests and unsupported shells do not expose Tauri window APIs.
-  }
-}
-
-function isNearScrollBottom(el: HTMLElement, threshold = 160) {
-  return el.scrollHeight - el.scrollTop - el.clientHeight < threshold;
 }

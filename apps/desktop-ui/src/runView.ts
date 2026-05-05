@@ -20,6 +20,25 @@ interface RunViewInput {
 
 const terminalEventTypes = new Set([
   "run_started",
+  "route_selected",
+  "plan_created",
+  "task_queued",
+  "task_started",
+  "task_finished",
+  "task_failed",
+  "reduce_started",
+  "reduce_finished",
+  "verification_started",
+  "verification_finished",
+  "budget_limit_exceeded",
+  "run_metrics_updated",
+  "run_trace_recorded",
+  "run_pause_requested",
+  "run_paused",
+  "run_resume_requested",
+  "run_resumed",
+  "approval_node_created",
+  "approval_node_resolved",
   "tool_call_start",
   "tool_call_delta",
   "tool_call_completed",
@@ -30,6 +49,7 @@ const terminalEventTypes = new Set([
   "checkpoint_created",
   "context_compacted",
   "usage_updated",
+  "budget_updated",
   "error",
   "cancelled",
   "interrupted",
@@ -69,6 +89,38 @@ export function deriveAgentPhase(
 
 function phaseSummary(event: RuntimeEvent): string {
   const payload = event.payload;
+  if (event.type === "route_selected") {
+    const profile = firstString(payload, ["decision.profile"]);
+    const mode = firstString(payload, ["decision.execution_mode"]);
+    return [profile, mode].filter(Boolean).join(" / ") || t("agentWorking");
+  }
+  if (event.type === "plan_created") {
+    return firstText(valueAt(payload, "plan.goal"), t("agentWorking"));
+  }
+  if (event.type === "task_started" || event.type === "task_finished" || event.type === "task_failed") {
+    return firstText(valueAt(payload, "goal"), valueAt(payload, "result.summary"), valueAt(payload, "error.message"), t("agentWorking"));
+  }
+  if (event.type === "reduce_started") {
+    return t("agentWorking");
+  }
+  if (event.type === "reduce_finished") {
+    return firstText(valueAt(payload, "result.summary"), t("agentWorking"));
+  }
+  if (event.type === "verification_finished") {
+    return firstText(valueAt(payload, "result.summary"), t("agentWorking"));
+  }
+  if (event.type === "budget_limit_exceeded") {
+    return firstText(valueAt(payload, "limit.message"), t("agentNeedsAttention"));
+  }
+  if (event.type === "run_paused") {
+    return firstText(valueAt(payload, "reason"), t("pause"));
+  }
+  if (event.type === "run_resumed") {
+    return firstText(valueAt(payload, "reason"), t("agentWorking"));
+  }
+  if (event.type === "approval_node_created" || event.type === "approval_node_resolved") {
+    return firstText(valueAt(payload, "node.reason"), valueAt(payload, "node.status"), t("permission"));
+  }
   const cmd = commandText(payload);
   if (cmd) return humanizeToolName(cmd);
   return firstText(
@@ -150,6 +202,9 @@ export function deriveAgentRunView(input: RunViewInput): AgentRunView {
   }
   if (lastEvent?.type === "cancelled") {
     return runView("cancelled", taskTitle(input), lastEvent, events.length, verification, finalText);
+  }
+  if (lastEvent?.type === "run_paused") {
+    return runView("paused", taskTitle(input), lastEvent, events.length, verification, finalText);
   }
   const hasDoneEvent = events.some((event) => event.type === "done");
   if (lastEvent && (lastEvent.type === "done" || (lastEvent.type === "usage_updated" && hasDoneEvent))) {
@@ -452,7 +507,7 @@ function permissionSummary(event: RuntimeEvent) {
 
 function eventKind(event: RuntimeEvent, command?: string): RunTimelineItem["kind"] {
   if (command || event.type.includes("tool")) return verificationPatterns.some((pattern) => pattern.test(command ?? "")) ? "verification" : "tool";
-  if (event.type.includes("permission")) return "permission";
+  if (event.type.includes("permission") || event.type.includes("approval")) return "permission";
   if (event.type.includes("file") || event.type.includes("checkpoint")) return "file";
   if (event.type.includes("usage") || event.type.includes("assistant") || event.type === "done") return "model";
   return "runtime";
@@ -461,6 +516,20 @@ function eventKind(event: RuntimeEvent, command?: string): RunTimelineItem["kind
 function itemTitle(event: RuntimeEvent, command?: string, toolCallNames?: Map<string, string>) {
   if (command) return humanizeToolName(command);
   if (event.type === "permission_request") return t("permission");
+  if (event.type === "route_selected") return t("agentWorking");
+  if (event.type === "plan_created") return t("agentWorking");
+  if (event.type === "task_queued") return t("agentWorking");
+  if (event.type === "task_started") return t("agentWorking");
+  if (event.type === "task_finished") return t("agentWorking");
+  if (event.type === "task_failed") return t("agentWorking");
+  if (event.type === "reduce_started") return t("agentWorking");
+  if (event.type === "reduce_finished") return t("agentWorking");
+  if (event.type === "verification_started") return t("agentWorking");
+  if (event.type === "verification_finished") return t("agentWorking");
+  if (event.type === "budget_limit_exceeded") return t("agentNeedsAttention");
+  if (event.type === "run_pause_requested" || event.type === "run_paused") return t("pause");
+  if (event.type === "run_resume_requested" || event.type === "run_resumed") return t("resume");
+  if (event.type === "approval_node_created" || event.type === "approval_node_resolved") return t("permission");
   if (event.type === "file_change") return t("changes");
   if (event.type === "tool_call_start" || event.type === "tool_call_completed") {
     const name = firstString(event.payload, ["tool_call.name", "tool_call_info.name"]);
@@ -477,6 +546,18 @@ function itemTitle(event: RuntimeEvent, command?: string, toolCallNames?: Map<st
 function itemDetail(event: RuntimeEvent) {
   const payload = event.payload;
   return firstText(
+    valueAt(payload, "decision.reason"),
+    valueAt(payload, "plan.goal"),
+    valueAt(payload, "task.goal"),
+    valueAt(payload, "goal"),
+    valueAt(payload, "result.summary"),
+    valueAt(payload, "result.candidate_response"),
+    valueAt(payload, "limit.message"),
+    valueAt(payload, "trace.message"),
+    valueAt(payload, "metrics.failure_reason"),
+    valueAt(payload, "node.reason"),
+    valueAt(payload, "node.status"),
+    valueAt(payload, "error.message"),
     valueAt(payload, "context.summary"),
     valueAt(payload, "summary"),
     valueAt(payload, "result.output"),
@@ -506,7 +587,10 @@ function isCommandLike(payload: Record<string, unknown>) {
 }
 
 function statusText(event: RuntimeEvent, exitCode?: number) {
-  if (event.type === "error" || event.type === "interrupted") return "failed";
+  if (event.type === "error" || event.type === "interrupted" || event.type === "task_failed") return "failed";
+  if (event.type === "budget_limit_exceeded") return "failed";
+  if (event.type === "task_finished" || event.type === "reduce_finished" || event.type === "verification_finished" || event.type === "approval_node_resolved") return "passed";
+  if (event.type === "run_paused") return "paused";
   if (event.type === "cancelled") return "cancelled";
   if (typeof exitCode === "number") return exitCode === 0 ? "passed" : "failed";
   return undefined;

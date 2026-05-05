@@ -3,6 +3,7 @@
 mod cloud;
 mod error;
 mod event;
+mod execution;
 mod ids;
 mod mcp;
 mod message;
@@ -18,13 +19,27 @@ pub use cloud::{
 };
 pub use error::{ErrorCode, ErrorEnvelope, ProtocolError, ProtocolResult};
 pub use event::{
-    AssistantMessageCompletedPayload, CancelledPayload, CheckpointCreatedPayload,
-    ContextCompactedPayload, DonePayload, ErrorPayload, EventPayload, FileChangePayload,
-    InterruptedPayload, PermissionResolvedPayload, RunStartedPayload, RuntimeEvent,
-    RuntimeEventType, TextDeltaPayload, ToolCallCompletedPayload, ToolCallDeltaPayload,
-    ToolCallStartPayload, ToolResultPayload, UsageUpdatedPayload,
+    ApprovalNodePayload, AssistantMessageCompletedPayload, BudgetLimitExceededPayload,
+    BudgetUpdatedPayload, CancelledPayload, CheckpointCreatedPayload, ContextCompactedPayload,
+    DonePayload, ErrorPayload, EventPayload, FileChangePayload, InterruptedPayload,
+    PermissionResolvedPayload, PlanCreatedPayload, ReduceFinishedPayload, ReduceStartedPayload,
+    RouteSelectedPayload, RunControlPayload, RunMetricsUpdatedPayload, RunStartedPayload,
+    RunTraceRecordedPayload, RuntimeEvent, RuntimeEventType, TaskFailedPayload,
+    TaskFinishedPayload, TaskQueuedPayload, TaskStartedPayload, TextDeltaPayload,
+    ToolCallCompletedPayload, ToolCallDeltaPayload, ToolCallStartPayload, ToolResultPayload,
+    UsageUpdatedPayload, VerificationFinishedPayload, VerificationStartedPayload,
 };
-pub use ids::{ChangeId, CheckpointId, EventId, RequestId, RunId, SessionId, ToolCallId};
+pub use execution::{
+    ApprovalNode, ApprovalStatus, BudgetDecision, BudgetLimitExceeded, BudgetLimitMetric,
+    CriteriaCoverage, ExecutionMode, ExecutionProfile, ExecutionProfileKind, ReduceConflict,
+    ReduceResult, RouteDecision, RouteKind, RouteSignals, Run, RunBudget, RunMetrics, RunStatus,
+    RunTraceEvent, TaskBudget, TaskDependency, TaskGraph, TaskInputScope, TaskKind, TaskMetrics,
+    TaskNode, TaskPlan as ExecutionTaskPlan, TaskStatus, VerifyResult, WorkerEvidence,
+    WorkerFinding, WorkerResult, WorkerRisk,
+};
+pub use ids::{
+    ChangeId, CheckpointId, EventId, PlanId, RequestId, RunId, SessionId, TaskId, ToolCallId,
+};
 pub use mcp::{McpAdapterConfig, McpServerConfig};
 pub use message::{Message, MessageAttachment, MessageAttachmentKind, MessageRole, ToolCallInfo};
 pub use permission::{

@@ -3,7 +3,7 @@ use uuid::Uuid;
 
 macro_rules! id_type {
     ($name:ident) => {
-        #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+        #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
         #[serde(transparent)]
         pub struct $name(pub String);
 
@@ -44,3 +44,5 @@ id_type!(ToolCallId);
 id_type!(RequestId);
 id_type!(ChangeId);
 id_type!(CheckpointId);
+id_type!(PlanId);
+id_type!(TaskId);

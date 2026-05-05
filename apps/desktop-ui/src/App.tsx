@@ -40,6 +40,8 @@ export function App({ api = defaultApi, listenRuntimeEvent }: AppProps) {
     state,
     composerValue,
     setComposerValue,
+    executionProfile,
+    setExecutionProfile,
     permissionDraft,
     authorizationDraft,
     locale,
@@ -98,6 +100,8 @@ export function App({ api = defaultApi, listenRuntimeEvent }: AppProps) {
     removePendingAttachment,
     handleDroppedAttachments,
     stopGeneration,
+    pauseRun,
+    resumeRun,
     respondPermission,
     createPlan,
     restoreCheckpoint,
@@ -119,9 +123,9 @@ export function App({ api = defaultApi, listenRuntimeEvent }: AppProps) {
     <FilesPanel
       projectPath={activeProjectPath}
       onOpenFile={openFile}
-      onSaveFile={(path, content, hash) => {
-        void api.directSaveFile(path, content, hash);
-      }}
+      onSaveFile={(path, content, hash) =>
+        api.directSaveFile(path, content, hash)
+      }
       api={api}
     />
   ) : state.activeInspectorTab === "changes" ? (
@@ -147,6 +151,7 @@ export function App({ api = defaultApi, listenRuntimeEvent }: AppProps) {
       currentDirectory={state.currentDirectory}
       gitStatus={state.gitStatus}
       files={state.files}
+      runtimeItems={timelineItems}
       activeRun={hasActiveRun}
       errorDiagnostic={state.errorDiagnostic}
       api={api}
@@ -184,6 +189,7 @@ export function App({ api = defaultApi, listenRuntimeEvent }: AppProps) {
           providers={modelSettings?.providers ?? []}
           activeProvider={modelSettings?.active_provider}
           activeModel={modelSettings?.active_model}
+          executionProfile={executionProfile}
           busy={interactionBusy}
           hasActiveRun={hasActiveRun}
           onPermissionMode={(mode) => void savePermissionMode(mode)}
@@ -191,6 +197,7 @@ export function App({ api = defaultApi, listenRuntimeEvent }: AppProps) {
           onModelChange={(provider, model) =>
             void switchActiveModel(provider, model)
           }
+          onExecutionProfileChange={setExecutionProfile}
           onStop={() => void stopGeneration()}
           onTheme={switchTheme}
           onLocale={switchLocale}
@@ -232,6 +239,8 @@ export function App({ api = defaultApi, listenRuntimeEvent }: AppProps) {
               onRemoveAttachment={removePendingAttachment}
               onDropAttachments={handleDroppedAttachments}
               onCreatePlan={createPlan}
+              onPauseRun={pauseRun}
+              onResumeRun={resumeRun}
               composerRef={composerRef}
               draftTask={draftTask}
               chatScrollRef={chatScrollRef}

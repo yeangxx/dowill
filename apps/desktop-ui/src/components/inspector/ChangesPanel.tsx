@@ -9,16 +9,10 @@ import type {
 } from "../../types";
 import type { ApiClient } from "../../ipc";
 import { api as defaultApi } from "../../ipc";
+import { CommitDiffPanel, CommitHistoryPanel } from "./CommitHistoryPanel";
 import { DiffView } from "./DiffView";
-
-/* ------------------------------------------------------------------ */
-/*  Status letter → color class                                         */
-/* ------------------------------------------------------------------ */
-function statusColorClass(code: string): string {
-  if (code === "A" || code === "?") return "gs-added";
-  if (code === "D") return "gs-deleted";
-  return "gs-modified";
-}
+import { GitStatusToolbar } from "./GitStatusToolbar";
+import { GitTreeSection } from "./GitTreeSection";
 
 /* ================================================================== */
 /*  ChangesPanel                                                       */
@@ -355,28 +349,12 @@ export function ChangesPanel({
       {/* ---- left pane: status / log ---- */}
       <div className="gc-left" style={{ flex: `0 0 ${leftFlex}%` }}>
         {/* ---- branch header ---- */}
-        <div className="gc-branch-bar">
-          <span className="gc-branch-name">
-            <span className="gc-branch-icon" aria-hidden="true">
-              ⑂
-            </span>
-            {branch}
-          </span>
-          {(ahead > 0 || behind > 0) && (
-            <span className="gc-sync-info">
-              {ahead > 0 && <span className="gc-ahead">↑{ahead}</span>}
-              {behind > 0 && <span className="gc-behind">↓{behind}</span>}
-            </span>
-          )}
-          <button
-            type="button"
-            className="gc-icon-btn"
-            onClick={() => setRefreshKey((k) => k + 1)}
-            title={t("refreshStatus")}
-          >
-            ↻
-          </button>
-        </div>
+        <GitStatusToolbar
+          branch={branch}
+          ahead={ahead}
+          behind={behind}
+          onRefresh={() => setRefreshKey((k) => k + 1)}
+        />
 
         {/* ---- tabs ---- */}
         <div className="gc-tabs">
@@ -464,78 +442,14 @@ export function ChangesPanel({
               )}
             </>
           ) : (
-            /* ---- commit log ---- */
-            <>
-              {/* search bar */}
-              <div className="gc-log-search">
-                <input
-                  type="text"
-                  className="gc-log-search-input"
-                  placeholder={t("searchCommits")}
-                  value={logSearch}
-                  onChange={(e) => setLogSearch(e.target.value)}
-                />
-                {logSearch && (
-                  <button
-                    type="button"
-                    className="gc-log-search-clear"
-                    onClick={() => setLogSearch("")}
-                    aria-label={t("clear")}
-                  >
-                    ×
-                  </button>
-                )}
-              </div>
-
-              {logBusy ? (
-                <div className="gc-empty">{t("loading")}</div>
-              ) : (
-                (() => {
-                  const q = logSearch.trim().toLowerCase();
-                  const filtered = q
-                    ? logEntries.filter(
-                        (e) =>
-                          e.hash.toLowerCase().includes(q) ||
-                          e.hash_full.toLowerCase().includes(q) ||
-                          e.message.toLowerCase().includes(q) ||
-                          e.author.toLowerCase().includes(q),
-                      )
-                    : logEntries;
-                  return filtered.length === 0 ? (
-                    <div className="gc-empty">
-                      {q ? t("noResults") : t("noCommits")}
-                    </div>
-                  ) : (
-                    <ul className="gc-log-list">
-                      {filtered.map((entry) => (
-                        <li
-                          key={entry.hash}
-                          className={
-                            selectedCommit === entry.hash
-                              ? "gc-log-item active"
-                              : "gc-log-item"
-                          }
-                          onClick={() => viewCommitDiff(entry.hash)}
-                          role="button"
-                          tabIndex={0}
-                        >
-                          <span className="gc-log-hash">{entry.hash}</span>
-                          <span className="gc-log-msg">{entry.message}</span>
-                          <span className="gc-log-meta">
-                            <span className="gc-log-author">
-                              {entry.author}
-                            </span>
-                            <span className="gc-log-date">
-                              {formatRelativeDate(entry.date)}
-                            </span>
-                          </span>
-                        </li>
-                      ))}
-                    </ul>
-                  );
-                })()
-              )}
-            </>
+            <CommitHistoryPanel
+              logSearch={logSearch}
+              onLogSearchChange={setLogSearch}
+              logBusy={logBusy}
+              logEntries={logEntries}
+              selectedCommit={selectedCommit}
+              onSelectCommit={viewCommitDiff}
+            />
           )}
         </div>
 
@@ -605,434 +519,24 @@ export function ChangesPanel({
             )}
           </>
         ) : (
-          /* log tab diff view */
-          <>
-            {!selectedCommit ? (
-              <div className="gc-placeholder">
-                <span className="muted">{t("selectFileToDiff")}</span>
-              </div>
-            ) : commitFilesBusy ? (
-              <div className="gc-empty">{t("loading")}</div>
-            ) : (
-              <div className="gc-diff-panel">
-                {/* header with commit info and file tabs */}
-                <div className="gc-diff-header">
-                  <span className="gc-diff-title">
-                    {t("commitDetails")}
-                    <span className="gc-diff-hash"> {selectedCommit}</span>
-                  </span>
-                  <button
-                    type="button"
-                    className="gc-text-btn"
-                    onClick={() => {
-                      setCommitDiff("");
-                      setSelectedCommit(null);
-                      setCommitFiles([]);
-                      setSelectedCommitFile(null);
-                    }}
-                  >
-                    {t("close")}
-                  </button>
-                </div>
-
-                {/* file selector tabs */}
-                {commitFiles.length > 1 && (
-                  <div className="gc-file-tabs">
-                    <button
-                      type="button"
-                      className={
-                        selectedCommitFile === null
-                          ? "gc-file-tab active"
-                          : "gc-file-tab"
-                      }
-                      onClick={() => viewCommitAllDiff()}
-                    >
-                      {t("showAllFiles")}
-                    </button>
-                    {commitFiles.map((f) => (
-                      <button
-                        key={f.path}
-                        type="button"
-                        className={
-                          selectedCommitFile === f.path
-                            ? "gc-file-tab active"
-                            : "gc-file-tab"
-                        }
-                        onClick={() =>
-                          viewCommitFileDiff(selectedCommit, f.path)
-                        }
-                      >
-                        <span
-                          className={`gc-status-badge ${statusColorClass(f.status)}`}
-                        >
-                          {f.status}
-                        </span>
-                        <span className="gc-file-tab-name" title={f.path}>
-                          {f.path.includes("/")
-                            ? f.path.slice(f.path.lastIndexOf("/") + 1)
-                            : f.path}
-                        </span>
-                      </button>
-                    ))}
-                  </div>
-                )}
-
-                {/* diff content */}
-                {commitDiffBusy ? (
-                  <div className="gc-empty">{t("loading")}</div>
-                ) : commitDiff ? (
-                  <div className="gc-diff-scroll">
-                    <DiffView diff={commitDiff} />
-                  </div>
-                ) : null}
-              </div>
-            )}
-          </>
+          <CommitDiffPanel
+            selectedCommit={selectedCommit}
+            commitFiles={commitFiles}
+            commitFilesBusy={commitFilesBusy}
+            selectedCommitFile={selectedCommitFile}
+            commitDiff={commitDiff}
+            commitDiffBusy={commitDiffBusy}
+            onClose={() => {
+              setCommitDiff("");
+              setSelectedCommit(null);
+              setCommitFiles([]);
+              setSelectedCommitFile(null);
+            }}
+            onShowAllFiles={viewCommitAllDiff}
+            onShowCommitFile={viewCommitFileDiff}
+          />
         )}
       </div>
     </div>
   );
-}
-
-/* ================================================================== */
-/*  GitTreeSection — a section (staged/unstaged/untracked) with tree    */
-/* ================================================================== */
-function GitTreeSection({
-  title,
-  count,
-  section,
-  entries,
-  expandedDefault,
-  activeDiff,
-  diffBusy,
-  onDiff,
-  onStageDir,
-  onUnstageDir,
-  onDiscardDir,
-  onStage,
-  onUnstage,
-  onDiscard,
-  headerAction,
-}: {
-  title: string;
-  count: number;
-  section: "staged" | "unstaged" | "untracked";
-  entries: GitStatusEntry[];
-  expandedDefault: boolean;
-  activeDiff: string | null;
-  diffBusy: boolean;
-  onDiff: (path: string) => void;
-  onStageDir: (dir: string) => void;
-  onUnstageDir: ((dir: string) => void) | undefined;
-  onDiscardDir: ((dir: string) => void) | undefined;
-  onStage: ((path: string) => void) | undefined;
-  onUnstage: ((path: string) => void) | undefined;
-  onDiscard: ((path: string) => void) | undefined;
-  headerAction?: { label: string; onClick: () => void };
-}) {
-  if (count === 0) return null;
-
-  /* -- build directory tree ------------------------------------------- */
-  const tree = buildDirTree(entries);
-
-  return (
-    <div className="gc-section">
-      <div className="gc-section-head">
-        <span className="gc-section-title">
-          {title} ({count})
-        </span>
-        {headerAction && (
-          <button
-            type="button"
-            className="gc-text-btn"
-            onClick={headerAction.onClick}
-          >
-            {headerAction.label}
-          </button>
-        )}
-      </div>
-      <DirNode
-        node={tree}
-        depth={0}
-        section={section}
-        expandedDefault={expandedDefault}
-        activeDiff={activeDiff}
-        diffBusy={diffBusy}
-        onDiff={onDiff}
-        onStageDir={onStageDir}
-        onUnstageDir={onUnstageDir}
-        onDiscardDir={onDiscardDir}
-        onStage={onStage}
-        onUnstage={onUnstage}
-        onDiscard={onDiscard}
-      />
-    </div>
-  );
-}
-
-/* ================================================================== */
-/*  DirNode — a directory node (collapsible, with batch actions)        */
-/* ================================================================== */
-function DirNode({
-  node,
-  depth,
-  section,
-  expandedDefault,
-  activeDiff,
-  diffBusy,
-  onDiff,
-  onStageDir,
-  onUnstageDir,
-  onDiscardDir,
-  onStage,
-  onUnstage,
-  onDiscard,
-}: {
-  node: DirTreeNode;
-  depth: number;
-  section: string;
-  expandedDefault: boolean;
-  activeDiff: string | null;
-  diffBusy: boolean;
-  onDiff: (path: string) => void;
-  onStageDir: (dir: string) => void;
-  onUnstageDir: ((dir: string) => void) | undefined;
-  onDiscardDir: ((dir: string) => void) | undefined;
-  onStage: ((path: string) => void) | undefined;
-  onUnstage: ((path: string) => void) | undefined;
-  onDiscard: ((path: string) => void) | undefined;
-}) {
-  const [open, setOpen] = useState(expandedDefault && depth === 0);
-  const dirName = node.dir;
-  const totalFiles = countAllFiles(node);
-
-  // For root node (dir="."), don't render a directory row
-  const isRoot = depth === 0 && dirName === ".";
-
-  const dirActions = (
-    <div className="gc-dir-actions">
-      {onUnstageDir && (
-        <button
-          type="button"
-          className="gc-file-action"
-          onClick={(e) => {
-            e.stopPropagation();
-            onUnstageDir(dirName);
-          }}
-        >
-          {t("unstage")}
-        </button>
-      )}
-      {section !== "staged" && onStageDir && (
-        <button
-          type="button"
-          className="gc-file-action"
-          onClick={(e) => {
-            e.stopPropagation();
-            onStageDir(dirName);
-          }}
-        >
-          {t("stage")}
-        </button>
-      )}
-      {onDiscardDir && (
-        <button
-          type="button"
-          className="gc-file-action gc-action-danger"
-          onClick={(e) => {
-            e.stopPropagation();
-            onDiscardDir(dirName);
-          }}
-        >
-          {t("discard")}
-        </button>
-      )}
-    </div>
-  );
-
-  // Sort subdirectories alphabetically
-  const subDirs = Object.entries(node.children).sort(([a], [b]) =>
-    a.localeCompare(b),
-  );
-  // Sort files alphabetically
-  const files = [...node.files].sort((a, b) => a.path.localeCompare(b.path));
-
-  return (
-    <>
-      {!isRoot && (
-        <div
-          className="gc-dir-row"
-          style={{ paddingLeft: depth * 16 }}
-          onClick={() => setOpen((v) => !v)}
-          role="button"
-          tabIndex={0}
-        >
-          <span className="gc-dir-chevron" aria-hidden="true">
-            {open ? "▼" : "▶"}
-          </span>
-          <span className="gc-dir-name">
-            {dirName.includes("/")
-              ? dirName.slice(dirName.lastIndexOf("/") + 1)
-              : dirName}
-          </span>
-          <span className="gc-dir-count">{totalFiles}</span>
-          {dirActions}
-        </div>
-      )}
-
-      {(isRoot || open) && (
-        <div style={{ paddingLeft: isRoot ? 0 : 16 }}>
-          {/* files in this directory */}
-          {files.map((f) => (
-            <div
-              key={f.path}
-              className={`gc-file-row ${activeDiff === f.path && diffBusy ? "gc-file-loading" : ""} ${activeDiff === f.path ? "gc-file-active" : ""}`}
-              onClick={() => onDiff(f.path)}
-              role="button"
-              tabIndex={0}
-            >
-              <span
-                className={`gc-status-badge ${statusColorClass(f.status)}`}
-                onClick={(e) => e.stopPropagation()}
-              >
-                {f.status}
-              </span>
-              <span className="gc-file-path" title={f.path}>
-                {isRoot ? f.path : f.path.slice(dirName.length + 1)}
-              </span>
-              <div className="gc-file-actions">
-                {onUnstage && (
-                  <button
-                    type="button"
-                    className="gc-file-action"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onUnstage(f.path);
-                    }}
-                  >
-                    {t("unstage")}
-                  </button>
-                )}
-                {section !== "staged" && onStage && (
-                  <button
-                    type="button"
-                    className="gc-file-action"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onStage(f.path);
-                    }}
-                  >
-                    {t("stage")}
-                  </button>
-                )}
-                {onDiscard && (
-                  <button
-                    type="button"
-                    className="gc-file-action gc-action-danger"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onDiscard(f.path);
-                    }}
-                  >
-                    {t("discard")}
-                  </button>
-                )}
-              </div>
-            </div>
-          ))}
-
-          {/* sub-directories */}
-          {subDirs.map(([name, child]) => (
-            <DirNode
-              key={name}
-              node={child}
-              depth={depth + 1}
-              section={section}
-              expandedDefault={expandedDefault}
-              activeDiff={activeDiff}
-              diffBusy={diffBusy}
-              onDiff={onDiff}
-              onStageDir={onStageDir}
-              onUnstageDir={onUnstageDir}
-              onDiscardDir={onDiscardDir}
-              onStage={onStage}
-              onUnstage={onUnstage}
-              onDiscard={onDiscard}
-            />
-          ))}
-        </div>
-      )}
-    </>
-  );
-}
-
-/* ================================================================== */
-/*  Directory tree helpers                                             */
-/* ================================================================== */
-interface DirTreeNode {
-  dir: string;
-  files: GitStatusEntry[];
-  children: Record<string, DirTreeNode>;
-}
-
-function buildDirTree(entries: GitStatusEntry[]): DirTreeNode {
-  const root: DirTreeNode = { dir: ".", files: [], children: {} };
-  for (const entry of entries) {
-    const parts = entry.path.split("/");
-    let node = root;
-    // Walk/create intermediate directory nodes
-    for (let i = 0; i < parts.length - 1; i++) {
-      const seg = parts.slice(0, i + 1).join("/");
-      if (!node.children[seg]) {
-        node.children[seg] = { dir: seg, files: [], children: {} };
-      }
-      node = node.children[seg];
-    }
-    // If it's a file at root (no subdirs), push to root
-    if (parts.length === 1) {
-      root.files.push(entry);
-    } else {
-      node.files.push(entry);
-    }
-  }
-  return root;
-}
-
-function countAllFiles(node: DirTreeNode): number {
-  let n = node.files.length;
-  for (const child of Object.values(node.children)) {
-    n += countAllFiles(child);
-  }
-  return n;
-}
-
-/* ================================================================== */
-/*  formatRelativeDate — "2 hours ago", "3 days ago" etc.              */
-/* ================================================================== */
-function formatRelativeDate(isoDate: string): string {
-  try {
-    const date = new Date(isoDate);
-    const now = new Date();
-    const diffMs = now.getTime() - date.getTime();
-    const seconds = Math.floor(diffMs / 1000);
-    const minutes = Math.floor(seconds / 60);
-    const hours = Math.floor(minutes / 60);
-    const days = Math.floor(hours / 24);
-
-    if (days > 30) {
-      return date.toLocaleDateString();
-    }
-    if (days > 0) {
-      return `${days}d ago`;
-    }
-    if (hours > 0) {
-      return `${hours}h ago`;
-    }
-    if (minutes > 0) {
-      return `${minutes}m ago`;
-    }
-    return "just now";
-  } catch {
-    return isoDate;
-  }
 }

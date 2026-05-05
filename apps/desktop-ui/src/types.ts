@@ -6,10 +6,12 @@ export type ModelProviderKind =
   | "custom-http"
   | "openai-responses"
   | "anthropic";
+export type ExecutionProfileKind = "normal" | "fast" | "faster";
 export type AgentRunStatus =
   | "idle"
   | "planning"
   | "running"
+  | "paused"
   | "blocked"
   | "failed"
   | "cancelled"
@@ -116,6 +118,62 @@ export interface RuntimeEvent {
   sequence?: number;
   timestamp?: string;
   payload: Record<string, unknown>;
+}
+
+export interface RouteDecision {
+  profile: ExecutionProfileKind;
+  route_kind: "direct" | "lightweight_plan" | "full_plan";
+  execution_mode: "direct" | "sequential" | "parallel";
+  planner_required: boolean;
+  reason: string;
+}
+
+export interface WorkerResult {
+  task_id: string;
+  summary: string;
+  findings: WorkerFinding[];
+  evidence: WorkerEvidence[];
+  touched_files: string[];
+  risks: WorkerRisk[];
+  confidence: number;
+  unmet_criteria: string[];
+}
+
+export interface WorkerFinding {
+  title: string;
+  detail: string;
+  severity?: string;
+}
+
+export interface WorkerEvidence {
+  source: string;
+  path?: string;
+  quote?: string;
+}
+
+export interface WorkerRisk {
+  title: string;
+  detail: string;
+  severity?: string;
+}
+
+export interface ReduceResult {
+  run_id: string;
+  summary: string;
+  candidate_response: string;
+  findings: WorkerFinding[];
+  evidence: WorkerEvidence[];
+  touched_files: string[];
+  risks: WorkerRisk[];
+  conflicts: Array<{ title: string; details: string[]; task_ids: string[] }>;
+  criteria_coverage: Array<{
+    criterion: string;
+    satisfied: boolean;
+    task_ids: string[];
+    evidence: WorkerEvidence[];
+  }>;
+  confidence: number;
+  failed_task_ids: string[];
 }
 
 export interface SessionEventDiagnostic {

@@ -4,6 +4,7 @@ import type {
   AttachmentInput,
   DesktopAppState,
   DiffPreview,
+  ExecutionProfileKind,
   FileContent,
   FileEntry,
   GitCommitDetail,
@@ -44,8 +45,14 @@ export const api = {
       event_tail: eventTail,
     }),
   listLogs: () => invoke<LogEntry[]>("list_logs"),
-  sendMessage: (message: string, attachments: AttachmentInput[] = []) =>
-    invoke<void>("send_message", { input: { message, attachments } }),
+  sendMessage: (
+    message: string,
+    attachments: AttachmentInput[] = [],
+    executionProfile: ExecutionProfileKind = "normal",
+  ) =>
+    invoke<void>("send_message", {
+      input: { message, attachments, execution_profile: executionProfile },
+    }),
   newSession: () => invoke<string>("new_session"),
   resumeSession: (id: string) => invoke<string>("resume_session", { id }),
   deleteSession: (id: string) => invoke<void>("delete_session", { id }),
@@ -108,6 +115,8 @@ export const api = {
       },
     }),
   stopGeneration: () => invoke<void>("stop_generation"),
+  pauseRun: () => invoke<void>("pause_run"),
+  resumeRun: () => invoke<void>("resume_run"),
   gitStatus: () => invoke<GitStatus>("git_status"),
   gitDiff: (path?: string, staged = false) =>
     invoke<GitDiffResult>("git_diff", { input: { path, staged } }),

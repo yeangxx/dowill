@@ -523,10 +523,12 @@ async fn run_noninteractive(
     let result = runtime
         .run_agent(
             RunAgentRequest {
+                run_id: None,
                 session_id: session.id.clone(),
                 project_root: project_path.display().to_string(),
                 input,
                 attachments: attachments.clone(),
+                execution_profile: None,
             },
             cancellation,
         )
@@ -768,10 +770,12 @@ async fn run_interactive(
         let outcome = match runtime
             .run_agent(
                 RunAgentRequest {
+                    run_id: None,
                     session_id: session.id.clone(),
                     project_root: project_path.display().to_string(),
                     input: text.to_owned(),
                     attachments,
+                    execution_profile: None,
                 },
                 CancellationToken::new(),
             )
