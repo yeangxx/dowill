@@ -121,6 +121,8 @@ pub(super) fn clear_completed_run_cancel(inner: &DesktopStateInner, cancel: &Can
         .is_some_and(|current| current.is_cancelled())
     {
         current_cancel.take();
+        inner.current_control.lock().unwrap().take();
+        inner.current_run_id.lock().unwrap().take();
     }
 }
 

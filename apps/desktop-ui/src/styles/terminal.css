@@ -1235,6 +1235,34 @@
     font-variant-numeric: tabular-nums;
 }
 
+.term-runtime-events {
+    display: grid;
+    gap: 4px;
+    max-height: 120px;
+    overflow: auto;
+    padding: 8px 12px;
+    border-top: 1px solid var(--border);
+    background: var(--panel-muted);
+}
+
+.term-runtime-event {
+    display: grid;
+    gap: 2px;
+    min-width: 0;
+    font-size: 12px;
+}
+
+.term-runtime-event span,
+.term-runtime-event small {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.term-runtime-event small {
+    color: var(--muted);
+}
+
 .term-status-run {
     flex-shrink: 0;
 }

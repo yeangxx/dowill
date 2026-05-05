@@ -101,6 +101,8 @@ pub struct SendMessageInput {
     pub message: String,
     #[serde(default)]
     pub attachments: Vec<AttachmentInput>,
+    #[serde(default)]
+    pub execution_profile: Option<ExecutionProfileKind>,
 }
 
 #[derive(Clone, Debug, Deserialize)]

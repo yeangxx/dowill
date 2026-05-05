@@ -1,9 +1,10 @@
 use chrono::{TimeZone, Utc};
 use opend_protocol::{
-    ErrorCode, ErrorEnvelope, ErrorPayload, EventId, EventPayload, PermissionDecision,
-    PermissionDecisionRecord, PermissionResolvedPayload, PermissionRuleScope, RequestId, RunId,
-    RuntimeEvent, RuntimeEventType, SessionId, TextDeltaPayload, ToolCallCompletedPayload,
-    ToolCallId, ToolCallInfo,
+    BudgetLimitExceeded, BudgetLimitExceededPayload, BudgetLimitMetric, ErrorCode, ErrorEnvelope,
+    ErrorPayload, EventId, EventPayload, ExecutionMode, ExecutionTaskPlan, PermissionDecision,
+    PermissionDecisionRecord, PermissionResolvedPayload, PermissionRuleScope, PlanCreatedPayload,
+    RequestId, RunId, RuntimeEvent, RuntimeEventType, SessionId, TaskKind, TaskNode, TaskStatus,
+    TextDeltaPayload, ToolCallCompletedPayload, ToolCallId, ToolCallInfo,
 };
 use serde_json::json;
 
@@ -121,6 +122,95 @@ fn deserializes_text_delta_payload_without_falling_back_to_run_started() {
     assert_eq!(event.event_type, RuntimeEventType::TextDelta);
     assert!(matches!(event.payload, EventPayload::TextDelta(_)));
     event.validate().unwrap();
+}
+
+#[test]
+fn deserializes_legacy_run_started_without_profile() {
+    let value = json!({
+        "id": "event-legacy",
+        "run_id": "run-1",
+        "session_id": "session-1",
+        "sequence": 1,
+        "timestamp": "2026-04-30T00:00:00Z",
+        "type": "run_started",
+        "payload": {
+            "input": "hello"
+        }
+    });
+
+    let event: RuntimeEvent = serde_json::from_value(value).unwrap();
+    assert_eq!(event.event_type, RuntimeEventType::RunStarted);
+    assert!(matches!(event.payload, EventPayload::RunStarted(_)));
+    event.validate().unwrap();
+}
+
+#[test]
+fn planned_execution_event_payload_round_trips() {
+    let event = RuntimeEvent {
+        id: EventId::from("event-plan"),
+        run_id: RunId::from("run-1"),
+        session_id: SessionId::from("session-1"),
+        sequence: 3,
+        timestamp: Utc.with_ymd_and_hms(2026, 4, 30, 0, 0, 2).unwrap(),
+        event_type: RuntimeEventType::PlanCreated,
+        payload: EventPayload::PlanCreated(PlanCreatedPayload {
+            plan: ExecutionTaskPlan {
+                run_id: RunId::from("run-1"),
+                goal: "inspect".to_owned(),
+                done_criteria: vec!["done".to_owned()],
+                tasks: vec![TaskNode {
+                    task_id: "task-1".into(),
+                    parent_task_id: None,
+                    kind: TaskKind::FileAnalysis,
+                    goal: "inspect a.rs".to_owned(),
+                    done_criteria: vec!["done".to_owned()],
+                    input_scope: Default::default(),
+                    dependencies: Vec::new(),
+                    assigned_capability: "model_analysis".to_owned(),
+                    budget: Default::default(),
+                    status: TaskStatus::Pending,
+                    result: None,
+                    error: None,
+                }],
+                dependencies: Vec::new(),
+                execution_mode: ExecutionMode::Parallel,
+                created_at: Utc.with_ymd_and_hms(2026, 4, 30, 0, 0, 2).unwrap(),
+            },
+        }),
+    };
+
+    let value = serde_json::to_value(&event).unwrap();
+    assert_eq!(value["type"], "plan_created");
+    let decoded: RuntimeEvent = serde_json::from_value(value).unwrap();
+    assert_eq!(decoded.event_type, RuntimeEventType::PlanCreated);
+    decoded.validate().unwrap();
+}
+
+#[test]
+fn phase_three_budget_event_payload_round_trips() {
+    let event = RuntimeEvent {
+        id: EventId::from("event-budget"),
+        run_id: RunId::from("run-1"),
+        session_id: SessionId::from("session-1"),
+        sequence: 4,
+        timestamp: Utc.with_ymd_and_hms(2026, 4, 30, 0, 0, 3).unwrap(),
+        event_type: RuntimeEventType::BudgetLimitExceeded,
+        payload: EventPayload::BudgetLimitExceeded(BudgetLimitExceededPayload {
+            limit: BudgetLimitExceeded {
+                run_id: RunId::from("run-1"),
+                metric: BudgetLimitMetric::ModelCalls,
+                limit: 1,
+                observed: 2,
+                message: "model call budget exceeded".to_owned(),
+            },
+        }),
+    };
+
+    let value = serde_json::to_value(&event).unwrap();
+    assert_eq!(value["type"], "budget_limit_exceeded");
+    let decoded: RuntimeEvent = serde_json::from_value(value).unwrap();
+    assert_eq!(decoded.event_type, RuntimeEventType::BudgetLimitExceeded);
+    decoded.validate().unwrap();
 }
 
 #[test]

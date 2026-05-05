@@ -1,5 +1,14 @@
 //! Runtime boundary traits and the first Rust agent loop.
 
+use crate::execution::{
+    validate_plan, BoundedTaskExecutor, BudgetScope, CapabilityRegistry, DefaultRunBudgetPolicy,
+    DeterministicReducer, DeterministicVerifier, ExecutionProfileRegistry, HeuristicPlanner,
+    HeuristicRouter, LoggingRunTraceSink, ModelWorker, PermissionReviewExecutor,
+    PermissionReviewInput, Planner, PlannerInput, ReduceInput, Reducer, RouteInput, Router,
+    RunBudgetPolicy, RunBudgetState, RunControlHandle, RunControlRegistry, RunEventSink,
+    RunMetricsCollector, RunTraceSink, TaskExecutionInput, TaskExecutor, Verifier, VerifyInput,
+    Worker,
+};
 use async_trait::async_trait;
 use chrono::Utc;
 use futures_util::StreamExt;
@@ -11,20 +20,25 @@ use opend_model::{
     ModelCompletion, ModelError, ModelEvent, ModelProvider, ModelRequest, ToolChoice,
 };
 use opend_protocol::{
-    path_risk_reason, Action, AssistantMessageCompletedPayload, CancelledPayload,
-    ContextCompactedPayload, CreateSession, DonePayload, ErrorCode, ErrorEnvelope, ErrorPayload,
-    EventPayload, FileChangePayload, InterruptedPayload, Message, MessageAttachment, MessageRole,
-    PermissionContext, PermissionDecision, PermissionDecisionRecord, PermissionLevel,
+    path_risk_reason, Action, ApprovalNode, ApprovalNodePayload, ApprovalStatus,
+    AssistantMessageCompletedPayload, BudgetLimitExceededPayload, BudgetUpdatedPayload,
+    CancelledPayload, ContextCompactedPayload, CreateSession, DonePayload, ErrorCode,
+    ErrorEnvelope, ErrorPayload, EventPayload, ExecutionMode, ExecutionProfile,
+    ExecutionProfileKind, FileChangePayload, InterruptedPayload, Message, MessageAttachment,
+    MessageRole, PermissionContext, PermissionDecision, PermissionDecisionRecord, PermissionLevel,
     PermissionMode, PermissionRequest, PermissionResolvedPayload, PermissionRisk,
-    PermissionRuleScope, RemoteEndpoint, RemoteEventTransportKind, RequestId, RunId,
-    RunStartedPayload, RuntimeEvent, Session, SessionId, SessionMessage, SessionQuery,
-    SessionSummary, TextDeltaPayload, ToolCall, ToolCallCompletedPayload, ToolCallDeltaPayload,
-    ToolCallId, ToolCallStartPayload, ToolContext, ToolDefinition, ToolProviderKind, ToolResult,
-    ToolResultPayload, UsageUpdatedPayload,
+    PermissionRuleScope, PlanCreatedPayload, ReduceFinishedPayload, ReduceStartedPayload,
+    RemoteEndpoint, RemoteEventTransportKind, RequestId, RouteDecision, RouteSelectedPayload,
+    RunControlPayload, RunId, RunMetricsUpdatedPayload, RunStartedPayload, RunStatus,
+    RunTraceEvent, RunTraceRecordedPayload, RuntimeEvent, Session, SessionId, SessionMessage,
+    SessionQuery, SessionSummary, TaskId, TextDeltaPayload, ToolCall, ToolCallCompletedPayload,
+    ToolCallDeltaPayload, ToolCallId, ToolCallStartPayload, ToolContext, ToolDefinition,
+    ToolProviderKind, ToolResult, ToolResultPayload, UsageUpdatedPayload,
+    VerificationFinishedPayload, VerificationStartedPayload,
 };
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 
@@ -410,10 +424,12 @@ impl CostLedger {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RunAgentRequest {
+    pub run_id: Option<RunId>,
     pub session_id: SessionId,
     pub project_root: String,
     pub input: String,
     pub attachments: Vec<MessageAttachment>,
+    pub execution_profile: Option<ExecutionProfileKind>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -433,6 +449,32 @@ pub struct SessionCompactSummary {
     pub summary: String,
 }
 
+struct PlannedAgentInput {
+    run_id: RunId,
+    session_id: SessionId,
+    project_root: String,
+    input: String,
+    attachments: Vec<MessageAttachment>,
+    session: Session,
+    messages: Vec<Message>,
+    profile: ExecutionProfile,
+    route: RouteDecision,
+    budget_state: Arc<Mutex<RunBudgetState>>,
+    run_control: RunControlHandle,
+    sequence: u64,
+}
+
+struct RegisteredRunControl {
+    registry: Arc<RunControlRegistry>,
+    run_id: RunId,
+}
+
+impl Drop for RegisteredRunControl {
+    fn drop(&mut self) {
+        self.registry.unregister(&self.run_id);
+    }
+}
+
 pub struct AgentRuntime {
     model: Arc<dyn ModelProvider>,
     sessions: Arc<dyn SessionStore>,
@@ -440,6 +482,19 @@ pub struct AgentRuntime {
     permissions: Arc<dyn PermissionEngine>,
     events: Arc<dyn EventTransport>,
     config: RuntimeConfig,
+    profiles: Arc<ExecutionProfileRegistry>,
+    router: Arc<dyn Router>,
+    planner: Arc<dyn Planner>,
+    worker: Arc<dyn Worker>,
+    task_executor: Arc<dyn TaskExecutor>,
+    reducer: Arc<dyn Reducer>,
+    verifier: Arc<dyn Verifier>,
+    budget_policy: Arc<dyn RunBudgetPolicy>,
+    metrics: Arc<RunMetricsCollector>,
+    trace: Arc<dyn RunTraceSink>,
+    run_control: Arc<RunControlRegistry>,
+    approval_executor: Arc<PermissionReviewExecutor>,
+    capabilities: Arc<CapabilityRegistry>,
 }
 
 impl AgentRuntime {
@@ -452,13 +507,30 @@ impl AgentRuntime {
         config: RuntimeConfig,
     ) -> Self {
         Self {
-            model,
+            model: model.clone(),
             sessions,
             tools,
-            permissions,
+            permissions: permissions.clone(),
             events,
             config,
+            profiles: Arc::new(ExecutionProfileRegistry::default()),
+            router: Arc::new(HeuristicRouter),
+            planner: Arc::new(HeuristicPlanner),
+            worker: Arc::new(ModelWorker::new(model.clone())),
+            task_executor: Arc::new(BoundedTaskExecutor),
+            reducer: Arc::new(DeterministicReducer),
+            verifier: Arc::new(DeterministicVerifier),
+            budget_policy: Arc::new(DefaultRunBudgetPolicy),
+            metrics: Arc::new(RunMetricsCollector::default()),
+            trace: Arc::new(LoggingRunTraceSink),
+            run_control: Arc::new(RunControlRegistry::default()),
+            approval_executor: Arc::new(PermissionReviewExecutor::new(permissions.clone())),
+            capabilities: Arc::new(CapabilityRegistry::with_defaults()),
         }
+    }
+
+    pub fn run_control_registry(&self) -> Arc<RunControlRegistry> {
+        self.run_control.clone()
     }
 
     pub async fn run_agent(
@@ -466,7 +538,17 @@ impl AgentRuntime {
         request: RunAgentRequest,
         cancellation: CancellationToken,
     ) -> CoreResult<RunOutcome> {
-        let run_id = RunId::new();
+        let run_id = request.run_id.clone().unwrap_or_default();
+        let profile_kind = request.execution_profile.unwrap_or_default();
+        let profile = self.profiles.resolve(profile_kind);
+        let run_control = self.run_control.register(run_id.clone());
+        let _run_control_guard = RegisteredRunControl {
+            registry: self.run_control.clone(),
+            run_id: run_id.clone(),
+        };
+        let budget_state = Arc::new(Mutex::new(RunBudgetState::new(run_id.clone(), &profile)));
+        let _ = self.metrics.start_run(run_id.clone(), profile.kind);
+        let _ = self.capabilities.descriptor("model_analysis");
         let mut sequence = 1u64;
         let session = self
             .sessions
@@ -501,6 +583,7 @@ impl AgentRuntime {
             EventPayload::RunStarted(RunStartedPayload {
                 input: Some(request.input.clone()),
                 attachments: request.attachments.clone(),
+                profile: Some(profile.kind),
             }),
         )
         .await?;
@@ -515,12 +598,74 @@ impl AgentRuntime {
             .await?;
         }
 
+        let route = self.router.route(
+            RouteInput {
+                session: &session,
+                input: &request.input,
+                attachments: &request.attachments,
+                project_root: &request.project_root,
+            },
+            &profile,
+        );
+        self.emit(
+            &run_id,
+            &request.session_id,
+            &mut sequence,
+            EventPayload::RouteSelected(RouteSelectedPayload {
+                decision: route.clone(),
+            }),
+        )
+        .await?;
+        self.emit_metrics(
+            &run_id,
+            &request.session_id,
+            &mut sequence,
+            RunStatus::Running,
+        )
+        .await?;
+        self.emit_trace(
+            &run_id,
+            &request.session_id,
+            &mut sequence,
+            profile.kind,
+            "route",
+            route.reason.clone(),
+        )
+        .await?;
+
+        if profile.planner_enabled
+            && route.planner_required
+            && route.execution_mode != ExecutionMode::Direct
+        {
+            return self
+                .run_planned_agent(
+                    PlannedAgentInput {
+                        run_id,
+                        session_id: request.session_id,
+                        project_root: request.project_root,
+                        input: request.input,
+                        attachments: request.attachments,
+                        session,
+                        messages,
+                        profile,
+                        route,
+                        budget_state,
+                        run_control,
+                        sequence,
+                    },
+                    cancellation,
+                )
+                .await;
+        }
+
         let mut tool_call_history = ToolCallHistory::new();
         let mut progress_narration_retries = 0usize;
         // Counts only productive rounds — those that executed at least one tool call.
         // Narration retries and invalid-tool-only rounds are overhead; they do not
         // consume this budget so that the configured limit reflects real agent progress.
         let mut tool_rounds = 0usize;
+        let mut model_calls: u32;
+        let mut cost_usd = 0.0f64;
         'run: loop {
             if tool_rounds >= self.config.max_iterations {
                 break 'run;
@@ -544,6 +689,61 @@ impl AgentRuntime {
                     interrupted: false,
                 });
             }
+            if run_control.enter_pause_if_requested() {
+                self.emit(
+                    &run_id,
+                    &request.session_id,
+                    &mut sequence,
+                    EventPayload::RunPaused(RunControlPayload {
+                        status: RunStatus::Paused,
+                        reason: "run paused before model request".to_owned(),
+                    }),
+                )
+                .await?;
+                run_control
+                    .wait_until_resumed(cancellation.clone())
+                    .await
+                    .map_err(|error| CoreError::Runtime(error.to_string()))?;
+                self.emit(
+                    &run_id,
+                    &request.session_id,
+                    &mut sequence,
+                    EventPayload::RunResumed(RunControlPayload {
+                        status: RunStatus::Running,
+                        reason: "run resumed".to_owned(),
+                    }),
+                )
+                .await?;
+            }
+            let budget_decision = {
+                let state = budget_state.lock().expect("run budget state lock poisoned");
+                self.budget_policy
+                    .before_scope(&state, BudgetScope::ModelCall)
+            };
+            if let Some(limit) = budget_decision.limit {
+                self.emit(
+                    &run_id,
+                    &request.session_id,
+                    &mut sequence,
+                    EventPayload::BudgetLimitExceeded(BudgetLimitExceededPayload { limit }),
+                )
+                .await?;
+                self.emit_metrics(
+                    &run_id,
+                    &request.session_id,
+                    &mut sequence,
+                    RunStatus::BudgetExceeded,
+                )
+                .await?;
+                return Ok(RunOutcome {
+                    run_id,
+                    session_id: request.session_id,
+                    message: None,
+                    finish_reason: Some("budget_exceeded".to_owned()),
+                    cancelled: false,
+                    interrupted: true,
+                });
+            }
 
             let model_request = ModelRequest {
                 messages: messages.clone(),
@@ -556,6 +756,11 @@ impl AgentRuntime {
                     ToolChoice::Auto
                 },
             };
+            {
+                let mut state = budget_state.lock().expect("run budget state lock poisoned");
+                self.budget_policy.record_model_call(&mut state);
+                model_calls = state.model_calls;
+            }
             let mut stream = match self
                 .model
                 .stream_chat(model_request, cancellation.clone())
@@ -666,11 +871,30 @@ impl AgentRuntime {
                     .config
                     .cost_ledger
                     .estimate(&session.model_name, &usage);
+                {
+                    let mut state = budget_state.lock().expect("run budget state lock poisoned");
+                    self.budget_policy
+                        .record_usage(&mut state, &usage, estimate.cost_usd);
+                }
+                self.metrics
+                    .record_model_usage(&run_id, &usage, estimate.cost_usd);
                 if estimate.cost_usd > 0.0 {
+                    cost_usd += estimate.cost_usd;
                     self.sessions
                         .add_cost(request.session_id.clone(), estimate.cost_usd)
                         .await?;
                 }
+                self.emit(
+                    &run_id,
+                    &request.session_id,
+                    &mut sequence,
+                    EventPayload::BudgetUpdated(BudgetUpdatedPayload {
+                        usage: usage.clone(),
+                        model_calls,
+                        cost_usd,
+                    }),
+                )
+                .await?;
             }
             self.emit_completion(&run_id, &request.session_id, &mut sequence, &completion)
                 .await?;
@@ -713,6 +937,13 @@ impl AgentRuntime {
                     .await?;
                     return Err(CoreError::Runtime(message));
                 }
+                self.emit_metrics(
+                    &run_id,
+                    &request.session_id,
+                    &mut sequence,
+                    RunStatus::Complete,
+                )
+                .await?;
                 self.emit(
                     &run_id,
                     &request.session_id,
@@ -854,6 +1085,35 @@ impl AgentRuntime {
             if validated_calls.is_empty() {
                 continue 'run;
             }
+            let budget_decision = {
+                let state = budget_state.lock().expect("run budget state lock poisoned");
+                self.budget_policy
+                    .before_scope(&state, BudgetScope::ToolRound)
+            };
+            if let Some(limit) = budget_decision.limit {
+                self.emit(
+                    &run_id,
+                    &request.session_id,
+                    &mut sequence,
+                    EventPayload::BudgetLimitExceeded(BudgetLimitExceededPayload { limit }),
+                )
+                .await?;
+                self.emit_metrics(
+                    &run_id,
+                    &request.session_id,
+                    &mut sequence,
+                    RunStatus::BudgetExceeded,
+                )
+                .await?;
+                return Ok(RunOutcome {
+                    run_id,
+                    session_id: request.session_id,
+                    message: None,
+                    finish_reason: Some("budget_exceeded".to_owned()),
+                    cancelled: false,
+                    interrupted: true,
+                });
+            }
 
             // --- Execution Pipeline ---
             for call in validated_calls {
@@ -868,11 +1128,27 @@ impl AgentRuntime {
                 .await?;
 
                 let permission_request = self.permission_request(&call);
-                // Only surface the permission event to the UI when a human decision is
-                // actually required. Auto-resolved permissions (auto mode, plan mode,
-                // session-allowed, auto-allow list) resolve in nanoseconds; emitting
-                // the event for them causes a one-frame dialog flicker with no user value.
-                if self.permissions.needs_user_prompt(&permission_request) {
+                let approval_node_id = TaskId::new();
+                let approval_node = ApprovalNode {
+                    node_id: approval_node_id.clone(),
+                    request_id: permission_request.id.clone(),
+                    tool_call_id: call.id.clone(),
+                    status: ApprovalStatus::Pending,
+                    created_at: Utc::now(),
+                    resolved_at: None,
+                    reason: permission_request.reason.clone(),
+                };
+                self.emit(
+                    &run_id,
+                    &request.session_id,
+                    &mut sequence,
+                    EventPayload::ApprovalNodeCreated(ApprovalNodePayload {
+                        node: approval_node,
+                    }),
+                )
+                .await?;
+                let prompt_required = self.permissions.needs_user_prompt(&permission_request);
+                if prompt_required {
                     self.emit(
                         &run_id,
                         &request.session_id,
@@ -881,13 +1157,25 @@ impl AgentRuntime {
                     )
                     .await?;
                 }
-                let resolution = self
-                    .permissions
-                    .check_action(
-                        permission_request.clone(),
-                        permission_request.action.clone(),
-                    )
+                let review = self
+                    .approval_executor
+                    .review(PermissionReviewInput {
+                        request: permission_request.clone(),
+                        action: permission_request.action.clone(),
+                        tool_call_id: call.id.clone(),
+                        node_id: approval_node_id,
+                    })
                     .await;
+                self.emit(
+                    &run_id,
+                    &request.session_id,
+                    &mut sequence,
+                    EventPayload::ApprovalNodeResolved(ApprovalNodePayload {
+                        node: review.node.clone(),
+                    }),
+                )
+                .await?;
+                let resolution = review.resolution;
                 let decision = resolution.decision;
                 let record = permission_decision_record(
                     &permission_request,
@@ -1061,6 +1349,11 @@ impl AgentRuntime {
             }
             // All tools in this round completed — this counts as one productive iteration.
             tool_rounds += 1;
+            {
+                let mut state = budget_state.lock().expect("run budget state lock poisoned");
+                self.budget_policy.record_tool_round(&mut state);
+            }
+            self.metrics.record_tool_round(&run_id);
         } // end 'run loop
 
         self.emit(
@@ -1084,6 +1377,378 @@ impl AgentRuntime {
         )
         .await?;
         Err(CoreError::MaxIterationsExceeded(self.config.max_iterations))
+    }
+
+    async fn run_planned_agent(
+        &self,
+        input: PlannedAgentInput,
+        cancellation: CancellationToken,
+    ) -> CoreResult<RunOutcome> {
+        let PlannedAgentInput {
+            run_id,
+            session_id,
+            project_root,
+            input,
+            attachments,
+            session,
+            messages,
+            profile,
+            route,
+            budget_state,
+            run_control,
+            sequence,
+        } = input;
+        let event_sink = RunEventSink::new(
+            self.sessions.clone(),
+            self.events.clone(),
+            run_id.clone(),
+            session_id.clone(),
+            sequence,
+        );
+        if let Some(metrics) = self.metrics.update_status(&run_id, RunStatus::Planning) {
+            event_sink
+                .emit(EventPayload::RunMetricsUpdated(RunMetricsUpdatedPayload {
+                    metrics,
+                }))
+                .await?;
+        }
+        let budget_decision = {
+            let state = budget_state.lock().expect("run budget state lock poisoned");
+            self.budget_policy
+                .before_scope(&state, BudgetScope::Planner)
+        };
+        if let Some(limit) = budget_decision.limit {
+            event_sink
+                .emit(EventPayload::BudgetLimitExceeded(
+                    BudgetLimitExceededPayload { limit },
+                ))
+                .await?;
+            return Ok(RunOutcome {
+                run_id,
+                session_id,
+                message: None,
+                finish_reason: Some("budget_exceeded".to_owned()),
+                cancelled: false,
+                interrupted: true,
+            });
+        }
+        let plan = self
+            .planner
+            .create_plan(
+                PlannerInput {
+                    run_id: &run_id,
+                    session_id: &session_id,
+                    session: &session,
+                    project_root: &project_root,
+                    input: &input,
+                    attachments: &attachments,
+                },
+                &profile,
+                &route,
+                cancellation.clone(),
+            )
+            .await?;
+        if let Err(error) = validate_plan(&plan, &profile) {
+            event_sink
+                .emit(EventPayload::Error(ErrorPayload {
+                    error: error.to_string(),
+                    envelope: Some(error.envelope()),
+                }))
+                .await?;
+            return Err(CoreError::Runtime(error.to_string()));
+        }
+
+        event_sink
+            .emit(EventPayload::PlanCreated(PlanCreatedPayload {
+                plan: plan.clone(),
+            }))
+            .await?;
+
+        let report = self
+            .task_executor
+            .execute(
+                TaskExecutionInput {
+                    session_id: session_id.clone(),
+                    project_root: project_root.clone(),
+                    user_input: input.clone(),
+                    context_messages: messages.clone(),
+                    plan: plan.clone(),
+                    profile: profile.clone(),
+                    worker: self.worker.clone(),
+                    event_sink: event_sink.clone(),
+                    budget_policy: self.budget_policy.clone(),
+                    budget_state: budget_state.clone(),
+                    run_control: run_control.clone(),
+                    metrics: self.metrics.clone(),
+                    temperature: self.config.temperature,
+                    max_tokens: self.config.max_tokens,
+                },
+                cancellation.clone(),
+            )
+            .await?;
+
+        if report.results.is_empty() {
+            let message = "all planned worker tasks failed".to_owned();
+            event_sink
+                .emit(EventPayload::Error(ErrorPayload {
+                    error: message.clone(),
+                    envelope: Some(ErrorEnvelope::new(ErrorCode::Runtime, message.clone())),
+                }))
+                .await?;
+            return Ok(RunOutcome {
+                run_id,
+                session_id,
+                message: None,
+                finish_reason: None,
+                cancelled: false,
+                interrupted: true,
+            });
+        }
+
+        let task_ids = report
+            .results
+            .iter()
+            .map(|result| result.task_id.clone())
+            .collect::<Vec<_>>();
+        if run_control.enter_pause_if_requested() {
+            event_sink
+                .emit(EventPayload::RunPaused(RunControlPayload {
+                    status: RunStatus::Paused,
+                    reason: "run paused before reduction".to_owned(),
+                }))
+                .await?;
+            run_control
+                .wait_until_resumed(cancellation.clone())
+                .await
+                .map_err(|error| CoreError::Runtime(error.to_string()))?;
+            event_sink
+                .emit(EventPayload::RunResumed(RunControlPayload {
+                    status: RunStatus::Running,
+                    reason: "run resumed".to_owned(),
+                }))
+                .await?;
+        }
+        let budget_decision = {
+            let state = budget_state.lock().expect("run budget state lock poisoned");
+            self.budget_policy
+                .before_scope(&state, BudgetScope::Reducer)
+        };
+        if let Some(limit) = budget_decision.limit {
+            event_sink
+                .emit(EventPayload::BudgetLimitExceeded(
+                    BudgetLimitExceededPayload { limit },
+                ))
+                .await?;
+            return Ok(RunOutcome {
+                run_id,
+                session_id,
+                message: None,
+                finish_reason: Some("budget_exceeded".to_owned()),
+                cancelled: false,
+                interrupted: true,
+            });
+        }
+        event_sink
+            .emit(EventPayload::ReduceStarted(ReduceStartedPayload {
+                task_ids: task_ids.clone(),
+            }))
+            .await?;
+        let reduce_result = match self.reducer.reduce(ReduceInput {
+            run_id: run_id.clone(),
+            plan: plan.clone(),
+            results: report.results.clone(),
+            failed_task_ids: report
+                .failures
+                .iter()
+                .map(|failure| failure.task_id.clone())
+                .collect(),
+        }) {
+            Ok(result) => result,
+            Err(error) => {
+                event_sink
+                    .emit(EventPayload::Error(ErrorPayload {
+                        error: error.to_string(),
+                        envelope: Some(error.envelope()),
+                    }))
+                    .await?;
+                return Err(CoreError::Runtime(error.to_string()));
+            }
+        };
+        event_sink
+            .emit(EventPayload::ReduceFinished(ReduceFinishedPayload {
+                result: reduce_result.clone(),
+            }))
+            .await?;
+        let mut candidate_response = reduce_result.candidate_response.clone();
+        if profile.verifier_enabled {
+            if run_control.enter_pause_if_requested() {
+                event_sink
+                    .emit(EventPayload::RunPaused(RunControlPayload {
+                        status: RunStatus::Paused,
+                        reason: "run paused before verification".to_owned(),
+                    }))
+                    .await?;
+                run_control
+                    .wait_until_resumed(cancellation.clone())
+                    .await
+                    .map_err(|error| CoreError::Runtime(error.to_string()))?;
+                event_sink
+                    .emit(EventPayload::RunResumed(RunControlPayload {
+                        status: RunStatus::Running,
+                        reason: "run resumed".to_owned(),
+                    }))
+                    .await?;
+            }
+            let budget_decision = {
+                let state = budget_state.lock().expect("run budget state lock poisoned");
+                self.budget_policy
+                    .before_scope(&state, BudgetScope::Verifier)
+            };
+            if let Some(limit) = budget_decision.limit {
+                event_sink
+                    .emit(EventPayload::BudgetLimitExceeded(
+                        BudgetLimitExceededPayload { limit },
+                    ))
+                    .await?;
+                return Ok(RunOutcome {
+                    run_id,
+                    session_id,
+                    message: None,
+                    finish_reason: Some("budget_exceeded".to_owned()),
+                    cancelled: false,
+                    interrupted: true,
+                });
+            }
+            event_sink
+                .emit(EventPayload::VerificationStarted(
+                    VerificationStartedPayload {
+                        task_ids: task_ids.clone(),
+                    },
+                ))
+                .await?;
+            let verify_result = self
+                .verifier
+                .verify(VerifyInput {
+                    plan: plan.clone(),
+                    reduce_result: reduce_result.clone(),
+                })
+                .await
+                .map_err(|error| CoreError::Runtime(error.to_string()))?;
+            event_sink
+                .emit(EventPayload::VerificationFinished(
+                    VerificationFinishedPayload {
+                        result: verify_result.clone(),
+                    },
+                ))
+                .await?;
+            if verify_result.needs_follow_up {
+                candidate_response.push_str("\n\nVerification:\n");
+                candidate_response.push_str(&verify_result.summary);
+            }
+        }
+
+        let assistant_message = Message {
+            role: MessageRole::Assistant,
+            content: Some(candidate_response),
+            attachments: Vec::new(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        };
+        self.sessions
+            .append_message(
+                session_id.clone(),
+                session_message(redacted_message(assistant_message.clone())),
+            )
+            .await?;
+        event_sink
+            .emit(EventPayload::AssistantMessageCompleted(
+                AssistantMessageCompletedPayload {
+                    message: assistant_message.clone(),
+                    finish_reason: Some("stop".to_owned()),
+                },
+            ))
+            .await?;
+        if let Some(metrics) = self.metrics.finish_run(&run_id, RunStatus::Complete) {
+            event_sink
+                .emit(EventPayload::RunMetricsUpdated(RunMetricsUpdatedPayload {
+                    metrics,
+                }))
+                .await?;
+        }
+        event_sink
+            .emit(EventPayload::Done(DonePayload {
+                message: Some(assistant_message.clone()),
+                usage: None,
+                finish_reason: Some("stop".to_owned()),
+            }))
+            .await?;
+
+        Ok(RunOutcome {
+            run_id,
+            session_id,
+            message: Some(assistant_message),
+            finish_reason: Some("stop".to_owned()),
+            cancelled: false,
+            interrupted: false,
+        })
+    }
+
+    async fn emit_metrics(
+        &self,
+        run_id: &RunId,
+        session_id: &SessionId,
+        sequence: &mut u64,
+        status: RunStatus,
+    ) -> CoreResult<()> {
+        let metrics = match status {
+            RunStatus::Complete
+            | RunStatus::Failed
+            | RunStatus::Cancelled
+            | RunStatus::Interrupted
+            | RunStatus::BudgetExceeded => self.metrics.finish_run(run_id, status),
+            _ => self.metrics.update_status(run_id, status),
+        };
+        if let Some(metrics) = metrics {
+            self.emit(
+                run_id,
+                session_id,
+                sequence,
+                EventPayload::RunMetricsUpdated(RunMetricsUpdatedPayload { metrics }),
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    async fn emit_trace(
+        &self,
+        run_id: &RunId,
+        session_id: &SessionId,
+        sequence: &mut u64,
+        profile: ExecutionProfileKind,
+        phase: impl Into<String>,
+        message: impl Into<String>,
+    ) -> CoreResult<()> {
+        let trace = RunTraceEvent {
+            run_id: run_id.clone(),
+            task_id: None,
+            parent_task_id: None,
+            profile,
+            phase: phase.into(),
+            message: message.into(),
+            timestamp: Utc::now(),
+            latency_ms: None,
+            retry_count: 0,
+            failure_reason: None,
+        };
+        self.trace.record(&trace).await;
+        self.emit(
+            run_id,
+            session_id,
+            sequence,
+            EventPayload::RunTraceRecorded(RunTraceRecordedPayload { trace }),
+        )
+        .await
     }
 
     pub async fn summarize_session(
@@ -2294,13 +2959,18 @@ mod tests {
                 event_types,
                 vec![
                     RuntimeEventType::RunStarted,
+                    RuntimeEventType::RouteSelected,
+                    RuntimeEventType::RunMetricsUpdated,
+                    RuntimeEventType::RunTraceRecorded,
                     RuntimeEventType::TextDelta,
+                    RuntimeEventType::BudgetUpdated,
                     RuntimeEventType::AssistantMessageCompleted,
+                    RuntimeEventType::RunMetricsUpdated,
                     RuntimeEventType::Done,
                 ]
             );
             assert!(matches!(
-                &events[1].payload,
+                &events[4].payload,
                 EventPayload::TextDelta(TextDeltaPayload { text }) if text == "hello"
             ));
         }
@@ -2313,6 +2983,86 @@ mod tests {
         assert_eq!(persisted.messages[0].message.role, MessageRole::User);
         assert_eq!(persisted.messages[1].message.role, MessageRole::Assistant);
         assert_eq!(persisted.usage.total_tokens, 7);
+    }
+
+    #[tokio::test]
+    async fn planned_run_emits_task_and_reduce_events() {
+        let session_store = Arc::new(MockSessionStore::default());
+        let transport = Arc::new(CapturingTransport::default());
+        let runtime = runtime_with_model(
+            vec![
+                vec![ModelEvent::Done(completion(
+                    r#"{
+                      "task_id": "ignored",
+                      "summary": "checked a",
+                      "findings": [{"title": "A", "detail": "a detail"}],
+                      "evidence": [{"source": "worker", "path": "a.rs"}],
+                      "touched_files": ["a.rs"],
+                      "risks": [],
+                      "confidence": 0.8,
+                      "unmet_criteria": []
+                    }"#,
+                    "stop",
+                    Vec::new(),
+                ))],
+                vec![ModelEvent::Done(completion(
+                    r#"{
+                      "task_id": "ignored",
+                      "summary": "checked b",
+                      "findings": [{"title": "B", "detail": "b detail"}],
+                      "evidence": [{"source": "worker", "path": "b.rs"}],
+                      "touched_files": ["b.rs"],
+                      "risks": [],
+                      "confidence": 0.7,
+                      "unmet_criteria": []
+                    }"#,
+                    "stop",
+                    Vec::new(),
+                ))],
+            ],
+            session_store.clone(),
+            transport.clone(),
+            RuntimeConfig::default(),
+        );
+
+        let outcome = runtime
+            .run_agent(
+                RunAgentRequest {
+                    input: "analyze a.rs b.rs".to_owned(),
+                    execution_profile: Some(ExecutionProfileKind::Fast),
+                    ..run_request()
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        assert!(!outcome.cancelled);
+        {
+            let events = transport.events.lock().unwrap();
+            let event_types = events
+                .iter()
+                .map(|event| event.event_type)
+                .collect::<Vec<_>>();
+            assert!(event_types.contains(&RuntimeEventType::PlanCreated));
+            assert_eq!(
+                event_types
+                    .iter()
+                    .filter(|event_type| **event_type == RuntimeEventType::TaskFinished)
+                    .count(),
+                2
+            );
+            assert!(event_types.contains(&RuntimeEventType::ReduceStarted));
+            assert!(event_types.contains(&RuntimeEventType::ReduceFinished));
+            assert_eq!(event_types.last(), Some(&RuntimeEventType::Done));
+        }
+
+        let persisted = session_store
+            .load_session(SessionId::from("session-1"))
+            .await
+            .unwrap();
+        assert_eq!(persisted.messages.len(), 2);
+        assert_eq!(persisted.messages[1].message.role, MessageRole::Assistant);
     }
 
     #[tokio::test]
@@ -2514,7 +3264,11 @@ mod tests {
             event_types,
             vec![
                 RuntimeEventType::RunStarted,
+                RuntimeEventType::RouteSelected,
+                RuntimeEventType::RunMetricsUpdated,
+                RuntimeEventType::RunTraceRecorded,
                 RuntimeEventType::AssistantMessageCompleted,
+                RuntimeEventType::RunMetricsUpdated,
                 RuntimeEventType::Done,
             ]
         );
@@ -3824,10 +4578,12 @@ mod tests {
 
     fn run_request() -> RunAgentRequest {
         RunAgentRequest {
+            run_id: None,
             session_id: SessionId::from("session-1"),
             project_root: ".".to_owned(),
             input: "inspect README".to_owned(),
             attachments: Vec::new(),
+            execution_profile: None,
         }
     }
 

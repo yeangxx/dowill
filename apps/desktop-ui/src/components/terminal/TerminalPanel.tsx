@@ -7,6 +7,7 @@ import type {
   TermBookmark,
   TermCommandEntry,
   TermMetrics,
+  RunTimelineItem,
 } from "../../types";
 import type { ApiClient } from "../../ipc";
 import { useTerminalEngine } from "./useTerminalEngine";
@@ -24,6 +25,7 @@ interface TerminalPanelProps {
   currentDirectory: string;
   gitStatus?: GitStatus;
   files: FileEntry[];
+  runtimeItems?: RunTimelineItem[];
   activeRun: boolean;
   errorDiagnostic?: ErrorDiagnostic;
   api?: ApiClient;
@@ -35,6 +37,7 @@ export function TerminalPanel({
   currentDirectory,
   gitStatus,
   files,
+  runtimeItems = [],
   activeRun,
   errorDiagnostic,
   api,
@@ -262,6 +265,17 @@ export function TerminalPanel({
         activeRun={activeRun}
         metrics={engine.latestMetrics}
       />
+
+      {runtimeItems.length > 0 && (
+        <div className="term-runtime-events" aria-label={t("activityTimeline")}>
+          {runtimeItems.slice(-8).map((item) => (
+            <div key={item.id} className="term-runtime-event">
+              <span>{item.title}</span>
+              {item.detail ? <small>{item.detail}</small> : null}
+            </div>
+          ))}
+        </div>
+      )}
 
       {/* Side panels */}
       {sidePanel === "history" && (

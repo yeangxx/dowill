@@ -14,6 +14,7 @@ use opend_config::{
     AppConfig, ConfigLoader, ErrorDiagnostic, HttpModelTemplate, ModelDiagnosticReport,
     ModelProviderKind, ModelVariant,
 };
+use opend_core::execution::RunControlHandle;
 use opend_core::{
     permission_decision_record, AgentRuntime, CoreError, CoreResult, EventTransport,
     PermissionEngine, PermissionResolution, RunAgentRequest, RuntimeConfig, ToolRegistry,
@@ -22,9 +23,9 @@ use opend_credentials::{redact_json, redact_text};
 use opend_model::{ModelEvent, ModelProvider, ModelRequest};
 use opend_protocol::{
     path_risk_reason, Action, AuthorizationLevel, CheckpointCreatedPayload, CheckpointId,
-    CreateSession, ErrorCode, ErrorEnvelope, ErrorPayload, EventPayload, FileChangePayload,
-    MessageAttachment, MessageRole, MutationApplyRequest, MutationApplyResult, MutationOperation,
-    MutationPreview, PermissionDecision, PermissionMode, PermissionRequest,
+    CreateSession, ErrorCode, ErrorEnvelope, ErrorPayload, EventPayload, ExecutionProfileKind,
+    FileChangePayload, MessageAttachment, MessageRole, MutationApplyRequest, MutationApplyResult,
+    MutationOperation, MutationPreview, PermissionDecision, PermissionMode, PermissionRequest,
     PermissionResolvedPayload, PermissionRisk, PermissionRule, PermissionRuleScope, RequestId,
     RunId, RuntimeEvent, RuntimeEventType, SessionId, SessionQuery, TaskPlan, TaskPlanStatus,
     TaskPlanStep,
@@ -65,6 +66,8 @@ struct DesktopStateInner {
     session_store: Mutex<ConfiguredSessionStore>,
     current_session: Mutex<Option<SessionId>>,
     current_cancel: Mutex<Option<CancellationToken>>,
+    current_run_id: Mutex<Option<RunId>>,
+    current_control: Mutex<Option<RunControlHandle>>,
     permissions: Arc<DesktopPermissionEngine>,
     events: Arc<DesktopEventTransport>,
     runtime_paths: DesktopRuntimePaths,
@@ -99,6 +102,8 @@ impl DesktopState {
                 session_store: Mutex::new(session_store),
                 current_session: Mutex::new(None),
                 current_cancel: Mutex::new(None),
+                current_run_id: Mutex::new(None),
+                current_control: Mutex::new(None),
                 permissions,
                 events,
                 runtime_paths,
@@ -136,6 +141,8 @@ pub fn run() {
             commands::delete_session,
             commands::send_message,
             commands::stop_generation,
+            commands::pause_run,
+            commands::resume_run,
             commands::respond_permission,
             commands::get_session_snapshot,
             commands::get_session_history,
@@ -245,6 +252,10 @@ impl DesktopState {
         if let Some(cancel) = self.inner.current_cancel.lock().unwrap().take() {
             cancel.cancel();
         }
+        if let Some(control) = self.inner.current_control.lock().unwrap().take() {
+            control.cancel();
+        }
+        self.inner.current_run_id.lock().unwrap().take();
         Ok(self.snapshot())
     }
 
@@ -486,16 +497,26 @@ impl DesktopState {
             },
         );
 
+        let run_id = RunId::new();
+        let run_control = runtime.run_control_registry().register(run_id.clone());
+        let execution_profile = input
+            .execution_profile
+            .unwrap_or(ExecutionProfileKind::Normal);
+
         let request = RunAgentRequest {
+            run_id: Some(run_id.clone()),
             session_id: session_id.clone(),
             project_root: project_path.display().to_string(),
             input: input.message,
             attachments,
+            execution_profile: Some(execution_profile),
         };
         let session_store = self.session_store();
         let events = self.inner.events.clone();
         let inner = self.inner.clone();
         *self.inner.current_cancel.lock().unwrap() = Some(cancel.clone());
+        *self.inner.current_run_id.lock().unwrap() = Some(run_id.clone());
+        *self.inner.current_control.lock().unwrap() = Some(run_control);
         tokio::spawn(run_agent_task(RunAgentTask {
             runtime,
             request,
@@ -514,7 +535,39 @@ impl DesktopState {
         if let Some(cancel) = self.inner.current_cancel.lock().unwrap().take() {
             cancel.cancel();
         }
+        if let Some(control) = self.inner.current_control.lock().unwrap().take() {
+            control.cancel();
+        }
+        self.inner.current_run_id.lock().unwrap().take();
         self.inner.permissions.deny_all_pending();
+    }
+
+    async fn pause_run(&self) -> Result<()> {
+        let Some(control) = self.inner.current_control.lock().unwrap().clone() else {
+            anyhow::bail!("no active run");
+        };
+        control.request_pause();
+        self.emit_run_control_event(
+            control.run_id(),
+            opend_protocol::RunStatus::Pausing,
+            "pause requested",
+            EventPayload::RunPauseRequested,
+        )
+        .await
+    }
+
+    async fn resume_run(&self) -> Result<()> {
+        let Some(control) = self.inner.current_control.lock().unwrap().clone() else {
+            anyhow::bail!("no active run");
+        };
+        control.request_resume();
+        self.emit_run_control_event(
+            control.run_id(),
+            opend_protocol::RunStatus::Resuming,
+            "resume requested",
+            EventPayload::RunResumeRequested,
+        )
+        .await
     }
 
     async fn ensure_session(&self) -> Result<SessionId> {
@@ -841,6 +894,44 @@ impl DesktopState {
         self.session_store().append_event(event.clone()).await?;
         self.inner.events.publish(event).await?;
         Ok(())
+    }
+
+    async fn emit_run_control_event(
+        &self,
+        run_id: &RunId,
+        status: opend_protocol::RunStatus,
+        reason: &str,
+        payload: fn(opend_protocol::RunControlPayload) -> EventPayload,
+    ) -> Result<()> {
+        let Some(session_id) = self.inner.current_session.lock().unwrap().clone() else {
+            anyhow::bail!("no active session");
+        };
+        let mut sequence = self
+            .session_store()
+            .session_events(SessionEventQuery {
+                session_id: session_id.clone(),
+                tail: None,
+            })
+            .map(|page| {
+                page.events
+                    .iter()
+                    .filter(|event| &event.run_id == run_id)
+                    .map(|event| event.sequence)
+                    .max()
+                    .unwrap_or(0)
+                    + 1
+            })
+            .unwrap_or(1);
+        self.emit_runtime_event(
+            run_id,
+            &session_id,
+            &mut sequence,
+            payload(opend_protocol::RunControlPayload {
+                status,
+                reason: reason.to_owned(),
+            }),
+        )
+        .await
     }
 
     fn revert_checkpoint(&self, id: &str) -> Result<String> {

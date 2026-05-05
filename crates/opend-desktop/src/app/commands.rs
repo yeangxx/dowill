@@ -66,6 +66,16 @@ pub(crate) async fn stop_generation(state: State<'_, DesktopState>) -> Result<()
 }
 
 #[tauri::command]
+pub(crate) async fn pause_run(state: State<'_, DesktopState>) -> Result<(), String> {
+    state.pause_run().await.map_err(to_error)
+}
+
+#[tauri::command]
+pub(crate) async fn resume_run(state: State<'_, DesktopState>) -> Result<(), String> {
+    state.resume_run().await.map_err(to_error)
+}
+
+#[tauri::command]
 pub(crate) async fn respond_permission(
     input: PermissionResponseInput,
     state: State<'_, DesktopState>,

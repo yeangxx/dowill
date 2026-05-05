@@ -22,6 +22,8 @@ fn test_desktop_state(
             session_store: Mutex::new(ConfiguredSessionStore::json(sessions).unwrap()),
             current_session: Mutex::new(current_session),
             current_cancel: Mutex::new(None),
+            current_run_id: Mutex::new(None),
+            current_control: Mutex::new(None),
             permissions: Arc::new(DesktopPermissionEngine::new(
                 permission_mode,
                 AuthorizationLevel::Auto,
@@ -87,6 +89,8 @@ async fn save_file_uses_tool_chain_and_emits_file_change() {
             session_store: Mutex::new(session_store),
             current_session: Mutex::new(Some(session.id.clone())),
             current_cancel: Mutex::new(None),
+            current_run_id: Mutex::new(None),
+            current_control: Mutex::new(None),
             permissions: Arc::new(DesktopPermissionEngine::new(
                 PermissionMode::Auto,
                 AuthorizationLevel::Auto,
@@ -153,6 +157,8 @@ async fn save_file_blocks_ignored_paths() {
             session_store: Mutex::new(session_store),
             current_session: Mutex::new(Some(session.id)),
             current_cancel: Mutex::new(None),
+            current_run_id: Mutex::new(None),
+            current_control: Mutex::new(None),
             permissions: Arc::new(DesktopPermissionEngine::new(
                 PermissionMode::Auto,
                 AuthorizationLevel::Auto,
@@ -194,6 +200,8 @@ async fn save_file_rejects_hash_mismatch_before_write() {
             session_store: Mutex::new(session_store),
             current_session: Mutex::new(Some(session.id)),
             current_cancel: Mutex::new(None),
+            current_run_id: Mutex::new(None),
+            current_control: Mutex::new(None),
             permissions: Arc::new(DesktopPermissionEngine::new(
                 PermissionMode::Auto,
                 AuthorizationLevel::Auto,
@@ -343,6 +351,8 @@ async fn send_message_rejects_second_active_run() {
             session_store: Mutex::new(session_store),
             current_session: Mutex::new(Some(session.id)),
             current_cancel: Mutex::new(Some(CancellationToken::new())),
+            current_run_id: Mutex::new(None),
+            current_control: Mutex::new(None),
             permissions: Arc::new(DesktopPermissionEngine::new(
                 PermissionMode::Auto,
                 AuthorizationLevel::Auto,
@@ -358,6 +368,7 @@ async fn send_message_rejects_second_active_run() {
         .send_message(SendMessageInput {
             message: "second run".to_owned(),
             attachments: Vec::new(),
+            execution_profile: None,
         })
         .await;
 
@@ -382,6 +393,8 @@ fn completed_old_run_does_not_clear_new_active_cancel() {
         session_store: Mutex::new(ConfiguredSessionStore::json(sessions.path()).unwrap()),
         current_session: Mutex::new(None),
         current_cancel: Mutex::new(Some(next_cancel)),
+        current_run_id: Mutex::new(None),
+        current_control: Mutex::new(None),
         permissions: Arc::new(DesktopPermissionEngine::new(
             PermissionMode::Auto,
             AuthorizationLevel::Auto,
@@ -461,6 +474,7 @@ async fn runtime_error_fallback_skips_existing_terminal_event() {
             EventPayload::RunStarted(RunStartedPayload {
                 input: None,
                 attachments: Vec::new(),
+                profile: None,
             }),
         ))
         .await
@@ -525,6 +539,7 @@ async fn latest_run_state_detects_terminal_event() {
             EventPayload::RunStarted(opend_protocol::RunStartedPayload {
                 input: None,
                 attachments: Vec::new(),
+                profile: None,
             }),
         ))
         .await
@@ -578,6 +593,8 @@ async fn open_project_rebuilds_session_store_from_project_config() {
             session_store: Mutex::new(ConfiguredSessionStore::json(sessions_one.path()).unwrap()),
             current_session: Mutex::new(None),
             current_cancel: Mutex::new(None),
+            current_run_id: Mutex::new(None),
+            current_control: Mutex::new(None),
             permissions: Arc::new(DesktopPermissionEngine::new(
                 PermissionMode::Auto,
                 AuthorizationLevel::Auto,
@@ -626,6 +643,8 @@ permissions:
             session_store: Mutex::new(ConfiguredSessionStore::json(sessions.path()).unwrap()),
             current_session: Mutex::new(None),
             current_cancel: Mutex::new(None),
+            current_run_id: Mutex::new(None),
+            current_control: Mutex::new(None),
             permissions: Arc::new(DesktopPermissionEngine::new(
                 PermissionMode::Ask,
                 AuthorizationLevel::Auto,
@@ -688,6 +707,8 @@ context:
             session_store: Mutex::new(ConfiguredSessionStore::json(sessions.path()).unwrap()),
             current_session: Mutex::new(None),
             current_cancel: Mutex::new(None),
+            current_run_id: Mutex::new(None),
+            current_control: Mutex::new(None),
             permissions: Arc::new(DesktopPermissionEngine::new(
                 PermissionMode::Ask,
                 AuthorizationLevel::Auto,
@@ -808,6 +829,8 @@ model:
             session_store: Mutex::new(ConfiguredSessionStore::json(sessions.path()).unwrap()),
             current_session: Mutex::new(None),
             current_cancel: Mutex::new(None),
+            current_run_id: Mutex::new(None),
+            current_control: Mutex::new(None),
             permissions: Arc::new(DesktopPermissionEngine::new(
                 PermissionMode::Ask,
                 AuthorizationLevel::Auto,
@@ -888,6 +911,8 @@ async fn list_project_sessions_reads_target_without_switching_current_project() 
             session_store: Mutex::new(ConfiguredSessionStore::json(sessions_one.path()).unwrap()),
             current_session: Mutex::new(Some(SessionId::from("current-one"))),
             current_cancel: Mutex::new(None),
+            current_run_id: Mutex::new(None),
+            current_control: Mutex::new(None),
             permissions: Arc::new(DesktopPermissionEngine::new(
                 PermissionMode::Auto,
                 AuthorizationLevel::Auto,
@@ -952,6 +977,8 @@ async fn list_project_sessions_rejects_non_directory_path() {
             session_store: Mutex::new(ConfiguredSessionStore::json(sessions.path()).unwrap()),
             current_session: Mutex::new(None),
             current_cancel: Mutex::new(None),
+            current_run_id: Mutex::new(None),
+            current_control: Mutex::new(None),
             permissions: Arc::new(DesktopPermissionEngine::new(
                 PermissionMode::Auto,
                 AuthorizationLevel::Auto,

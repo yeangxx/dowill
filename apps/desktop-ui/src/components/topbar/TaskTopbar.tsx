@@ -5,6 +5,7 @@ import type {
   AgentRunView,
   AuthorizationLevel,
   DesktopAppState,
+  ExecutionProfileKind,
   LocaleMode,
   PermissionMode,
   ProviderDraft,
@@ -18,11 +19,13 @@ export function TaskTopbar({
   providers,
   activeProvider,
   activeModel,
+  executionProfile,
   busy,
   hasActiveRun,
   onPermissionMode,
   onAuthorizationLevel,
   onModelChange,
+  onExecutionProfileChange,
   onStop,
   onTheme,
   onLocale,
@@ -36,11 +39,13 @@ export function TaskTopbar({
   providers: ProviderDraft[];
   activeProvider?: string;
   activeModel?: string;
+  executionProfile: ExecutionProfileKind;
   busy: boolean;
   hasActiveRun: boolean;
   onPermissionMode: (value: PermissionMode) => void;
   onAuthorizationLevel: (value: AuthorizationLevel) => void;
   onModelChange: (provider: string, model: string) => void;
+  onExecutionProfileChange: (value: ExecutionProfileKind) => void;
   onStop: () => void;
   onTheme: () => void;
   onLocale: () => void;
@@ -66,6 +71,20 @@ export function TaskTopbar({
           activeModel={activeModel}
           onModelChange={onModelChange}
         />
+        <select
+          aria-label={t("executionMode")}
+          value={executionProfile}
+          disabled={busy}
+          onChange={(event) =>
+            onExecutionProfileChange(
+              event.target.value as ExecutionProfileKind,
+            )
+          }
+        >
+          <option value="normal">{t("executionModeNormal")}</option>
+          <option value="fast">{t("executionModeFast")}</option>
+          <option value="faster">{t("executionModeFaster")}</option>
+        </select>
         <select
           aria-label={t("permissionMode")}
           value={permissionDraft}

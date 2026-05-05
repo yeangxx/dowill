@@ -1,6 +1,6 @@
 import type React from "react";
 import { Fragment, useState } from "react";
-import { FileText, Paperclip, Send, X } from "lucide-react";
+import { FileText, Paperclip, Pause, Play, Send, X } from "lucide-react";
 import { t } from "../../i18n";
 import { Panel } from "../common/Panel";
 import { TaskProgress } from "../inspector/TaskProgress";
@@ -34,6 +34,8 @@ export function OverviewView({
   onRemoveAttachment,
   onDropAttachments,
   onCreatePlan,
+  onPauseRun,
+  onResumeRun,
   composerRef,
   draftTask,
   chatScrollRef,
@@ -56,6 +58,8 @@ export function OverviewView({
   onRemoveAttachment: (path: string) => void;
   onDropAttachments: (files: FileList) => void;
   onCreatePlan: (goal: string) => Promise<void>;
+  onPauseRun: () => Promise<void>;
+  onResumeRun: () => Promise<void>;
   composerRef: React.RefObject<HTMLTextAreaElement | null>;
   draftTask: boolean;
   chatScrollRef: React.RefObject<HTMLDivElement | null>;
@@ -86,6 +90,8 @@ export function OverviewView({
   );
   const canSubmit =
     composerValue.trim().length > 0 || pendingAttachments.length > 0;
+  const runPaused = runView.status === "paused";
+  const showRunControls = runPaused || isRunInProgress(runView.status);
 
   async function submitPlan(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -312,6 +318,28 @@ export function OverviewView({
             ))}
           </div>
         ) : null}
+        {showRunControls ? (
+          <div
+            className="composer-run-control"
+            role="group"
+            aria-label={t("runControl")}
+          >
+            <button
+              type="button"
+              className={runPaused ? "active" : ""}
+              onClick={() => {
+                void (runPaused ? onResumeRun() : onPauseRun());
+              }}
+            >
+              {runPaused ? (
+                <Play size={14} aria-hidden="true" />
+              ) : (
+                <Pause size={14} aria-hidden="true" />
+              )}
+              <span>{runPaused ? t("resume") : t("pause")}</span>
+            </button>
+          </div>
+        ) : null}
         <form
           className="codex-composer-form"
           onSubmit={onSubmit}
@@ -373,6 +401,8 @@ function runOverviewDetail(runView: AgentRunView, plan?: TaskPlan) {
       return t("agentNeedsAttention");
     case "cancelled":
       return t("agentStopped");
+    case "paused":
+      return t("pause");
     case "complete":
       return t("agentComplete");
     default:
@@ -389,6 +419,8 @@ function agentActivityCopy(runView: AgentRunView) {
       return { title: t("agentNeedsAttention") };
     case "cancelled":
       return { title: t("agentStopped") };
+    case "paused":
+      return { title: t("pause") };
     case "complete":
       return { title: t("agentComplete") };
     default:
@@ -475,5 +507,5 @@ function isRunBoundaryItem(item: RunTimelineItem) {
 }
 
 function isRunInProgress(status: AgentRunView["status"]) {
-  return status === "running" || status === "planning" || status === "blocked";
+  return status === "running" || status === "planning" || status === "blocked" || status === "paused";
 }

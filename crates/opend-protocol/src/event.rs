@@ -1,16 +1,38 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+use crate::execution::TaskPlan;
 use crate::{
-    CheckpointId, ErrorEnvelope, EventId, FileChange, Message, MessageAttachment,
-    PermissionDecision, PermissionDecisionRecord, PermissionRequest, ProtocolError, ProtocolResult,
-    RequestId, RunId, SessionId, TokenUsage, ToolCall, ToolCallId, ToolResult,
+    ApprovalNode, BudgetLimitExceeded, CheckpointId, ErrorEnvelope, EventId, ExecutionProfileKind,
+    FileChange, Message, MessageAttachment, PermissionDecision, PermissionDecisionRecord,
+    PermissionRequest, ProtocolError, ProtocolResult, ReduceResult, RequestId, RouteDecision,
+    RunId, RunMetrics, RunStatus, RunTraceEvent, SessionId, TaskId, TaskNode, TokenUsage, ToolCall,
+    ToolCallId, ToolResult, VerifyResult, WorkerResult,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RuntimeEventType {
     RunStarted,
+    RouteSelected,
+    PlanCreated,
+    TaskQueued,
+    TaskStarted,
+    TaskFinished,
+    TaskFailed,
+    ReduceStarted,
+    ReduceFinished,
+    VerificationStarted,
+    VerificationFinished,
+    BudgetLimitExceeded,
+    RunMetricsUpdated,
+    RunTraceRecorded,
+    RunPauseRequested,
+    RunPaused,
+    RunResumeRequested,
+    RunResumed,
+    ApprovalNodeCreated,
+    ApprovalNodeResolved,
     TextDelta,
     AssistantMessageCompleted,
     ToolCallStart,
@@ -23,6 +45,7 @@ pub enum RuntimeEventType {
     CheckpointCreated,
     ContextCompacted,
     UsageUpdated,
+    BudgetUpdated,
     Done,
     Cancelled,
     Interrupted,
@@ -80,8 +103,28 @@ impl RuntimeEvent {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
+#[allow(clippy::large_enum_variant)]
 pub enum EventPayload {
     RunStarted(RunStartedPayload),
+    RouteSelected(RouteSelectedPayload),
+    PlanCreated(PlanCreatedPayload),
+    TaskQueued(TaskQueuedPayload),
+    TaskStarted(TaskStartedPayload),
+    TaskFinished(TaskFinishedPayload),
+    TaskFailed(TaskFailedPayload),
+    ReduceStarted(ReduceStartedPayload),
+    ReduceFinished(ReduceFinishedPayload),
+    VerificationStarted(VerificationStartedPayload),
+    VerificationFinished(VerificationFinishedPayload),
+    BudgetLimitExceeded(BudgetLimitExceededPayload),
+    RunMetricsUpdated(RunMetricsUpdatedPayload),
+    RunTraceRecorded(RunTraceRecordedPayload),
+    RunPauseRequested(RunControlPayload),
+    RunPaused(RunControlPayload),
+    RunResumeRequested(RunControlPayload),
+    RunResumed(RunControlPayload),
+    ApprovalNodeCreated(ApprovalNodePayload),
+    ApprovalNodeResolved(ApprovalNodePayload),
     TextDelta(TextDeltaPayload),
     AssistantMessageCompleted(AssistantMessageCompletedPayload),
     ToolCallStart(ToolCallStartPayload),
@@ -94,6 +137,7 @@ pub enum EventPayload {
     CheckpointCreated(CheckpointCreatedPayload),
     ContextCompacted(ContextCompactedPayload),
     UsageUpdated(UsageUpdatedPayload),
+    BudgetUpdated(BudgetUpdatedPayload),
     Done(DonePayload),
     Cancelled(CancelledPayload),
     Interrupted(InterruptedPayload),
@@ -104,6 +148,25 @@ impl EventPayload {
     pub fn event_type(&self) -> RuntimeEventType {
         match self {
             EventPayload::RunStarted(_) => RuntimeEventType::RunStarted,
+            EventPayload::RouteSelected(_) => RuntimeEventType::RouteSelected,
+            EventPayload::PlanCreated(_) => RuntimeEventType::PlanCreated,
+            EventPayload::TaskQueued(_) => RuntimeEventType::TaskQueued,
+            EventPayload::TaskStarted(_) => RuntimeEventType::TaskStarted,
+            EventPayload::TaskFinished(_) => RuntimeEventType::TaskFinished,
+            EventPayload::TaskFailed(_) => RuntimeEventType::TaskFailed,
+            EventPayload::ReduceStarted(_) => RuntimeEventType::ReduceStarted,
+            EventPayload::ReduceFinished(_) => RuntimeEventType::ReduceFinished,
+            EventPayload::VerificationStarted(_) => RuntimeEventType::VerificationStarted,
+            EventPayload::VerificationFinished(_) => RuntimeEventType::VerificationFinished,
+            EventPayload::BudgetLimitExceeded(_) => RuntimeEventType::BudgetLimitExceeded,
+            EventPayload::RunMetricsUpdated(_) => RuntimeEventType::RunMetricsUpdated,
+            EventPayload::RunTraceRecorded(_) => RuntimeEventType::RunTraceRecorded,
+            EventPayload::RunPauseRequested(_) => RuntimeEventType::RunPauseRequested,
+            EventPayload::RunPaused(_) => RuntimeEventType::RunPaused,
+            EventPayload::RunResumeRequested(_) => RuntimeEventType::RunResumeRequested,
+            EventPayload::RunResumed(_) => RuntimeEventType::RunResumed,
+            EventPayload::ApprovalNodeCreated(_) => RuntimeEventType::ApprovalNodeCreated,
+            EventPayload::ApprovalNodeResolved(_) => RuntimeEventType::ApprovalNodeResolved,
             EventPayload::TextDelta(_) => RuntimeEventType::TextDelta,
             EventPayload::AssistantMessageCompleted(_) => {
                 RuntimeEventType::AssistantMessageCompleted
@@ -118,6 +181,7 @@ impl EventPayload {
             EventPayload::CheckpointCreated(_) => RuntimeEventType::CheckpointCreated,
             EventPayload::ContextCompacted(_) => RuntimeEventType::ContextCompacted,
             EventPayload::UsageUpdated(_) => RuntimeEventType::UsageUpdated,
+            EventPayload::BudgetUpdated(_) => RuntimeEventType::BudgetUpdated,
             EventPayload::Done(_) => RuntimeEventType::Done,
             EventPayload::Cancelled(_) => RuntimeEventType::Cancelled,
             EventPayload::Interrupted(_) => RuntimeEventType::Interrupted,
@@ -128,6 +192,25 @@ impl EventPayload {
     pub fn name(&self) -> &'static str {
         match self {
             EventPayload::RunStarted(_) => "RunStartedPayload",
+            EventPayload::RouteSelected(_) => "RouteSelectedPayload",
+            EventPayload::PlanCreated(_) => "PlanCreatedPayload",
+            EventPayload::TaskQueued(_) => "TaskQueuedPayload",
+            EventPayload::TaskStarted(_) => "TaskStartedPayload",
+            EventPayload::TaskFinished(_) => "TaskFinishedPayload",
+            EventPayload::TaskFailed(_) => "TaskFailedPayload",
+            EventPayload::ReduceStarted(_) => "ReduceStartedPayload",
+            EventPayload::ReduceFinished(_) => "ReduceFinishedPayload",
+            EventPayload::VerificationStarted(_) => "VerificationStartedPayload",
+            EventPayload::VerificationFinished(_) => "VerificationFinishedPayload",
+            EventPayload::BudgetLimitExceeded(_) => "BudgetLimitExceededPayload",
+            EventPayload::RunMetricsUpdated(_) => "RunMetricsUpdatedPayload",
+            EventPayload::RunTraceRecorded(_) => "RunTraceRecordedPayload",
+            EventPayload::RunPauseRequested(_) => "RunPauseRequestedPayload",
+            EventPayload::RunPaused(_) => "RunPausedPayload",
+            EventPayload::RunResumeRequested(_) => "RunResumeRequestedPayload",
+            EventPayload::RunResumed(_) => "RunResumedPayload",
+            EventPayload::ApprovalNodeCreated(_) => "ApprovalNodeCreatedPayload",
+            EventPayload::ApprovalNodeResolved(_) => "ApprovalNodeResolvedPayload",
             EventPayload::TextDelta(_) => "TextDeltaPayload",
             EventPayload::AssistantMessageCompleted(_) => "AssistantMessageCompletedPayload",
             EventPayload::ToolCallStart(_) => "ToolCallStartPayload",
@@ -140,6 +223,7 @@ impl EventPayload {
             EventPayload::CheckpointCreated(_) => "CheckpointCreatedPayload",
             EventPayload::ContextCompacted(_) => "ContextCompactedPayload",
             EventPayload::UsageUpdated(_) => "UsageUpdatedPayload",
+            EventPayload::BudgetUpdated(_) => "BudgetUpdatedPayload",
             EventPayload::Done(_) => "DonePayload",
             EventPayload::Cancelled(_) => "CancelledPayload",
             EventPayload::Interrupted(_) => "InterruptedPayload",
@@ -155,6 +239,103 @@ pub struct RunStartedPayload {
     pub input: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<MessageAttachment>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<ExecutionProfileKind>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RouteSelectedPayload {
+    pub decision: RouteDecision,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlanCreatedPayload {
+    pub plan: TaskPlan,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskQueuedPayload {
+    pub task: TaskNode,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskStartedPayload {
+    pub task_id: TaskId,
+    pub goal: String,
+    pub assigned_capability: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskFinishedPayload {
+    pub task_id: TaskId,
+    pub result: WorkerResult,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskFailedPayload {
+    pub task_id: TaskId,
+    pub error: ErrorEnvelope,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReduceStartedPayload {
+    pub task_ids: Vec<TaskId>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReduceFinishedPayload {
+    pub result: ReduceResult,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VerificationStartedPayload {
+    pub task_ids: Vec<TaskId>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VerificationFinishedPayload {
+    pub result: VerifyResult,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BudgetLimitExceededPayload {
+    pub limit: BudgetLimitExceeded,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunMetricsUpdatedPayload {
+    pub metrics: RunMetrics,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunTraceRecordedPayload {
+    pub trace: RunTraceEvent,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunControlPayload {
+    pub status: RunStatus,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApprovalNodePayload {
+    pub node: ApprovalNode,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -239,6 +420,14 @@ pub struct ContextCompactedPayload {
 #[serde(deny_unknown_fields)]
 pub struct UsageUpdatedPayload {
     pub usage: TokenUsage,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BudgetUpdatedPayload {
+    pub usage: TokenUsage,
+    pub model_calls: u32,
+    pub cost_usd: f64,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

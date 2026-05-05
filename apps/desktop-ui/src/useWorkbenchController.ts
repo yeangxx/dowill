@@ -25,6 +25,7 @@ import {
 } from "./runView";
 import type {
   AuthorizationLevel,
+  ExecutionProfileKind,
   FileEntry,
   FileReviewState,
   InspectorTab,
@@ -77,6 +78,8 @@ export function useWorkbenchController({
   const [fileDraft, setFileDraft] = useState("");
   const [modelDraft, setModelDraft] = useState("");
   const [permissionDraft, setPermissionDraft] = useState<PermissionMode>("ask");
+  const [executionProfile, setExecutionProfile] =
+    useState<ExecutionProfileKind>("normal");
   const [authorizationDraft, setAuthorizationDraft] =
     useState<AuthorizationLevel>("auto");
   const [locale, setLocale] = useState<LocaleMode>(() => getInitialLocale());
@@ -664,10 +667,14 @@ export function useWorkbenchController({
       const attachments = pendingAttachments.map((attachment) => ({
         path: attachment.path,
       }));
-      if (attachments.length > 0) {
-        await api.sendMessage(message, attachments);
+      if (executionProfile === "normal") {
+        if (attachments.length > 0) {
+          await api.sendMessage(message, attachments);
+        } else {
+          await api.sendMessage(message);
+        }
       } else {
-        await api.sendMessage(message);
+        await api.sendMessage(message, attachments, executionProfile);
       }
       setPendingAttachments([]);
       // Drop draftTask immediately so that permission dialogs emitted by the
@@ -757,7 +764,11 @@ export function useWorkbenchController({
       if (draftTask || !stateRef.current.app?.current_session_id) {
         await api.newSession();
       }
-      await api.sendMessage(message);
+      if (executionProfile === "normal") {
+        await api.sendMessage(message);
+      } else {
+        await api.sendMessage(message, [], executionProfile);
+      }
       // Drop draftTask immediately so permission dialogs are visible right away.
       setDraftTask(false);
       const [app, snapshot, sessions] = await Promise.all([
@@ -808,6 +819,16 @@ export function useWorkbenchController({
     // is already correct.
     api.stopGeneration().catch(() => {});
     // Refresh in the background — don't block the caller.
+    refreshRuntimeState().catch(() => {});
+  }
+
+  async function pauseRun() {
+    api.pauseRun().catch((error) => dispatch({ type: "set_error", error }));
+    refreshRuntimeState().catch(() => {});
+  }
+
+  async function resumeRun() {
+    api.resumeRun().catch((error) => dispatch({ type: "set_error", error }));
     refreshRuntimeState().catch(() => {});
   }
 
@@ -1017,6 +1038,8 @@ export function useWorkbenchController({
     state,
     composerValue,
     setComposerValue,
+    executionProfile,
+    setExecutionProfile,
     modelDraft,
     setModelDraft,
     permissionDraft,
@@ -1079,6 +1102,8 @@ export function useWorkbenchController({
     removePendingAttachment,
     handleDroppedAttachments,
     stopGeneration,
+    pauseRun,
+    resumeRun,
     respondPermission,
     createPlan,
     restoreCheckpoint,
