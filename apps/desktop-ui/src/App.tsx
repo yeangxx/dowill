@@ -50,6 +50,7 @@ export function App({ api = defaultApi, listenRuntimeEvent }: AppProps) {
     modelSettings,
     modelSettingsScope,
     modelSettingsResult,
+    modelSettingsTestResult,
     projectRegistry,
     selectedProjectPath,
     setSelectedProjectPath,
@@ -264,6 +265,7 @@ export function App({ api = defaultApi, listenRuntimeEvent }: AppProps) {
           settings={modelSettings}
           scope={modelSettingsScope}
           result={modelSettingsResult}
+          testResult={modelSettingsTestResult}
           busy={state.busy}
           error={state.error}
           permissionMode={permissionDraft}

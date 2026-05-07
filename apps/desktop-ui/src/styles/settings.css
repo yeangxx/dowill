@@ -684,3 +684,49 @@
     gap: 14px;
     align-content: start;
 }
+
+.settings-compatibility-panel {
+    display: grid;
+    gap: 12px;
+    padding: 14px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--panel-muted);
+}
+
+.settings-kv-list {
+    display: grid;
+    gap: 8px;
+}
+
+.settings-kv-item {
+    display: flex;
+    justify-content: space-between;
+    gap: 12px;
+    align-items: center;
+}
+
+.settings-kv-key {
+    color: var(--muted);
+    font-size: 12px;
+}
+
+.settings-probe-steps {
+    display: grid;
+    gap: 8px;
+}
+
+.settings-probe-step {
+    display: grid;
+    gap: 4px;
+    padding: 10px 12px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--panel);
+}
+
+.settings-probe-step strong,
+.settings-probe-step span,
+.settings-probe-step p {
+    margin: 0;
+}

@@ -24,8 +24,8 @@ export function ProviderSelect({
 }) {
   return (
     <select value={value} onChange={(e) => onChange(e.target.value)}>
-      <option value="openai-compatible">openai-compatible</option>
       <option value="openai-responses">openai-responses</option>
+      <option value="openai-compatible">openai-compatible</option>
       <option value="anthropic">anthropic</option>
       <option value="custom-http">custom-http</option>
     </select>

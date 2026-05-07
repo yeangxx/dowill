@@ -50,6 +50,10 @@ pub struct Message {
     pub role: MessageRole,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content: Option<String>,
+    /// Provider reasoning state that some OpenAI-compatible thinking models
+    /// require on follow-up requests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_content: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<MessageAttachment>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -73,6 +77,7 @@ mod tests {
 
         assert_eq!(message.role, MessageRole::User);
         assert_eq!(message.content.as_deref(), Some("hello"));
+        assert!(message.reasoning_content.is_none());
         assert!(message.attachments.is_empty());
     }
 
@@ -81,6 +86,7 @@ mod tests {
         let value = serde_json::to_value(Message {
             role: MessageRole::User,
             content: Some("hello".to_owned()),
+            reasoning_content: None,
             attachments: Vec::new(),
             tool_calls: Vec::new(),
             tool_call_id: None,
@@ -88,6 +94,25 @@ mod tests {
         .unwrap();
 
         assert!(value.get("attachments").is_none());
+        assert!(value.get("reasoning_content").is_none());
+    }
+
+    #[test]
+    fn assistant_message_round_trips_reasoning_content() {
+        let value = serde_json::to_value(Message {
+            role: MessageRole::Assistant,
+            content: Some("answer".to_owned()),
+            reasoning_content: Some("thinking state".to_owned()),
+            attachments: Vec::new(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        })
+        .unwrap();
+
+        assert_eq!(value["reasoning_content"], "thinking state");
+
+        let decoded: Message = serde_json::from_value(value).unwrap();
+        assert_eq!(decoded.reasoning_content.as_deref(), Some("thinking state"));
     }
 
     #[test]
@@ -95,6 +120,7 @@ mod tests {
         let message = Message {
             role: MessageRole::User,
             content: Some("see attached".to_owned()),
+            reasoning_content: None,
             attachments: vec![MessageAttachment {
                 id: "att-1".to_owned(),
                 name: "photo.png".to_owned(),

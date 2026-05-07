@@ -12,14 +12,14 @@ use opend_app::{
 use opend_config::{
     diagnose_model_config, evaluate_permission_rules, explain_error_text, load_project_config,
     AppConfig, ConfigLoader, ErrorDiagnostic, HttpModelTemplate, ModelDiagnosticReport,
-    ModelProviderKind, ModelVariant,
+    ModelProviderKind, ModelVariant, ProviderCompatibilityConfig, ToolSchemaCompatibility,
 };
 use opend_core::{
     permission_decision_record, AgentRuntime, CoreError, CoreResult, EventTransport,
     PermissionEngine, PermissionResolution, RunAgentRequest, RuntimeConfig, ToolRegistry,
 };
 use opend_credentials::{redact_json, redact_text};
-use opend_model::{ModelEvent, ModelProvider, ModelRequest};
+use opend_model::{ModelEvent, ModelProbeReport, ModelProvider, ModelRequest, ToolSchemaMode};
 use opend_protocol::{
     path_risk_reason, Action, AuthorizationLevel, CheckpointCreatedPayload, CheckpointId,
     CreateSession, ErrorCode, ErrorEnvelope, ErrorPayload, EventPayload, FileChangePayload,
@@ -362,6 +362,11 @@ pub struct ProviderDraft {
     pub api_key_present: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub credential_provider: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "ProviderCompatibilityConfig::is_default"
+    )]
+    pub compatibility: ProviderCompatibilityConfig,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub http: Option<HttpModelTemplate>,
     pub models: Vec<ModelVariantDraft>,
@@ -374,6 +379,11 @@ pub struct ModelVariantDraft {
     pub temperature: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<u32>,
+    #[serde(
+        default,
+        skip_serializing_if = "ProviderCompatibilityConfig::is_default"
+    )]
+    pub compatibility: ProviderCompatibilityConfig,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -406,6 +416,8 @@ pub struct ProviderInput {
     #[serde(default)]
     pub credential_provider: Option<String>,
     #[serde(default)]
+    pub compatibility: ProviderCompatibilityConfig,
+    #[serde(default)]
     pub http: Option<HttpModelTemplate>,
     #[serde(default)]
     pub models: Vec<ModelVariantInput>,
@@ -418,6 +430,29 @@ pub struct ModelVariantInput {
     pub temperature: Option<f32>,
     #[serde(default)]
     pub max_tokens: Option<u32>,
+    #[serde(default)]
+    pub compatibility: ProviderCompatibilityConfig,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ProviderSettingsTestResult {
+    pub provider: String,
+    pub model: String,
+    pub message: String,
+    #[serde(
+        default,
+        skip_serializing_if = "ProviderCompatibilityConfig::is_default"
+    )]
+    pub compatibility: ProviderCompatibilityConfig,
+    #[serde(default)]
+    pub steps: Vec<ProviderSettingsTestStep>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ProviderSettingsTestStep {
+    pub code: String,
+    pub status: String,
+    pub detail: String,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -659,7 +694,7 @@ async fn save_provider_settings(
 async fn test_provider_settings(
     input: ProviderSettingsInput,
     state: State<'_, DesktopState>,
-) -> Result<String, String> {
+) -> Result<ProviderSettingsTestResult, String> {
     state.test_provider_settings(input).await.map_err(to_error)
 }
 
@@ -1557,7 +1592,10 @@ impl DesktopState {
         Ok(self.snapshot())
     }
 
-    async fn test_provider_settings(&self, input: ProviderSettingsInput) -> Result<String> {
+    async fn test_provider_settings(
+        &self,
+        input: ProviderSettingsInput,
+    ) -> Result<ProviderSettingsTestResult> {
         let project_path = self.inner.project_path.lock().unwrap().clone();
         let mut config = self.inner.config.lock().unwrap().clone();
         apply_provider_settings(&mut config, &input);
@@ -1569,10 +1607,11 @@ impl DesktopState {
             .active_provider
             .unwrap_or_else(|| "default".to_owned());
         let model_name = resolved.default;
-        match provider.smoke_test(tools).await {
-            Ok(()) => Ok(format!(
-                "{} / {} — {}",
-                provider_name, model_name, "model.test=ok"
+        match provider.smoke_test_report(tools).await {
+            Ok(report) => Ok(build_provider_settings_test_result(
+                provider_name,
+                model_name,
+                report,
             )),
             Err(error) => {
                 self.save_last_error(&error.to_string())?;
@@ -1788,6 +1827,7 @@ impl DesktopState {
         let request = ModelRequest::new(vec![opend_protocol::Message {
             role: opend_protocol::MessageRole::User,
             content: Some(prompt),
+            reasoning_content: None,
             attachments: Vec::new(),
             tool_calls: Vec::new(),
             tool_call_id: None,
@@ -2597,6 +2637,7 @@ fn build_provider_settings_snapshot(
                     .as_deref()
                     .is_some_and(|value| !value.trim().is_empty()),
                 credential_provider: provider.credential_provider.clone(),
+                compatibility: provider.compatibility.clone(),
                 http: provider.http.clone(),
                 models: provider
                     .models
@@ -2605,6 +2646,7 @@ fn build_provider_settings_snapshot(
                         name: model_name.clone(),
                         temperature: variant.temperature,
                         max_tokens: variant.max_tokens,
+                        compatibility: variant.compatibility.clone(),
                     })
                     .collect(),
             })
@@ -2637,6 +2679,7 @@ fn apply_provider_settings(config: &mut AppConfig, input: &ProviderSettingsInput
             next.kind = provider_input.kind.clone();
             next.api_base = blank_to_none(provider_input.api_base.clone());
             next.credential_provider = blank_to_none(provider_input.credential_provider.clone());
+            next.compatibility = provider_input.compatibility.clone();
             apply_secret(&mut next.api_key, &provider_input.api_key);
             next.http = provider_input.http.clone();
             next.models = provider_input
@@ -2648,6 +2691,7 @@ fn apply_provider_settings(config: &mut AppConfig, input: &ProviderSettingsInput
                         ModelVariant {
                             temperature: model_input.temperature,
                             max_tokens: model_input.max_tokens,
+                            compatibility: model_input.compatibility.clone(),
                         },
                     )
                 })
@@ -2655,6 +2699,45 @@ fn apply_provider_settings(config: &mut AppConfig, input: &ProviderSettingsInput
             (provider_input.name.clone(), next)
         })
         .collect();
+}
+
+fn build_provider_settings_test_result(
+    provider: String,
+    model: String,
+    report: ModelProbeReport,
+) -> ProviderSettingsTestResult {
+    ProviderSettingsTestResult {
+        provider: provider.clone(),
+        model: model.clone(),
+        message: format!("{} / {} - {}", provider, model, report.message),
+        compatibility: provider_compatibility_from_probe(&report),
+        steps: report
+            .steps
+            .into_iter()
+            .map(|step| ProviderSettingsTestStep {
+                code: step.code,
+                status: format!("{:?}", step.status).to_ascii_lowercase(),
+                detail: step.detail,
+            })
+            .collect(),
+    }
+}
+
+fn provider_compatibility_from_probe(report: &ModelProbeReport) -> ProviderCompatibilityConfig {
+    let compatibility = &report.compatibility;
+    ProviderCompatibilityConfig {
+        endpoint_path: compatibility.endpoint_path.clone(),
+        instructions: compatibility.instructions.clone(),
+        auto_instructions: compatibility.auto_instructions,
+        include_temperature: compatibility.include_temperature,
+        include_max_tokens: compatibility.include_max_tokens,
+        include_stream_options: compatibility.include_stream_options,
+        include_tool_choice: compatibility.include_tool_choice,
+        tool_schema: compatibility.tool_schema.map(|mode| match mode {
+            ToolSchemaMode::Strict => ToolSchemaCompatibility::Strict,
+            ToolSchemaMode::Compatible => ToolSchemaCompatibility::Compatible,
+        }),
+    }
 }
 
 fn apply_secret(current: &mut Option<String>, update: &Option<Option<String>>) {
@@ -2809,6 +2892,11 @@ fn providers_to_json_value(
             "credential_provider".to_owned(),
             json!(blank_to_none(provider.credential_provider.clone())),
         );
+        if provider.compatibility.is_default() {
+            provider_value.remove("compatibility");
+        } else {
+            provider_value.insert("compatibility".to_owned(), json!(provider.compatibility));
+        }
         provider_value.insert("http".to_owned(), json!(provider.http));
         let mut models_map = Map::new();
         for model in &provider.models {
@@ -2822,6 +2910,9 @@ fn providers_to_json_value(
             }
             if let Some(t) = model.max_tokens {
                 variant.insert("max_tokens".to_owned(), json!(t));
+            }
+            if !model.compatibility.is_default() {
+                variant.insert("compatibility".to_owned(), json!(model.compatibility));
             }
             models_map.insert(model_name.to_owned(), Value::Object(variant));
         }
@@ -3533,6 +3624,7 @@ context:
                         credential_provider: Some("relay".to_owned()),
                         api_base: Some("https://relay.example/v1".to_owned()),
                         api_key: Some(Some("sk-secret123456789".to_owned())),
+                        compatibility: ProviderCompatibilityConfig::default(),
                         http: Some(HttpModelTemplate {
                             method: "POST".to_owned(),
                             url: "{{api_base}}/generate".to_owned(),
@@ -3547,6 +3639,7 @@ context:
                             name: "gpt-updated".to_owned(),
                             temperature: Some(0.2),
                             max_tokens: Some(8192),
+                            compatibility: ProviderCompatibilityConfig::default(),
                         }],
                     },
                     ProviderInput {
@@ -3555,11 +3648,13 @@ context:
                         credential_provider: Some("relay-profile".to_owned()),
                         api_base: Some("https://profile.example/v1".to_owned()),
                         api_key: Some(None),
+                        compatibility: ProviderCompatibilityConfig::default(),
                         http: None,
                         models: vec![ModelVariantInput {
                             name: "gpt-profile".to_owned(),
                             temperature: Some(0.1),
                             max_tokens: Some(4096),
+                            compatibility: ProviderCompatibilityConfig::default(),
                         }],
                     },
                 ],
@@ -3590,6 +3685,9 @@ context:
         assert!(persisted["context"]["max_tokens"].as_i64().is_some());
         assert_eq!(persisted["context"]["max_file_size"], 2_000_000);
         assert_eq!(settings.context.max_file_size, 2_000_000);
+        assert!(persisted["model"]["providers"]["default"]
+            .get("compatibility")
+            .is_none());
         assert!(settings
             .providers
             .iter()
@@ -3650,11 +3748,13 @@ model:
                     credential_provider: Some(String::new()),
                     api_base: Some(String::new()),
                     api_key: Some(None),
+                    compatibility: ProviderCompatibilityConfig::default(),
                     http: None,
                     models: vec![ModelVariantInput {
                         name: "gpt-relay".to_owned(),
                         temperature: None,
                         max_tokens: None,
+                        compatibility: ProviderCompatibilityConfig::default(),
                     }],
                 }],
             })
@@ -3675,6 +3775,9 @@ model:
             .is_none());
         assert!(persisted["model"]["providers"]["relay"]
             .get("api_key")
+            .is_none());
+        assert!(persisted["model"]["providers"]["relay"]
+            .get("compatibility")
             .is_none());
     }
 

@@ -6,6 +6,7 @@ export type ModelProviderKind =
   | "custom-http"
   | "openai-responses"
   | "anthropic";
+export type ToolSchemaCompatibility = "strict" | "compatible";
 export type AgentRunStatus =
   | "idle"
   | "planning"
@@ -206,8 +207,12 @@ export interface ModelDiagnosticReport {
   active_model?: string;
   provider?: ModelProviderKind;
   credential_provider?: string;
+  effective_credential_provider: string;
   resolved_model: string;
   api_base?: string;
+  request_protocol: string;
+  request_url?: string;
+  auth_strategy: string;
   temperature: string;
   max_tokens: number;
   credential_source: string;
@@ -220,7 +225,11 @@ export interface ProviderSummary {
   name: string;
   kind: ModelProviderKind;
   credential_provider?: string;
+  effective_credential_provider: string;
   api_base?: string;
+  request_protocol: string;
+  request_url?: string;
+  auth_strategy: string;
   has_api_key: boolean;
   active: boolean;
   models: ModelVariantSummary[];
@@ -248,6 +257,17 @@ export interface HttpModelResponseMapping {
   total_tokens?: string;
 }
 
+export interface ProviderCompatibilityConfig {
+  endpoint_path?: string;
+  instructions?: string;
+  auto_instructions?: boolean;
+  include_temperature?: boolean;
+  include_max_tokens?: boolean;
+  include_stream_options?: boolean;
+  include_tool_choice?: boolean;
+  tool_schema?: ToolSchemaCompatibility;
+}
+
 export interface ProviderSettingsSnapshot {
   scope: ModelSettingsScope;
   config_path: string;
@@ -269,6 +289,7 @@ export interface ProviderDraft {
   api_base?: string;
   api_key_present: boolean;
   credential_provider?: string;
+  compatibility?: ProviderCompatibilityConfig;
   http?: HttpModelTemplate;
   models: ModelVariantDraft[];
 }
@@ -277,6 +298,7 @@ export interface ModelVariantDraft {
   name: string;
   temperature?: number;
   max_tokens?: number;
+  compatibility?: ProviderCompatibilityConfig;
 }
 
 export interface ProviderSettingsInput {
@@ -297,6 +319,7 @@ export interface ProviderInput {
   api_base?: string;
   api_key?: string | null;
   credential_provider?: string;
+  compatibility?: ProviderCompatibilityConfig;
   http?: HttpModelTemplate;
   models: ModelVariantInput[];
 }
@@ -305,6 +328,21 @@ export interface ModelVariantInput {
   name: string;
   temperature?: number;
   max_tokens?: number;
+  compatibility?: ProviderCompatibilityConfig;
+}
+
+export interface ProviderSettingsTestStep {
+  code: string;
+  status: string;
+  detail: string;
+}
+
+export interface ProviderSettingsTestResult {
+  provider: string;
+  model: string;
+  message: string;
+  compatibility?: ProviderCompatibilityConfig;
+  steps: ProviderSettingsTestStep[];
 }
 
 export interface ModelDiagnostic {

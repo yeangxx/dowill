@@ -30,6 +30,7 @@ import type {
   InspectorTab,
   PendingAttachment,
   ProviderSettingsInput,
+  ProviderSettingsTestResult,
   ProviderSettingsSnapshot,
   ModelSettingsScope,
   LocaleMode,
@@ -82,6 +83,8 @@ export function useWorkbenchController({
   const [modelSettings, setModelSettings] =
     useState<ProviderSettingsSnapshot>();
   const [modelSettingsResult, setModelSettingsResult] = useState("");
+  const [modelSettingsTestResult, setModelSettingsTestResult] =
+    useState<ProviderSettingsTestResult>();
   const [submittingMessage, setSubmittingMessage] = useState(false);
   const [projectRegistry, setProjectRegistry] = useState<
     ProjectRegistryEntry[]
@@ -648,6 +651,7 @@ export function useWorkbenchController({
   function closeSettingsDialog() {
     setSettingsPageOpen(false);
     setModelSettingsResult("");
+    setModelSettingsTestResult(undefined);
   }
 
   async function loadModelSettings(scope: ModelSettingsScope) {
@@ -655,6 +659,7 @@ export function useWorkbenchController({
       setModelSettings(await api.getProviderSettings(scope));
       setModelSettingsScope(scope);
       setModelSettingsResult("");
+      setModelSettingsTestResult(undefined);
     });
   }
 
@@ -665,12 +670,15 @@ export function useWorkbenchController({
       setModelDraft(app.model);
       setModelSettings(await api.getProviderSettings(input.scope));
       setModelSettingsResult(t("saveState"));
+      setModelSettingsTestResult(undefined);
     });
   }
 
   async function testModelSettings(input: ProviderSettingsInput) {
     await runAction(async () => {
-      setModelSettingsResult(await api.testProviderSettings(input));
+      const result = await api.testProviderSettings(input);
+      setModelSettingsResult(result.message);
+      setModelSettingsTestResult(result);
     });
   }
 
@@ -1065,6 +1073,7 @@ export function useWorkbenchController({
     modelSettings,
     modelSettingsScope,
     modelSettingsResult,
+    modelSettingsTestResult,
     projectRegistry,
     selectedProjectPath,
     setSelectedProjectPath,

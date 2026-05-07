@@ -29,7 +29,19 @@ export function DiagnosticsPanel({
             {t("diagnosticApiBase")}: {report.api_base ?? `<${t("defaultValue")}>`}
           </div>
           <div className="item-meta">
+            {t("diagnosticProtocol")}: {report.request_protocol}
+          </div>
+          <div className="item-meta">
+            {t("diagnosticRequestUrl")}: {report.request_url ?? `<${t("none")}>`}
+          </div>
+          <div className="item-meta">
+            {t("diagnosticCredentialProvider")}: {report.effective_credential_provider}
+          </div>
+          <div className="item-meta">
             {t("credentialSource")}: {report.credential_source}
+          </div>
+          <div className="item-meta">
+            {t("diagnosticAuthStrategy")}: {report.auth_strategy}
           </div>
           <List
             items={report.diagnostics}

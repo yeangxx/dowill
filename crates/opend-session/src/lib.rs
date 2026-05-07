@@ -2455,6 +2455,10 @@ fn parse_legacy_message(data: &Value) -> SessionResult<SessionMessage> {
                 .get("content")
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned),
+            reasoning_content: data
+                .get("reasoning_content")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned),
             attachments: Vec::new(),
             tool_calls,
             tool_call_id: data
@@ -2573,6 +2577,7 @@ mod tests {
             message: Message {
                 role: MessageRole::User,
                 content: Some(content.to_owned()),
+                reasoning_content: None,
                 attachments: Vec::new(),
                 tool_calls: Vec::new(),
                 tool_call_id: None,
@@ -3106,7 +3111,12 @@ mod tests {
                 "updated_at": "2026-04-30T12:01:00.000000",
                 "project_path": "project-a",
                 "messages": [
-                    {"role": "user", "content": "hello", "timestamp": "2026-04-30T12:00:00.000000"}
+                    {
+                        "role": "assistant",
+                        "content": "hello",
+                        "reasoning_content": "thinking state",
+                        "timestamp": "2026-04-30T12:00:00.000000"
+                    }
                 ],
                 "total_tokens": 42,
                 "model_name": "gpt-test",
@@ -3122,6 +3132,10 @@ mod tests {
 
         let loaded = store.load(&SessionId::from("legacy")).unwrap();
         assert_eq!(loaded.messages.len(), 1);
+        assert_eq!(
+            loaded.messages[0].message.reasoning_content.as_deref(),
+            Some("thinking state")
+        );
         assert_eq!(loaded.usage.total_tokens, 42);
     }
 

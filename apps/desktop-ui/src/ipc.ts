@@ -16,6 +16,7 @@ import type {
   ErrorDiagnostic,
   ModelDiagnosticReport,
   ProviderSettingsInput,
+  ProviderSettingsTestResult,
   ProviderSettingsSnapshot,
   ModelSettingsScope,
   MutationApplyRequest,
@@ -79,7 +80,7 @@ export const api = {
   saveProviderSettings: (input: ProviderSettingsInput) =>
     invoke<DesktopAppState>("save_provider_settings", { input }),
   testProviderSettings: (input: ProviderSettingsInput) =>
-    invoke<string>("test_provider_settings", { input }),
+    invoke<ProviderSettingsTestResult>("test_provider_settings", { input }),
   setActiveModel: (provider: string, model: string) =>
     invoke<DesktopAppState>("set_active_model", { input: { provider, model } }),
   getModelDiagnostics: () =>

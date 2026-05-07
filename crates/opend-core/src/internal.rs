@@ -481,6 +481,7 @@ impl AgentRuntime {
         let user_message = Message {
             role: MessageRole::User,
             content: Some(request.input.clone()),
+            reasoning_content: None,
             attachments: request.attachments.clone(),
             tool_calls: Vec::new(),
             tool_call_id: None,
@@ -782,6 +783,7 @@ impl AgentRuntime {
                     let tool_message = Message {
                         role: MessageRole::Tool,
                         content: Some(error_msg),
+                        reasoning_content: None,
                         attachments: Vec::new(),
                         tool_calls: Vec::new(),
                         tool_call_id: Some(call.id.clone()),
@@ -831,6 +833,7 @@ impl AgentRuntime {
                     let tool_message = Message {
                         role: MessageRole::Tool,
                         content: Some(error_msg),
+                        reasoning_content: None,
                         attachments: Vec::new(),
                         tool_calls: Vec::new(),
                         tool_call_id: Some(call.id.clone()),
@@ -1047,6 +1050,7 @@ impl AgentRuntime {
                 let tool_message = Message {
                     role: MessageRole::Tool,
                     content: Some(tool_message_content(&result)),
+                    reasoning_content: None,
                     attachments: Vec::new(),
                     tool_calls: Vec::new(),
                     tool_call_id: Some(ToolCallId::from(correlation_id.clone())),
@@ -1204,6 +1208,9 @@ fn redacted_message(mut message: Message) -> Message {
     if let Some(content) = message.content {
         message.content = Some(redact_text(&content));
     }
+    if let Some(reasoning_content) = message.reasoning_content {
+        message.reasoning_content = Some(redact_text(&reasoning_content));
+    }
     for call in &mut message.tool_calls {
         call.arguments = redact_text(&call.arguments);
     }
@@ -1272,6 +1279,7 @@ fn build_context_messages(
     messages.push(Message {
         role: MessageRole::System,
         content: Some(context.prompt.clone()),
+        reasoning_content: None,
         attachments: Vec::new(),
         tool_calls: Vec::new(),
         tool_call_id: None,
@@ -1280,6 +1288,7 @@ fn build_context_messages(
         messages.push(Message {
             role: MessageRole::System,
             content: Some(task_plan_context(plan)),
+            reasoning_content: None,
             attachments: Vec::new(),
             tool_calls: Vec::new(),
             tool_call_id: None,
@@ -1502,6 +1511,7 @@ fn progress_narration_followup_message() -> Message {
     Message {
         role: MessageRole::System,
         content: Some(PROGRESS_NARRATION_FOLLOWUP.to_owned()),
+        reasoning_content: None,
         attachments: Vec::new(),
         tool_calls: Vec::new(),
         tool_call_id: None,
@@ -2937,6 +2947,7 @@ mod tests {
             stored.messages.push(session_message(Message {
                 role: MessageRole::User,
                 content: Some(format!("message {index}")),
+                reasoning_content: None,
                 tool_calls: Vec::new(),
                 tool_call_id: None,
                 attachments: Vec::new(),
@@ -2981,6 +2992,7 @@ mod tests {
         session.messages.push(session_message(Message {
             role: MessageRole::User,
             content: Some("hello".to_owned()),
+            reasoning_content: None,
             tool_calls: Vec::new(),
             tool_call_id: None,
             attachments: Vec::new(),
@@ -3009,6 +3021,7 @@ mod tests {
         session.messages.push(session_message(Message {
             role: MessageRole::Assistant,
             content: None,
+            reasoning_content: None,
             tool_calls: vec![ToolCallInfo {
                 id: ToolCallId::from("call-missing"),
                 call_id: None,
@@ -3021,6 +3034,7 @@ mod tests {
         session.messages.push(session_message(Message {
             role: MessageRole::User,
             content: Some("continue".to_owned()),
+            reasoning_content: None,
             tool_calls: Vec::new(),
             tool_call_id: None,
             attachments: Vec::new(),
@@ -3045,6 +3059,7 @@ mod tests {
         session.messages.push(session_message(Message {
             role: MessageRole::Assistant,
             content: None,
+            reasoning_content: None,
             tool_calls: vec![ToolCallInfo {
                 id: ToolCallId::from("call-1"),
                 call_id: None,
@@ -3057,6 +3072,7 @@ mod tests {
         session.messages.push(session_message(Message {
             role: MessageRole::Tool,
             content: Some("ok".to_owned()),
+            reasoning_content: None,
             tool_calls: Vec::new(),
             tool_call_id: Some(ToolCallId::from("call-1")),
             attachments: Vec::new(),
@@ -3088,6 +3104,7 @@ mod tests {
             session.messages.push(session_message(Message {
                 role: MessageRole::User,
                 content: Some(format!("padding {index}")),
+                reasoning_content: None,
                 tool_calls: Vec::new(),
                 tool_call_id: None,
                 attachments: Vec::new(),
@@ -3098,6 +3115,7 @@ mod tests {
         session.messages.push(session_message(Message {
             role: MessageRole::User,
             content: Some("do something".to_owned()),
+            reasoning_content: None,
             tool_calls: Vec::new(),
             tool_call_id: None,
             attachments: Vec::new(),
@@ -3105,6 +3123,7 @@ mod tests {
         session.messages.push(session_message(Message {
             role: MessageRole::Assistant,
             content: None,
+            reasoning_content: None,
             tool_calls: vec![ToolCallInfo {
                 id: ToolCallId::from("call-orphan"),
                 call_id: Some("call_yjLbyWXT3NtxZerNaiNRD2oQ".to_owned()),
@@ -3118,6 +3137,7 @@ mod tests {
         session.messages.push(session_message(Message {
             role: MessageRole::Tool,
             content: Some("file content".to_owned()),
+            reasoning_content: None,
             tool_calls: Vec::new(),
             tool_call_id: Some(ToolCallId::from("call_yjLbyWXT3NtxZerNaiNRD2oQ")),
             attachments: Vec::new(),
@@ -3126,6 +3146,7 @@ mod tests {
         session.messages.push(session_message(Message {
             role: MessageRole::User,
             content: Some("continue".to_owned()),
+            reasoning_content: None,
             tool_calls: Vec::new(),
             tool_call_id: None,
             attachments: Vec::new(),
@@ -3173,6 +3194,7 @@ mod tests {
             session.messages.push(session_message(Message {
                 role: MessageRole::User,
                 content: Some(format!("padding {index}")),
+                reasoning_content: None,
                 tool_calls: Vec::new(),
                 tool_call_id: None,
                 attachments: Vec::new(),
@@ -3183,6 +3205,7 @@ mod tests {
         session.messages.push(session_message(Message {
             role: MessageRole::Assistant,
             content: Some("thinking...".to_owned()),
+            reasoning_content: None,
             tool_calls: vec![
                 ToolCallInfo {
                     id: ToolCallId::from("call-kept"),
@@ -3204,6 +3227,7 @@ mod tests {
         session.messages.push(session_message(Message {
             role: MessageRole::Tool,
             content: Some("readme content".to_owned()),
+            reasoning_content: None,
             tool_calls: Vec::new(),
             tool_call_id: Some(ToolCallId::from("call-kept")),
             attachments: Vec::new(),
@@ -3211,6 +3235,7 @@ mod tests {
         session.messages.push(session_message(Message {
             role: MessageRole::User,
             content: Some("continue".to_owned()),
+            reasoning_content: None,
             tool_calls: Vec::new(),
             tool_call_id: None,
             attachments: Vec::new(),
@@ -3247,6 +3272,7 @@ mod tests {
         session.messages.push(session_message(Message {
             role: MessageRole::Tool,
             content: Some("file content".to_owned()),
+            reasoning_content: None,
             tool_calls: Vec::new(),
             tool_call_id: Some(ToolCallId::from("call_yjLbyWXT3NtxZerNaiNRD2oQ")),
             attachments: Vec::new(),
@@ -3254,6 +3280,7 @@ mod tests {
         session.messages.push(session_message(Message {
             role: MessageRole::User,
             content: Some("continue".to_owned()),
+            reasoning_content: None,
             tool_calls: Vec::new(),
             tool_call_id: None,
             attachments: Vec::new(),
@@ -3288,6 +3315,7 @@ mod tests {
         session.messages.push(session_message(Message {
             role: MessageRole::User,
             content: Some("do things".to_owned()),
+            reasoning_content: None,
             tool_calls: Vec::new(),
             tool_call_id: None,
             attachments: Vec::new(),
@@ -3295,6 +3323,7 @@ mod tests {
         session.messages.push(session_message(Message {
             role: MessageRole::Assistant,
             content: None,
+            reasoning_content: None,
             tool_calls: vec![
                 ToolCallInfo {
                     id: ToolCallId::from("call-A"),
@@ -3316,6 +3345,7 @@ mod tests {
         session.messages.push(session_message(Message {
             role: MessageRole::Tool,
             content: Some("a content".to_owned()),
+            reasoning_content: None,
             tool_calls: Vec::new(),
             tool_call_id: Some(ToolCallId::from("call-A")),
             attachments: Vec::new(),
@@ -3323,6 +3353,7 @@ mod tests {
         session.messages.push(session_message(Message {
             role: MessageRole::User,
             content: Some("continue".to_owned()),
+            reasoning_content: None,
             tool_calls: Vec::new(),
             tool_call_id: None,
             attachments: Vec::new(),
@@ -3362,6 +3393,7 @@ mod tests {
             session.messages.push(session_message(Message {
                 role: MessageRole::User,
                 content: Some(format!("message {index}")),
+                reasoning_content: None,
                 tool_calls: Vec::new(),
                 tool_call_id: None,
                 attachments: Vec::new(),
@@ -3853,6 +3885,7 @@ mod tests {
                 } else {
                     Some(content.to_owned())
                 },
+                reasoning_content: None,
                 tool_calls,
                 tool_call_id: None,
                 attachments: Vec::new(),
