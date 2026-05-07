@@ -397,6 +397,9 @@ impl LocalSessionStore {
         if self.session_path(&exact).exists() {
             return self.load(&exact).map(Some);
         }
+        if is_full_session_id(query) {
+            return Ok(None);
+        }
 
         let matches = self
             .list_local_sessions(None, None)?
@@ -564,25 +567,32 @@ impl LocalSessionStore {
                 repair: None,
             });
         }
-        let text = fs::read_to_string(&path).map_err(|source| SessionError::Io {
-            path: path.display().to_string(),
-            source,
-        })?;
-        let (mut events, diagnostics) = read_event_log(&path, &text)?;
-        let repair = if diagnostics.is_empty() {
-            None
+        // Fast-path: when a tail is requested, avoid reading/parsing the entire JSONL file.
+        // This prevents UI bootstrap from hanging on large or corrupted logs.
+        //
+        // Trade-off: we skip diagnostics/repair in the fast-path because that requires
+        // scanning the full file; interactive tools can still read the full log later.
+        let (events, diagnostics, repair) = if let Some(tail) = query.tail {
+            let events = read_event_log_tail(&path, tail, 2_000_000)?;
+            (events, Vec::new(), None)
         } else {
-            Some(repair_event_log(
-                &path,
-                &events,
-                text.lines().count(),
-                diagnostics.len(),
-            )?)
+            let text = fs::read_to_string(&path).map_err(|source| SessionError::Io {
+                path: path.display().to_string(),
+                source,
+            })?;
+            let (events, diagnostics) = read_event_log(&path, &text)?;
+            let repair = if diagnostics.is_empty() {
+                None
+            } else {
+                Some(repair_event_log(
+                    &path,
+                    &events,
+                    text.lines().count(),
+                    diagnostics.len(),
+                )?)
+            };
+            (events, diagnostics, repair)
         };
-        if let Some(tail) = query.tail {
-            let start = events.len().saturating_sub(tail);
-            events = events[start..].to_vec();
-        }
         Ok(SessionEventPage {
             session_id: query.session_id,
             events,
@@ -1360,6 +1370,9 @@ impl SqliteSessionStore {
         if self.session_exists(&exact)? {
             return self.load(&exact).map(Some);
         }
+        if is_full_session_id(query) {
+            return Ok(None);
+        }
 
         let matches = self
             .list_local_sessions(None, None)?
@@ -1522,6 +1535,25 @@ impl SqliteSessionStore {
     }
 
     pub fn session_events(&self, query: SessionEventQuery) -> SessionResult<SessionEventPage> {
+        if let Some(tail) = query.tail {
+            let mut events = self.read_events_tail_from_sqlite(&query.session_id, tail)?;
+            if events.is_empty() && self.json.event_log_path(&query.session_id).exists() {
+                events = self
+                    .json
+                    .session_events(SessionEventQuery {
+                        session_id: query.session_id.clone(),
+                        tail: Some(tail),
+                    })?
+                    .events;
+            }
+            return Ok(SessionEventPage {
+                session_id: query.session_id,
+                events,
+                diagnostics: Vec::new(),
+                repair: None,
+            });
+        }
+
         let mut events = self.read_events_from_sqlite(&query.session_id)?;
         let mut diagnostics = Vec::new();
         let mut repair = None;
@@ -1530,10 +1562,6 @@ impl SqliteSessionStore {
             diagnostics = page.diagnostics;
             repair = page.repair;
             events = self.read_events_from_sqlite(&query.session_id)?;
-        }
-        if let Some(tail) = query.tail {
-            let start = events.len().saturating_sub(tail);
-            events = events[start..].to_vec();
         }
         Ok(SessionEventPage {
             session_id: query.session_id,
@@ -1866,6 +1894,42 @@ impl SqliteSessionStore {
         Ok(events)
     }
 
+    fn read_events_tail_from_sqlite(
+        &self,
+        session_id: &SessionId,
+        tail: usize,
+    ) -> SessionResult<Vec<RuntimeEvent>> {
+        if tail == 0 {
+            return Ok(Vec::new());
+        }
+        let conn = self.connection()?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT json FROM events WHERE session_id = ?1 ORDER BY sequence DESC LIMIT ?2",
+            )
+            .map_err(|source| self.sqlite_error(source))?;
+        let limit = i64::try_from(tail).unwrap_or(i64::MAX);
+        let rows = stmt
+            .query_map(rusqlite::params![session_id.as_str(), limit], |row| {
+                row.get::<_, String>(0)
+            })
+            .map_err(|source| self.sqlite_error(source))?;
+        let mut events = Vec::new();
+        for row in rows {
+            let json = row.map_err(|source| self.sqlite_error(source))?;
+            events.push(
+                serde_json::from_str::<RuntimeEvent>(&json).map_err(|source| {
+                    SessionError::Json {
+                        path: self.db_path.display().to_string(),
+                        source,
+                    }
+                })?,
+            );
+        }
+        events.reverse();
+        Ok(events)
+    }
+
     fn session_exists(&self, id: &SessionId) -> SessionResult<bool> {
         let conn = self.connection()?;
         let exists = conn
@@ -2080,6 +2144,10 @@ fn safe_id(id: &str) -> String {
     id.replace(['/', '\\'], "_").replace("..", "_")
 }
 
+fn is_full_session_id(query: &str) -> bool {
+    Uuid::parse_str(query).is_ok()
+}
+
 fn safe_file_name(name: &str) -> String {
     let sanitized = name
         .chars()
@@ -2275,6 +2343,56 @@ fn read_event_log(
         }
     }
     Ok((events, diagnostics))
+}
+
+fn read_event_log_tail(
+    path: &Path,
+    tail: usize,
+    max_bytes: u64,
+) -> SessionResult<Vec<RuntimeEvent>> {
+    use std::io::{Read, Seek, SeekFrom};
+    if tail == 0 {
+        return Ok(Vec::new());
+    }
+    let mut file = fs::File::open(path).map_err(|source| SessionError::Io {
+        path: path.display().to_string(),
+        source,
+    })?;
+    let len = file
+        .metadata()
+        .map_err(|source| SessionError::Io {
+            path: path.display().to_string(),
+            source,
+        })?
+        .len();
+    let start = len.saturating_sub(max_bytes);
+    file.seek(SeekFrom::Start(start))
+        .map_err(|source| SessionError::Io {
+            path: path.display().to_string(),
+            source,
+        })?;
+    let mut buf = String::new();
+    file.read_to_string(&mut buf)
+        .map_err(|source| SessionError::Io {
+            path: path.display().to_string(),
+            source,
+        })?;
+    // Drop the first partial line when reading from the middle of the file.
+    if start > 0 {
+        if let Some(idx) = buf.find('\n') {
+            buf = buf[idx + 1..].to_owned();
+        } else {
+            return Ok(Vec::new());
+        }
+    }
+    let mut events = Vec::new();
+    for line in buf.lines() {
+        if let Ok(event) = serde_json::from_str::<RuntimeEvent>(line) {
+            events.push(event);
+        }
+    }
+    let start = events.len().saturating_sub(tail);
+    Ok(events[start..].to_vec())
 }
 
 fn repair_event_log(
@@ -2716,6 +2834,62 @@ mod tests {
 
         let bundle = store.export_bundle(&session.id).unwrap();
         assert_eq!(bundle.events.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn session_events_tail_reads_large_corrupt_jsonl_without_repair() {
+        let dir = tempdir().unwrap();
+        let store = LocalSessionStore::new(dir.path()).unwrap();
+        let session = store
+            .create_session(CreateSession {
+                project_path: "project-a".to_owned(),
+                model_name: "gpt-test".to_owned(),
+            })
+            .await
+            .unwrap();
+        let large_text = "x".repeat(900);
+        for sequence in 1..=2500_u64 {
+            store
+                .append_event(RuntimeEvent::new(
+                    RunId::from("run-1"),
+                    session.id.clone(),
+                    sequence,
+                    EventPayload::TextDelta(TextDeltaPayload {
+                        text: large_text.clone(),
+                    }),
+                ))
+                .await
+                .unwrap();
+        }
+
+        let path = store.event_log_path(&session.id);
+        assert!(fs::metadata(&path).unwrap().len() > 2_000_000);
+        let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+        writeln!(file, "{{\"type\":").unwrap();
+
+        let tail = store
+            .session_events(SessionEventQuery {
+                session_id: session.id.clone(),
+                tail: Some(200),
+            })
+            .unwrap();
+        assert_eq!(tail.events.len(), 200);
+        assert_eq!(tail.events.first().unwrap().sequence, 2301);
+        assert_eq!(tail.events.last().unwrap().sequence, 2500);
+        assert!(tail.diagnostics.is_empty());
+        assert!(tail.repair.is_none());
+        let unchanged_log = fs::read_to_string(&path).unwrap();
+        assert!(unchanged_log.lines().any(|line| line == "{\"type\":"));
+
+        let empty_tail = store
+            .session_events(SessionEventQuery {
+                session_id: session.id,
+                tail: Some(0),
+            })
+            .unwrap();
+        assert!(empty_tail.events.is_empty());
+        assert!(empty_tail.diagnostics.is_empty());
+        assert!(empty_tail.repair.is_none());
     }
 
     #[tokio::test]
@@ -3258,6 +3432,50 @@ mod tests {
             .unwrap();
         assert_eq!(second.events.len(), 1);
         assert!(second.event_log_diagnostics.is_empty());
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn sqlite_store_reads_event_tail_with_limited_ordered_query() {
+        let dir = tempdir().unwrap();
+        let store = ConfiguredSessionStore::new(dir.path(), SessionStorageBackend::Sqlite).unwrap();
+        let session = store
+            .create_session(CreateSession {
+                project_path: "project-a".to_owned(),
+                model_name: "gpt-test".to_owned(),
+            })
+            .await
+            .unwrap();
+        for sequence in 1..=5_u64 {
+            store
+                .append_event(RuntimeEvent::new(
+                    RunId::from("run-1"),
+                    session.id.clone(),
+                    sequence,
+                    EventPayload::TextDelta(TextDeltaPayload {
+                        text: format!("event-{sequence}"),
+                    }),
+                ))
+                .await
+                .unwrap();
+        }
+
+        let page = store
+            .session_events(SessionEventQuery {
+                session_id: session.id,
+                tail: Some(2),
+            })
+            .unwrap();
+
+        assert_eq!(
+            page.events
+                .iter()
+                .map(|event| event.sequence)
+                .collect::<Vec<_>>(),
+            vec![4, 5]
+        );
+        assert!(page.diagnostics.is_empty());
+        assert!(page.repair.is_none());
     }
 
     #[cfg(feature = "sqlite")]

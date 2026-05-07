@@ -177,6 +177,12 @@
       "description": "Permission identifier",
       "oneOf": [
         {
+          "description": "Allows the main OpenD desktop webview to call the application IPC commands.\n\nThis is required when running the UI from a remote dev server (Vite) at\nhttp://127.0.0.1:1420.\n",
+          "type": "string",
+          "const": "opend-desktop",
+          "markdownDescription": "Allows the main OpenD desktop webview to call the application IPC commands.\n\nThis is required when running the UI from a remote dev server (Vite) at\nhttp://127.0.0.1:1420.\n"
+        },
+        {
           "description": "Default core plugins set.\n#### This default permission set includes:\n\n- `core:path:default`\n- `core:event:default`\n- `core:window:default`\n- `core:webview:default`\n- `core:app:default`\n- `core:image:default`\n- `core:resources:default`\n- `core:menu:default`\n- `core:tray:default`",
           "type": "string",
           "const": "core:default",

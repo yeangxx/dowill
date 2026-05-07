@@ -114,6 +114,8 @@ export interface Checkpoint {
 export interface RuntimeEvent {
   id?: string;
   type: string;
+  /** Events from the desktop bridge include the owning session. */
+  session_id?: string;
   sequence?: number;
   timestamp?: string;
   payload: Record<string, unknown>;
@@ -589,4 +591,12 @@ export interface PermissionReview {
   affected: string;
   dangerous: boolean;
   payload: Record<string, unknown>;
+}
+
+export interface GlobalPermissionNotice {
+  requestId: string;
+  sessionId?: string;
+  sessionTitle: string;
+  projectPath: string;
+  review?: PermissionReview;
 }

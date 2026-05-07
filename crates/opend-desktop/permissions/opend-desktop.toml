@@ -1,0 +1,58 @@
+[[permission]]
+identifier = "opend-desktop"
+description = """
+Allows the main OpenD desktop webview to call the application IPC commands.
+
+This is required when running the UI from a remote dev server (Vite) at
+http://127.0.0.1:1420.
+"""
+commands.allow = [
+  "get_app_state",
+  "open_project",
+  "list_sessions",
+  "list_project_sessions",
+  "new_session",
+  "resume_session",
+  "delete_session",
+  "send_message",
+  "stop_generation",
+  "respond_permission",
+  "get_session_snapshot",
+  "get_session_history",
+  "list_checkpoints",
+  "list_files",
+  "search_project_files",
+  "read_file",
+  "preview_mutation",
+  "apply_mutation",
+  "preview_diff",
+  "direct_save_file",
+  "save_file",
+  "revert_checkpoint",
+  "get_settings",
+  "update_settings",
+  "get_provider_settings",
+  "save_provider_settings",
+  "test_provider_settings",
+  "set_active_model",
+  "get_model_diagnostics",
+  "apply_model_calibration",
+  "explain_error",
+  "get_task_plan",
+  "create_task_plan",
+  "clear_task_plan",
+  "list_logs",
+  "read_log_file",
+  "git_status",
+  "git_diff",
+  "git_add",
+  "git_commit",
+  "git_restore",
+  "git_log",
+  "git_log_entries",
+  "git_show_diff",
+  "git_commit_files",
+  "git_show_file_diff",
+  "generate_commit_message",
+]
+

@@ -1,5 +1,6 @@
 import type React from "react";
-import { memo, useState } from "react";
+import { memo, useLayoutEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   ChevronRight,
   Folder,
@@ -12,7 +13,12 @@ import {
   X,
 } from "lucide-react";
 import { t } from "../../i18n";
-import type { DesktopAppState, SessionSummary } from "../../types";
+import type {
+  AgentRunStatus,
+  DesktopAppState,
+  GlobalPermissionNotice,
+  SessionSummary,
+} from "../../types";
 import type { ProjectRegistryEntry } from "../../projectRegistry";
 import {
   normalizeProjectPath,
@@ -27,11 +33,14 @@ export function CodexSidebar({
   sessionsByPath,
   activeProjectPath,
   activeSessionId,
+  sessionRunStatuses,
+  globalPendingPermissions,
   sidebarExpanded,
   sidebarWidth,
   onToggleProject,
   onNewSessionForProject,
   onResume,
+  onRespondPermission,
   onDeleteSession,
   onRemoveProject,
   onOpenFolderPicker,
@@ -45,11 +54,18 @@ export function CodexSidebar({
   sessionsByPath: Record<string, SessionSummary[]>;
   activeProjectPath: string;
   activeSessionId?: string;
+  sessionRunStatuses: Record<string, AgentRunStatus>;
+  globalPendingPermissions: GlobalPermissionNotice[];
   sidebarExpanded: Record<string, boolean>;
   sidebarWidth: number;
   onToggleProject: (path: string) => void;
   onNewSessionForProject: (projectPath: string) => void;
   onResume: (id: string) => void;
+  onRespondPermission: (
+    requestId: string,
+    allow: boolean,
+    alwaysAllowSession: boolean,
+  ) => void;
   onDeleteSession: (id: string) => void;
   onRemoveProject: (path: string) => void;
   onOpenFolderPicker: () => void;
@@ -100,6 +116,16 @@ export function CodexSidebar({
       .sort((a, b) => b.updated_at.localeCompare(a.updated_at));
     return { path, sessions };
   });
+  const backgroundPermissionsBySession = globalPendingPermissions.reduce<
+    Record<string, GlobalPermissionNotice[]>
+  >((acc, item) => {
+    if (!item.sessionId || item.sessionId === activeSessionId) {
+      return acc;
+    }
+    acc[item.sessionId] ??= [];
+    acc[item.sessionId].push(item);
+    return acc;
+  }, {});
 
   return (
     <aside
@@ -144,12 +170,15 @@ export function CodexSidebar({
               sessions={project.sessions}
               activeProjectPath={activeProject}
               activeSessionId={activeSessionId}
+              sessionRunStatuses={sessionRunStatuses}
+              backgroundPermissionsBySession={backgroundPermissionsBySession}
               expanded={sidebarExpanded[project.path] ?? true}
               busy={busy}
               draftTask={draftTask && activeProject === project.path}
               onToggleProject={onToggleProject}
               onNewSessionForProject={onNewSessionForProject}
               onResume={onResume}
+              onRespondPermission={onRespondPermission}
               onDeleteSession={onDeleteSession}
               onRemoveProject={onRemoveProject}
             />
@@ -176,12 +205,15 @@ const ProjectGroup = memo(function ProjectGroup2({
   sessions,
   activeProjectPath,
   activeSessionId,
+  sessionRunStatuses,
+  backgroundPermissionsBySession,
   expanded,
   busy,
   draftTask,
   onToggleProject,
   onNewSessionForProject,
   onResume,
+  onRespondPermission,
   onDeleteSession,
   onRemoveProject,
 }: {
@@ -189,12 +221,19 @@ const ProjectGroup = memo(function ProjectGroup2({
   sessions: SessionSummary[];
   activeProjectPath: string;
   activeSessionId?: string;
+  sessionRunStatuses: Record<string, AgentRunStatus>;
+  backgroundPermissionsBySession: Record<string, GlobalPermissionNotice[]>;
   expanded: boolean;
   busy: boolean;
   draftTask: boolean;
   onToggleProject: (path: string) => void;
   onNewSessionForProject: (projectPath: string) => void;
   onResume: (id: string) => void;
+  onRespondPermission: (
+    requestId: string,
+    allow: boolean,
+    alwaysAllowSession: boolean,
+  ) => void;
   onDeleteSession: (id: string) => void;
   onRemoveProject: (path: string) => void;
 }) {
@@ -297,7 +336,10 @@ const ProjectGroup = memo(function ProjectGroup2({
                   onClick={() => onResume(session.id)}
                   disabled={busy}
                 >
-                  <span className="session-label">{sessionTitle(session)}</span>
+                  <span className="session-label-row">
+                    <span className="session-label">{sessionTitle(session)}</span>
+                    <SessionStatus status={sessionRunStatuses[session.id]} />
+                  </span>
                   <span className="session-meta">
                     {shortPath(session.project_path)} task ·{" "}
                     {session.message_count} msg · {session.total_tokens} tok
@@ -338,6 +380,11 @@ const ProjectGroup = memo(function ProjectGroup2({
                     <Trash2 size={12} aria-hidden="true" />
                   </button>
                 )}
+                <SessionPermissionFlyout
+                  items={backgroundPermissionsBySession[session.id] ?? []}
+                  onRespond={onRespondPermission}
+                  onResume={onResume}
+                />
               </div>
             ))
           )}
@@ -346,3 +393,101 @@ const ProjectGroup = memo(function ProjectGroup2({
     </section>
   );
 });
+
+function SessionStatus({ status }: { status?: AgentRunStatus }) {
+  if (!status || status === "idle" || status === "complete") return null;
+  const label =
+    status === "blocked"
+      ? t("blocked")
+      : status === "running" || status === "planning"
+        ? t("running")
+        : status;
+  return (
+    <span className={`session-run-status ${status}`} title={label}>
+      {label}
+    </span>
+  );
+}
+
+function SessionPermissionFlyout({
+  items,
+  onRespond,
+  onResume,
+}: {
+  items: GlobalPermissionNotice[];
+  onRespond: (
+    requestId: string,
+    allow: boolean,
+    alwaysAllowSession: boolean,
+  ) => void;
+  onResume: (id: string) => void;
+}) {
+  const anchorRef = useRef<HTMLSpanElement | null>(null);
+  const [style, setStyle] = useState<React.CSSProperties>();
+  useLayoutEffect(() => {
+    if (typeof window === "undefined") return undefined;
+    const update = () => {
+      const anchor = anchorRef.current;
+      if (!anchor) return;
+      const rect = anchor.getBoundingClientRect();
+      setStyle({
+        left: rect.right + 8,
+        top: Math.min(Math.max(rect.top, 8), window.innerHeight - 156),
+      });
+    };
+    update();
+    window.addEventListener("resize", update);
+    window.addEventListener("scroll", update, true);
+    return () => {
+      window.removeEventListener("resize", update);
+      window.removeEventListener("scroll", update, true);
+    };
+  }, [items.length]);
+
+  if (items.length === 0) return null;
+  const flyout = (
+    <div
+      className="sidebar-session-permission-flyout sidebar-permission-inbox"
+      aria-label={t("permission")}
+      style={style}
+    >
+      {items.map((item) => (
+        <div key={item.requestId} className="sidebar-permission-card">
+          <button
+            type="button"
+            className="permission-card-main"
+            onClick={() => item.sessionId && onResume(item.sessionId)}
+          >
+            <span>{t("agentWaitingPermission")}</span>
+            <strong>{item.sessionTitle}</strong>
+            <small>{item.review?.affected || shortPath(item.projectPath)}</small>
+          </button>
+          <div className="permission-card-actions">
+            <button
+              type="button"
+              className="permission-card-btn"
+              onClick={() => onRespond(item.requestId, false, false)}
+            >
+              {t("deny")}
+            </button>
+            <button
+              type="button"
+              className="permission-card-btn primary"
+              onClick={() => onRespond(item.requestId, true, false)}
+            >
+              {t("allow")}
+            </button>
+          </div>
+        </div>
+      ))}
+    </div>
+  );
+  return (
+    <>
+      <span className="sidebar-session-permission-anchor" ref={anchorRef} />
+      {typeof document === "undefined"
+        ? flyout
+        : createPortal(flyout, document.body)}
+    </>
+  );
+}

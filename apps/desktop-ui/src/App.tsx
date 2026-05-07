@@ -35,6 +35,67 @@ function cockpitTabs(): { label: string; tab: InspectorTab }[] {
   ];
 }
 
+function bindSessionApi(
+  api: ApiClient,
+  sessionId?: string,
+): ApiClient {
+  return {
+    ...api,
+    listFiles: (path?: string) => api.listFiles(path, sessionId),
+    searchProjectFiles: (query: string) => api.searchProjectFiles(query, sessionId),
+    getSessionSnapshot: (requestedSessionId?: string) =>
+      api.getSessionSnapshot(requestedSessionId ?? sessionId),
+    getSessionHistory: (requestedSessionId?: string, eventTail = 200) =>
+      api.getSessionHistory(requestedSessionId ?? sessionId, eventTail),
+    sendMessage: (message: string, attachments = [], requestedSessionId?: string) =>
+      api.sendMessage(message, attachments, requestedSessionId ?? sessionId),
+    readFile: (path: string) => api.readFile(path, sessionId),
+    previewMutation: (request) => api.previewMutation(request, sessionId),
+    applyMutation: (request) => api.applyMutation(request, sessionId),
+    previewDiff: (path: string, content: string) =>
+      api.previewDiff(path, content, sessionId),
+    saveFile: (path: string, content: string, expectedHash?: string) =>
+      api.saveFile(path, content, expectedHash, sessionId),
+    directSaveFile: (path: string, content: string, expectedHash?: string) =>
+      api.directSaveFile(path, content, expectedHash, sessionId),
+    getTaskPlan: (requestedSessionId?: string) =>
+      api.getTaskPlan(requestedSessionId ?? sessionId),
+    createTaskPlan: (goal: string, requestedSessionId?: string) =>
+      api.createTaskPlan(goal, requestedSessionId ?? sessionId),
+    clearTaskPlan: (requestedSessionId?: string) =>
+      api.clearTaskPlan(requestedSessionId ?? sessionId),
+    revertCheckpoint: (id: string, requestedSessionId?: string) =>
+      api.revertCheckpoint(id, requestedSessionId ?? sessionId),
+    stopGeneration: (requestedSessionId?: string) =>
+      api.stopGeneration(requestedSessionId ?? sessionId),
+    gitStatus: (requestedSessionId?: string) =>
+      api.gitStatus(requestedSessionId ?? sessionId),
+    gitDiff: (path?: string, staged = false, requestedSessionId?: string) =>
+      api.gitDiff(path, staged, requestedSessionId ?? sessionId),
+    gitAdd: (path: string, requestedSessionId?: string) =>
+      api.gitAdd(path, requestedSessionId ?? sessionId),
+    gitCommit: (message: string, requestedSessionId?: string) =>
+      api.gitCommit(message, requestedSessionId ?? sessionId),
+    gitRestore: (path: string, staged = false, requestedSessionId?: string) =>
+      api.gitRestore(path, staged, requestedSessionId ?? sessionId),
+    gitLog: (requestedSessionId?: string) =>
+      api.gitLog(requestedSessionId ?? sessionId),
+    gitLogEntries: (count?: number, requestedSessionId?: string) =>
+      api.gitLogEntries(count, requestedSessionId ?? sessionId),
+    gitShowDiff: (hash: string, requestedSessionId?: string) =>
+      api.gitShowDiff(hash, requestedSessionId ?? sessionId),
+    gitCommitFiles: (hash: string, requestedSessionId?: string) =>
+      api.gitCommitFiles(hash, requestedSessionId ?? sessionId),
+    gitShowFileDiff: (
+      hash: string,
+      path: string,
+      requestedSessionId?: string,
+    ) => api.gitShowFileDiff(hash, path, requestedSessionId ?? sessionId),
+    generateCommitMessage: (requestedSessionId?: string) =>
+      api.generateCommitMessage(requestedSessionId ?? sessionId),
+  };
+}
+
 export function App({ api = defaultApi, listenRuntimeEvent }: AppProps) {
   const {
     state,
@@ -48,6 +109,7 @@ export function App({ api = defaultApi, listenRuntimeEvent }: AppProps) {
     closeProjectSwitcher,
     settingsPageOpen,
     modelSettings,
+    workbenchModelSettings,
     modelSettingsScope,
     modelSettingsResult,
     modelSettingsTestResult,
@@ -55,6 +117,8 @@ export function App({ api = defaultApi, listenRuntimeEvent }: AppProps) {
     selectedProjectPath,
     setSelectedProjectPath,
     projectSessionsByPath,
+    sessionRunStatuses,
+    globalPendingPermissions,
     sidebarExpanded,
     streamingText,
     sidebarWidth,
@@ -68,6 +132,14 @@ export function App({ api = defaultApi, listenRuntimeEvent }: AppProps) {
     visiblePendingPermission,
     activeProjectPath,
     fileReview,
+    currentInspectorTab,
+    currentFiles,
+    currentFile,
+    currentDirectory,
+    currentCheckpoints,
+    currentGitStatus,
+    currentError,
+    currentErrorDiagnostic,
     timelineItems,
     changeItems,
     activeProjectSessions,
@@ -114,24 +186,36 @@ export function App({ api = defaultApi, listenRuntimeEvent }: AppProps) {
     addProject,
     setInspectorTab,
   } = useWorkbenchController({ api, listenRuntimeEvent });
+  const sessionScopedApi = React.useMemo(
+    () =>
+      bindSessionApi(
+        api,
+        state.selectedSessionId ?? state.app?.current_session_id,
+      ),
+    [api, state.selectedSessionId, state.app?.current_session_id],
+  );
 
-  const workspaceContent = showChat ? null : state.activeInspectorTab ===
+  const workspaceContent = showChat ? null : currentInspectorTab ===
     "files" ? (
     <FilesPanel
       projectPath={activeProjectPath}
       onOpenFile={openFile}
       onSaveFile={(path, content, hash) => {
-        void api.directSaveFile(path, content, hash);
+        void sessionScopedApi.directSaveFile(
+          path,
+          content,
+          hash,
+        );
       }}
-      api={api}
+      api={sessionScopedApi}
     />
-  ) : state.activeInspectorTab === "changes" ? (
+  ) : currentInspectorTab === "changes" ? (
     <ChangesPanel
-      currentFile={state.currentFile}
+      currentFile={currentFile}
       review={fileReview}
       fileItems={changeItems}
-      checkpoints={state.checkpoints}
-      gitStatus={state.gitStatus}
+      checkpoints={currentCheckpoints}
+      gitStatus={currentGitStatus}
       onFileDraft={setFileDraft}
       onPreviewDiff={previewDiff}
       onSaveFile={saveFile}
@@ -142,15 +226,16 @@ export function App({ api = defaultApi, listenRuntimeEvent }: AppProps) {
       onGitCommit={gitCommit}
       onGitDiff={gitDiff}
       onRefreshGitStatus={refreshGitStatus}
+      api={sessionScopedApi}
     />
-  ) : state.activeInspectorTab === "terminal" ? (
+  ) : currentInspectorTab === "terminal" ? (
     <TerminalPanel
-      currentDirectory={state.currentDirectory}
-      gitStatus={state.gitStatus}
-      files={state.files}
+      currentDirectory={currentDirectory}
+      gitStatus={currentGitStatus}
+      files={currentFiles}
       activeRun={hasActiveRun}
-      errorDiagnostic={state.errorDiagnostic}
-      api={api}
+      errorDiagnostic={currentErrorDiagnostic}
+      api={sessionScopedApi}
     />
   ) : null;
 
@@ -161,12 +246,17 @@ export function App({ api = defaultApi, listenRuntimeEvent }: AppProps) {
         projects={projectRegistry}
         sessionsByPath={projectSessionsByPath}
         activeProjectPath={selectedProjectPath || activeProjectPath}
-        activeSessionId={state.app?.current_session_id}
+        activeSessionId={state.selectedSessionId ?? state.app?.current_session_id}
+        sessionRunStatuses={sessionRunStatuses}
+        globalPendingPermissions={globalPendingPermissions}
         sidebarExpanded={sidebarExpanded}
         sidebarWidth={sidebarWidth}
         onToggleProject={toggleSidebarProject}
         onNewSessionForProject={newSessionForProject}
         onResume={resumeSession}
+        onRespondPermission={(requestId, allow, alwaysAllowSession) =>
+          void respondPermission(allow, alwaysAllowSession, requestId)
+        }
         onDeleteSession={deleteSession}
         onRemoveProject={removeProject}
         onOpenFolderPicker={openFolderPicker}
@@ -182,9 +272,9 @@ export function App({ api = defaultApi, listenRuntimeEvent }: AppProps) {
           runView={visibleRunView}
           permissionDraft={permissionDraft}
           authorizationDraft={authorizationDraft}
-          providers={modelSettings?.providers ?? []}
-          activeProvider={modelSettings?.active_provider}
-          activeModel={modelSettings?.active_model}
+          providers={workbenchModelSettings?.providers ?? []}
+          activeProvider={workbenchModelSettings?.active_provider}
+          activeModel={workbenchModelSettings?.active_model}
           busy={interactionBusy}
           hasActiveRun={hasActiveRun}
           onPermissionMode={(mode) => void savePermissionMode(mode)}
@@ -204,7 +294,7 @@ export function App({ api = defaultApi, listenRuntimeEvent }: AppProps) {
               key={tab.tab}
               type="button"
               className={
-                state.activeInspectorTab === tab.tab
+                currentInspectorTab === tab.tab
                   ? "cockpit-tab active"
                   : "cockpit-tab"
               }
@@ -224,8 +314,8 @@ export function App({ api = defaultApi, listenRuntimeEvent }: AppProps) {
               timelineItems={visibleTimelineItems}
               composerValue={composerValue}
               busy={interactionBusy}
-              error={state.error}
-              errorDiagnostic={state.errorDiagnostic}
+              error={currentError}
+              errorDiagnostic={currentErrorDiagnostic}
               onComposerChange={setComposerValue}
               onSubmit={sendMessage}
               onAttachFiles={chooseAttachments}
@@ -267,7 +357,7 @@ export function App({ api = defaultApi, listenRuntimeEvent }: AppProps) {
           result={modelSettingsResult}
           testResult={modelSettingsTestResult}
           busy={state.busy}
-          error={state.error}
+          error={currentError}
           permissionMode={permissionDraft}
           authorizationLevel={authorizationDraft}
           theme={state.theme}
