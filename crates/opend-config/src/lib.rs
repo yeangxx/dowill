@@ -21,6 +21,8 @@ pub const GLOBAL_CONFIG_RELATIVE_PATH: &str = ".opend/config.yaml";
 pub const PROJECT_CONFIG_RELATIVE_PATH: &str = ".opend/config.yaml";
 pub const ENV_PREFIX: &str = "OPEND_";
 pub const ENV_SEPARATOR: &str = "__";
+const OPENAI_DEFAULT_API_BASE: &str = "https://api.openai.com/v1";
+const ANTHROPIC_DEFAULT_API_BASE: &str = "https://api.anthropic.com";
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -135,6 +137,10 @@ impl ModelConfig {
             .get(&model_name)
             .or_else(|| provider_cfg.models.values().next());
 
+        let compatibility = variant
+            .map(|variant| provider_cfg.compatibility.merged(&variant.compatibility))
+            .unwrap_or_else(|| provider_cfg.compatibility.clone());
+
         ResolvedModelConfig {
             default: if model_name.is_empty() {
                 "gpt-4o".to_owned()
@@ -145,6 +151,7 @@ impl ModelConfig {
             credential_provider: provider_cfg.credential_provider.clone(),
             api_base: provider_cfg.api_base.clone(),
             api_key: provider_cfg.api_key.clone(),
+            compatibility,
             temperature: variant.and_then(|v| v.temperature).unwrap_or(0.0),
             max_tokens: variant.and_then(|v| v.max_tokens).unwrap_or(4096),
             http: provider_cfg.http.clone(),
@@ -166,6 +173,9 @@ pub struct ProviderConfig {
     #[serde(default)]
     pub credential_provider: Option<String>,
     #[serde(default)]
+    #[serde(skip_serializing_if = "ProviderCompatibilityConfig::is_default")]
+    pub compatibility: ProviderCompatibilityConfig,
+    #[serde(default)]
     pub http: Option<HttpModelTemplate>,
     #[serde(default)]
     pub models: BTreeMap<String, ModelVariant>,
@@ -183,10 +193,11 @@ pub struct ProviderConfig {
 impl Default for ProviderConfig {
     fn default() -> Self {
         Self {
-            kind: ModelProviderKind::OpenAiCompatible,
+            kind: ModelProviderKind::OpenAiResponses,
             api_base: None,
             api_key: None,
             credential_provider: None,
+            compatibility: ProviderCompatibilityConfig::default(),
             http: None,
             models: BTreeMap::new(),
             timeout_secs: None,
@@ -196,17 +207,79 @@ impl Default for ProviderConfig {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderCompatibilityConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_instructions: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_temperature: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_max_tokens: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_stream_options: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_tool_choice: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_schema: Option<ToolSchemaCompatibility>,
+}
+
+impl ProviderCompatibilityConfig {
+    pub fn is_default(&self) -> bool {
+        self == &Self::default()
+    }
+
+    pub fn merged(&self, override_config: &Self) -> Self {
+        Self {
+            endpoint_path: override_config
+                .endpoint_path
+                .clone()
+                .or_else(|| self.endpoint_path.clone()),
+            instructions: override_config
+                .instructions
+                .clone()
+                .or_else(|| self.instructions.clone()),
+            auto_instructions: override_config.auto_instructions.or(self.auto_instructions),
+            include_temperature: override_config
+                .include_temperature
+                .or(self.include_temperature),
+            include_max_tokens: override_config
+                .include_max_tokens
+                .or(self.include_max_tokens),
+            include_stream_options: override_config
+                .include_stream_options
+                .or(self.include_stream_options),
+            include_tool_choice: override_config
+                .include_tool_choice
+                .or(self.include_tool_choice),
+            tool_schema: override_config.tool_schema.or(self.tool_schema),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolSchemaCompatibility {
+    Strict,
+    Compatible,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ModelVariant {
     #[serde(default)]
     pub temperature: Option<f32>,
     #[serde(default)]
     pub max_tokens: Option<u32>,
+    #[serde(default)]
+    #[serde(skip_serializing_if = "ProviderCompatibilityConfig::is_default")]
+    pub compatibility: ProviderCompatibilityConfig,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ModelProviderKind {
-    #[default]
     #[serde(
         rename = "openai-compatible",
         alias = "openai_compatible",
@@ -215,6 +288,7 @@ pub enum ModelProviderKind {
     OpenAiCompatible,
     #[serde(rename = "custom-http", alias = "custom_http", alias = "http")]
     CustomHttp,
+    #[default]
     #[serde(rename = "openai-responses", alias = "openai_responses")]
     OpenAiResponses,
     #[serde(rename = "anthropic", alias = "Anthropic")]
@@ -228,6 +302,15 @@ impl ModelProviderKind {
             Self::CustomHttp => "custom-http",
             Self::OpenAiResponses => "openai-responses",
             Self::Anthropic => "anthropic",
+        }
+    }
+
+    pub fn request_protocol(&self) -> &'static str {
+        match self {
+            Self::OpenAiCompatible => "openai-compatible-chat-completions",
+            Self::CustomHttp => "custom-http-template",
+            Self::OpenAiResponses => "openai-responses",
+            Self::Anthropic => "anthropic-messages",
         }
     }
 }
@@ -290,6 +373,7 @@ pub struct ResolvedModelConfig {
     pub credential_provider: Option<String>,
     pub api_base: Option<String>,
     pub api_key: Option<String>,
+    pub compatibility: ProviderCompatibilityConfig,
     pub temperature: f32,
     pub max_tokens: u32,
     pub http: Option<HttpModelTemplate>,
@@ -303,7 +387,14 @@ pub struct ProviderSummary {
     pub name: String,
     pub kind: ModelProviderKind,
     pub credential_provider: Option<String>,
+    #[serde(default)]
+    pub effective_credential_provider: String,
     pub api_base: Option<String>,
+    #[serde(default)]
+    pub request_protocol: String,
+    pub request_url: Option<String>,
+    #[serde(default)]
+    pub auth_strategy: String,
     pub has_api_key: bool,
     pub active: bool,
     pub models: Vec<ModelVariantSummary>,
@@ -344,8 +435,15 @@ pub struct ModelDiagnosticReport {
     pub active_model: Option<String>,
     pub provider: ModelProviderKind,
     pub credential_provider: Option<String>,
+    #[serde(default)]
+    pub effective_credential_provider: String,
     pub resolved_model: String,
     pub api_base: Option<String>,
+    #[serde(default)]
+    pub request_protocol: String,
+    pub request_url: Option<String>,
+    #[serde(default)]
+    pub auth_strategy: String,
     pub temperature: String,
     pub max_tokens: u32,
     pub credential_source: String,
@@ -377,7 +475,26 @@ pub fn provider_summaries(config: &AppConfig) -> Vec<ProviderSummary> {
             name: name.clone(),
             kind: provider.kind.clone(),
             credential_provider: provider.credential_provider.clone(),
+            effective_credential_provider: effective_credential_provider(
+                &provider.kind,
+                provider.credential_provider.as_deref(),
+            ),
             api_base: provider.api_base.clone(),
+            request_protocol: provider.kind.request_protocol().to_owned(),
+            request_url: provider_request_url(
+                &provider.kind,
+                provider.api_base.as_deref(),
+                summary_model_name(
+                    provider,
+                    active_provider == Some(name.as_str()),
+                    active_model,
+                ),
+                provider.http.as_ref(),
+                &provider.compatibility,
+                summary_temperature(provider),
+                summary_max_tokens(provider),
+            ),
+            auth_strategy: auth_strategy(&provider.kind, provider.http.as_ref()).to_owned(),
             has_api_key: provider.api_key.is_some(),
             active: active_provider == Some(name.as_str()),
             models: provider
@@ -391,6 +508,145 @@ pub fn provider_summaries(config: &AppConfig) -> Vec<ProviderSummary> {
                 .collect(),
         })
         .collect()
+}
+
+fn summary_model_name<'a>(
+    provider: &'a ProviderConfig,
+    active: bool,
+    active_model: Option<&'a str>,
+) -> &'a str {
+    if active {
+        if let Some(model) = active_model {
+            return model;
+        }
+    }
+    provider
+        .models
+        .keys()
+        .next()
+        .map(|model| model.as_str())
+        .unwrap_or("gpt-4o")
+}
+
+fn summary_temperature(provider: &ProviderConfig) -> f32 {
+    provider
+        .models
+        .values()
+        .next()
+        .and_then(|variant| variant.temperature)
+        .unwrap_or(0.0)
+}
+
+fn summary_max_tokens(provider: &ProviderConfig) -> u32 {
+    provider
+        .models
+        .values()
+        .next()
+        .and_then(|variant| variant.max_tokens)
+        .unwrap_or(4096)
+}
+
+fn effective_credential_provider(kind: &ModelProviderKind, configured: Option<&str>) -> String {
+    configured
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| kind.credential_provider_name())
+        .to_owned()
+}
+
+fn auth_strategy(kind: &ModelProviderKind, http: Option<&HttpModelTemplate>) -> &'static str {
+    match kind {
+        ModelProviderKind::OpenAiCompatible | ModelProviderKind::OpenAiResponses => {
+            "bearer_api_key"
+        }
+        ModelProviderKind::Anthropic => "x-api-key",
+        ModelProviderKind::CustomHttp => {
+            if http.is_some_and(|template| {
+                template.headers.keys().any(|name| {
+                    name.eq_ignore_ascii_case("authorization")
+                        || name.eq_ignore_ascii_case("x-api-key")
+                        || name.eq_ignore_ascii_case("api-key")
+                })
+            }) {
+                "custom_template_header"
+            } else {
+                "custom_template_or_bearer_api_key"
+            }
+        }
+    }
+}
+
+fn provider_request_url(
+    kind: &ModelProviderKind,
+    api_base: Option<&str>,
+    model: &str,
+    http: Option<&HttpModelTemplate>,
+    compatibility: &ProviderCompatibilityConfig,
+    temperature: f32,
+    max_tokens: u32,
+) -> Option<String> {
+    match kind {
+        ModelProviderKind::OpenAiCompatible => Some(join_endpoint(
+            api_base.unwrap_or(OPENAI_DEFAULT_API_BASE),
+            compatibility
+                .endpoint_path
+                .as_deref()
+                .unwrap_or("chat/completions"),
+        )),
+        ModelProviderKind::OpenAiResponses => Some(join_endpoint(
+            api_base.unwrap_or(OPENAI_DEFAULT_API_BASE),
+            compatibility
+                .endpoint_path
+                .as_deref()
+                .unwrap_or("responses"),
+        )),
+        ModelProviderKind::Anthropic => Some(join_endpoint(
+            api_base.unwrap_or(ANTHROPIC_DEFAULT_API_BASE),
+            "v1/messages",
+        )),
+        ModelProviderKind::CustomHttp => http.map(|template| {
+            render_diagnostic_template_url(
+                &template.url,
+                api_base.unwrap_or_default(),
+                model,
+                temperature,
+                max_tokens,
+            )
+        }),
+    }
+}
+
+fn join_endpoint(api_base: &str, endpoint: &str) -> String {
+    let base = api_base.trim_end_matches('/');
+    let endpoint = endpoint.trim().trim_start_matches('/');
+    if endpoint.is_empty() {
+        base.to_owned()
+    } else {
+        format!("{base}/{endpoint}")
+    }
+}
+
+fn render_diagnostic_template_url(
+    template: &str,
+    api_base: &str,
+    model: &str,
+    temperature: f32,
+    max_tokens: u32,
+) -> String {
+    let mut output = template.to_owned();
+    for (needle, replacement) in [
+        ("{{api_base}}", api_base.to_owned()),
+        ("{{model}}", model.to_owned()),
+        ("{{temperature}}", temperature.to_string()),
+        ("{{max_tokens}}", max_tokens.to_string()),
+        ("{{api_key}}", "[REDACTED]".to_owned()),
+        ("{{messages}}", "<messages>".to_owned()),
+        ("{{messages_json}}", "<messages>".to_owned()),
+        ("{{tools}}", "<tools>".to_owned()),
+        ("{{tools_json}}", "<tools>".to_owned()),
+    ] {
+        output = output.replace(needle, &replacement);
+    }
+    output
 }
 
 pub fn diagnose_model_config(
@@ -433,6 +689,34 @@ pub fn diagnose_model_config(
         }
     }
 
+    if let (Some(active_provider), Some(active_model)) =
+        (&config.model.active_provider, &config.model.active_model)
+    {
+        if let Some(provider) = config.model.providers.get(active_provider) {
+            if !provider.models.is_empty() && !provider.models.contains_key(active_model) {
+                let suggested_model = provider.models.keys().next().cloned();
+                diagnostics.push(ModelDiagnostic {
+                    severity: DiagnosticSeverity::Warning,
+                    code: "active_model_missing".to_owned(),
+                    summary: format!(
+                        "active_model `{active_model}` is not listed under provider `{active_provider}`"
+                    ),
+                    recommended_fix: suggested_model
+                        .as_ref()
+                        .map(|model| format!("set model.active_model to {model}"))
+                        .unwrap_or_else(|| "add the model under the active provider".to_owned()),
+                });
+                if calibration.is_none() {
+                    calibration = Some(ModelCalibrationPatch {
+                        active_provider: Some(active_provider.clone()),
+                        active_model: suggested_model,
+                        reason: "active model is missing from the active provider".to_owned(),
+                    });
+                }
+            }
+        }
+    }
+
     if matches!(
         resolved.provider,
         ModelProviderKind::OpenAiCompatible
@@ -447,6 +731,16 @@ pub fn diagnose_model_config(
             summary: "model API credential is missing".to_owned(),
             recommended_fix:
                 "set credential with `opend credentials set` or configure model api_key".to_owned(),
+        });
+    }
+
+    if matches!(resolved.provider, ModelProviderKind::CustomHttp) && resolved.http.is_none() {
+        diagnostics.push(ModelDiagnostic {
+            severity: DiagnosticSeverity::Error,
+            code: "custom_http_template_missing".to_owned(),
+            summary: "custom-http provider is missing model.http request template".to_owned(),
+            recommended_fix:
+                "configure model.providers.<name>.http.url, body, and response mappings".to_owned(),
         });
     }
 
@@ -466,13 +760,31 @@ pub fn diagnose_model_config(
         }
     }
 
+    let effective_credential_provider =
+        effective_credential_provider(&resolved.provider, resolved.credential_provider.as_deref());
+    let request_protocol = resolved.provider.request_protocol().to_owned();
+    let request_url = provider_request_url(
+        &resolved.provider,
+        resolved.api_base.as_deref(),
+        &resolved.default,
+        resolved.http.as_ref(),
+        &resolved.compatibility,
+        resolved.temperature,
+        resolved.max_tokens,
+    );
+    let auth_strategy = auth_strategy(&resolved.provider, resolved.http.as_ref()).to_owned();
+
     ModelDiagnosticReport {
         active_provider: config.model.active_provider.clone(),
         active_model: config.model.active_model.clone(),
         provider: resolved.provider,
         credential_provider: resolved.credential_provider,
+        effective_credential_provider,
         resolved_model: resolved.default,
         api_base: resolved.api_base,
+        request_protocol,
+        request_url,
+        auth_strategy,
         temperature: resolved.temperature.to_string(),
         max_tokens: resolved.max_tokens,
         credential_source,
@@ -523,6 +835,50 @@ pub fn explain_error_text(
             config_path,
             global_config_path: global_config_path.clone(),
         }
+    } else if lower.contains("reasoning_content") && lower.contains("thinking mode") {
+        ErrorDiagnostic {
+            category: "model_protocol".to_owned(),
+            summary: "Model provider rejected the conversation state replay.".to_owned(),
+            likely_cause:
+                "The active thinking model requires assistant reasoning_content from earlier turns to be preserved and sent back on follow-up requests."
+                    .to_owned(),
+            recommended_fix:
+                "Retry with the latest build so assistant reasoning_content is preserved in session history and replayed to the provider."
+                    .to_owned(),
+            config_path,
+            global_config_path: global_config_path.clone(),
+        }
+    } else if lower.contains("expected an id that begins with 'fc'")
+        || lower.contains("expected an id that begins with \"fc\"")
+    {
+        ErrorDiagnostic {
+            category: "model_protocol".to_owned(),
+            summary: "Model provider rejected the Responses tool-call replay.".to_owned(),
+            likely_cause:
+                "A chat-completions style tool call id was replayed as a Responses function_call item id instead of only as the call_id correlation value."
+                    .to_owned(),
+            recommended_fix:
+                "Retry with the latest build so non-Responses function_call item ids are omitted while call_id correlation is preserved."
+                    .to_owned(),
+            config_path,
+            global_config_path: global_config_path.clone(),
+        }
+    } else if lower.contains("tool_call_id")
+        && lower.contains("mismatch")
+        && lower.contains("message format")
+    {
+        ErrorDiagnostic {
+            category: "model_protocol".to_owned(),
+            summary: "Model provider rejected the tool-call result replay.".to_owned(),
+            likely_cause:
+                "A tool result was replayed with a correlation id that did not match the assistant tool_call id required by chat-completions providers."
+                    .to_owned(),
+            recommended_fix:
+                "Retry with the latest build so chat-completions requests normalize tool result ids while preserving Responses call_id correlation."
+                    .to_owned(),
+            config_path,
+            global_config_path: global_config_path.clone(),
+        }
     } else if lower.contains("upstream authentication failed")
         || lower.contains("upstream_error") && lower.contains("authentication")
     {
@@ -543,10 +899,10 @@ pub fn explain_error_text(
             category: "auth".to_owned(),
             summary: "Model provider rejected the credential.".to_owned(),
             likely_cause:
-                "The API key is missing, expired, or not accepted by the configured api_base."
+                "The API key is missing, expired, shadowed by the active credential provider, or not accepted by the active provider request URL."
                     .to_owned(),
             recommended_fix:
-                "Run `opend credentials status` and set a valid key with `opend credentials set`."
+                "Run `opend model doctor` to confirm active_provider, request_url, and credential_provider; then set a valid key with `opend credentials set` or update the provider api_key/api_base."
                     .to_owned(),
             config_path,
             global_config_path: global_config_path.clone(),
@@ -566,8 +922,8 @@ pub fn explain_error_text(
         ErrorDiagnostic {
             category: "model_not_found".to_owned(),
             summary: "The configured model was not found.".to_owned(),
-            likely_cause: "The model name is wrong for the active api_base/profile.".to_owned(),
-            recommended_fix: "Run `opend model providers` and set model.active_provider/active_model to a known working value.".to_owned(),
+            likely_cause: "The model name, provider protocol, or request URL is wrong for the active provider.".to_owned(),
+            recommended_fix: "Run `opend model doctor` and set model.active_provider/active_model/api_base to a known working value.".to_owned(),
             config_path,
             global_config_path: global_config_path.clone(),
         }
@@ -1479,6 +1835,81 @@ model:
     }
 
     #[test]
+    fn parses_provider_compatibility_config() {
+        let path = Path::new("config.yaml");
+        let config = parse_config_text(
+            path,
+            r#"
+model:
+  active_provider: relay
+  active_model: gpt-relay
+  providers:
+    relay:
+      kind: openai-responses
+      api_base: https://relay.example/v1
+      compatibility:
+        endpoint_path: responses
+        instructions: Reply as OpenD.
+        include_temperature: false
+        include_max_tokens: false
+        include_tool_choice: false
+        tool_schema: compatible
+      models:
+        gpt-relay: {}
+"#,
+        )
+        .unwrap();
+
+        let resolved = config.model.resolved();
+        assert_eq!(
+            resolved.compatibility.endpoint_path.as_deref(),
+            Some("responses")
+        );
+        assert_eq!(
+            resolved.compatibility.instructions.as_deref(),
+            Some("Reply as OpenD.")
+        );
+        assert_eq!(resolved.compatibility.include_temperature, Some(false));
+        assert_eq!(resolved.compatibility.include_max_tokens, Some(false));
+        assert_eq!(resolved.compatibility.include_tool_choice, Some(false));
+        assert_eq!(
+            resolved.compatibility.tool_schema,
+            Some(ToolSchemaCompatibility::Compatible)
+        );
+    }
+
+    #[test]
+    fn model_compatibility_overrides_provider_compatibility() {
+        let path = Path::new("config.yaml");
+        let config = parse_config_text(
+            path,
+            r#"
+model:
+  active_provider: relay
+  active_model: gpt-special
+  providers:
+    relay:
+      kind: openai-responses
+      api_base: https://relay.example/v1
+      compatibility:
+        include_temperature: true
+        include_tool_choice: true
+      models:
+        gpt-special:
+          compatibility:
+            include_temperature: false
+            auto_instructions: true
+"#,
+        )
+        .unwrap();
+
+        let resolved = config.model.resolved();
+        assert_eq!(resolved.compatibility.include_temperature, Some(false));
+        assert_eq!(resolved.compatibility.include_tool_choice, Some(true));
+        assert_eq!(resolved.compatibility.auto_instructions, Some(true));
+    }
+
+    #[test]
     fn parses_model_pricing_config() {
         let path = Path::new("config.yaml");
         let config = parse_config_text(
@@ -1509,6 +1940,7 @@ model:
                 api_base: Some("http://localhost/v1".to_owned()),
                 api_key: Some("sk-test".to_owned()),
                 credential_provider: None,
+                compatibility: ProviderCompatibilityConfig::default(),
                 http: None,
                 models: {
                     let mut m = BTreeMap::new();
@@ -1517,6 +1949,7 @@ model:
                         ModelVariant {
                             temperature: None,
                             max_tokens: None,
+                            compatibility: ProviderCompatibilityConfig::default(),
                         },
                     );
                     m
@@ -1553,6 +1986,92 @@ model:
     }
 
     #[test]
+    fn model_diagnostics_report_provider_request_shape() {
+        let mut config = AppConfig::default();
+        config.model.active_provider = Some("allinai".to_owned());
+        config.model.active_model = Some("gpt-5.5".to_owned());
+        config.model.providers.insert(
+            "allinai".to_owned(),
+            ProviderConfig {
+                kind: ModelProviderKind::OpenAiResponses,
+                api_base: Some("https://allinai7.cloud/v1".to_owned()),
+                api_key: Some("sk-test".to_owned()),
+                credential_provider: None,
+                compatibility: ProviderCompatibilityConfig {
+                    endpoint_path: Some("responses-alt".to_owned()),
+                    ..Default::default()
+                },
+                http: None,
+                models: {
+                    let mut m = BTreeMap::new();
+                    m.insert("gpt-5.5".to_owned(), ModelVariant::default());
+                    m
+                },
+                timeout_secs: None,
+                stream_chunk_timeout_secs: None,
+                max_retries: None,
+            },
+        );
+
+        let report = diagnose_model_config(&config, "config", &[]);
+
+        assert_eq!(report.request_protocol, "openai-responses");
+        assert_eq!(
+            report.request_url.as_deref(),
+            Some("https://allinai7.cloud/v1/responses-alt")
+        );
+        assert_eq!(report.effective_credential_provider, "openai-responses");
+        assert_eq!(report.auth_strategy, "bearer_api_key");
+        assert!(report.diagnostics.is_empty());
+        let provider = report
+            .providers
+            .iter()
+            .find(|provider| provider.name == "allinai")
+            .unwrap();
+        assert_eq!(
+            provider.request_url.as_deref(),
+            Some("https://allinai7.cloud/v1/responses-alt")
+        );
+    }
+
+    #[test]
+    fn model_diagnostics_detect_active_model_missing() {
+        let mut config = AppConfig::default();
+        config.model.active_provider = Some("deepseek".to_owned());
+        config.model.active_model = Some("wrong-model".to_owned());
+        config.model.providers.insert(
+            "deepseek".to_owned(),
+            ProviderConfig {
+                kind: ModelProviderKind::OpenAiCompatible,
+                api_base: Some("https://api.deepseek.com".to_owned()),
+                api_key: Some("sk-test".to_owned()),
+                credential_provider: None,
+                compatibility: ProviderCompatibilityConfig::default(),
+                http: None,
+                models: {
+                    let mut m = BTreeMap::new();
+                    m.insert("deepseek-v4-flash".to_owned(), ModelVariant::default());
+                    m
+                },
+                timeout_secs: None,
+                stream_chunk_timeout_secs: None,
+                max_retries: None,
+            },
+        );
+
+        let report = diagnose_model_config(&config, "config", &[]);
+
+        assert!(report
+            .diagnostics
+            .iter()
+            .any(|item| item.code == "active_model_missing"));
+        assert_eq!(
+            report.calibration.unwrap().active_model.as_deref(),
+            Some("deepseek-v4-flash")
+        );
+    }
+
+    #[test]
     fn explain_error_detects_upstream_authentication_failure() {
         let diagnostic = explain_error_text(
             r#"model provider returned status 502 Bad Gateway: {"error":{"message":"Upstream authentication failed, please contact administrator","type":"upstream_error"}}"#,
@@ -1575,6 +2094,42 @@ model:
 
         assert_eq!(diagnostic.category, "tool_call_protocol");
         assert!(diagnostic.summary.contains("tool result"));
+    }
+
+    #[test]
+    fn explain_error_detects_reasoning_content_replay_failure() {
+        let diagnostic = explain_error_text(
+            r#"model provider returned status 400 Bad Request: {"error":{"message":"The `reasoning_content` in the thinking mode must be passed back to the API.","type":"invalid_request_error"}}"#,
+            Some("config.yaml".to_owned()),
+            None,
+        );
+
+        assert_eq!(diagnostic.category, "model_protocol");
+        assert!(diagnostic.likely_cause.contains("reasoning_content"));
+    }
+
+    #[test]
+    fn explain_error_detects_responses_function_call_item_id_failure() {
+        let diagnostic = explain_error_text(
+            r#"model provider returned status 400 Bad Request: { "error": { "message": "Invalid 'input[5].id': 'call_00_9OfxHsUOR5ZqArJYprwT3150'. Expected an ID that begins with 'fc'.", "type": "invalid_request_error" } }"#,
+            Some("config.yaml".to_owned()),
+            None,
+        );
+
+        assert_eq!(diagnostic.category, "model_protocol");
+        assert!(diagnostic.summary.contains("Responses tool-call replay"));
+    }
+
+    #[test]
+    fn explain_error_detects_chat_tool_call_id_mismatch() {
+        let diagnostic = explain_error_text(
+            r#"model provider returned status 400 Bad Request: {"error":{"code":"invalid_argument","message":"Message format error, index[34] tool_call_id[call_D9p1Zvfcor2623QlfzKZAJOT] mismatch","type":"invalid_request_error"}}"#,
+            Some("config.yaml".to_owned()),
+            None,
+        );
+
+        assert_eq!(diagnostic.category, "model_protocol");
+        assert!(diagnostic.summary.contains("tool-call result replay"));
     }
 
     #[test]

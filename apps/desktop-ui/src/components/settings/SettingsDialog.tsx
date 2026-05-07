@@ -13,8 +13,10 @@ import type {
   ModelProviderKind,
   ModelSettingsScope,
   ModelVariantDraft,
+  ProviderCompatibilityConfig,
   ProviderDraft,
   ProviderSettingsInput,
+  ProviderSettingsTestResult,
   ProviderSettingsSnapshot,
   PermissionMode,
   ThemeMode,
@@ -61,24 +63,69 @@ function buildInputFromSnapshot(
       api_base: p.api_base,
       api_key: undefined as string | null | undefined,
       credential_provider: p.credential_provider,
+      compatibility: p.compatibility,
       http: p.http,
       models: p.models.map((m) => ({
         name: m.name,
         temperature: m.temperature,
         max_tokens: m.max_tokens,
+        compatibility: m.compatibility,
       })),
     })),
   };
 }
 
+function mergeCompatibility(
+  current?: ProviderCompatibilityConfig,
+  patch?: ProviderCompatibilityConfig,
+): ProviderCompatibilityConfig | undefined {
+  if (!current && !patch) return undefined;
+  return {
+    ...(current ?? {}),
+    ...(patch ?? {}),
+  };
+}
+
+function applyTestResultToInput(
+  input: ProviderSettingsInput,
+  testResult?: ProviderSettingsTestResult,
+): ProviderSettingsInput {
+  if (!testResult) return input;
+  return {
+    ...input,
+    active_provider: testResult.provider,
+    active_model: testResult.model,
+    providers: input.providers.map((provider) =>
+      provider.name !== testResult.provider
+        ? provider
+        : {
+            ...provider,
+            models: provider.models.map((model) =>
+              model.name !== testResult.model
+                ? model
+                : {
+                    ...model,
+                    compatibility: mergeCompatibility(
+                      model.compatibility,
+                      testResult.compatibility,
+                    ),
+                  },
+            ),
+          },
+    ),
+  };
+}
+
 interface ModelSettingsPanelHandle {
   buildInput: () => ProviderSettingsInput;
+  applyTestResult: (result: ProviderSettingsTestResult) => void;
 }
 
 export function SettingsDialog({
   settings,
   scope,
   result,
+  testResult,
   busy,
   error,
   permissionMode,
@@ -97,6 +144,7 @@ export function SettingsDialog({
   settings?: ProviderSettingsSnapshot;
   scope: ModelSettingsScope;
   result: string;
+  testResult?: ProviderSettingsTestResult;
   busy: boolean;
   error: string;
   permissionMode: PermissionMode;
@@ -124,6 +172,12 @@ export function SettingsDialog({
     !busy;
 
   useEffect(() => {
+    if (testResult) {
+      modelSettingsRef.current?.applyTestResult(testResult);
+    }
+  }, [testResult]);
+
+  useEffect(() => {
     setMaxFileSize(
       settings?.context?.max_file_size
         ? String(settings.context.max_file_size)
@@ -133,9 +187,11 @@ export function SettingsDialog({
 
   function handleSaveSettings() {
     if (!settings || !canSaveSettings) return;
-    const input =
+    const input = applyTestResultToInput(
       modelSettingsRef.current?.buildInput() ??
-      buildInputFromSnapshot(settings, scope);
+        buildInputFromSnapshot(settings, scope),
+      testResult,
+    );
     onSave({
       ...input,
       context: { max_file_size: parsedMaxFileSize },
@@ -244,6 +300,7 @@ export function SettingsDialog({
                 settings={settings}
                 scope={scope}
                 result={result}
+                testResult={testResult}
                 busy={busy}
                 error={error}
                 onTest={onTest}
@@ -399,6 +456,7 @@ interface ModelSettingsPanelProps {
   settings?: ProviderSettingsSnapshot;
   scope: ModelSettingsScope;
   result: string;
+  testResult?: ProviderSettingsTestResult;
   busy: boolean;
   error: string;
   onTest: (input: ProviderSettingsInput) => void;
@@ -412,6 +470,7 @@ const ModelSettingsPanel = forwardRef<
     settings,
     scope,
     result,
+    testResult,
     busy,
     error,
     onTest,
@@ -431,7 +490,14 @@ const ModelSettingsPanel = forwardRef<
   useEffect(() => {
     if (!settings) return;
     setProviders(
-      settings.providers.map((p) => ({ ...p, models: [...p.models] })),
+      settings.providers.map((p) => ({
+        ...p,
+        compatibility: p.compatibility ? { ...p.compatibility } : undefined,
+        models: p.models.map((m) => ({
+          ...m,
+          compatibility: m.compatibility ? { ...m.compatibility } : undefined,
+        })),
+      })),
     );
     setActiveProvider(settings.active_provider);
     setActiveModel(settings.active_model);
@@ -523,7 +589,7 @@ const ModelSettingsPanel = forwardRef<
     const name = `provider-${providers.length + 1}`;
     const newProvider: ProviderDraft = {
       name,
-      kind: "openai-compatible" as ModelProviderKind,
+      kind: "openai-responses" as ModelProviderKind,
       api_key_present: false,
       models: [],
     };
@@ -586,18 +652,50 @@ const ModelSettingsPanel = forwardRef<
         api_base: p.api_base,
         api_key: apiKeyEdits[p.name] ? apiKeyEdits[p.name] : undefined,
         credential_provider: p.credential_provider,
+        compatibility: p.compatibility,
         http: p.http,
         models: p.models.map((m) => ({
           name: m.name,
           temperature: m.temperature,
           max_tokens: m.max_tokens,
+          compatibility: m.compatibility,
         })),
       })),
     }),
     [activeModel, activeProvider, apiKeyEdits, providers, scope],
   );
 
-  useImperativeHandle(ref, () => ({ buildInput }), [buildInput]);
+  function applyTestResult(result: ProviderSettingsTestResult) {
+    setProviders((prev) =>
+      prev.map((provider) =>
+        provider.name !== result.provider
+          ? provider
+          : {
+              ...provider,
+              models: provider.models.map((model) =>
+                model.name !== result.model
+                  ? model
+                  : {
+                      ...model,
+                      compatibility: mergeCompatibility(
+                        model.compatibility,
+                        result.compatibility,
+                      ),
+                    },
+              ),
+            },
+      ),
+    );
+    setSelection({
+      kind: "model",
+      providerName: result.provider,
+      modelName: result.model,
+    });
+    setActiveProvider(result.provider);
+    setActiveModel(result.model);
+  }
+
+  useImperativeHandle(ref, () => ({ buildInput, applyTestResult }), [buildInput]);
 
   function handleTest() {
     const testProvider =
@@ -676,11 +774,18 @@ const ModelSettingsPanel = forwardRef<
           ) : selection?.kind === "model" &&
             selectedModel &&
             selectedProvider ? (
-            <ModelForm
-              draft={selectedModel}
-              onChange={(patch) =>
-                updateModel(selectedProvider.name, selectedModel.name, patch)
-              }
+              <ModelForm
+                draft={selectedModel}
+                testResult={
+                  testResult &&
+                  testResult.provider === selectedProvider.name &&
+                  testResult.model === selectedModel.name
+                    ? testResult
+                    : undefined
+                }
+                onChange={(patch) =>
+                  updateModel(selectedProvider.name, selectedModel.name, patch)
+                }
             />
           ) : (
             <div className="settings-placeholder">{t("selectProvider")}</div>

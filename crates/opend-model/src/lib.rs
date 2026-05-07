@@ -6,8 +6,8 @@ use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 use futures_core::Stream;
 use futures_util::{stream as futures_stream, StreamExt};
 use opend_protocol::{
-    Message, MessageAttachment, MessageAttachmentKind, MessageRole, TokenUsage, ToolCall,
-    ToolCallId, ToolCallInfo, ToolDefinition,
+    Message, MessageAttachment, MessageAttachmentKind, MessageRole, PermissionLevel, TokenUsage,
+    ToolCall, ToolCallId, ToolCallInfo, ToolDefinition,
 };
 use reqwest::{Method, StatusCode};
 use serde::{Deserialize, Serialize};
@@ -23,6 +23,8 @@ pub type ModelResult<T> = Result<T, ModelError>;
 pub type ModelEventStream = Pin<Box<dyn Stream<Item = ModelResult<ModelEvent>> + Send>>;
 
 const DEFAULT_API_BASE: &str = "https://api.openai.com/v1";
+const CHAT_COMPLETIONS_ENDPOINT: &str = "chat/completions";
+const RESPONSES_ENDPOINT: &str = "responses";
 const DEFAULT_TIMEOUT_SECS: u64 = 120;
 const DEFAULT_STREAM_CHUNK_TIMEOUT_SECS: u64 = 120;
 const DEFAULT_MAX_RETRIES: usize = 3;
@@ -59,11 +61,86 @@ pub struct ModelRequest {
     pub tool_choice: ToolChoice,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ToolChoice {
     #[default]
     Auto,
     Required,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolSchemaMode {
+    #[default]
+    Strict,
+    Compatible,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelProbeCompatibility {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_instructions: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_temperature: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_max_tokens: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_stream_options: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_tool_choice: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_schema: Option<ToolSchemaMode>,
+}
+
+impl ModelProbeCompatibility {
+    pub fn is_default(&self) -> bool {
+        self == &Self::default()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelProbeStepStatus {
+    Passed,
+    Inferred,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelProbeStep {
+    pub code: String,
+    pub status: ModelProbeStepStatus,
+    pub detail: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelProbeReport {
+    pub message: String,
+    #[serde(default, skip_serializing_if = "ModelProbeCompatibility::is_default")]
+    pub compatibility: ModelProbeCompatibility,
+    #[serde(default)]
+    pub steps: Vec<ModelProbeStep>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ChatRequestCompatibility {
+    tool_schema: ToolSchemaMode,
+    include_temperature: bool,
+    include_max_tokens: bool,
+    include_stream_options: bool,
+    include_tool_choice: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ResponsesRequestCompatibility {
+    tool_schema: ToolSchemaMode,
+    include_temperature: bool,
+    include_max_tokens: bool,
+    include_tool_choice: bool,
+    auto_instructions: bool,
 }
 
 impl ModelRequest {
@@ -121,26 +198,270 @@ pub trait ModelProvider: Send + Sync {
     ) -> ModelResult<ModelEventStream>;
 
     async fn smoke_test(&self, tools: Vec<ToolDefinition>) -> ModelResult<()> {
-        let mut request = ModelRequest::new(vec![Message {
+        run_model_probe(self, tools).await
+    }
+
+    async fn smoke_test_report(&self, tools: Vec<ToolDefinition>) -> ModelResult<ModelProbeReport> {
+        self.smoke_test(tools).await?;
+        Ok(ModelProbeReport {
+            message: "model.probe=ok".to_owned(),
+            compatibility: ModelProbeCompatibility::default(),
+            steps: Vec::new(),
+        })
+    }
+}
+
+async fn run_model_probe<P>(provider: &P, tools: Vec<ToolDefinition>) -> ModelResult<()>
+where
+    P: ModelProvider + ?Sized,
+{
+    let mut stream = provider
+        .stream_chat(provider_text_probe_request(tools), CancellationToken::new())
+        .await?;
+    drain_model_probe_stream(&mut stream).await?;
+
+    let mut stream = provider
+        .stream_chat(
+            provider_tool_replay_probe_request(),
+            CancellationToken::new(),
+        )
+        .await?;
+    drain_model_probe_stream(&mut stream).await
+}
+
+fn provider_text_probe_request(tools: Vec<ToolDefinition>) -> ModelRequest {
+    let mut request = ModelRequest::new(vec![Message {
+        role: MessageRole::User,
+        content: Some(
+            "Reply with a short sentence: provider probe ok. Do not modify files.".to_owned(),
+        ),
+        reasoning_content: None,
+        attachments: Vec::new(),
+        tool_calls: Vec::new(),
+        tool_call_id: None,
+    }]);
+    request.tools = tools;
+    request.temperature = Some(0.0);
+    request.max_tokens = Some(64);
+    request
+}
+
+fn provider_tool_replay_probe_request() -> ModelRequest {
+    let mut request = ModelRequest::new(vec![
+        Message {
             role: MessageRole::User,
-            content: Some("Reply with ok.".to_owned()),
+            content: Some("Use the provided tool result and reply: provider probe ok.".to_owned()),
+            reasoning_content: None,
             attachments: Vec::new(),
             tool_calls: Vec::new(),
             tool_call_id: None,
-        }]);
-        request.tools = tools;
-        request.temperature = Some(0.0);
-        request.max_tokens = Some(8);
-        let mut stream = self.stream_chat(request, CancellationToken::new()).await?;
-        while let Some(event) = stream.next().await {
-            if let ModelEvent::Done(_) = event? {
-                return Ok(());
-            }
-        }
-        Err(ModelError::Provider(
-            "model stream ended without a completion".to_owned(),
-        ))
+        },
+        Message {
+            role: MessageRole::Assistant,
+            content: None,
+            reasoning_content: None,
+            attachments: Vec::new(),
+            tool_calls: vec![ToolCallInfo {
+                id: ToolCallId::from("call_opend_probe_item"),
+                call_id: Some("call_opend_probe_correlation".to_owned()),
+                name: "opend_probe".to_owned(),
+                arguments: "{}".to_owned(),
+            }],
+            tool_call_id: None,
+        },
+        Message {
+            role: MessageRole::Tool,
+            content: Some("provider probe tool output".to_owned()),
+            reasoning_content: None,
+            attachments: Vec::new(),
+            tool_calls: Vec::new(),
+            tool_call_id: Some(ToolCallId::from("call_opend_probe_correlation")),
+        },
+        Message {
+            role: MessageRole::User,
+            content: Some("Reply with the exact phrase: provider probe ok.".to_owned()),
+            reasoning_content: None,
+            attachments: Vec::new(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        },
+    ]);
+    request.tools = vec![ToolDefinition {
+        name: "opend_probe".to_owned(),
+        description: "No-op provider compatibility probe.".to_owned(),
+        parameters_schema: json!({
+            "type": "object",
+            "properties": {},
+            "additionalProperties": false
+        }),
+        permission_level: PermissionLevel::Read,
+    }];
+    request.temperature = Some(0.0);
+    request.max_tokens = Some(64);
+    request
+}
+
+fn summarize_chat_compatibility(
+    initial: ChatRequestCompatibility,
+    compatibility: ChatRequestCompatibility,
+) -> (ModelProbeCompatibility, Vec<ModelProbeStep>) {
+    let mut probe = ModelProbeCompatibility::default();
+    let mut steps = vec![
+        ModelProbeStep {
+            code: "stream_text".to_owned(),
+            status: ModelProbeStepStatus::Passed,
+            detail: "streaming text request passed".to_owned(),
+        },
+        ModelProbeStep {
+            code: "tool_replay".to_owned(),
+            status: ModelProbeStepStatus::Passed,
+            detail: "tool result replay passed".to_owned(),
+        },
+    ];
+
+    if initial.tool_schema != compatibility.tool_schema
+        && compatibility.tool_schema == ToolSchemaMode::Compatible
+    {
+        probe.tool_schema = Some(ToolSchemaMode::Compatible);
+        steps.push(ModelProbeStep {
+            code: "tool_schema".to_owned(),
+            status: ModelProbeStepStatus::Inferred,
+            detail: "fell back to compatible tool schema".to_owned(),
+        });
     }
+    if initial.include_temperature && !compatibility.include_temperature {
+        probe.include_temperature = Some(false);
+        steps.push(ModelProbeStep {
+            code: "temperature".to_owned(),
+            status: ModelProbeStepStatus::Inferred,
+            detail: "disabled unsupported temperature field".to_owned(),
+        });
+    }
+    if initial.include_max_tokens && !compatibility.include_max_tokens {
+        probe.include_max_tokens = Some(false);
+        steps.push(ModelProbeStep {
+            code: "max_tokens".to_owned(),
+            status: ModelProbeStepStatus::Inferred,
+            detail: "disabled unsupported max tokens field".to_owned(),
+        });
+    }
+    if initial.include_stream_options && !compatibility.include_stream_options {
+        probe.include_stream_options = Some(false);
+        steps.push(ModelProbeStep {
+            code: "stream_options".to_owned(),
+            status: ModelProbeStepStatus::Inferred,
+            detail: "disabled unsupported stream options field".to_owned(),
+        });
+    }
+    if initial.include_tool_choice && !compatibility.include_tool_choice {
+        probe.include_tool_choice = Some(false);
+        steps.push(ModelProbeStep {
+            code: "tool_choice".to_owned(),
+            status: ModelProbeStepStatus::Inferred,
+            detail: "disabled unsupported tool choice field".to_owned(),
+        });
+    }
+
+    (probe, steps)
+}
+
+fn summarize_responses_compatibility(
+    initial: ResponsesRequestCompatibility,
+    compatibility: ResponsesRequestCompatibility,
+) -> (ModelProbeCompatibility, Vec<ModelProbeStep>) {
+    let mut probe = ModelProbeCompatibility::default();
+    let mut steps = vec![
+        ModelProbeStep {
+            code: "stream_text".to_owned(),
+            status: ModelProbeStepStatus::Passed,
+            detail: "responses request passed".to_owned(),
+        },
+        ModelProbeStep {
+            code: "tool_replay".to_owned(),
+            status: ModelProbeStepStatus::Passed,
+            detail: "responses tool result replay passed".to_owned(),
+        },
+    ];
+
+    if initial.tool_schema != compatibility.tool_schema
+        && compatibility.tool_schema == ToolSchemaMode::Compatible
+    {
+        probe.tool_schema = Some(ToolSchemaMode::Compatible);
+        steps.push(ModelProbeStep {
+            code: "tool_schema".to_owned(),
+            status: ModelProbeStepStatus::Inferred,
+            detail: "fell back to compatible tool schema".to_owned(),
+        });
+    }
+    if !initial.auto_instructions && compatibility.auto_instructions {
+        probe.auto_instructions = Some(true);
+        steps.push(ModelProbeStep {
+            code: "instructions".to_owned(),
+            status: ModelProbeStepStatus::Inferred,
+            detail: "enabled auto instructions for responses requests".to_owned(),
+        });
+    }
+    if initial.include_temperature && !compatibility.include_temperature {
+        probe.include_temperature = Some(false);
+        steps.push(ModelProbeStep {
+            code: "temperature".to_owned(),
+            status: ModelProbeStepStatus::Inferred,
+            detail: "disabled unsupported temperature field".to_owned(),
+        });
+    }
+    if initial.include_max_tokens && !compatibility.include_max_tokens {
+        probe.include_max_tokens = Some(false);
+        steps.push(ModelProbeStep {
+            code: "max_tokens".to_owned(),
+            status: ModelProbeStepStatus::Inferred,
+            detail: "disabled unsupported max tokens field".to_owned(),
+        });
+    }
+    if initial.include_tool_choice && !compatibility.include_tool_choice {
+        probe.include_tool_choice = Some(false);
+        steps.push(ModelProbeStep {
+            code: "tool_choice".to_owned(),
+            status: ModelProbeStepStatus::Inferred,
+            detail: "disabled unsupported tool choice field".to_owned(),
+        });
+    }
+
+    (probe, steps)
+}
+
+async fn drain_model_probe_stream(stream: &mut ModelEventStream) -> ModelResult<()> {
+    let mut saw_output = false;
+    while let Some(event) = stream.next().await {
+        match event? {
+            ModelEvent::TextDelta(delta) => {
+                if !delta.trim().is_empty() {
+                    saw_output = true;
+                }
+            }
+            ModelEvent::ToolCallDelta(_) | ModelEvent::ToolCallCompleted(_) => {
+                saw_output = true;
+            }
+            ModelEvent::Done(completion) => {
+                if saw_output
+                    || completion
+                        .message
+                        .content
+                        .as_deref()
+                        .is_some_and(|content| !content.trim().is_empty())
+                    || !completion.message.tool_calls.is_empty()
+                {
+                    return Ok(());
+                }
+                return Err(ModelError::Provider(
+                    "model probe completed without text or tool output".to_owned(),
+                ));
+            }
+            ModelEvent::Usage(_) => {}
+        }
+    }
+    Err(ModelError::Provider(
+        "model stream ended without a completion".to_owned(),
+    ))
 }
 
 #[derive(Clone)]
@@ -151,6 +472,12 @@ pub struct OpenAICompatibleConfig {
     pub timeout: Duration,
     pub stream_chunk_timeout: Duration,
     pub max_retries: usize,
+    pub endpoint_path: String,
+    pub include_temperature: bool,
+    pub include_max_tokens: bool,
+    pub include_stream_options: bool,
+    pub include_tool_choice: bool,
+    pub tool_schema: ToolSchemaMode,
 }
 
 impl fmt::Debug for OpenAICompatibleConfig {
@@ -163,6 +490,12 @@ impl fmt::Debug for OpenAICompatibleConfig {
             .field("timeout", &self.timeout)
             .field("stream_chunk_timeout", &self.stream_chunk_timeout)
             .field("max_retries", &self.max_retries)
+            .field("endpoint_path", &self.endpoint_path)
+            .field("include_temperature", &self.include_temperature)
+            .field("include_max_tokens", &self.include_max_tokens)
+            .field("include_stream_options", &self.include_stream_options)
+            .field("include_tool_choice", &self.include_tool_choice)
+            .field("tool_schema", &self.tool_schema)
             .finish()
     }
 }
@@ -176,11 +509,27 @@ impl OpenAICompatibleConfig {
             timeout: Duration::from_secs(DEFAULT_TIMEOUT_SECS),
             stream_chunk_timeout: Duration::from_secs(DEFAULT_STREAM_CHUNK_TIMEOUT_SECS),
             max_retries: DEFAULT_MAX_RETRIES,
+            endpoint_path: CHAT_COMPLETIONS_ENDPOINT.to_owned(),
+            include_temperature: true,
+            include_max_tokens: true,
+            include_stream_options: true,
+            include_tool_choice: true,
+            tool_schema: ToolSchemaMode::Strict,
         }
     }
 
     fn chat_completions_url(&self) -> String {
-        format!("{}/chat/completions", self.api_base.trim_end_matches('/'))
+        join_endpoint(&self.api_base, &self.endpoint_path)
+    }
+}
+
+fn join_endpoint(api_base: &str, endpoint: &str) -> String {
+    let base = api_base.trim_end_matches('/');
+    let endpoint = endpoint.trim().trim_start_matches('/');
+    if endpoint.is_empty() {
+        base.to_owned()
+    } else {
+        format!("{base}/{endpoint}")
     }
 }
 
@@ -199,26 +548,28 @@ impl OpenAICompatibleProvider {
         Ok(Self { client, config })
     }
 
+    #[cfg(test)]
     fn request_body(&self, request: &ModelRequest) -> Value {
         self.request_body_with_stream(request, true)
     }
 
+    #[cfg(test)]
     fn request_body_with_stream(&self, request: &ModelRequest, stream: bool) -> Value {
-        self.request_body_with_stream_schema(request, stream, ToolSchemaMode::Strict)
+        self.request_body_with_compatibility(request, stream, self.default_compatibility())
     }
 
-    fn request_body_with_stream_schema(
+    fn request_body_with_compatibility(
         &self,
         request: &ModelRequest,
         stream: bool,
-        schema_mode: ToolSchemaMode,
+        compatibility: ChatRequestCompatibility,
     ) -> Value {
         let mut body = json!({
             "model": &self.config.model,
             "stream": stream,
-            "messages": request.messages.iter().map(openai_message).collect::<Vec<_>>(),
+            "messages": openai_messages(&request.messages),
         });
-        if stream {
+        if stream && compatibility.include_stream_options {
             body["stream_options"] = json!({"include_usage": true});
         }
 
@@ -227,7 +578,7 @@ impl OpenAICompatibleProvider {
                 request
                     .tools
                     .iter()
-                    .map(|tool| match schema_mode {
+                    .map(|tool| match compatibility.tool_schema {
                         ToolSchemaMode::Strict => openai_tool(tool),
                         ToolSchemaMode::Compatible => {
                             openai_tool_with_mode(tool, ToolSchemaMode::Compatible)
@@ -235,37 +586,72 @@ impl OpenAICompatibleProvider {
                     })
                     .collect(),
             );
-            body["tool_choice"] = openai_tool_choice(request.tool_choice);
+            if compatibility.include_tool_choice {
+                body["tool_choice"] = openai_tool_choice(request.tool_choice);
+            }
         }
-        if let Some(temperature) = request.temperature {
-            body["temperature"] = json!(temperature);
+        if compatibility.include_temperature {
+            if let Some(temperature) = request.temperature {
+                body["temperature"] = json!(temperature);
+            }
         }
-        if let Some(max_tokens) = request.max_tokens {
-            body["max_tokens"] = json!(max_tokens);
+        if compatibility.include_max_tokens {
+            if let Some(max_tokens) = request.max_tokens {
+                body["max_tokens"] = json!(max_tokens);
+            }
         }
 
         body
     }
 
-    async fn send_smoke_request(&self, body: Value) -> ModelResult<()> {
-        let mut builder = self
-            .client
-            .post(self.config.chat_completions_url())
-            .json(&body);
-        if !self.config.api_key.trim().is_empty() {
-            builder = builder.bearer_auth(&self.config.api_key);
+    fn default_compatibility(&self) -> ChatRequestCompatibility {
+        ChatRequestCompatibility {
+            tool_schema: self.config.tool_schema,
+            include_temperature: self.config.include_temperature,
+            include_max_tokens: self.config.include_max_tokens,
+            include_stream_options: self.config.include_stream_options,
+            include_tool_choice: self.config.include_tool_choice,
         }
-        let response = builder.send().await?;
-        if response.status().is_success() {
-            Ok(())
-        } else {
-            let status = response.status();
-            let body = response
-                .text()
-                .await
-                .unwrap_or_else(|error| error.to_string());
-            Err(ModelError::HttpStatus { status, body })
+    }
+
+    fn next_compatibility(
+        &self,
+        current: ChatRequestCompatibility,
+        status: StatusCode,
+        body: &str,
+    ) -> Option<ChatRequestCompatibility> {
+        let mut next = current;
+        let mut changed = false;
+
+        if current.tool_schema == ToolSchemaMode::Strict
+            && should_retry_with_compatible_tool_schema(status, body)
+        {
+            next.tool_schema = ToolSchemaMode::Compatible;
+            changed = true;
         }
+        if current.include_temperature && should_retry_without_field(status, body, "temperature") {
+            next.include_temperature = false;
+            changed = true;
+        }
+        if current.include_max_tokens
+            && (should_retry_without_field(status, body, "max_tokens")
+                || should_retry_without_field(status, body, "max_completion_tokens"))
+        {
+            next.include_max_tokens = false;
+            changed = true;
+        }
+        if current.include_stream_options
+            && should_retry_without_field(status, body, "stream_options")
+        {
+            next.include_stream_options = false;
+            changed = true;
+        }
+        if current.include_tool_choice && should_retry_without_field(status, body, "tool_choice") {
+            next.include_tool_choice = false;
+            changed = true;
+        }
+
+        changed.then_some(next)
     }
 
     async fn send_stream_request(
@@ -324,30 +710,93 @@ impl OpenAICompatibleProvider {
 #[async_trait]
 impl ModelProvider for OpenAICompatibleProvider {
     async fn smoke_test(&self, tools: Vec<ToolDefinition>) -> ModelResult<()> {
-        let mut request = ModelRequest::new(vec![Message {
-            role: MessageRole::User,
-            content: Some("Reply with ok.".to_owned()),
-            attachments: Vec::new(),
-            tool_calls: Vec::new(),
-            tool_call_id: None,
-        }]);
-        request.tools = tools;
-        request.temperature = Some(0.0);
-        request.max_tokens = Some(8);
-        let body = self.request_body_with_stream_schema(&request, false, ToolSchemaMode::Strict);
-        match self.send_smoke_request(body).await {
-            Err(ModelError::HttpStatus { status, body })
-                if should_retry_with_compatible_tool_schema(status, &body) =>
-            {
-                self.send_smoke_request(self.request_body_with_stream_schema(
-                    &request,
-                    false,
-                    ToolSchemaMode::Compatible,
-                ))
-                .await
+        run_model_probe(self, tools).await
+    }
+
+    async fn smoke_test_report(&self, tools: Vec<ToolDefinition>) -> ModelResult<ModelProbeReport> {
+        let initial_compatibility = self.default_compatibility();
+        let mut compatibility = initial_compatibility;
+        let tools = tools;
+
+        let mut stream = loop {
+            let result = self
+                .send_stream_request(
+                    self.request_body_with_compatibility(
+                        &provider_text_probe_request(tools.clone()),
+                        true,
+                        compatibility,
+                    ),
+                    &CancellationToken::new(),
+                )
+                .await;
+            match result {
+                Err(ModelError::HttpStatus { status, body }) => {
+                    if let Some(next) = self.next_compatibility(compatibility, status, &body) {
+                        compatibility = next;
+                        continue;
+                    }
+                    return Err(ModelError::HttpStatus { status, body });
+                }
+                result => {
+                    let response = result?;
+                    let chunks = Box::pin(
+                        response
+                            .bytes_stream()
+                            .map(|chunk| chunk.map(|bytes| bytes.to_vec())),
+                    );
+                    break stream_response_chunks(
+                        chunks,
+                        CancellationToken::new(),
+                        self.config.stream_chunk_timeout,
+                    );
+                }
             }
-            result => result,
-        }
+        };
+        drain_model_probe_stream(&mut stream).await?;
+
+        let mut stream = loop {
+            let result = self
+                .send_stream_request(
+                    self.request_body_with_compatibility(
+                        &provider_tool_replay_probe_request(),
+                        true,
+                        compatibility,
+                    ),
+                    &CancellationToken::new(),
+                )
+                .await;
+            match result {
+                Err(ModelError::HttpStatus { status, body }) => {
+                    if let Some(next) = self.next_compatibility(compatibility, status, &body) {
+                        compatibility = next;
+                        continue;
+                    }
+                    return Err(ModelError::HttpStatus { status, body });
+                }
+                result => {
+                    let response = result?;
+                    let chunks = Box::pin(
+                        response
+                            .bytes_stream()
+                            .map(|chunk| chunk.map(|bytes| bytes.to_vec())),
+                    );
+                    break stream_response_chunks(
+                        chunks,
+                        CancellationToken::new(),
+                        self.config.stream_chunk_timeout,
+                    );
+                }
+            }
+        };
+        drain_model_probe_stream(&mut stream).await?;
+
+        let (compatibility_summary, steps) =
+            summarize_chat_compatibility(initial_compatibility, compatibility);
+        Ok(ModelProbeReport {
+            message: "model.probe=ok (streaming + tools + replay)".to_owned(),
+            compatibility: compatibility_summary,
+            steps,
+        })
     }
 
     async fn stream_chat(
@@ -355,22 +804,24 @@ impl ModelProvider for OpenAICompatibleProvider {
         request: ModelRequest,
         cancellation: CancellationToken,
     ) -> ModelResult<ModelEventStream> {
-        let body = self.request_body(&request);
-        let response = match self.send_stream_request(body, &cancellation).await {
-            Err(ModelError::HttpStatus { status, body })
-                if should_retry_with_compatible_tool_schema(status, &body) =>
-            {
-                self.send_stream_request(
-                    self.request_body_with_stream_schema(
-                        &request,
-                        true,
-                        ToolSchemaMode::Compatible,
-                    ),
+        let mut compatibility = self.default_compatibility();
+        let response = loop {
+            let result = self
+                .send_stream_request(
+                    self.request_body_with_compatibility(&request, true, compatibility),
                     &cancellation,
                 )
-                .await?
+                .await;
+            match result {
+                Err(ModelError::HttpStatus { status, body }) => {
+                    if let Some(next) = self.next_compatibility(compatibility, status, &body) {
+                        compatibility = next;
+                        continue;
+                    }
+                    return Err(ModelError::HttpStatus { status, body });
+                }
+                result => break result?,
             }
-            result => result?,
         };
         let chunks = Box::pin(
             response
@@ -558,6 +1009,7 @@ impl HttpTemplateProvider {
         let message = Message {
             role: MessageRole::Assistant,
             content: text,
+            reasoning_content: None,
             attachments: Vec::new(),
             tool_calls,
             tool_call_id: None,
@@ -604,6 +1056,13 @@ pub struct OpenAIResponsesConfig {
     pub timeout: Duration,
     pub stream_chunk_timeout: Duration,
     pub max_retries: usize,
+    pub endpoint_path: String,
+    pub instructions: Option<String>,
+    pub auto_instructions: bool,
+    pub include_temperature: bool,
+    pub include_max_tokens: bool,
+    pub include_tool_choice: bool,
+    pub tool_schema: ToolSchemaMode,
 }
 
 impl fmt::Debug for OpenAIResponsesConfig {
@@ -616,6 +1075,13 @@ impl fmt::Debug for OpenAIResponsesConfig {
             .field("timeout", &self.timeout)
             .field("stream_chunk_timeout", &self.stream_chunk_timeout)
             .field("max_retries", &self.max_retries)
+            .field("endpoint_path", &self.endpoint_path)
+            .field("instructions", &self.instructions.as_ref().map(|_| "[SET]"))
+            .field("auto_instructions", &self.auto_instructions)
+            .field("include_temperature", &self.include_temperature)
+            .field("include_max_tokens", &self.include_max_tokens)
+            .field("include_tool_choice", &self.include_tool_choice)
+            .field("tool_schema", &self.tool_schema)
             .finish()
     }
 }
@@ -629,11 +1095,18 @@ impl OpenAIResponsesConfig {
             timeout: Duration::from_secs(DEFAULT_TIMEOUT_SECS),
             stream_chunk_timeout: Duration::from_secs(DEFAULT_STREAM_CHUNK_TIMEOUT_SECS),
             max_retries: DEFAULT_MAX_RETRIES,
+            endpoint_path: RESPONSES_ENDPOINT.to_owned(),
+            instructions: None,
+            auto_instructions: false,
+            include_temperature: true,
+            include_max_tokens: true,
+            include_tool_choice: true,
+            tool_schema: ToolSchemaMode::Strict,
         }
     }
 
     fn responses_url(&self) -> String {
-        format!("{}/responses", self.api_base.trim_end_matches('/'))
+        join_endpoint(&self.api_base, &self.endpoint_path)
     }
 }
 
@@ -652,7 +1125,17 @@ impl OpenAIResponsesProvider {
         Ok(Self { client, config })
     }
 
+    #[cfg(test)]
     fn build_request_body(&self, request: &ModelRequest, stream: bool) -> Value {
+        self.build_request_body_with_compatibility(request, stream, self.default_compatibility())
+    }
+
+    fn build_request_body_with_compatibility(
+        &self,
+        request: &ModelRequest,
+        stream: bool,
+        compatibility: ResponsesRequestCompatibility,
+    ) -> Value {
         let input_items: Vec<Value> = request
             .messages
             .iter()
@@ -663,37 +1146,87 @@ impl OpenAIResponsesProvider {
             "stream": stream,
             "input": input_items,
         });
+        if let Some(instructions) = &self.config.instructions {
+            body["instructions"] = json!(instructions);
+        } else if self.config.auto_instructions || compatibility.auto_instructions {
+            body["instructions"] = json!(responses_auto_instructions(request));
+        }
 
         if !request.tools.is_empty() {
-            body["tools"] = Value::Array(request.tools.iter().map(responses_tool).collect());
-            body["tool_choice"] = openai_tool_choice(request.tool_choice);
+            body["tools"] = Value::Array(
+                request
+                    .tools
+                    .iter()
+                    .map(|tool| responses_tool_with_mode(tool, compatibility.tool_schema))
+                    .collect(),
+            );
+            if compatibility.include_tool_choice {
+                body["tool_choice"] = openai_tool_choice(request.tool_choice);
+            }
         }
-        if let Some(temperature) = request.temperature {
-            body["temperature"] = json!(temperature);
+        if compatibility.include_temperature {
+            if let Some(temperature) = request.temperature {
+                body["temperature"] = json!(temperature);
+            }
         }
-        if let Some(max_tokens) = request.max_tokens {
-            body["max_output_tokens"] = json!(max_tokens);
+        if compatibility.include_max_tokens {
+            if let Some(max_tokens) = request.max_tokens {
+                body["max_output_tokens"] = json!(max_tokens);
+            }
         }
 
         body
     }
 
-    async fn send_smoke_request(&self, body: Value) -> ModelResult<()> {
-        let mut builder = self.client.post(self.config.responses_url()).json(&body);
-        if !self.config.api_key.trim().is_empty() {
-            builder = builder.bearer_auth(&self.config.api_key);
+    fn default_compatibility(&self) -> ResponsesRequestCompatibility {
+        ResponsesRequestCompatibility {
+            tool_schema: self.config.tool_schema,
+            include_temperature: self.config.include_temperature,
+            include_max_tokens: self.config.include_max_tokens,
+            include_tool_choice: self.config.include_tool_choice,
+            auto_instructions: self.config.auto_instructions,
         }
-        let response = builder.send().await?;
-        if response.status().is_success() {
-            Ok(())
-        } else {
-            let status = response.status();
-            let body = response
-                .text()
-                .await
-                .unwrap_or_else(|error| error.to_string());
-            Err(ModelError::HttpStatus { status, body })
+    }
+
+    fn next_compatibility(
+        &self,
+        current: ResponsesRequestCompatibility,
+        status: StatusCode,
+        body: &str,
+    ) -> Option<ResponsesRequestCompatibility> {
+        let mut next = current;
+        let mut changed = false;
+
+        if current.tool_schema == ToolSchemaMode::Strict
+            && should_retry_with_compatible_tool_schema(status, body)
+        {
+            next.tool_schema = ToolSchemaMode::Compatible;
+            changed = true;
         }
+        if self.config.instructions.is_none()
+            && !current.auto_instructions
+            && should_retry_with_required_instructions(status, body)
+        {
+            next.auto_instructions = true;
+            changed = true;
+        }
+        if current.include_temperature && should_retry_without_field(status, body, "temperature") {
+            next.include_temperature = false;
+            changed = true;
+        }
+        if current.include_max_tokens
+            && (should_retry_without_field(status, body, "max_output_tokens")
+                || should_retry_without_field(status, body, "max_tokens"))
+        {
+            next.include_max_tokens = false;
+            changed = true;
+        }
+        if current.include_tool_choice && should_retry_without_field(status, body, "tool_choice") {
+            next.include_tool_choice = false;
+            changed = true;
+        }
+
+        changed.then_some(next)
     }
 
     async fn send_stream_request(
@@ -749,18 +1282,93 @@ impl OpenAIResponsesProvider {
 #[async_trait]
 impl ModelProvider for OpenAIResponsesProvider {
     async fn smoke_test(&self, tools: Vec<ToolDefinition>) -> ModelResult<()> {
-        let mut request = ModelRequest::new(vec![Message {
-            role: MessageRole::User,
-            content: Some("Reply with ok.".to_owned()),
-            attachments: Vec::new(),
-            tool_calls: Vec::new(),
-            tool_call_id: None,
-        }]);
-        request.tools = tools;
-        request.temperature = Some(0.0);
-        request.max_tokens = Some(8);
-        let body = self.build_request_body(&request, false);
-        self.send_smoke_request(body).await
+        run_model_probe(self, tools).await
+    }
+
+    async fn smoke_test_report(&self, tools: Vec<ToolDefinition>) -> ModelResult<ModelProbeReport> {
+        let initial_compatibility = self.default_compatibility();
+        let mut compatibility = initial_compatibility;
+        let tools = tools;
+
+        let mut stream = loop {
+            let result = self
+                .send_stream_request(
+                    self.build_request_body_with_compatibility(
+                        &provider_text_probe_request(tools.clone()),
+                        true,
+                        compatibility,
+                    ),
+                    &CancellationToken::new(),
+                )
+                .await;
+            match result {
+                Err(ModelError::HttpStatus { status, body }) => {
+                    if let Some(next) = self.next_compatibility(compatibility, status, &body) {
+                        compatibility = next;
+                        continue;
+                    }
+                    return Err(ModelError::HttpStatus { status, body });
+                }
+                result => {
+                    let response = result?;
+                    let chunks = Box::pin(
+                        response
+                            .bytes_stream()
+                            .map(|chunk| chunk.map(|bytes| bytes.to_vec())),
+                    );
+                    break stream_responses_chunks(
+                        chunks,
+                        CancellationToken::new(),
+                        self.config.stream_chunk_timeout,
+                    );
+                }
+            }
+        };
+        drain_model_probe_stream(&mut stream).await?;
+
+        let mut stream = loop {
+            let result = self
+                .send_stream_request(
+                    self.build_request_body_with_compatibility(
+                        &provider_tool_replay_probe_request(),
+                        true,
+                        compatibility,
+                    ),
+                    &CancellationToken::new(),
+                )
+                .await;
+            match result {
+                Err(ModelError::HttpStatus { status, body }) => {
+                    if let Some(next) = self.next_compatibility(compatibility, status, &body) {
+                        compatibility = next;
+                        continue;
+                    }
+                    return Err(ModelError::HttpStatus { status, body });
+                }
+                result => {
+                    let response = result?;
+                    let chunks = Box::pin(
+                        response
+                            .bytes_stream()
+                            .map(|chunk| chunk.map(|bytes| bytes.to_vec())),
+                    );
+                    break stream_responses_chunks(
+                        chunks,
+                        CancellationToken::new(),
+                        self.config.stream_chunk_timeout,
+                    );
+                }
+            }
+        };
+        drain_model_probe_stream(&mut stream).await?;
+
+        let (compatibility_summary, steps) =
+            summarize_responses_compatibility(initial_compatibility, compatibility);
+        Ok(ModelProbeReport {
+            message: "model.probe=ok (responses + tools + replay)".to_owned(),
+            compatibility: compatibility_summary,
+            steps,
+        })
     }
 
     async fn stream_chat(
@@ -768,8 +1376,25 @@ impl ModelProvider for OpenAIResponsesProvider {
         request: ModelRequest,
         cancellation: CancellationToken,
     ) -> ModelResult<ModelEventStream> {
-        let body = self.build_request_body(&request, true);
-        let response = self.send_stream_request(body, &cancellation).await?;
+        let mut compatibility = self.default_compatibility();
+        let response = loop {
+            let result = self
+                .send_stream_request(
+                    self.build_request_body_with_compatibility(&request, true, compatibility),
+                    &cancellation,
+                )
+                .await;
+            match result {
+                Err(ModelError::HttpStatus { status, body }) => {
+                    if let Some(next) = self.next_compatibility(compatibility, status, &body) {
+                        compatibility = next;
+                        continue;
+                    }
+                    return Err(ModelError::HttpStatus { status, body });
+                }
+                result => break result?,
+            }
+        };
         let chunks = Box::pin(
             response
                 .bytes_stream()
@@ -813,24 +1438,22 @@ fn responses_input_items(message: &Message) -> Vec<Value> {
             }
             for call in &message.tool_calls {
                 // OpenAI Responses API function_call item format:
-                // - id: item identifier (provider-specific format, e.g., "fc_123")
+                // - id: item identifier (Responses item id, usually "fc_*")
                 // - call_id: correlation identifier for matching with function_call_output
                 // - name: function name
                 // - arguments: function arguments as JSON string
-                //
-                // The provider generates both ids. For round-tripping:
-                // - id goes in ToolCallInfo.id (the item id)
-                // - call_id goes in ToolCallInfo.call_id (the correlation id)
-                // - tool_call_id for output uses call_id for correlation
                 let item_id = call.id.as_str();
                 let correlation_id = call.call_id.as_deref().unwrap_or(item_id);
-                items.push(json!({
+                let mut item = json!({
                     "type": "function_call",
-                    "id": item_id,
                     "call_id": correlation_id,
                     "name": &call.name,
                     "arguments": &call.arguments,
-                }));
+                });
+                if let Some(item_id) = responses_function_call_item_id(item_id) {
+                    item["id"] = json!(item_id);
+                }
+                items.push(item);
             }
             items
         }
@@ -847,6 +1470,21 @@ fn responses_input_items(message: &Message) -> Vec<Value> {
             })]
         }
     }
+}
+
+fn responses_function_call_item_id(id: &str) -> Option<&str> {
+    id.starts_with("fc").then_some(id)
+}
+
+fn responses_auto_instructions(request: &ModelRequest) -> String {
+    request
+        .messages
+        .iter()
+        .find(|message| matches!(message.role, MessageRole::System))
+        .and_then(|message| message.content.as_deref())
+        .filter(|content| !content.trim().is_empty())
+        .unwrap_or("Follow the user request.")
+        .to_owned()
 }
 
 fn responses_content(message: &Message) -> Value {
@@ -870,12 +1508,15 @@ fn responses_content(message: &Message) -> Value {
     )
 }
 
-fn responses_tool(tool: &ToolDefinition) -> Value {
+fn responses_tool_with_mode(tool: &ToolDefinition, schema_mode: ToolSchemaMode) -> Value {
     json!({
         "type": "function",
         "name": &tool.name,
         "description": &tool.description,
-        "parameters": &tool.parameters_schema,
+        "parameters": match schema_mode {
+            ToolSchemaMode::Strict => tool.parameters_schema.clone(),
+            ToolSchemaMode::Compatible => openai_compatible_schema(&tool.parameters_schema),
+        },
     })
 }
 
@@ -1218,6 +1859,7 @@ impl ResponsesStreamState {
                 } else {
                     Some(self.content.clone())
                 },
+                reasoning_content: None,
                 attachments: Vec::new(),
                 tool_calls,
                 tool_call_id: None,
@@ -1338,7 +1980,41 @@ fn template_scalar_pairs(context: &TemplateRenderContext<'_>) -> Vec<(String, St
 }
 
 fn openai_messages(messages: &[Message]) -> Vec<Value> {
-    messages.iter().map(openai_message).collect()
+    let mut pending_tool_ids = BTreeMap::<String, String>::new();
+    messages
+        .iter()
+        .map(|message| {
+            if matches!(message.role, MessageRole::Assistant) && !message.tool_calls.is_empty() {
+                pending_tool_ids.clear();
+                for call in &message.tool_calls {
+                    let chat_tool_call_id = call.id.as_str().to_owned();
+                    pending_tool_ids.insert(chat_tool_call_id.clone(), chat_tool_call_id.clone());
+                    if let Some(call_id) = call.call_id.as_ref() {
+                        pending_tool_ids.insert(call_id.clone(), chat_tool_call_id);
+                    }
+                }
+                return openai_message(message);
+            }
+
+            if matches!(message.role, MessageRole::Tool) {
+                let Some(tool_call_id) = message.tool_call_id.as_ref() else {
+                    return openai_message(message);
+                };
+                let Some(chat_tool_call_id) = pending_tool_ids.get(tool_call_id.as_str()).cloned()
+                else {
+                    return openai_message(message);
+                };
+                pending_tool_ids.retain(|_, mapped_id| mapped_id != &chat_tool_call_id);
+
+                let mut normalized = message.clone();
+                normalized.tool_call_id = Some(ToolCallId::from(chat_tool_call_id));
+                return openai_message(&normalized);
+            }
+
+            pending_tool_ids.clear();
+            openai_message(message)
+        })
+        .collect()
 }
 
 fn placeholder_name(text: &str) -> Option<&str> {
@@ -1544,6 +2220,7 @@ fn stream_response_chunks(
 #[derive(Default)]
 struct OpenAIStreamState {
     content: String,
+    reasoning_content: String,
     tool_calls: BTreeMap<u64, PartialToolCall>,
     emitted_tool_calls: Vec<u64>,
     finish_reason: Option<String>,
@@ -1569,6 +2246,9 @@ impl OpenAIStreamState {
             if let Some(content) = choice.delta.content {
                 self.content.push_str(&content);
                 events.push(ModelEvent::TextDelta(content));
+            }
+            if let Some(reasoning_content) = choice.delta.reasoning_content {
+                self.reasoning_content.push_str(&reasoning_content);
             }
 
             for delta in choice.delta.tool_calls {
@@ -1641,6 +2321,11 @@ impl OpenAIStreamState {
                 attachments: Vec::new(),
                 tool_calls,
                 tool_call_id: None,
+                reasoning_content: if self.reasoning_content.is_empty() {
+                    None
+                } else {
+                    Some(self.reasoning_content)
+                },
             },
             finish_reason: self.finish_reason,
             usage: self.usage,
@@ -1687,6 +2372,7 @@ struct OpenAIChoice {
 #[derive(Default, Debug, Deserialize)]
 struct OpenAIDelta {
     content: Option<String>,
+    reasoning_content: Option<String>,
     #[serde(default)]
     tool_calls: Vec<OpenAIToolCallDelta>,
 }
@@ -1867,6 +2553,13 @@ fn openai_message(message: &Message) -> Value {
     if let Some(tool_call_id) = message.tool_call_id.as_ref() {
         value["tool_call_id"] = json!(tool_call_id.as_str());
     }
+    if matches!(message.role, MessageRole::Assistant) {
+        if let Some(reasoning_content) = message.reasoning_content.as_ref() {
+            if !reasoning_content.is_empty() {
+                value["reasoning_content"] = json!(reasoning_content);
+            }
+        }
+    }
 
     value
 }
@@ -1890,12 +2583,6 @@ fn openai_content(message: &Message) -> Value {
             })
             .collect(),
     )
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ToolSchemaMode {
-    Strict,
-    Compatible,
 }
 
 fn openai_tool(tool: &ToolDefinition) -> Value {
@@ -2155,15 +2842,7 @@ fn retry_delay(attempt: usize) -> Duration {
 }
 
 fn should_retry_with_compatible_tool_schema(status: StatusCode, body: &str) -> bool {
-    if !status.is_client_error()
-        || matches!(
-            status,
-            StatusCode::UNAUTHORIZED
-                | StatusCode::FORBIDDEN
-                | StatusCode::NOT_FOUND
-                | StatusCode::TOO_MANY_REQUESTS
-        )
-    {
+    if !is_compatibility_client_error(status) {
         return false;
     }
     let lower = body.to_ascii_lowercase();
@@ -2174,6 +2853,53 @@ fn should_retry_with_compatible_tool_schema(status: StatusCode, body: &str) -> b
     let tool_like =
         lower.contains("tool") || lower.contains("function") || lower.contains("apply_patch");
     schema_like && tool_like
+}
+
+fn should_retry_without_field(status: StatusCode, body: &str, field: &str) -> bool {
+    if !is_compatibility_client_error(status) {
+        return false;
+    }
+    let lower = body.to_ascii_lowercase();
+    let normalized_field = field.to_ascii_lowercase();
+    let dotted_field = normalized_field.replace('_', ".");
+    let spaced_field = normalized_field.replace('_', " ");
+    let field_like = lower.contains(&normalized_field)
+        || lower.contains(&dotted_field)
+        || lower.contains(&spaced_field);
+    if !field_like {
+        return false;
+    }
+    [
+        "unsupported",
+        "unknown",
+        "unrecognized",
+        "invalid parameter",
+        "invalid field",
+        "not permitted",
+        "not allowed",
+        "extra inputs are not permitted",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+fn should_retry_with_required_instructions(status: StatusCode, body: &str) -> bool {
+    if !is_compatibility_client_error(status) {
+        return false;
+    }
+    let lower = body.to_ascii_lowercase();
+    lower.contains("instructions") && (lower.contains("required") || lower.contains("missing"))
+}
+
+fn is_compatibility_client_error(status: StatusCode) -> bool {
+    status.is_client_error()
+        && !matches!(
+            status,
+            StatusCode::UNAUTHORIZED
+                | StatusCode::FORBIDDEN
+                | StatusCode::NOT_FOUND
+                | StatusCode::TOO_MANY_REQUESTS
+        )
 }
 
 // ---------------------------------------------------------------------------
@@ -2243,10 +2969,12 @@ impl AnthropicProvider {
         // Anthropic separates system messages from the conversation messages.
         let mut system_parts: Vec<String> = Vec::new();
         let mut conversation: Vec<Value> = Vec::new();
+        let mut pending_tool_ids = BTreeMap::<String, String>::new();
 
         for message in &request.messages {
             match &message.role {
                 MessageRole::System => {
+                    pending_tool_ids.clear();
                     if let Some(content) = &message.content {
                         system_parts.push(content.clone());
                     }
@@ -2256,8 +2984,16 @@ impl AnthropicProvider {
                     let tool_use_id = message
                         .tool_call_id
                         .as_ref()
-                        .map(|id| id.as_str())
-                        .unwrap_or("");
+                        .map(|id| {
+                            pending_tool_ids
+                                .get(id.as_str())
+                                .cloned()
+                                .unwrap_or_else(|| id.as_str().to_owned())
+                        })
+                        .unwrap_or_default();
+                    if !tool_use_id.is_empty() {
+                        pending_tool_ids.retain(|_, mapped_id| mapped_id != &tool_use_id);
+                    }
                     conversation.push(json!({
                         "role": "user",
                         "content": vec![json!({
@@ -2269,11 +3005,13 @@ impl AnthropicProvider {
                 }
                 MessageRole::Assistant => {
                     if message.tool_calls.is_empty() {
+                        pending_tool_ids.clear();
                         conversation.push(json!({
                             "role": "assistant",
                             "content": message.content.clone().unwrap_or_default(),
                         }));
                     } else {
+                        pending_tool_ids.clear();
                         let mut content_blocks: Vec<Value> = Vec::new();
                         if let Some(text) = &message.content {
                             if !text.is_empty() {
@@ -2284,9 +3022,14 @@ impl AnthropicProvider {
                             }
                         }
                         for call in &message.tool_calls {
+                            let tool_use_id = call.id.as_str().to_owned();
+                            pending_tool_ids.insert(tool_use_id.clone(), tool_use_id.clone());
+                            if let Some(call_id) = call.call_id.as_ref() {
+                                pending_tool_ids.insert(call_id.clone(), tool_use_id.clone());
+                            }
                             content_blocks.push(json!({
                                 "type": "tool_use",
-                                "id": call.id.as_str(),
+                                "id": tool_use_id,
                                 "name": &call.name,
                                 "input": call.arguments,
                             }));
@@ -2298,6 +3041,7 @@ impl AnthropicProvider {
                     }
                 }
                 MessageRole::User => {
+                    pending_tool_ids.clear();
                     conversation.push(json!({
                         "role": "user",
                         "content": anthropic_content(message),
@@ -2327,27 +3071,6 @@ impl AnthropicProvider {
         }
 
         body
-    }
-
-    async fn send_smoke_request(&self, body: Value) -> ModelResult<()> {
-        let builder = self
-            .client
-            .post(self.config.messages_url())
-            .header("x-api-key", &self.config.api_key)
-            .header("anthropic-version", ANTHROPIC_VERSION)
-            .header("content-type", "application/json")
-            .json(&body);
-        let response = builder.send().await?;
-        if response.status().is_success() {
-            Ok(())
-        } else {
-            let status = response.status();
-            let body = response
-                .text()
-                .await
-                .unwrap_or_else(|error| error.to_string());
-            Err(ModelError::HttpStatus { status, body })
-        }
     }
 
     async fn send_stream_request(
@@ -2406,18 +3129,7 @@ impl AnthropicProvider {
 #[async_trait]
 impl ModelProvider for AnthropicProvider {
     async fn smoke_test(&self, tools: Vec<ToolDefinition>) -> ModelResult<()> {
-        let mut request = ModelRequest::new(vec![Message {
-            role: MessageRole::User,
-            content: Some("Reply with ok.".to_owned()),
-            attachments: Vec::new(),
-            tool_calls: Vec::new(),
-            tool_call_id: None,
-        }]);
-        request.tools = tools;
-        request.temperature = Some(0.0);
-        request.max_tokens = Some(8);
-        let body = self.build_request_body(&request, false);
-        self.send_smoke_request(body).await
+        run_model_probe(self, tools).await
     }
 
     async fn stream_chat(
@@ -2795,6 +3507,7 @@ impl AnthropicStreamState {
                 } else {
                     Some(self.content.clone())
                 },
+                reasoning_content: None,
                 attachments: Vec::new(),
                 tool_calls,
                 tool_call_id: None,
@@ -2814,6 +3527,7 @@ mod tests {
         Message {
             role: MessageRole::User,
             content: Some(content.to_owned()),
+            reasoning_content: None,
             attachments,
             tool_calls: Vec::new(),
             tool_call_id: None,
@@ -2849,6 +3563,7 @@ mod tests {
                 Message {
                     role: MessageRole::User,
                     content: Some("hello".to_owned()),
+                    reasoning_content: None,
                     attachments: Vec::new(),
                     tool_calls: Vec::new(),
                     tool_call_id: None,
@@ -2856,6 +3571,7 @@ mod tests {
                 Message {
                     role: MessageRole::Tool,
                     content: Some("ok".to_owned()),
+                    reasoning_content: None,
                     attachments: Vec::new(),
                     tool_calls: Vec::new(),
                     tool_call_id: Some(ToolCallId::from("call-1")),
@@ -2880,6 +3596,116 @@ mod tests {
         assert_eq!(body["messages"][1]["tool_call_id"], "call-1");
         assert_eq!(body["tools"][0]["function"]["name"], "read_file");
         assert_eq!(body["tool_choice"], "auto");
+    }
+
+    #[test]
+    fn chat_completions_replay_normalizes_tool_result_correlation_id() {
+        let provider =
+            OpenAICompatibleProvider::new(OpenAICompatibleConfig::new("sk-test", "gpt-test"))
+                .unwrap();
+        let request = ModelRequest::new(vec![
+            Message {
+                role: MessageRole::Assistant,
+                content: Some("I'll inspect the project.".to_owned()),
+                reasoning_content: None,
+                attachments: Vec::new(),
+                tool_calls: vec![ToolCallInfo {
+                    id: ToolCallId::from("fc_0bbf4bb1716a11840169fc37d378a48191848c3c4289bf5acf"),
+                    call_id: Some("call_D9p1Zvfcor2623QlfzKZAJOT".to_owned()),
+                    name: "run_command".to_owned(),
+                    arguments: r#"{"command":"pwd"}"#.to_owned(),
+                }],
+                tool_call_id: None,
+            },
+            Message {
+                role: MessageRole::Tool,
+                content: Some("F:\\workspace\\home\\doWill".to_owned()),
+                reasoning_content: None,
+                attachments: Vec::new(),
+                tool_calls: Vec::new(),
+                tool_call_id: Some(ToolCallId::from("call_D9p1Zvfcor2623QlfzKZAJOT")),
+            },
+        ]);
+
+        let body = provider.request_body(&request);
+
+        assert_eq!(
+            body["messages"][0]["tool_calls"][0]["id"],
+            "fc_0bbf4bb1716a11840169fc37d378a48191848c3c4289bf5acf"
+        );
+        assert_eq!(
+            body["messages"][1]["tool_call_id"],
+            "fc_0bbf4bb1716a11840169fc37d378a48191848c3c4289bf5acf"
+        );
+    }
+
+    #[test]
+    fn provider_tool_replay_probe_exercises_distinct_item_and_correlation_ids() {
+        let provider =
+            OpenAICompatibleProvider::new(OpenAICompatibleConfig::new("sk-test", "gpt-test"))
+                .unwrap();
+        let request = provider_tool_replay_probe_request();
+
+        let body = provider.request_body(&request);
+
+        assert_eq!(
+            body["messages"][1]["tool_calls"][0]["id"],
+            "call_opend_probe_item"
+        );
+        assert_eq!(body["messages"][2]["tool_call_id"], "call_opend_probe_item");
+        assert_eq!(body["tools"][0]["function"]["name"], "opend_probe");
+    }
+
+    #[test]
+    fn chat_completions_replays_assistant_reasoning_content() {
+        let provider =
+            OpenAICompatibleProvider::new(OpenAICompatibleConfig::new("sk-test", "gpt-test"))
+                .unwrap();
+        let request = ModelRequest::new(vec![Message {
+            role: MessageRole::Assistant,
+            content: Some("answer".to_owned()),
+            reasoning_content: Some("hidden reasoning state".to_owned()),
+            attachments: Vec::new(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        }]);
+
+        let body = provider.request_body(&request);
+
+        assert_eq!(
+            body["messages"][0]["reasoning_content"],
+            "hidden reasoning state"
+        );
+    }
+
+    #[test]
+    fn chat_compatibility_infers_unsupported_fields_from_provider_errors() {
+        let provider =
+            OpenAICompatibleProvider::new(OpenAICompatibleConfig::new("sk-test", "gpt-test"))
+                .unwrap();
+        let current = provider.default_compatibility();
+
+        let without_temperature = provider
+            .next_compatibility(
+                current,
+                StatusCode::BAD_REQUEST,
+                "Unsupported parameter: temperature",
+            )
+            .unwrap();
+        assert!(!without_temperature.include_temperature);
+
+        let without_stream_options = provider
+            .next_compatibility(
+                current,
+                StatusCode::BAD_REQUEST,
+                "Unknown field stream_options",
+            )
+            .unwrap();
+        assert!(!without_stream_options.include_stream_options);
+
+        assert!(provider
+            .next_compatibility(current, StatusCode::NOT_FOUND, "model not found")
+            .is_none());
     }
 
     #[test]
@@ -2951,6 +3777,59 @@ mod tests {
     }
 
     #[test]
+    fn responses_replay_omits_non_responses_function_call_item_id() {
+        let provider =
+            OpenAIResponsesProvider::new(OpenAIResponsesConfig::new("sk-test", "gpt-test"))
+                .unwrap();
+        let request = ModelRequest::new(vec![Message {
+            role: MessageRole::Assistant,
+            content: None,
+            reasoning_content: None,
+            attachments: Vec::new(),
+            tool_calls: vec![ToolCallInfo {
+                id: ToolCallId::from("call_00_9OfxHsUOR5ZqArJYprwT3150"),
+                call_id: None,
+                name: "read_file".to_owned(),
+                arguments: r#"{"path":"README.md"}"#.to_owned(),
+            }],
+            tool_call_id: None,
+        }]);
+
+        let body = provider.build_request_body(&request, true);
+        let call = &body["input"][0];
+
+        assert!(call.get("id").is_none());
+        assert_eq!(call["call_id"], "call_00_9OfxHsUOR5ZqArJYprwT3150");
+        assert_eq!(call["type"], "function_call");
+    }
+
+    #[test]
+    fn responses_replay_keeps_responses_function_call_item_id() {
+        let provider =
+            OpenAIResponsesProvider::new(OpenAIResponsesConfig::new("sk-test", "gpt-test"))
+                .unwrap();
+        let request = ModelRequest::new(vec![Message {
+            role: MessageRole::Assistant,
+            content: None,
+            reasoning_content: None,
+            attachments: Vec::new(),
+            tool_calls: vec![ToolCallInfo {
+                id: ToolCallId::from("fc_123"),
+                call_id: Some("call_123".to_owned()),
+                name: "read_file".to_owned(),
+                arguments: r#"{"path":"README.md"}"#.to_owned(),
+            }],
+            tool_call_id: None,
+        }]);
+
+        let body = provider.build_request_body(&request, true);
+        let call = &body["input"][0];
+
+        assert_eq!(call["id"], "fc_123");
+        assert_eq!(call["call_id"], "call_123");
+    }
+
+    #[test]
     fn custom_http_messages_placeholder_uses_openai_attachment_shape() {
         let provider = HttpTemplateProvider::new(HttpTemplateConfig {
             api_key: "sk-test".to_owned(),
@@ -2998,6 +3877,7 @@ mod tests {
             messages: vec![Message {
                 role: MessageRole::User,
                 content: Some("hello".to_owned()),
+                reasoning_content: None,
                 attachments: Vec::new(),
                 tool_calls: Vec::new(),
                 tool_call_id: None,
@@ -3016,6 +3896,62 @@ mod tests {
         let body = provider.request_body(&request);
 
         assert_eq!(body["tool_choice"], "required");
+    }
+
+    #[test]
+    fn compatible_request_body_honors_field_compatibility_options() {
+        let mut config = OpenAICompatibleConfig::new("sk-test", "gpt-test");
+        config.api_base = "https://relay.example/v1/".to_owned();
+        config.endpoint_path = "/chat".to_owned();
+        config.include_stream_options = false;
+        config.include_tool_choice = false;
+        config.include_temperature = false;
+        config.include_max_tokens = false;
+        config.tool_schema = ToolSchemaMode::Compatible;
+        let provider = OpenAICompatibleProvider::new(config).unwrap();
+        let request = ModelRequest {
+            messages: vec![Message {
+                role: MessageRole::User,
+                content: Some("hello".to_owned()),
+                reasoning_content: None,
+                attachments: Vec::new(),
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+            }],
+            tools: vec![ToolDefinition {
+                name: "read_file".to_owned(),
+                description: "Read a file".to_owned(),
+                parameters_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "line": {"type": "integer", "minimum": 1}
+                    },
+                    "required": ["path"]
+                }),
+                permission_level: PermissionLevel::Read,
+            }],
+            temperature: Some(0.0),
+            max_tokens: Some(128),
+            tool_choice: ToolChoice::Required,
+        };
+
+        let body = provider.request_body(&request);
+
+        assert_eq!(
+            provider.config.chat_completions_url(),
+            "https://relay.example/v1/chat"
+        );
+        assert!(body.get("stream_options").is_none());
+        assert!(body.get("tool_choice").is_none());
+        assert!(body.get("temperature").is_none());
+        assert!(body.get("max_tokens").is_none());
+        assert!(body["tools"][0]["function"].get("strict").is_none());
+        assert!(
+            body["tools"][0]["function"]["parameters"]["properties"]["line"]
+                .get("minimum")
+                .is_none()
+        );
     }
 
     #[test]
@@ -3142,6 +4078,7 @@ mod tests {
             messages: vec![Message {
                 role: MessageRole::User,
                 content: Some("ping".to_owned()),
+                reasoning_content: None,
                 attachments: Vec::new(),
                 tool_calls: Vec::new(),
                 tool_call_id: None,
@@ -3156,6 +4093,95 @@ mod tests {
 
         assert_eq!(body["stream"], false);
         assert!(body.get("stream_options").is_none());
+    }
+
+    #[test]
+    fn responses_request_body_honors_field_compatibility_options() {
+        let mut config = OpenAIResponsesConfig::new("sk-test", "gpt-test");
+        config.api_base = "https://relay.example/v1/".to_owned();
+        config.endpoint_path = "/responses-alt".to_owned();
+        config.instructions = Some("Reply as OpenD.".to_owned());
+        config.include_tool_choice = false;
+        config.include_temperature = false;
+        config.include_max_tokens = false;
+        config.tool_schema = ToolSchemaMode::Compatible;
+        let provider = OpenAIResponsesProvider::new(config).unwrap();
+        let mut request = ModelRequest::new(vec![Message {
+            role: MessageRole::User,
+            content: Some("hello".to_owned()),
+            reasoning_content: None,
+            attachments: Vec::new(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        }]);
+        request.temperature = Some(0.0);
+        request.max_tokens = Some(128);
+        request.tool_choice = ToolChoice::Required;
+        request.tools = vec![ToolDefinition {
+            name: "read_file".to_owned(),
+            description: "Read a file".to_owned(),
+            parameters_schema: json!({
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "line": {"type": "integer", "minimum": 1}
+                },
+                "required": ["path"]
+            }),
+            permission_level: PermissionLevel::Read,
+        }];
+
+        let body = provider.build_request_body(&request, true);
+
+        assert_eq!(
+            provider.config.responses_url(),
+            "https://relay.example/v1/responses-alt"
+        );
+        assert_eq!(body["instructions"], "Reply as OpenD.");
+        assert!(body.get("tool_choice").is_none());
+        assert!(body.get("temperature").is_none());
+        assert!(body.get("max_output_tokens").is_none());
+        assert!(body["tools"][0]["parameters"]["properties"]["line"]
+            .get("minimum")
+            .is_none());
+    }
+
+    #[test]
+    fn responses_compatibility_infers_required_instructions_and_unsupported_fields() {
+        let provider =
+            OpenAIResponsesProvider::new(OpenAIResponsesConfig::new("sk-test", "gpt-test"))
+                .unwrap();
+        let current = provider.default_compatibility();
+
+        let with_instructions = provider
+            .next_compatibility(
+                current,
+                StatusCode::BAD_REQUEST,
+                r#"{"detail":"Instructions are required"}"#,
+            )
+            .unwrap();
+        assert!(with_instructions.auto_instructions);
+
+        let without_max_tokens = provider
+            .next_compatibility(
+                current,
+                StatusCode::BAD_REQUEST,
+                "Unsupported parameter: max_output_tokens",
+            )
+            .unwrap();
+        assert!(!without_max_tokens.include_max_tokens);
+
+        let request = ModelRequest::new(vec![Message {
+            role: MessageRole::System,
+            content: Some("System rules".to_owned()),
+            reasoning_content: None,
+            attachments: Vec::new(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        }]);
+        let body =
+            provider.build_request_body_with_compatibility(&request, false, with_instructions);
+        assert_eq!(body["instructions"], "System rules");
     }
 
     #[test]
@@ -3205,11 +4231,36 @@ mod tests {
     }
 
     #[test]
+    fn openai_stream_state_accumulates_reasoning_content() {
+        let mut state = OpenAIStreamState::default();
+
+        state
+            .apply_json(
+                r#"{"choices":[{"delta":{"reasoning_content":"step "},"finish_reason":null}]}"#,
+            )
+            .unwrap();
+        state
+            .apply_json(
+                r#"{"choices":[{"delta":{"reasoning_content":"state","content":"answer"},"finish_reason":"stop"}]}"#,
+            )
+            .unwrap();
+
+        let completion = state.finish();
+
+        assert_eq!(completion.message.content.as_deref(), Some("answer"));
+        assert_eq!(
+            completion.message.reasoning_content.as_deref(),
+            Some("step state")
+        );
+    }
+
+    #[test]
     fn completion_converts_tool_call_arguments_to_protocol_calls() {
         let completion = ModelCompletion {
             message: Message {
                 role: MessageRole::Assistant,
                 content: None,
+                reasoning_content: None,
                 attachments: Vec::new(),
                 tool_calls: vec![ToolCallInfo {
                     id: ToolCallId::from("call-1"),
@@ -3246,6 +4297,7 @@ mod tests {
                 Message {
                     role: MessageRole::System,
                     content: Some("You are helpful.".to_owned()),
+                    reasoning_content: None,
                     attachments: Vec::new(),
                     tool_calls: Vec::new(),
                     tool_call_id: None,
@@ -3253,6 +4305,7 @@ mod tests {
                 Message {
                     role: MessageRole::User,
                     content: Some("hello".to_owned()),
+                    reasoning_content: None,
                     attachments: Vec::new(),
                     tool_calls: Vec::new(),
                     tool_call_id: None,
@@ -3260,6 +4313,7 @@ mod tests {
                 Message {
                     role: MessageRole::Assistant,
                     content: Some("hi there".to_owned()),
+                    reasoning_content: None,
                     attachments: Vec::new(),
                     tool_calls: Vec::new(),
                     tool_call_id: None,
@@ -3330,6 +4384,7 @@ mod tests {
             messages: vec![Message {
                 role: MessageRole::User,
                 content: Some("list files".to_owned()),
+                reasoning_content: None,
                 attachments: Vec::new(),
                 tool_calls: Vec::new(),
                 tool_call_id: None,
@@ -3372,6 +4427,7 @@ mod tests {
                 Message {
                     role: MessageRole::User,
                     content: Some("read README".to_owned()),
+                    reasoning_content: None,
                     attachments: Vec::new(),
                     tool_calls: Vec::new(),
                     tool_call_id: None,
@@ -3379,6 +4435,7 @@ mod tests {
                 Message {
                     role: MessageRole::Assistant,
                     content: None,
+                    reasoning_content: None,
                     attachments: Vec::new(),
                     tool_calls: vec![ToolCallInfo {
                         id: ToolCallId::from("toolu_123"),
@@ -3391,6 +4448,7 @@ mod tests {
                 Message {
                     role: MessageRole::Tool,
                     content: Some("file contents here".to_owned()),
+                    reasoning_content: None,
                     attachments: Vec::new(),
                     tool_calls: Vec::new(),
                     tool_call_id: Some(ToolCallId::from("toolu_123")),
@@ -3424,6 +4482,27 @@ mod tests {
         assert_eq!(tool_result_content[0]["type"], "tool_result");
         assert_eq!(tool_result_content[0]["tool_use_id"], "toolu_123");
         assert_eq!(tool_result_content[0]["content"], "file contents here");
+    }
+
+    #[test]
+    fn anthropic_replay_normalizes_tool_result_correlation_id() {
+        let provider = AnthropicProvider::new(AnthropicConfig::new(
+            "sk-ant-test",
+            "claude-sonnet-4-20250514",
+        ))
+        .unwrap();
+        let request = provider_tool_replay_probe_request();
+
+        let body = provider.build_request_body(&request, false);
+
+        let messages = body["messages"].as_array().unwrap();
+        let assistant_content = messages[1]["content"].as_array().unwrap();
+        let tool_result_content = messages[2]["content"].as_array().unwrap();
+        assert_eq!(assistant_content[0]["id"], "call_opend_probe_item");
+        assert_eq!(
+            tool_result_content[0]["tool_use_id"],
+            "call_opend_probe_item"
+        );
     }
 
     #[test]
@@ -3562,6 +4641,7 @@ mod tests {
             messages: vec![Message {
                 role: MessageRole::User,
                 content: Some("hello".to_owned()),
+                reasoning_content: None,
                 attachments: Vec::new(),
                 tool_calls: Vec::new(),
                 tool_call_id: None,
@@ -3588,6 +4668,7 @@ mod tests {
         let request = ModelRequest::new(vec![Message {
             role: MessageRole::User,
             content: Some("ping".to_owned()),
+            reasoning_content: None,
             attachments: Vec::new(),
             tool_calls: Vec::new(),
             tool_call_id: None,

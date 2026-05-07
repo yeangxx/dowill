@@ -1,7 +1,10 @@
 //! Shared application wiring for CLI and desktop entry points.
 
 use anyhow::{Context, Result};
-use opend_config::{AppConfig, HttpModelTemplate, ModelProviderKind, StorageBackend, TrimStrategy};
+use opend_config::{
+    AppConfig, HttpModelTemplate, ModelProviderKind, ProviderCompatibilityConfig, StorageBackend,
+    ToolSchemaCompatibility, TrimStrategy,
+};
 use opend_context::{
     ContextAssemblerOptions, ContextAssemblyOptions, ContextBudget, ContextTrimStrategy,
 };
@@ -10,7 +13,7 @@ use opend_credentials::{resolve_credential, CredentialScope};
 use opend_model::{
     AnthropicConfig, AnthropicProvider, HttpRequestTemplate, HttpResponseTemplate,
     HttpTemplateConfig, HttpTemplateProvider, ModelProvider, OpenAICompatibleConfig,
-    OpenAICompatibleProvider, OpenAIResponsesConfig, OpenAIResponsesProvider,
+    OpenAICompatibleProvider, OpenAIResponsesConfig, OpenAIResponsesProvider, ToolSchemaMode,
 };
 use opend_protocol::{Action, ErrorCode, ErrorEnvelope};
 use opend_session::{ConfiguredSessionStore, SessionStorageBackend};
@@ -126,6 +129,7 @@ where
             if let Some(retries) = resolved.max_retries {
                 model_config.max_retries = retries;
             }
+            apply_openai_compatible_compatibility(&mut model_config, &resolved.compatibility);
             let provider: Arc<dyn ModelProvider> =
                 Arc::new(OpenAICompatibleProvider::new(model_config)?);
             Ok(provider)
@@ -160,6 +164,7 @@ where
             if let Some(retries) = resolved.max_retries {
                 model_config.max_retries = retries;
             }
+            apply_openai_responses_compatibility(&mut model_config, &resolved.compatibility);
             let provider: Arc<dyn ModelProvider> =
                 Arc::new(OpenAIResponsesProvider::new(model_config)?);
             Ok(provider)
@@ -182,6 +187,70 @@ where
             Ok(provider)
         }
     }
+}
+
+fn apply_openai_compatible_compatibility(
+    model_config: &mut OpenAICompatibleConfig,
+    compatibility: &ProviderCompatibilityConfig,
+) {
+    if let Some(endpoint_path) = non_blank(compatibility.endpoint_path.as_deref()) {
+        model_config.endpoint_path = endpoint_path.to_owned();
+    }
+    if let Some(include) = compatibility.include_temperature {
+        model_config.include_temperature = include;
+    }
+    if let Some(include) = compatibility.include_max_tokens {
+        model_config.include_max_tokens = include;
+    }
+    if let Some(include) = compatibility.include_stream_options {
+        model_config.include_stream_options = include;
+    }
+    if let Some(include) = compatibility.include_tool_choice {
+        model_config.include_tool_choice = include;
+    }
+    if let Some(mode) = compatibility.tool_schema {
+        model_config.tool_schema = map_tool_schema_mode(mode);
+    }
+}
+
+fn apply_openai_responses_compatibility(
+    model_config: &mut OpenAIResponsesConfig,
+    compatibility: &ProviderCompatibilityConfig,
+) {
+    if let Some(endpoint_path) = non_blank(compatibility.endpoint_path.as_deref()) {
+        model_config.endpoint_path = endpoint_path.to_owned();
+    }
+    if compatibility.auto_instructions == Some(true) {
+        model_config.instructions = None;
+        model_config.auto_instructions = true;
+    } else {
+        model_config.instructions =
+            non_blank(compatibility.instructions.as_deref()).map(str::to_owned);
+        model_config.auto_instructions = false;
+    }
+    if let Some(include) = compatibility.include_temperature {
+        model_config.include_temperature = include;
+    }
+    if let Some(include) = compatibility.include_max_tokens {
+        model_config.include_max_tokens = include;
+    }
+    if let Some(include) = compatibility.include_tool_choice {
+        model_config.include_tool_choice = include;
+    }
+    if let Some(mode) = compatibility.tool_schema {
+        model_config.tool_schema = map_tool_schema_mode(mode);
+    }
+}
+
+fn map_tool_schema_mode(mode: ToolSchemaCompatibility) -> ToolSchemaMode {
+    match mode {
+        ToolSchemaCompatibility::Strict => ToolSchemaMode::Strict,
+        ToolSchemaCompatibility::Compatible => ToolSchemaMode::Compatible,
+    }
+}
+
+fn non_blank(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|value| !value.is_empty())
 }
 
 pub async fn credential_source(

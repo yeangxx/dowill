@@ -867,6 +867,16 @@ fn print_model_report(report: &ModelDiagnosticReport) {
         "api_base={}",
         report.api_base.as_deref().unwrap_or("<default>")
     );
+    println!("request.protocol={}", report.request_protocol);
+    println!(
+        "request.url={}",
+        report.request_url.as_deref().unwrap_or("<unknown>")
+    );
+    println!("auth.strategy={}", report.auth_strategy);
+    println!(
+        "credential.provider={}",
+        report.effective_credential_provider
+    );
     println!("credential.source={}", report.credential_source);
     println!("temperature={}", report.temperature);
     println!("max_tokens={}", report.max_tokens);
@@ -879,10 +889,14 @@ fn print_model_report(report: &ModelDiagnosticReport) {
             .collect::<Vec<_>>()
             .join(", ");
         println!(
-            "  {}{} kind={:?} models=[{}] api_base={} api_key={}",
+            "  {}{} kind={:?} protocol={} request_url={} credential_provider={} auth={} models=[{}] api_base={} api_key={}",
             provider.name,
             if provider.active { " *" } else { "" },
             provider.kind,
+            provider.request_protocol,
+            provider.request_url.as_deref().unwrap_or("<unknown>"),
+            provider.effective_credential_provider,
+            provider.auth_strategy,
             models,
             provider.api_base.as_deref().unwrap_or("<default>"),
             if provider.has_api_key {
@@ -2581,6 +2595,7 @@ mod tests {
                 message: opend_protocol::Message {
                     role: opend_protocol::MessageRole::User,
                     content: Some(format!("message {index} api_key=sk-secret123456789")),
+                    reasoning_content: None,
                     attachments: Vec::new(),
                     tool_calls: Vec::new(),
                     tool_call_id: None,
