@@ -1,12 +1,13 @@
 import { describe, expect, it, vi, beforeEach } from "vitest";
 import {
   applyRuntimeEvent,
+  createEmptyWorkspace,
   createInitialState,
   getInitialTheme,
   persistTheme,
   workbenchReducer,
 } from "../store";
-import type { RuntimeEvent } from "../types";
+import type { DesktopAppState, RuntimeEvent } from "../types";
 
 describe("workbench state", () => {
   beforeEach(() => {
@@ -23,7 +24,7 @@ describe("workbench state", () => {
       type: "permission_resolved",
       payload: { request_id: "perm-1" },
     };
-    const blocked = applyRuntimeEvent(createInitialState("light"), request);
+    const blocked = applyRuntimeEvent(createEmptyWorkspace(), request);
     expect(blocked.pendingPermission).toEqual(request);
     expect(blocked.activeInspectorTab).toBe("plan");
 
@@ -35,63 +36,96 @@ describe("workbench state", () => {
   it("drops stale permission prompts after a terminal event", () => {
     const request: RuntimeEvent = {
       type: "permission_request",
+      session_id: "session-1",
       payload: { id: "perm-1", action: "write", risk: "write" },
     };
     const blocked = workbenchReducer(createInitialState("light"), {
+      type: "set_selected_session",
+      sessionId: "session-1",
+    });
+    const afterRequest = workbenchReducer(blocked, {
       type: "runtime_event",
       event: request,
     });
-    const stopped = workbenchReducer(blocked, {
+    const stopped = workbenchReducer(afterRequest, {
       type: "runtime_event",
-      event: { type: "cancelled", payload: { message: "Stopped" } },
+      event: {
+        type: "cancelled",
+        session_id: "session-1",
+        payload: { message: "Stopped" },
+      },
     });
     const state = workbenchReducer(createInitialState("light"), {
       type: "set_snapshot",
       snapshot: {
+        session_id: "session-1",
         messages: [],
         checkpoints: [],
         events: [
           request,
-          { type: "cancelled", payload: { message: "Stopped" } },
+          {
+            type: "cancelled",
+            session_id: "session-1",
+            payload: { message: "Stopped" },
+          },
         ],
       },
     });
 
-    expect(stopped.pendingPermission).toBeUndefined();
-    expect(state.pendingPermission).toBeUndefined();
+    expect(stopped.sessionWorkspaces["session-1"]?.pendingPermission).toBeUndefined();
+    expect(state.sessionWorkspaces["session-1"]?.pendingPermission).toBeUndefined();
   });
 
   it("stores visible runtime errors but keeps user cancellation out of the error banner", () => {
     const failed = workbenchReducer(createInitialState("light"), {
+      type: "set_selected_session",
+      sessionId: "session-1",
+    });
+    const afterError = workbenchReducer(failed, {
       type: "runtime_event",
       event: {
         type: "error",
+        session_id: "session-1",
         payload: { envelope: { code: "tool_failed", message: "Tool failed" } },
       },
     });
-    expect(failed.error).toBe("tool_failed: Tool failed");
+    expect(afterError.sessionWorkspaces["session-1"]?.error).toBe(
+      "tool_failed: Tool failed",
+    );
 
-    const cancelled = workbenchReducer(failed, {
+    const cancelled = workbenchReducer(afterError, {
       type: "runtime_event",
-      event: { type: "cancelled", payload: { message: "Stopped" } },
+      event: {
+        type: "cancelled",
+        session_id: "session-1",
+        payload: { message: "Stopped" },
+      },
     });
-    expect(cancelled.error).toBe("");
-    expect(cancelled.errorDiagnostic).toBeUndefined();
-    expect(cancelled.pendingPermission).toBeUndefined();
+    expect(cancelled.sessionWorkspaces["session-1"]?.error).toBe("");
+    expect(
+      cancelled.sessionWorkspaces["session-1"]?.errorDiagnostic,
+    ).toBeUndefined();
+    expect(
+      cancelled.sessionWorkspaces["session-1"]?.pendingPermission,
+    ).toBeUndefined();
 
     const interrupted = workbenchReducer(cancelled, {
       type: "runtime_event",
       event: {
         type: "interrupted",
+        session_id: "session-1",
         payload: { envelope: { code: "model", message: "stream failed" } },
       },
     });
-    expect(interrupted.error).toBe("model: stream failed");
+    expect(interrupted.sessionWorkspaces["session-1"]?.error).toBe(
+      "model: stream failed",
+    );
   });
 
   it("does not restore stale permission prompts when authorization_level is full", () => {
     const request: RuntimeEvent = {
       type: "permission_request",
+      session_id: "session-1",
       payload: { id: "perm-1", action: "write", risk: "write" },
     };
     // Simulate bootstrap with full authorization and an unresolved permission in history.
@@ -109,6 +143,7 @@ describe("workbench state", () => {
         crash_dir: "/tmp/crash",
       } as any,
       snapshot: {
+        session_id: "session-1",
         messages: [],
         checkpoints: [],
         events: [request],
@@ -116,12 +151,13 @@ describe("workbench state", () => {
       sessions: [],
       files: [],
     });
-    expect(state.pendingPermission).toBeUndefined();
+    expect(state.sessionWorkspaces["session-1"]?.pendingPermission).toBeUndefined();
   });
 
   it("restores stale permission prompts when authorization_level is not full", () => {
     const request: RuntimeEvent = {
       type: "permission_request",
+      session_id: "session-1",
       payload: { id: "perm-1", action: "write", risk: "write" },
     };
     const state = workbenchReducer(createInitialState("light"), {
@@ -138,6 +174,7 @@ describe("workbench state", () => {
         crash_dir: "/tmp/crash",
       } as any,
       snapshot: {
+        session_id: "session-1",
         messages: [],
         checkpoints: [],
         events: [request],
@@ -145,7 +182,68 @@ describe("workbench state", () => {
       sessions: [],
       files: [],
     });
-    expect(state.pendingPermission).toEqual(request);
+    expect(state.sessionWorkspaces["session-1"]?.pendingPermission).toEqual(
+      request,
+    );
+  });
+
+  it("does not let app refresh override the user-selected session", () => {
+    const app = {
+      app_name: "OpenD",
+      app_version: "0.1.0",
+      app_identifier: "dev.opend",
+      project_path: "/tmp/project-a",
+      current_session_id: "session-1",
+      active_run: false,
+      model: "test",
+      permission_mode: "ask",
+      authorization_level: "auto",
+      logs_dir: "/tmp/logs",
+      crash_dir: "/tmp/crash",
+    } as DesktopAppState;
+    const selected = workbenchReducer(
+      workbenchReducer(createInitialState("light"), {
+        type: "bootstrap",
+        app,
+        snapshot: {
+          session_id: "session-1",
+          messages: [],
+          checkpoints: [],
+          events: [],
+        },
+        sessions: [],
+        files: [],
+      }),
+      {
+        type: "set_selected_session",
+        sessionId: "session-2",
+        projectPath: "/tmp/project-b",
+      },
+    );
+
+    const afterAppRefresh = workbenchReducer(selected, {
+      type: "set_app",
+      app: {
+        ...app,
+        current_session_id: "session-1",
+      },
+    });
+    const afterRuntimeRefresh = workbenchReducer(afterAppRefresh, {
+      type: "set_runtime_state",
+      app: {
+        ...app,
+        current_session_id: "session-1",
+      },
+      snapshot: {
+        session_id: "session-1",
+        messages: [],
+        checkpoints: [],
+        events: [],
+      },
+    });
+
+    expect(afterAppRefresh.selectedSessionId).toBe("session-2");
+    expect(afterRuntimeRefresh.selectedSessionId).toBe("session-2");
   });
 
   it("uses localStorage theme overrides and persists toggles", () => {
