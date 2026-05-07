@@ -12,6 +12,7 @@ import type { UnlistenFn } from "@tauri-apps/api/event";
 import { api as defaultApi, type ApiClient } from "./ipc";
 import { getInitialLocale, persistLocale, setDocumentLocale, t } from "./i18n";
 import {
+  createEmptyWorkspace,
   createInitialState,
   getSystemTheme,
   hasStoredThemePreference,
@@ -20,10 +21,12 @@ import {
 } from "./store";
 import {
   deriveAgentRunView,
+  derivePermissionReview,
   deriveRunTimeline,
   mergeAssistantTurns,
 } from "./runView";
 import type {
+  AgentRunStatus,
   AuthorizationLevel,
   FileEntry,
   FileReviewState,
@@ -36,6 +39,7 @@ import type {
   LocaleMode,
   PermissionMode,
   RuntimeEvent,
+  SessionSnapshot,
   SessionSummary,
   ThemeMode,
 } from "./types";
@@ -51,7 +55,157 @@ import {
   defaultListenRuntimeEvent,
   type ListenRuntimeEvent,
 } from "./runtimeEvents";
-import { findSessionById } from "./utils";
+import { findSessionById, sessionTitle } from "./utils";
+
+function runtimeEventTargetsCurrentSession(
+  event: RuntimeEvent,
+  currentSessionId?: string,
+): boolean {
+  const sid = event.session_id?.trim();
+  if (!sid) {
+    return true;
+  }
+  if (!currentSessionId) {
+    return true;
+  }
+  return sid === currentSessionId;
+}
+
+function emptyWorkspace() {
+  return createEmptyWorkspace();
+}
+
+function groupSessionsByProject(
+  sessions: SessionSummary[],
+): Record<string, SessionSummary[]> {
+  const grouped: Record<string, SessionSummary[]> = {};
+  for (const session of sessions) {
+    const projectPath = cleanDisplayPath(session.project_path || "");
+    if (!projectPath) {
+      continue;
+    }
+    grouped[projectPath] ??= [];
+    grouped[projectPath].push(session);
+  }
+  for (const list of Object.values(grouped)) {
+    list.sort((a, b) => b.updated_at.localeCompare(a.updated_at));
+  }
+  return grouped;
+}
+
+function mergeSessionsByProject(
+  current: Record<string, SessionSummary[]>,
+  sessions: SessionSummary[],
+): Record<string, SessionSummary[]> {
+  const grouped = groupSessionsByProject(sessions);
+  const refreshedIds = new Set(sessions.map((session) => session.id));
+  const next: Record<string, SessionSummary[]> = {};
+
+  for (const [path, list] of Object.entries(current)) {
+    const displayPath = cleanDisplayPath(path);
+    next[displayPath] = list.filter((session) => !refreshedIds.has(session.id));
+  }
+
+  for (const [path, list] of Object.entries(grouped)) {
+    const displayPath = cleanDisplayPath(path);
+    next[displayPath] = list;
+  }
+
+  return next;
+}
+
+function sessionRunStatus(workspace: ReturnType<typeof emptyWorkspace>): AgentRunStatus {
+  if (workspace.pendingPermission) {
+    return "blocked";
+  }
+  if (workspace.runActive) {
+    return "running";
+  }
+  const view = deriveAgentRunView({
+    messages: workspace.messages,
+    timeline: workspace.timeline,
+    plan: workspace.plan,
+    pendingPermission: workspace.pendingPermission,
+  });
+  return view.status;
+}
+
+function eventRequestId(event: RuntimeEvent): string | undefined {
+  if (event.type === "permission_request") {
+    return (event.payload as { id?: string }).id;
+  }
+  if (event.type === "permission_resolved") {
+    return (event.payload as { request_id?: string }).request_id;
+  }
+  return event.id;
+}
+
+/** Prevents sidebar/bootstrap from wedging indefinitely on a stuck IPC listing. */
+const PROJECT_SESSION_REFRESH_TIMEOUT_MS = 12_000;
+const BOOTSTRAP_TIMEOUT_MS = 12_000;
+const SNAPSHOT_TIMEOUT_MS = 12_000;
+const PROVIDER_SETTINGS_TIMEOUT_MS = 8_000;
+const GIT_STATUS_TIMEOUT_MS = 8_000;
+const ACTION_TIMEOUT_MS = 20_000;
+
+async function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+  let id: ReturnType<typeof window.setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        id = window.setTimeout(
+          () =>
+            reject(
+              new Error(`request timed out after ${ms}ms`),
+            ),
+          ms,
+        );
+      }),
+    ]);
+  } finally {
+    if (id !== undefined) {
+      window.clearTimeout(id);
+    }
+  }
+}
+
+function effectiveProviderSettings(
+  projectSettings?: ProviderSettingsSnapshot,
+  globalSettings?: ProviderSettingsSnapshot,
+): ProviderSettingsSnapshot | undefined {
+  if (!projectSettings) {
+    return globalSettings;
+  }
+  if (!globalSettings) {
+    return projectSettings;
+  }
+  const globalProviders = globalSettings.providers ?? [];
+  const projectProviders = projectSettings.providers ?? [];
+  const projectProviderNames = new Set(
+    projectProviders.map((provider) => provider.name),
+  );
+  const providers = [
+    ...projectProviders,
+    ...globalProviders.filter(
+      (provider) => !projectProviderNames.has(provider.name),
+    ),
+  ];
+  const activeProvider =
+    projectSettings.active_provider ?? globalSettings.active_provider;
+  const activeModel = projectSettings.active_model ?? globalSettings.active_model;
+  return {
+    ...globalSettings,
+    ...projectSettings,
+    active_provider: activeProvider,
+    active_model: activeModel,
+    context: {
+      ...globalSettings.context,
+      ...projectSettings.context,
+    },
+    providers,
+  };
+}
 
 interface WorkbenchControllerOptions {
   api?: ApiClient;
@@ -65,10 +219,6 @@ export function useWorkbenchController({
   const [state, dispatch] = useReducer(workbenchReducer, undefined, () =>
     createInitialState(),
   );
-  const [composerValue, setComposerValue] = useState("");
-  const [pendingAttachments, setPendingAttachments] = useState<
-    PendingAttachment[]
-  >([]);
   const [fileDraft, setFileDraft] = useState("");
   const [modelDraft, setModelDraft] = useState("");
   const [permissionDraft, setPermissionDraft] = useState<PermissionMode>("ask");
@@ -81,6 +231,8 @@ export function useWorkbenchController({
   const [modelSettingsScope, setModelSettingsScope] =
     useState<ModelSettingsScope>("global");
   const [modelSettings, setModelSettings] =
+    useState<ProviderSettingsSnapshot>();
+  const [workbenchModelSettings, setWorkbenchModelSettings] =
     useState<ProviderSettingsSnapshot>();
   const [modelSettingsResult, setModelSettingsResult] = useState("");
   const [modelSettingsTestResult, setModelSettingsTestResult] =
@@ -96,11 +248,6 @@ export function useWorkbenchController({
   const [sidebarExpanded, setSidebarExpanded] = useState<
     Record<string, boolean>
   >({});
-  const [streamingText, setStreamingText] = useState("");
-  const [runActive, setRunActive] = useState(false);
-  const [displayedPermission, setDisplayedPermission] = useState<
-    RuntimeEvent | undefined
-  >();
   const [sidebarWidth, setSidebarWidth] = useState(260);
   const sidebarDragRef = useRef<{
     startX: number;
@@ -108,18 +255,37 @@ export function useWorkbenchController({
     _nextWidth?: number;
   } | null>(null);
   const stateRef = useRef(state);
+  const pendingLegacyEventsRef = useRef<RuntimeEvent[]>([]);
   const composerRef = useRef<HTMLTextAreaElement>(null);
   const chatScrollRef = useRef<HTMLDivElement>(null);
   const chatStickToBottomRef = useRef(true);
-  const runView = useMemo(() => deriveAgentRunView(state), [state, locale]);
+  const selectedSessionId =
+    state.selectedSessionId ?? state.app?.current_session_id;
+  const currentWorkspace =
+    (selectedSessionId && state.sessionWorkspaces[selectedSessionId]) ||
+    emptyWorkspace();
+  const composerValue = currentWorkspace.composerDraft;
+  const pendingAttachments = currentWorkspace.pendingAttachments;
+  const streamingText = currentWorkspace.streamingText;
+  const runView = useMemo(
+    () =>
+      deriveAgentRunView({
+        messages: currentWorkspace.messages,
+        timeline: currentWorkspace.timeline,
+        plan: currentWorkspace.plan,
+        pendingPermission: currentWorkspace.pendingPermission,
+      }),
+    [currentWorkspace, locale],
+  );
   const sessionHasActiveRun =
-    state.app?.active_run ??
-    ["running", "planning", "blocked"].includes(runView.status);
+    Boolean(state.app?.active_run) ||
+    currentWorkspace.runActive ||
+    Boolean(currentWorkspace.pendingPermission);
   const interactionBusy =
     state.busy || submittingMessage || sessionHasActiveRun;
   const timelineItems = useMemo(
-    () => deriveRunTimeline(state.timeline),
-    [state.timeline, locale],
+    () => deriveRunTimeline(currentWorkspace.timeline),
+    [currentWorkspace.timeline, locale],
   );
   const emptyRunView = useMemo(
     () => deriveAgentRunView({ messages: [], timeline: [] }),
@@ -127,8 +293,8 @@ export function useWorkbenchController({
   );
   const visibleMessages = useMemo(() => {
     if (draftTask) return [];
-    const conversation = state.messages.filter(isConversationMessage);
-    if (runActive) {
+    const conversation = currentWorkspace.messages.filter(isConversationMessage);
+    if (currentWorkspace.runActive) {
       let lastUserIdx = -1;
       for (let i = conversation.length - 1; i >= 0; i--) {
         if (conversation[i].role === "user") {
@@ -142,54 +308,139 @@ export function useWorkbenchController({
       return [];
     }
     return mergeAssistantTurns(conversation);
-  }, [draftTask, state.messages, runActive]);
+  }, [draftTask, currentWorkspace.messages, currentWorkspace.runActive]);
   const visibleRunView = draftTask ? emptyRunView : runView;
-  const visiblePlan = draftTask ? undefined : state.plan;
+  const visiblePlan = draftTask ? undefined : currentWorkspace.plan;
   const visibleTimelineItems = draftTask ? [] : timelineItems;
-  const visiblePendingPermission = draftTask ? undefined : displayedPermission;
-  const activeProjectPath = state.app?.project_path ?? "";
+  const visiblePendingPermission = draftTask
+    ? undefined
+    : currentWorkspace.pendingPermission;
+  const activeProjectPath =
+    selectedSessionId
+      ? findSessionById(projectSessionsByPath, selectedSessionId)?.project_path ??
+        state.app?.project_path ??
+        ""
+      : state.app?.project_path ?? "";
   const fileReview = useMemo<FileReviewState>(
     () => ({
-      path: state.currentFile,
+      path: currentWorkspace.currentFile,
       draft: fileDraft,
-      hash: state.fileHash,
-      diff: state.diffText,
-      dirty: state.currentFile.length > 0 && fileDraft !== state.fileContent,
+      hash: currentWorkspace.fileHash,
+      diff: currentWorkspace.diffText,
+      dirty:
+        currentWorkspace.currentFile.length > 0 &&
+        fileDraft !== currentWorkspace.fileContent,
       saving: state.busy,
-      error: state.error.toLowerCase().includes("hash") ? state.error : "",
+      error: currentWorkspace.error.toLowerCase().includes("hash")
+        ? currentWorkspace.error
+        : "",
     }),
     [
       fileDraft,
-      state.currentFile,
-      state.diffText,
-      state.fileContent,
-      state.fileHash,
+      currentWorkspace.currentFile,
+      currentWorkspace.diffText,
+      currentWorkspace.fileContent,
+      currentWorkspace.fileHash,
       state.busy,
-      state.error,
+      currentWorkspace.error,
     ],
+  );
+  const sessionRunStatuses = useMemo(() => {
+    const statuses: Record<string, AgentRunStatus> = {};
+    for (const [sessionId, workspace] of Object.entries(state.sessionWorkspaces)) {
+      const status = sessionRunStatus(workspace);
+      if (["running", "planning", "blocked"].includes(status)) {
+        statuses[sessionId] = status;
+      }
+    }
+    return statuses;
+  }, [state.sessionWorkspaces, locale]);
+  const globalPendingPermissions = useMemo(
+    () =>
+      state.globalPendingPermissions.map((item) => {
+        const session =
+          (item.sessionId &&
+            (findSessionById(projectSessionsByPath, item.sessionId) ??
+              state.sessions.find((candidate) => candidate.id === item.sessionId))) ||
+          undefined;
+        return {
+          requestId: item.requestId,
+          sessionId: item.sessionId,
+          sessionTitle: session ? sessionTitle(session) : t("session"),
+          projectPath: session?.project_path ?? "",
+          review: derivePermissionReview(item.event),
+        };
+      }),
+    [
+      state.globalPendingPermissions,
+      projectSessionsByPath,
+      state.sessions,
+      locale,
+    ],
+  );
+
+  const setCurrentComposerValue = useCallback(
+    (value: string) => {
+      dispatch({ type: "set_composer", sessionId: selectedSessionId, value });
+    },
+    [selectedSessionId],
+  );
+
+  const setCurrentPendingAttachments = useCallback(
+    (attachments: PendingAttachment[]) => {
+      dispatch({
+        type: "set_pending_attachments",
+        sessionId: selectedSessionId,
+        attachments,
+      });
+    },
+    [selectedSessionId],
   );
 
   useEffect(() => {
     stateRef.current = state;
   }, [state]);
 
-  // Debounce the permission dialog by 100 ms so that auto-resolved permissions
-  // (which emit request+resolved within a few ms) never cause a visible flicker.
-  // Only genuine Ask-mode prompts — where the backend blocks for user input —
-  // will still be present after the timer fires.
   useEffect(() => {
-    const event = state.pendingPermission;
-    if (!event) {
-      setDisplayedPermission(undefined);
+    const currentSessionId =
+      state.selectedSessionId ?? state.app?.current_session_id;
+    if (!currentSessionId || pendingLegacyEventsRef.current.length === 0) {
       return;
     }
-    const id = window.setTimeout(() => {
-      if (stateRef.current.pendingPermission === event) {
-        setDisplayedPermission(event);
-      }
-    }, 100);
-    return () => window.clearTimeout(id);
-  }, [state.pendingPermission]);
+    const queued = pendingLegacyEventsRef.current;
+    pendingLegacyEventsRef.current = [];
+    for (const event of queued) {
+      void handleRuntimeEvent({
+        ...event,
+        session_id: currentSessionId,
+      });
+    }
+  }, [state.selectedSessionId, state.app?.current_session_id]);
+
+  const hydrateWorkbenchModelProviders = useCallback(async () => {
+    let globalSettings: ProviderSettingsSnapshot | undefined;
+    try {
+      globalSettings = await withTimeout(
+        api.getProviderSettings("global"),
+        PROVIDER_SETTINGS_TIMEOUT_MS,
+      );
+    } catch {
+      // No project loaded or project-scope config unavailable — fall through.
+    }
+    try {
+      const projectSettings = await withTimeout(
+        api.getProviderSettings("project"),
+        PROVIDER_SETTINGS_TIMEOUT_MS,
+      );
+      setWorkbenchModelSettings(
+        effectiveProviderSettings(projectSettings, globalSettings),
+      );
+      return;
+    } catch {
+      setWorkbenchModelSettings(globalSettings);
+    }
+  }, [api]);
+
   useEffect(() => {
     setDocumentLocale(locale);
   }, [locale]);
@@ -221,47 +472,112 @@ export function useWorkbenchController({
   useEffect(() => {
     let unlisten: UnlistenFn | undefined;
     let disposed = false;
-    void runAction(async () => {
-      const [app, sessions, files, snapshot] = await Promise.all([
-        api.getAppState(),
-        api.listSessions(),
-        api.listFiles("."),
-        api.getSessionSnapshot(),
-      ]);
-      dispatch({
-        type: "bootstrap",
-        app,
-        sessions,
-        files,
-        snapshot,
-      });
-      // Select the backend's startup project so the UI can function,
-      // but do NOT register it in the sidebar — the sidebar should only
-      // show projects the user deliberately opened.
-      selectProject(app.project_path, sessions);
-      await refreshKnownProjectSessions(
-        app.project_path,
-        sessions,
-        projectRegistry,
-      );
-      setModelDraft(app.model);
-      setPermissionDraft(app.permission_mode);
-      setAuthorizationDraft(app.authorization_level);
-      try {
-        setModelSettings(await api.getProviderSettings("global"));
-      } catch {
-        // ignore
-      }
-      await refreshGitStatus();
-      const nextUnlisten = await listenRuntimeEvent((event) => {
+
+    void (async () => {
+      dispatch({ type: "set_busy", busy: true });
+      dispatch({ type: "clear_error" });
+
+      void listenRuntimeEvent((event) => {
         handleRuntimeEvent(event.payload);
-      });
-      if (disposed) {
-        nextUnlisten();
-      } else {
-        unlisten = nextUnlisten;
+      })
+        .then((nextUnlisten) => {
+          if (disposed) {
+            nextUnlisten();
+          } else {
+            unlisten = nextUnlisten;
+          }
+        })
+        .catch(async (error) => {
+          if (disposed) return;
+          dispatch({ type: "set_error", error });
+          await explainError(error);
+        });
+
+      try {
+        const app = await withTimeout(api.getAppState(), BOOTSTRAP_TIMEOUT_MS);
+        if (disposed) return;
+        dispatch({ type: "set_app", app });
+        selectProject(app.project_path);
+        setModelDraft(app.model);
+        setPermissionDraft(app.permission_mode);
+        setAuthorizationDraft(app.authorization_level);
+        dispatch({ type: "set_busy", busy: false });
+
+        const sessionsPromise = withTimeout(
+          api.listSessions(),
+          BOOTSTRAP_TIMEOUT_MS,
+        )
+          .then((sessions) => {
+            if (disposed) return sessions;
+            dispatch({ type: "set_sessions", sessions });
+            selectProject(app.project_path, sessions);
+            void refreshKnownProjectSessions(
+              app.project_path,
+              sessions,
+              projectRegistry,
+            ).catch(() => {});
+            return sessions;
+          })
+          .catch(async (error) => {
+            if (!disposed) {
+              dispatch({ type: "set_error", error });
+              await explainError(error);
+            }
+            return [] as SessionSummary[];
+          });
+
+        const filesPromise = withTimeout(
+          api.listFiles(".", app.current_session_id),
+          BOOTSTRAP_TIMEOUT_MS,
+        )
+          .then((files) => {
+            if (!disposed) {
+              dispatch({
+                type: "set_files",
+                sessionId: app.current_session_id,
+                files,
+                currentDirectory: ".",
+              });
+            }
+            return files;
+          })
+          .catch(async (error) => {
+            if (!disposed) {
+              dispatch({ type: "set_error", error });
+              await explainError(error);
+            }
+            return [] as FileEntry[];
+          });
+
+        const snapshotPromise = refreshSnapshot(
+          app.current_session_id,
+          {
+          reportError: true,
+          messagePrefix: t("snapshotRefreshTimeout"),
+          },
+        );
+
+        await Promise.allSettled([sessionsPromise, filesPromise, snapshotPromise]);
+        if (app.current_session_id && !app.active_run) {
+          dispatch({ type: "clear_permission", sessionId: app.current_session_id });
+        }
+        await hydrateWorkbenchModelProviders();
+        await refreshGitStatus();
+      } catch (error) {
+        dispatch({ type: "set_error", error });
+        await explainError(error);
+        const message = error instanceof Error ? error.message : String(error);
+        if (message.toLowerCase().includes("hash")) {
+          dispatch({
+            type: "set_error",
+            error: new Error(`${t("externalChange")} ${message}`),
+          });
+        }
+      } finally {
+        dispatch({ type: "set_busy", busy: false });
       }
-    });
+    })();
+
     return () => {
       disposed = true;
       unlisten?.();
@@ -269,8 +585,8 @@ export function useWorkbenchController({
   }, []);
 
   useEffect(() => {
-    setFileDraft(state.fileContent);
-  }, [state.currentFile, state.fileContent]);
+    setFileDraft(currentWorkspace.fileContent);
+  }, [currentWorkspace.currentFile, currentWorkspace.fileContent]);
 
   const handleChatScroll = useCallback(
     (event: React.UIEvent<HTMLDivElement>) => {
@@ -287,19 +603,40 @@ export function useWorkbenchController({
   }, [visibleMessages, streamingText]);
 
   async function handleRuntimeEvent(event: RuntimeEvent) {
+    const currentSessionId =
+      stateRef.current.selectedSessionId ?? stateRef.current.app?.current_session_id;
+    const eventSessionId = event.session_id?.trim();
+    if (!eventSessionId && !currentSessionId) {
+      const requestId = eventRequestId(event);
+      if (requestId) {
+        pendingLegacyEventsRef.current = pendingLegacyEventsRef.current.filter(
+          (queued) => eventRequestId(queued) !== requestId,
+        );
+      }
+      pendingLegacyEventsRef.current.push(event);
+      return;
+    }
+    const targetSessionId = eventSessionId || currentSessionId;
+    invalidateSnapshot(targetSessionId);
     // text_delta events are handled entirely by local streamingText state.
     // Dispatching them to the reducer creates a new state.timeline array on
     // every token (~20/s), causing the entire component tree to re-render.
     if (event.type === "text_delta") {
       const payload = event.payload as { text?: string };
-      if (payload.text) setStreamingText((prev) => prev + payload.text);
+      if (payload.text) {
+        dispatch({
+          type: "append_streaming_text",
+          sessionId: targetSessionId,
+          text: payload.text,
+        });
+      }
       return;
     }
     dispatch({ type: "runtime_event", event });
     if (event.type === "run_started") {
       setSubmittingMessage(false);
-      setRunActive(true);
-      await refreshRuntimeState();
+      dispatch({ type: "set_run_active", sessionId: targetSessionId, active: true });
+      await refreshRuntimeState(targetSessionId);
     }
     if (event.type === "permission_request") {
       setSubmittingMessage(false);
@@ -313,18 +650,21 @@ export function useWorkbenchController({
         "file_change",
       ].includes(event.type)
     ) {
-      await refreshSnapshot();
+      await refreshSnapshot(targetSessionId);
     }
     if (event.type === "file_change") {
-      await refreshFiles(stateRef.current.currentDirectory);
+      const workspace =
+        (targetSessionId &&
+          stateRef.current.sessionWorkspaces[targetSessionId]) ||
+        emptyWorkspace();
+      await refreshFiles(workspace.currentDirectory, targetSessionId);
     }
     if (["error", "interrupted", "cancelled", "done"].includes(event.type)) {
-      setRunActive(false);
-      setStreamingText("");
+      dispatch({ type: "clear_transient_run_state", sessionId: targetSessionId });
       if (["error", "interrupted"].includes(event.type)) {
         await explainErrorFromEvent(event);
       }
-      await refreshRuntimeState();
+      await refreshRuntimeState(targetSessionId);
     }
   }
 
@@ -332,7 +672,7 @@ export function useWorkbenchController({
     dispatch({ type: "set_busy", busy: true });
     dispatch({ type: "clear_error" });
     try {
-      await action();
+      await withTimeout(action(), ACTION_TIMEOUT_MS);
     } catch (error) {
       dispatch({ type: "set_error", error });
       await explainError(error);
@@ -375,26 +715,71 @@ export function useWorkbenchController({
     );
   }
 
-  async function refreshSnapshot() {
-    dispatch({
-      type: "set_snapshot",
-      snapshot: await api.getSessionSnapshot(),
-    });
+  const snapshotRequestSeq = useRef<Record<string, number>>({});
+
+  function invalidateSnapshot(sessionId: string | undefined) {
+    if (!sessionId) return;
+    snapshotRequestSeq.current[sessionId] =
+      (snapshotRequestSeq.current[sessionId] ?? 0) + 1;
   }
 
-  async function refreshRuntimeState() {
-    const [app, snapshot] = await Promise.all([
-      api.getAppState(),
-      api.getSessionSnapshot(),
-    ]);
-    // Single atomic dispatch avoids two consecutive render passes.
-    dispatch({ type: "set_runtime_state", app, snapshot });
+  async function refreshSnapshot(
+    sessionId = selectedSessionId,
+    options?: {
+    reportError?: boolean;
+    messagePrefix?: string;
+  }): Promise<SessionSnapshot | undefined> {
+    if (!sessionId) {
+      return undefined;
+    }
+    const requestId = (snapshotRequestSeq.current[sessionId] ?? 0) + 1;
+    snapshotRequestSeq.current[sessionId] = requestId;
+    try {
+      const snapshot = await withTimeout(
+        api.getSessionSnapshot(sessionId),
+        SNAPSHOT_TIMEOUT_MS,
+      );
+      if (
+        snapshot.session_id !== sessionId ||
+        snapshotRequestSeq.current[sessionId] !== requestId
+      ) {
+        return snapshot;
+      }
+      dispatch({
+        type: "set_snapshot",
+        snapshot,
+      });
+      return snapshot;
+    } catch (error) {
+      if (options?.reportError) {
+        const message = error instanceof Error ? error.message : String(error);
+        const display = options.messagePrefix
+          ? new Error(`${options.messagePrefix}: ${message}`)
+          : error;
+        dispatch({ type: "set_error", error: display });
+        await explainError(display);
+      }
+      return undefined;
+    }
   }
 
-  async function refreshFiles(path = state.currentDirectory) {
+  async function refreshRuntimeState(sessionId = selectedSessionId) {
+    const app = await api.getAppState();
+    dispatch({ type: "set_app", app });
+    await refreshSnapshot(sessionId);
+    if (sessionId && app.current_session_id === sessionId && !app.active_run) {
+      dispatch({ type: "clear_permission", sessionId });
+    }
+  }
+
+  async function refreshFiles(
+    path = currentWorkspace.currentDirectory,
+    sessionId = selectedSessionId,
+  ) {
     dispatch({
       type: "set_files",
-      files: await api.listFiles(path),
+      sessionId,
+      files: await api.listFiles(path, sessionId),
       currentDirectory: path,
     });
   }
@@ -423,10 +808,11 @@ export function useWorkbenchController({
       return [entry, ...current].slice(0, 12);
     });
     if (sessions) {
-      setProjectSessionsByPath((current) => ({
-        ...current,
-        [displayPath]: sessions,
-      }));
+      setProjectSessionsByPath((current) => {
+        const next = mergeSessionsByProject(current, sessions);
+        next[displayPath] ??= current[displayPath] ?? [];
+        return next;
+      });
     }
     if (select) {
       setSelectedProjectPath(displayPath);
@@ -442,10 +828,11 @@ export function useWorkbenchController({
     const displayPath = cleanDisplayPath(path);
     setSelectedProjectPath(displayPath);
     if (sessions) {
-      setProjectSessionsByPath((current) => ({
-        ...current,
-        [displayPath]: sessions,
-      }));
+      setProjectSessionsByPath((current) => {
+        const next = mergeSessionsByProject(current, sessions);
+        next[displayPath] ??= current[displayPath] ?? [];
+        return next;
+      });
     }
   }
 
@@ -456,6 +843,7 @@ export function useWorkbenchController({
   ) {
     // Deduplicate by normalized key — the same directory may appear with
     // different representations (UNC prefix, case, trailing slash).
+    const activeGrouped = groupSessionsByProject(activeSessions);
     const seen = new Set<string>();
     const uniquePaths: string[] = [];
     const allRaw = [...knownProjects.map((p) => p.path), activePath].filter(
@@ -472,12 +860,16 @@ export function useWorkbenchController({
     const entries = await Promise.all(
       uniquePaths.map(async (path) => {
         if (normalizeProjectPath(path) === normalizeProjectPath(activePath)) {
-          return [path, activeSessions] as const;
+          return [path, activeGrouped[path] ?? []] as const;
         }
         try {
-          return [path, await api.listProjectSessions(path)] as const;
+          const list = await withTimeout(
+            api.listProjectSessions(path),
+            PROJECT_SESSION_REFRESH_TIMEOUT_MS,
+          );
+          return [path, list] as const;
         } catch {
-          return undefined;
+          return [path, [] as SessionSummary[]] as const;
         }
       }),
     );
@@ -501,8 +893,11 @@ export function useWorkbenchController({
     )
       return false;
     await api.openProject(targetPath);
-    dispatch({ type: "clear_review_state" });
     return true;
+  }
+
+  function shouldActivateSelectedProjectForDraft() {
+    return draftTask || !stateRef.current.app?.current_session_id;
   }
 
   async function resumeSession(id: string) {
@@ -514,18 +909,43 @@ export function useWorkbenchController({
     await runAction(async () => {
       await activateProjectIfNeeded(session?.project_path);
       await api.resumeSession(id);
-      const [app, snapshot, sessions] = await Promise.all([
+      const [app, sessions] = await Promise.all([
         api.getAppState(),
-        api.getSessionSnapshot(),
         api.listSessions(),
       ]);
       dispatch({ type: "set_app", app });
-      dispatch({ type: "set_snapshot", snapshot });
       dispatch({ type: "set_sessions", sessions });
-      rememberProject(app.project_path, sessions, true);
+      setProjectSessionsByPath((current) =>
+        mergeSessionsByProject(current, sessions),
+      );
+      const selectedSession =
+        sessions.find((item) => item.id === id) ??
+        findSessionById(projectSessionsByPath, id);
+      dispatch({
+        type: "set_selected_session",
+        sessionId: id,
+        projectPath:
+          selectedSession?.project_path ??
+          session?.project_path ??
+          app.project_path,
+      });
+      rememberProject(
+        selectedSession?.project_path ??
+          session?.project_path ??
+          app.project_path,
+        sessions,
+        true,
+      );
       setModelDraft(app.model);
       setPermissionDraft(app.permission_mode);
       setDraftTask(false);
+      await refreshSnapshot(id, {
+        reportError: true,
+        messagePrefix: t("snapshotRefreshTimeout"),
+      });
+      await refreshFiles(".", id);
+      await refreshGitStatus(id);
+      await hydrateWorkbenchModelProviders();
     });
   }
 
@@ -536,9 +956,13 @@ export function useWorkbenchController({
       const sessions = await api.listSessions();
       dispatch({ type: "set_sessions", sessions });
       setProjectSessionsByPath((current) => {
-        const next = { ...current };
-        for (const [path, list] of Object.entries(current)) {
-          next[path] = list.filter((s) => s.id !== id);
+        const grouped = groupSessionsByProject(sessions);
+        const next: Record<string, SessionSummary[]> = {};
+        for (const path of Object.keys(current)) {
+          next[path] = grouped[path] ?? [];
+        }
+        for (const [path, list] of Object.entries(grouped)) {
+          next[path] = list;
         }
         return next;
       });
@@ -572,52 +996,73 @@ export function useWorkbenchController({
     setSettingsPageOpen(false);
     await runAction(async () => {
       if (file.directory) {
-        await refreshFiles(file.path);
+        await refreshFiles(file.path, selectedSessionId);
         return;
       }
-      const content = await api.readFile(file.path);
+      const content = await api.readFile(file.path, selectedSessionId);
       dispatch({
         type: "set_file",
+        sessionId: selectedSessionId,
         path: content.path,
         content: content.content,
         hash: content.hash,
       });
-      dispatch({ type: "set_inspector_tab", tab: "changes" });
+      dispatch({
+        type: "set_inspector_tab",
+        sessionId: selectedSessionId,
+        tab: "changes",
+      });
     });
   }
 
   async function previewDiff() {
-    if (!state.currentFile) return;
+    if (!currentWorkspace.currentFile) return;
     await runAction(async () => {
       const result = await api.previewMutation({
-        path: state.currentFile,
+        path: currentWorkspace.currentFile,
         mutation: { kind: "write", content: fileDraft },
-        expected_hash: state.fileHash || undefined,
+        expected_hash: currentWorkspace.fileHash || undefined,
         context_lines: 3,
+      }, selectedSessionId);
+      dispatch({
+        type: "set_diff",
+        sessionId: selectedSessionId,
+        diffText: result.diff,
       });
-      dispatch({ type: "set_diff", diffText: result.diff });
-      dispatch({ type: "set_inspector_tab", tab: "changes" });
+      dispatch({
+        type: "set_inspector_tab",
+        sessionId: selectedSessionId,
+        tab: "changes",
+      });
     });
   }
 
   async function saveFile() {
-    if (!state.currentFile) return;
+    if (!currentWorkspace.currentFile) return;
     await runAction(async () => {
       const result = await api.applyMutation({
-        path: state.currentFile,
+        path: currentWorkspace.currentFile,
         mutation: { kind: "write", content: fileDraft },
-        expected_hash: state.fileHash || undefined,
+        expected_hash: currentWorkspace.fileHash || undefined,
         context_lines: 3,
+      }, selectedSessionId);
+      dispatch({
+        type: "set_diff",
+        sessionId: selectedSessionId,
+        diffText: result.preview.diff,
       });
-      dispatch({ type: "set_diff", diffText: result.preview.diff });
-      const content = await api.readFile(state.currentFile);
+      const content = await api.readFile(
+        currentWorkspace.currentFile,
+        selectedSessionId,
+      );
       dispatch({
         type: "set_file",
+        sessionId: selectedSessionId,
         path: content.path,
         content: content.content,
         hash: content.hash,
       });
-      await refreshSnapshot();
+      await refreshSnapshot(selectedSessionId);
     });
   }
 
@@ -693,25 +1138,44 @@ export function useWorkbenchController({
       return;
     }
     chatStickToBottomRef.current = true;
-    setComposerValue("");
-    setStreamingText("");
-    setRunActive(false);
+    dispatch({ type: "set_composer", sessionId: selectedSessionId, value: "" });
+    dispatch({
+      type: "clear_transient_run_state",
+      sessionId: selectedSessionId,
+    });
     dispatch({ type: "clear_error" });
     setSubmittingMessage(true);
     try {
-      await activateProjectIfNeeded(selectedProjectPath);
-      if (draftTask || !stateRef.current.app?.current_session_id) {
-        await api.newSession();
+      let targetSessionId = selectedSessionId ?? stateRef.current.app?.current_session_id;
+      const switched = shouldActivateSelectedProjectForDraft()
+        ? await activateProjectIfNeeded(selectedProjectPath)
+        : false;
+      if (switched) {
+        await hydrateWorkbenchModelProviders();
       }
+      if (draftTask || !targetSessionId) {
+        targetSessionId = await api.newSession();
+      dispatch({
+        type: "set_selected_session",
+        sessionId: targetSessionId,
+        projectPath:
+          selectedProjectPath || stateRef.current.app?.project_path || "",
+      });
+      dispatch({ type: "set_composer", sessionId: targetSessionId, value: "" });
+    }
       const attachments = pendingAttachments.map((attachment) => ({
         path: attachment.path,
       }));
       if (attachments.length > 0) {
-        await api.sendMessage(message, attachments);
+        await api.sendMessage(message, attachments, targetSessionId);
       } else {
-        await api.sendMessage(message);
+        await api.sendMessage(message, [], targetSessionId);
       }
-      setPendingAttachments([]);
+      dispatch({
+        type: "set_pending_attachments",
+        sessionId: targetSessionId,
+        attachments: [],
+      });
       // Drop draftTask immediately so that permission dialogs emitted by the
       // agent (which starts running on the backend as soon as sendMessage returns)
       // are visible without waiting for the trailing getAppState/listSessions round-trips.
@@ -722,14 +1186,36 @@ export function useWorkbenchController({
       ]);
       dispatch({ type: "set_app", app });
       dispatch({ type: "set_sessions", sessions });
-      rememberProject(app.project_path, sessions, true);
+      setProjectSessionsByPath((current) =>
+        mergeSessionsByProject(current, sessions),
+      );
+      const selectedSession =
+        sessions.find((item) => item.id === targetSessionId) ??
+        findSessionById(projectSessionsByPath, targetSessionId ?? "");
+      dispatch({
+        type: "set_selected_session",
+        sessionId: targetSessionId,
+        projectPath:
+          selectedSession?.project_path ??
+          app.project_path,
+      });
+      rememberProject(
+        selectedSession?.project_path ?? app.project_path,
+        sessions,
+        true,
+      );
       setModelDraft(app.model);
       setPermissionDraft(app.permission_mode);
+      void refreshSnapshot(targetSessionId).catch(() => {});
     } catch (error) {
       if (isActiveRunError(error)) {
-        setComposerValue(message);
-        await refreshSnapshot();
-        await refreshRuntimeState();
+        dispatch({
+          type: "set_composer",
+          sessionId: selectedSessionId,
+          value: message,
+        });
+        await refreshSnapshot(selectedSessionId, { reportError: true });
+        await refreshRuntimeState(selectedSessionId);
         return;
       }
       dispatch({ type: "set_error", error });
@@ -754,24 +1240,22 @@ export function useWorkbenchController({
   }
 
   function addPendingAttachments(attachments: PendingAttachment[]) {
-    setPendingAttachments((current) => {
-      const next = [...current];
-      for (const attachment of attachments) {
-        if (
-          !attachment.path ||
-          next.some((item) => item.path === attachment.path)
-        ) {
-          continue;
-        }
-        next.push(attachment);
+    const next = [...pendingAttachments];
+    for (const attachment of attachments) {
+      if (
+        !attachment.path ||
+        next.some((item) => item.path === attachment.path)
+      ) {
+        continue;
       }
-      return next.slice(0, 10);
-    });
+      next.push(attachment);
+    }
+    setCurrentPendingAttachments(next.slice(0, 10));
   }
 
   function removePendingAttachment(path: string) {
-    setPendingAttachments((current) =>
-      current.filter((attachment) => attachment.path !== path),
+    setCurrentPendingAttachments(
+      pendingAttachments.filter((attachment) => attachment.path !== path),
     );
   }
 
@@ -795,28 +1279,59 @@ export function useWorkbenchController({
     dispatch({ type: "clear_error" });
     setSubmittingMessage(true);
     try {
-      await activateProjectIfNeeded(selectedProjectPath);
-      if (draftTask || !stateRef.current.app?.current_session_id) {
-        await api.newSession();
+      let targetSessionId = selectedSessionId ?? stateRef.current.app?.current_session_id;
+      const switched = shouldActivateSelectedProjectForDraft()
+        ? await activateProjectIfNeeded(selectedProjectPath)
+        : false;
+      if (switched) {
+        await hydrateWorkbenchModelProviders();
       }
-      await api.sendMessage(message);
+      if (draftTask || !targetSessionId) {
+        targetSessionId = await api.newSession();
+        dispatch({
+          type: "set_selected_session",
+          sessionId: targetSessionId,
+          projectPath:
+            selectedProjectPath || stateRef.current.app?.project_path || "",
+        });
+      }
+      await api.sendMessage(message, [], targetSessionId);
       // Drop draftTask immediately so permission dialogs are visible right away.
       setDraftTask(false);
-      const [app, snapshot, sessions] = await Promise.all([
+      const [app, sessions] = await Promise.all([
         api.getAppState(),
-        api.getSessionSnapshot(),
         api.listSessions(),
       ]);
       dispatch({ type: "set_app", app });
-      dispatch({ type: "set_snapshot", snapshot });
       dispatch({ type: "set_sessions", sessions });
-      rememberProject(app.project_path, sessions, true);
+      setProjectSessionsByPath((current) =>
+        mergeSessionsByProject(current, sessions),
+      );
+      const selectedSession =
+        sessions.find((item) => item.id === targetSessionId) ??
+        findSessionById(projectSessionsByPath, targetSessionId ?? "");
+      dispatch({
+        type: "set_selected_session",
+        sessionId: targetSessionId,
+        projectPath:
+          selectedSession?.project_path ??
+          app.project_path,
+      });
+      rememberProject(
+        selectedSession?.project_path ?? app.project_path,
+        sessions,
+        true,
+      );
       setModelDraft(app.model);
       setPermissionDraft(app.permission_mode);
+      await refreshSnapshot(targetSessionId, {
+        reportError: true,
+        messagePrefix: t("snapshotRefreshTimeout"),
+      });
     } catch (error) {
       if (isActiveRunError(error)) {
-        await refreshSnapshot();
-        await refreshRuntimeState();
+        await refreshSnapshot(selectedSessionId, { reportError: true });
+        await refreshRuntimeState(selectedSessionId);
         return;
       }
       dispatch({ type: "set_error", error });
@@ -827,50 +1342,69 @@ export function useWorkbenchController({
   }
 
   async function stopGeneration() {
-    const currentRunView = deriveAgentRunView(stateRef.current);
+    const snapshot = stateRef.current;
+    const app = snapshot.app;
+    const currentSessionId =
+      selectedSessionId ?? snapshot.selectedSessionId ?? app?.current_session_id;
+    const workspace =
+      (currentSessionId && snapshot.sessionWorkspaces[currentSessionId]) ||
+      emptyWorkspace();
+    const currentRunView = deriveAgentRunView({
+      messages: workspace.messages,
+      timeline: workspace.timeline,
+      plan: workspace.plan,
+      pendingPermission: workspace.pendingPermission,
+    });
     const shouldMarkCancelled =
-      Boolean(stateRef.current.app?.active_run) ||
+      Boolean(app?.active_run) ||
       ["running", "planning", "blocked"].includes(currentRunView.status);
-    // Optimistically clear local streaming state so the UI responds instantly.
-    setStreamingText("");
-    setRunActive(false);
-    dispatch({ type: "clear_permission" });
+    dispatch({
+      type: "clear_transient_run_state",
+      sessionId: currentSessionId,
+    });
+    dispatch({ type: "clear_permission", sessionId: currentSessionId });
     if (shouldMarkCancelled) {
       dispatch({
         type: "runtime_event",
         event: {
           type: "cancelled",
           timestamp: new Date().toISOString(),
+          ...(currentSessionId ? { session_id: currentSessionId } : {}),
           payload: { message: t("runtimeCancelled") },
         },
       });
     }
-    // Fire-and-forget: the backend cancellation is non-blocking so the user
-    // sees immediate feedback. If the IPC call hangs, the optimistic UI state
-    // is already correct.
-    api.stopGeneration().catch(() => {});
-    // Refresh in the background — don't block the caller.
-    refreshRuntimeState().catch(() => {});
+    invalidateSnapshot(currentSessionId);
+    api.stopGeneration(currentSessionId)
+      .then(async () => {
+        invalidateSnapshot(currentSessionId);
+        await refreshRuntimeState(currentSessionId);
+      })
+      .catch(() => {});
   }
 
   async function respondPermission(
     allow: boolean,
     alwaysAllowSession: boolean,
+    requestId?: string,
   ) {
-    const payload = state.pendingPermission?.payload as
-      | { id?: string }
-      | undefined;
-    if (!payload?.id) return;
+    const payload = visiblePendingPermission?.payload as { id?: string } | undefined;
+    const targetRequestId = requestId ?? payload?.id;
+    if (!targetRequestId) return;
     // Use a direct call — runAction is inappropriate here because:
     // 1. It dispatches set_busy/clear_error which interfere with the dialog state.
     // 2. The IPC call is sub-millisecond; busy state is meaningless noise.
     // 3. On failure, the dialog stays open and we show the error without wiping
     //    existing run context.
     try {
-      await api.respondPermission(payload.id!, allow, alwaysAllowSession);
-      dispatch({ type: "clear_permission" });
+      await api.respondPermission(targetRequestId, allow, alwaysAllowSession);
+      const targetSessionId =
+        stateRef.current.globalPendingPermissions.find(
+          (item) => item.requestId === targetRequestId,
+        )?.sessionId ?? selectedSessionId;
+      dispatch({ type: "clear_permission", sessionId: targetSessionId });
     } catch (error) {
-      dispatch({ type: "set_error", error });
+      dispatch({ type: "set_error", sessionId: selectedSessionId, error });
     }
   }
 
@@ -878,25 +1412,29 @@ export function useWorkbenchController({
     const trimmed = goal.trim();
     if (!trimmed) return;
     await runAction(async () => {
-      await api.createTaskPlan(trimmed);
-      await refreshSnapshot();
+      await api.createTaskPlan(trimmed, selectedSessionId);
+      await refreshSnapshot(selectedSessionId);
     });
   }
 
   async function restoreCheckpoint(id: string) {
     await runAction(async () => {
-      await api.revertCheckpoint(id);
-      await refreshSnapshot();
+      await api.revertCheckpoint(id, selectedSessionId);
+      await refreshSnapshot(selectedSessionId);
     });
   }
 
-  async function refreshGitStatus() {
+  async function refreshGitStatus(sessionId = selectedSessionId) {
     try {
-      const status = await api.gitStatus();
-      dispatch({ type: "set_git_status", gitStatus: status });
+      const status = await withTimeout(
+        api.gitStatus(sessionId),
+        GIT_STATUS_TIMEOUT_MS,
+      );
+      dispatch({ type: "set_git_status", sessionId, gitStatus: status });
     } catch {
       dispatch({
         type: "set_git_status",
+        sessionId,
         gitStatus: {
           branch: "",
           ahead: 0,
@@ -912,34 +1450,34 @@ export function useWorkbenchController({
 
   async function gitAdd(path: string) {
     await runAction(async () => {
-      await api.gitAdd(path);
-      await refreshGitStatus();
+      await api.gitAdd(path, selectedSessionId);
+      await refreshGitStatus(selectedSessionId);
     });
   }
 
   async function gitUnstage(path: string) {
     await runAction(async () => {
-      await api.gitRestore(path, true);
-      await refreshGitStatus();
+      await api.gitRestore(path, true, selectedSessionId);
+      await refreshGitStatus(selectedSessionId);
     });
   }
 
   async function gitRestore(path: string, staged: boolean) {
     await runAction(async () => {
-      await api.gitRestore(path, staged);
-      await refreshGitStatus();
+      await api.gitRestore(path, staged, selectedSessionId);
+      await refreshGitStatus(selectedSessionId);
     });
   }
 
   async function gitCommit(message: string) {
     await runAction(async () => {
-      await api.gitCommit(message);
-      await refreshGitStatus();
+      await api.gitCommit(message, selectedSessionId);
+      await refreshGitStatus(selectedSessionId);
     });
   }
 
   async function gitDiff(path: string, staged: boolean) {
-    return api.gitDiff(path, staged);
+    return api.gitDiff(path, staged, selectedSessionId);
   }
 
   function switchTheme() {
@@ -959,7 +1497,7 @@ export function useWorkbenchController({
       const app = await api.setActiveModel(provider, model);
       dispatch({ type: "set_app", app });
       setModelDraft(app.model);
-      setModelSettings(await api.getProviderSettings("global"));
+      await hydrateWorkbenchModelProviders();
     });
   }
 
@@ -967,7 +1505,15 @@ export function useWorkbenchController({
     const trimmed = path.trim();
     if (!trimmed || state.busy) return;
     await runAction(async () => {
-      const sessions = await api.listProjectSessions(trimmed);
+      let sessions: SessionSummary[] = [];
+      try {
+        sessions = await withTimeout(
+          api.listProjectSessions(trimmed),
+          PROJECT_SESSION_REFRESH_TIMEOUT_MS,
+        );
+      } catch {
+        sessions = [];
+      }
       const projectPath = sessions[0]?.project_path ?? trimmed;
       rememberProject(projectPath, sessions, true);
       setDraftTask(false);
@@ -1038,27 +1584,68 @@ export function useWorkbenchController({
   async function newSessionForProject(projectPath: string) {
     if (state.busy) return;
     setSettingsPageOpen(false);
-    setDraftTask(true);
-    setComposerValue("");
-    setSelectedProjectPath(projectPath);
-    dispatch({ type: "set_inspector_tab", tab: "plan" });
+    setCurrentComposerValue("");
+    dispatch({
+      type: "clear_transient_run_state",
+      sessionId: selectedSessionId,
+    });
+    setDraftTask(false);
+    await runAction(async () => {
+      const switched = await activateProjectIfNeeded(projectPath);
+      if (switched) {
+        await hydrateWorkbenchModelProviders();
+      }
+      const sessionId = await api.newSession();
+      const [app, sessions] = await Promise.all([
+        api.getAppState(),
+        api.listSessions(),
+      ]);
+      dispatch({ type: "set_app", app });
+      dispatch({ type: "set_sessions", sessions });
+      setProjectSessionsByPath((current) =>
+        mergeSessionsByProject(current, sessions),
+      );
+      dispatch({
+        type: "set_selected_session",
+        sessionId,
+        projectPath,
+      });
+      dispatch({ type: "set_inspector_tab", sessionId, tab: "plan" });
+      rememberProject(projectPath, sessions, true);
+      setModelDraft(app.model);
+      setPermissionDraft(app.permission_mode);
+      await refreshSnapshot(sessionId, {
+        reportError: true,
+        messagePrefix: t("snapshotRefreshTimeout"),
+      });
+      await refreshFiles(".", sessionId);
+      await refreshGitStatus(sessionId);
+      await hydrateWorkbenchModelProviders();
+      void refreshKnownProjectSessions(
+        app.project_path,
+        sessions,
+        projectRegistry,
+      ).catch(() => {});
+    });
     setTimeout(() => composerRef.current?.focus(), 0);
   }
 
   function setInspectorTab(tab: InspectorTab) {
     setSettingsPageOpen(false);
-    dispatch({ type: "set_inspector_tab", tab });
+    dispatch({ type: "set_inspector_tab", sessionId: selectedSessionId, tab });
   }
 
   const changeItems = timelineItems.filter((item) => item.kind === "file");
   const activeProjectSessions =
     projectSessionsByPath[activeProjectPath]?.length ?? state.sessions.length;
-  const showChat = state.activeInspectorTab === "plan";
+  const showChat = currentWorkspace.activeInspectorTab === "plan";
 
   return {
     state,
+    currentWorkspace,
+    selectedSessionId,
     composerValue,
-    setComposerValue,
+    setComposerValue: setCurrentComposerValue,
     modelDraft,
     setModelDraft,
     permissionDraft,
@@ -1071,6 +1658,7 @@ export function useWorkbenchController({
     closeProjectSwitcher: () => setProjectSwitcherOpen(false),
     settingsPageOpen,
     modelSettings,
+    workbenchModelSettings,
     modelSettingsScope,
     modelSettingsResult,
     modelSettingsTestResult,
@@ -1078,6 +1666,8 @@ export function useWorkbenchController({
     selectedProjectPath,
     setSelectedProjectPath,
     projectSessionsByPath,
+    sessionRunStatuses,
+    globalPendingPermissions,
     sidebarExpanded,
     streamingText,
     sidebarWidth,
@@ -1091,6 +1681,14 @@ export function useWorkbenchController({
     visiblePendingPermission,
     activeProjectPath,
     fileReview,
+    currentInspectorTab: currentWorkspace.activeInspectorTab,
+    currentFiles: currentWorkspace.files,
+    currentFile: currentWorkspace.currentFile,
+    currentDirectory: currentWorkspace.currentDirectory,
+    currentCheckpoints: currentWorkspace.checkpoints,
+    currentGitStatus: currentWorkspace.gitStatus,
+    currentError: currentWorkspace.error,
+    currentErrorDiagnostic: currentWorkspace.errorDiagnostic,
     timelineItems,
     changeItems,
     activeProjectSessions,

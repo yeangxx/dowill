@@ -9,6 +9,7 @@ import type {
   FileEntry,
   GitStatus,
   InspectorTab,
+  PendingAttachment,
   RuntimeEvent,
   SessionMessage,
   SessionSnapshot,
@@ -19,16 +20,23 @@ import type {
 
 const themeStorageKey = "opend.theme";
 
-export interface WorkbenchState {
-  app?: DesktopAppState;
-  sessions: SessionSummary[];
-  files: FileEntry[];
+export interface GlobalPermissionInboxItem {
+  requestId: string;
+  sessionId?: string;
+  event: RuntimeEvent;
+}
+
+export interface SessionWorkspaceState {
   messages: SessionMessage[];
   checkpoints: Checkpoint[];
   timeline: RuntimeEvent[];
   errorDiagnostic?: ErrorDiagnostic;
   plan?: TaskPlan;
   pendingPermission?: RuntimeEvent;
+  composerDraft: string;
+  pendingAttachments: PendingAttachment[];
+  streamingText: string;
+  runActive: boolean;
   currentDirectory: string;
   currentFile: string;
   fileContent: string;
@@ -36,48 +44,100 @@ export interface WorkbenchState {
   diffText: string;
   error: string;
   activeInspectorTab: InspectorTab;
+  files: FileEntry[];
+  gitStatus?: GitStatus;
+}
+
+export interface WorkbenchState {
+  app?: DesktopAppState;
+  sessions: SessionSummary[];
+  selectedSessionId?: string;
+  selectedProjectPath: string;
+  sessionWorkspaces: Record<string, SessionWorkspaceState>;
+  globalPendingPermissions: GlobalPermissionInboxItem[];
   theme: ThemeMode;
   busy: boolean;
-  gitStatus?: GitStatus;
 }
 
 export type WorkbenchAction =
   | {
       type: "bootstrap";
       app: DesktopAppState;
-      snapshot: SessionSnapshot;
+      snapshot?: SessionSnapshot;
       sessions: SessionSummary[];
       files: FileEntry[];
     }
   | { type: "set_app"; app: DesktopAppState }
   | { type: "set_sessions"; sessions: SessionSummary[] }
-  | { type: "set_files"; files: FileEntry[]; currentDirectory: string }
+  | {
+      type: "set_selected_session";
+      sessionId?: string;
+      projectPath?: string;
+    }
+  | {
+      type: "set_files";
+      sessionId?: string;
+      files: FileEntry[];
+      currentDirectory: string;
+    }
   | { type: "set_snapshot"; snapshot: SessionSnapshot }
-  | { type: "set_error_diagnostic"; errorDiagnostic?: ErrorDiagnostic }
-  | { type: "set_file"; path: string; content: string; hash: string }
-  | { type: "clear_review_state" }
-  | { type: "set_diff"; diffText: string }
-  | { type: "set_inspector_tab"; tab: InspectorTab }
+  | {
+      type: "set_error_diagnostic";
+      sessionId?: string;
+      errorDiagnostic?: ErrorDiagnostic;
+    }
+  | {
+      type: "set_file";
+      sessionId?: string;
+      path: string;
+      content: string;
+      hash: string;
+    }
+  | { type: "clear_review_state"; sessionId?: string }
+  | { type: "set_diff"; sessionId?: string; diffText: string }
+  | { type: "set_inspector_tab"; sessionId?: string; tab: InspectorTab }
   | { type: "set_theme"; theme: ThemeMode }
   | { type: "set_busy"; busy: boolean }
-  | { type: "clear_error" }
-  | { type: "set_error"; error: unknown }
+  | { type: "clear_error"; sessionId?: string }
+  | { type: "set_error"; sessionId?: string; error: unknown }
   | { type: "runtime_event"; event: RuntimeEvent }
-  | { type: "clear_permission" }
-  | { type: "set_git_status"; gitStatus: GitStatus }
+  | { type: "clear_permission"; sessionId?: string }
+  | { type: "set_git_status"; sessionId?: string; gitStatus: GitStatus }
   | {
       type: "set_runtime_state";
       app: DesktopAppState;
-      snapshot: SessionSnapshot;
-    };
+      snapshot?: SessionSnapshot;
+    }
+  | { type: "set_composer"; sessionId?: string; value: string }
+  | {
+      type: "set_pending_attachments";
+      sessionId?: string;
+      attachments: PendingAttachment[];
+    }
+  | { type: "append_streaming_text"; sessionId?: string; text: string }
+  | { type: "set_run_active"; sessionId?: string; active: boolean }
+  | { type: "clear_transient_run_state"; sessionId?: string };
 
 export function createInitialState(theme = getInitialTheme()): WorkbenchState {
   return {
     sessions: [],
-    files: [],
+    selectedProjectPath: "",
+    sessionWorkspaces: {},
+    globalPendingPermissions: [],
+    theme,
+    busy: false,
+  };
+}
+
+export function createEmptyWorkspace(): SessionWorkspaceState {
+  return {
     messages: [],
     checkpoints: [],
     timeline: [],
+    composerDraft: "",
+    pendingAttachments: [],
+    streamingText: "",
+    runActive: false,
     currentDirectory: ".",
     currentFile: "",
     fileContent: "",
@@ -85,22 +145,52 @@ export function createInitialState(theme = getInitialTheme()): WorkbenchState {
     diffText: "",
     error: "",
     activeInspectorTab: "plan",
-    theme,
-    busy: false,
+    files: [],
   };
 }
 
-/**
- * Scans a timeline of runtime events and returns the most recent
- * `permission_request` that has no matching `permission_resolved` —
- * i.e., a permission that is still pending user input.
- *
- * Used to restore `pendingPermission` after a snapshot load or app reload.
- *
- * Returns `undefined` when `authorizationLevel` is `"full"` because
- * full authorization auto-approves everything — no stale dialog should
- * ever be surfaced from history.
- */
+function workspaceFor(
+  state: WorkbenchState,
+  sessionId?: string,
+): SessionWorkspaceState | undefined {
+  if (!sessionId) return undefined;
+  return state.sessionWorkspaces[sessionId];
+}
+
+function ensureWorkspace(
+  state: WorkbenchState,
+  sessionId?: string,
+): SessionWorkspaceState {
+  if (!sessionId) {
+    return createEmptyWorkspace();
+  }
+  return state.sessionWorkspaces[sessionId] ?? createEmptyWorkspace();
+}
+
+function assignWorkspace(
+  state: WorkbenchState,
+  sessionId: string | undefined,
+  workspace: SessionWorkspaceState,
+): WorkbenchState {
+  if (!sessionId) {
+    return state;
+  }
+  return {
+    ...state,
+    sessionWorkspaces: {
+      ...state.sessionWorkspaces,
+      [sessionId]: workspace,
+    },
+  };
+}
+
+function normalizeSessionId(
+  state: WorkbenchState,
+  sessionId?: string,
+): string | undefined {
+  return sessionId ?? state.selectedSessionId ?? state.app?.current_session_id;
+}
+
 function findUnresolvedPermission(
   events: RuntimeEvent[],
   authorizationLevel?: AuthorizationLevel,
@@ -138,127 +228,307 @@ function isTerminalEvent(event: RuntimeEvent): boolean {
   return ["cancelled", "done", "error", "interrupted"].includes(event.type);
 }
 
+function permissionRequestId(event: RuntimeEvent): string | undefined {
+  if (event.type === "permission_request") {
+    return (event.payload as { id?: string }).id;
+  }
+  if (event.type === "permission_resolved") {
+    return (event.payload as { request_id?: string }).request_id;
+  }
+  return undefined;
+}
+
+function upsertGlobalPermission(
+  inbox: GlobalPermissionInboxItem[],
+  event: RuntimeEvent,
+): GlobalPermissionInboxItem[] {
+  const requestId = permissionRequestId(event);
+  if (!requestId) return inbox;
+  const next = inbox.filter((item) => item.requestId !== requestId);
+  if (event.type === "permission_request") {
+    next.push({
+      requestId,
+      sessionId: event.session_id,
+      event,
+    });
+  }
+  return next;
+}
+
+function workspaceFromSnapshot(
+  existing: SessionWorkspaceState,
+  snapshot: SessionSnapshot,
+  authorizationLevel?: AuthorizationLevel,
+): SessionWorkspaceState {
+  return {
+    ...existing,
+    messages: snapshot.messages,
+    checkpoints: snapshot.checkpoints,
+    timeline: snapshot.events,
+    plan: snapshot.plan,
+    pendingPermission: findUnresolvedPermission(
+      snapshot.events,
+      authorizationLevel,
+    ),
+    error: "",
+    errorDiagnostic: undefined,
+  };
+}
+
 export function workbenchReducer(
   state: WorkbenchState,
   action: WorkbenchAction,
 ): WorkbenchState {
   switch (action.type) {
-    case "bootstrap":
-      return {
+    case "bootstrap": {
+      let next: WorkbenchState = {
         ...state,
         app: action.app,
         sessions: action.sessions,
-        files: action.files,
-        messages: action.snapshot.messages,
-        checkpoints: action.snapshot.checkpoints,
-        timeline: action.snapshot.events,
-        plan: action.snapshot.plan,
-        pendingPermission: findUnresolvedPermission(
-          action.snapshot.events,
-          action.app.authorization_level,
-        ),
-        error: "",
-        errorDiagnostic: undefined,
+        selectedSessionId:
+          action.snapshot?.session_id ?? action.app.current_session_id,
+        selectedProjectPath:
+          state.selectedProjectPath || action.app.project_path || "",
       };
+      if (action.snapshot?.session_id) {
+        next = assignWorkspace(
+          next,
+          action.snapshot.session_id,
+          workspaceFromSnapshot(
+            ensureWorkspace(next, action.snapshot.session_id),
+            action.snapshot,
+            action.app.authorization_level,
+          ),
+        );
+      }
+      const selectedSessionId = normalizeSessionId(next);
+      if (selectedSessionId) {
+        next = assignWorkspace(next, selectedSessionId, {
+          ...ensureWorkspace(next, selectedSessionId),
+          files: action.files,
+        });
+      }
+      return next;
+    }
     case "set_app":
-      return { ...state, app: action.app };
+      return {
+        ...state,
+        app: action.app,
+        selectedSessionId:
+          state.selectedSessionId ?? action.app.current_session_id,
+      };
     case "set_sessions":
       return { ...state, sessions: action.sessions };
-    case "set_files":
+    case "set_selected_session":
       return {
         ...state,
+        selectedSessionId: action.sessionId,
+        selectedProjectPath:
+          action.projectPath ?? state.selectedProjectPath ?? "",
+      };
+    case "set_files": {
+      const sessionId = normalizeSessionId(state, action.sessionId);
+      return assignWorkspace(state, sessionId, {
+        ...ensureWorkspace(state, sessionId),
         files: action.files,
         currentDirectory: action.currentDirectory,
-      };
-    case "set_snapshot":
+      });
+    }
+    case "set_snapshot": {
+      const sessionId = action.snapshot.session_id;
+      if (!sessionId) {
+        return state;
+      }
+      const next = assignWorkspace(state, sessionId, workspaceFromSnapshot(
+        ensureWorkspace(state, sessionId),
+        action.snapshot,
+        state.app?.authorization_level,
+      ));
       return {
-        ...state,
-        messages: action.snapshot.messages,
-        checkpoints: action.snapshot.checkpoints,
-        timeline: action.snapshot.events,
-        plan: action.snapshot.plan,
-        pendingPermission: findUnresolvedPermission(
-          action.snapshot.events,
-          state.app?.authorization_level,
+        ...next,
+        globalPendingPermissions: action.snapshot.events.reduce(
+          (inbox, event) => upsertGlobalPermission(inbox, event),
+          next.globalPendingPermissions.filter(
+            (item) => item.sessionId !== sessionId,
+          ),
         ),
       };
-    case "set_error_diagnostic":
-      return { ...state, errorDiagnostic: action.errorDiagnostic };
-    case "set_file":
-      return {
-        ...state,
+    }
+    case "set_error_diagnostic": {
+      const sessionId = normalizeSessionId(state, action.sessionId);
+      return assignWorkspace(state, sessionId, {
+        ...ensureWorkspace(state, sessionId),
+        errorDiagnostic: action.errorDiagnostic,
+      });
+    }
+    case "set_file": {
+      const sessionId = normalizeSessionId(state, action.sessionId);
+      return assignWorkspace(state, sessionId, {
+        ...ensureWorkspace(state, sessionId),
         currentFile: action.path,
         fileContent: action.content,
         fileHash: action.hash,
         diffText: "",
-      };
-    case "clear_review_state":
-      return {
-        ...state,
+      });
+    }
+    case "clear_review_state": {
+      const sessionId = normalizeSessionId(state, action.sessionId);
+      return assignWorkspace(state, sessionId, {
+        ...ensureWorkspace(state, sessionId),
         currentDirectory: ".",
         currentFile: "",
         fileContent: "",
         fileHash: "",
         diffText: "",
         activeInspectorTab: "plan",
-      };
-    case "set_diff":
-      return { ...state, diffText: action.diffText };
-    case "set_inspector_tab":
-      return { ...state, activeInspectorTab: action.tab };
+      });
+    }
+    case "set_diff": {
+      const sessionId = normalizeSessionId(state, action.sessionId);
+      return assignWorkspace(state, sessionId, {
+        ...ensureWorkspace(state, sessionId),
+        diffText: action.diffText,
+      });
+    }
+    case "set_inspector_tab": {
+      const sessionId = normalizeSessionId(state, action.sessionId);
+      return assignWorkspace(state, sessionId, {
+        ...ensureWorkspace(state, sessionId),
+        activeInspectorTab: action.tab,
+      });
+    }
     case "set_theme":
       return { ...state, theme: action.theme };
     case "set_busy":
       return { ...state, busy: action.busy };
-    case "clear_error":
-      return { ...state, error: "", errorDiagnostic: undefined };
-    case "set_error":
-      return {
-        ...state,
+    case "clear_error": {
+      const sessionId = normalizeSessionId(state, action.sessionId);
+      return assignWorkspace(state, sessionId, {
+        ...ensureWorkspace(state, sessionId),
+        error: "",
+        errorDiagnostic: undefined,
+      });
+    }
+    case "set_error": {
+      const sessionId = normalizeSessionId(state, action.sessionId);
+      return assignWorkspace(state, sessionId, {
+        ...ensureWorkspace(state, sessionId),
         error: formatError(action.error),
         errorDiagnostic: undefined,
-      };
-    case "runtime_event":
-      return applyRuntimeEvent(state, action.event);
-    case "clear_permission":
-      return { ...state, pendingPermission: undefined };
-    case "set_git_status":
-      return { ...state, gitStatus: action.gitStatus };
-    case "set_runtime_state":
+      });
+    }
+    case "runtime_event": {
+      const sessionId = normalizeSessionId(state, action.event.session_id);
+      if (!sessionId) {
+        return state;
+      }
+      const next = applyRuntimeEvent(
+        ensureWorkspace(state, sessionId),
+        action.event,
+        state.app?.authorization_level,
+      );
       return {
-        ...state,
-        app: action.app,
-        messages: action.snapshot.messages,
-        checkpoints: action.snapshot.checkpoints,
-        timeline: action.snapshot.events,
-        plan: action.snapshot.plan,
-        pendingPermission: findUnresolvedPermission(
-          action.snapshot.events,
-          action.app.authorization_level,
+        ...assignWorkspace(state, sessionId, next),
+        globalPendingPermissions: upsertGlobalPermission(
+          state.globalPendingPermissions,
+          action.event,
         ),
       };
+    }
+    case "clear_permission": {
+      const sessionId = normalizeSessionId(state, action.sessionId);
+      return {
+        ...assignWorkspace(state, sessionId, {
+          ...ensureWorkspace(state, sessionId),
+          pendingPermission: undefined,
+        }),
+        globalPendingPermissions: state.globalPendingPermissions.filter(
+          (item) => item.sessionId !== sessionId,
+        ),
+      };
+    }
+    case "set_git_status": {
+      const sessionId = normalizeSessionId(state, action.sessionId);
+      return assignWorkspace(state, sessionId, {
+        ...ensureWorkspace(state, sessionId),
+        gitStatus: action.gitStatus,
+      });
+    }
+    case "set_runtime_state": {
+      let next: WorkbenchState = {
+        ...state,
+        app: action.app,
+        selectedSessionId:
+          state.selectedSessionId ?? action.app.current_session_id,
+      };
+      if (action.snapshot?.session_id) {
+        next = assignWorkspace(
+          next,
+          action.snapshot.session_id,
+          workspaceFromSnapshot(
+            ensureWorkspace(next, action.snapshot.session_id),
+            action.snapshot,
+            action.app.authorization_level,
+          ),
+        );
+      }
+      return next;
+    }
+    case "set_composer": {
+      const sessionId = normalizeSessionId(state, action.sessionId);
+      return assignWorkspace(state, sessionId, {
+        ...ensureWorkspace(state, sessionId),
+        composerDraft: action.value,
+      });
+    }
+    case "set_pending_attachments": {
+      const sessionId = normalizeSessionId(state, action.sessionId);
+      return assignWorkspace(state, sessionId, {
+        ...ensureWorkspace(state, sessionId),
+        pendingAttachments: action.attachments,
+      });
+    }
+    case "append_streaming_text": {
+      const sessionId = normalizeSessionId(state, action.sessionId);
+      return assignWorkspace(state, sessionId, {
+        ...ensureWorkspace(state, sessionId),
+        streamingText:
+          ensureWorkspace(state, sessionId).streamingText + action.text,
+      });
+    }
+    case "set_run_active": {
+      const sessionId = normalizeSessionId(state, action.sessionId);
+      return assignWorkspace(state, sessionId, {
+        ...ensureWorkspace(state, sessionId),
+        runActive: action.active,
+      });
+    }
+    case "clear_transient_run_state": {
+      const sessionId = normalizeSessionId(state, action.sessionId);
+      return assignWorkspace(state, sessionId, {
+        ...ensureWorkspace(state, sessionId),
+        streamingText: "",
+        runActive: false,
+      });
+    }
     default:
       return state;
   }
 }
 
 export function applyRuntimeEvent(
-  state: WorkbenchState,
+  state: SessionWorkspaceState,
   event: RuntimeEvent,
-): WorkbenchState {
-  const next: WorkbenchState = {
+  authorizationLevel?: AuthorizationLevel,
+): SessionWorkspaceState {
+  const next: SessionWorkspaceState = {
     ...state,
     timeline: [...state.timeline, event].slice(-200),
   };
   if (event.type === "permission_request") {
-    // Suppress the dialog when we *know* the mode auto-resolves server-side
-    // (Auto or Plan mode) or when full authorization is active.
-    // An absent mode field (test events, legacy payloads) defaults to Ask
-    // behaviour for backward compatibility.
     const mode = (event.payload as { mode?: string }).mode;
-    const authLevel = state.app?.authorization_level;
-    if (authLevel === "full") {
-      // Full authorization: never show the dialog.
+    if (authorizationLevel === "full") {
+      // full auth never displays pending permission
     } else if (mode !== "auto" && mode !== "plan") {
       next.pendingPermission = event;
     }
@@ -290,12 +560,18 @@ export function applyRuntimeEvent(
     next.error = "";
     next.errorDiagnostic = undefined;
     next.pendingPermission = undefined;
+    next.streamingText = "";
+    next.runActive = false;
   }
   if (event.type === "done") {
     next.pendingPermission = undefined;
+    next.streamingText = "";
+    next.runActive = false;
   }
   if (event.type === "error") {
     next.pendingPermission = undefined;
+    next.streamingText = "";
+    next.runActive = false;
     const payload = event.payload as {
       error?: string;
       envelope?: ErrorEnvelope;

@@ -31,7 +31,7 @@ use opend_protocol::{
 };
 use opend_session::{
     CheckpointTrigger, ConfiguredSessionStore, SessionEventDiagnostic, SessionEventLogRepair,
-    SessionEventQuery, SessionHistoryQuery, StageAttachmentInput,
+    SessionEventQuery, StageAttachmentInput,
 };
 use opend_tools::{BuiltInToolRegistry, GitService, ProjectToolRegistry};
 use serde::{Deserialize, Serialize};
@@ -44,11 +44,15 @@ use std::{
     panic::PanicHookInfo,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
+
+use crate::session_binding::{
+    collect_known_project_paths, resolve_session_binding_for_query, SessionBinding,
+};
 
 pub const APP_NAME: &str = "OpenD";
 pub const APP_IDENTIFIER: &str = "dev.opend.desktop";
@@ -65,10 +69,50 @@ struct DesktopStateInner {
     project_path: Mutex<PathBuf>,
     session_store: Mutex<ConfiguredSessionStore>,
     current_session: Mutex<Option<SessionId>>,
-    current_cancel: Mutex<Option<CancellationToken>>,
-    permissions: Arc<DesktopPermissionEngine>,
+    session_bindings: Mutex<HashMap<SessionId, SessionBinding>>,
+    known_projects: Mutex<HashSet<PathBuf>>,
+    active_runs: Mutex<HashMap<SessionId, ActiveRunLane>>,
+    next_run_lane_id: Mutex<u64>,
+    permission_hub: Arc<DesktopPermissionHub>,
     events: Arc<DesktopEventTransport>,
     runtime_paths: DesktopRuntimePaths,
+}
+
+/// Identifies one agent run within a session so completion/stop callbacks never
+/// detach a newer run registered for the same `SessionId`.
+struct ActiveRunLane {
+    lane_id: u64,
+    cancel: CancellationToken,
+}
+
+struct SnapshotTrace {
+    cmd: &'static str,
+    start: Instant,
+    last: Instant,
+}
+
+impl SnapshotTrace {
+    fn start(cmd: &'static str) -> Self {
+        let now = Instant::now();
+        eprintln!("[opend-desktop] cmd={cmd} start");
+        Self {
+            cmd,
+            start: now,
+            last: now,
+        }
+    }
+
+    fn stage(&mut self, stage: &'static str) {
+        let now = Instant::now();
+        eprintln!(
+            "[opend-desktop] cmd={} stage={} elapsed_ms={} total_ms={}",
+            self.cmd,
+            stage,
+            now.duration_since(self.last).as_millis(),
+            now.duration_since(self.start).as_millis()
+        );
+        self.last = now;
+    }
 }
 
 impl DesktopState {
@@ -78,12 +122,9 @@ impl DesktopState {
         let session_store = build_session_store(&config)?;
         let runtime_paths = DesktopRuntimePaths::new()?;
         runtime_paths.ensure()?;
-        let permissions = Arc::new(DesktopPermissionEngine::new(
-            config.permissions.mode,
-            config.permissions.authorization_level,
-            config.permissions.auto_allow.clone(),
-            config.permissions.rules.clone(),
-        ));
+        let mut known_projects = HashSet::new();
+        known_projects.insert(project_path.clone());
+        let permission_hub = Arc::new(DesktopPermissionHub::new());
         let events = Arc::new(DesktopEventTransport::default());
         let _ = append_app_log(
             &runtime_paths,
@@ -99,8 +140,11 @@ impl DesktopState {
                 project_path: Mutex::new(project_path),
                 session_store: Mutex::new(session_store),
                 current_session: Mutex::new(None),
-                current_cancel: Mutex::new(None),
-                permissions,
+                session_bindings: Mutex::new(HashMap::new()),
+                known_projects: Mutex::new(known_projects),
+                active_runs: Mutex::new(HashMap::new()),
+                next_run_lane_id: Mutex::new(0),
+                permission_hub,
                 events,
                 runtime_paths,
             }),
@@ -114,6 +158,111 @@ impl DesktopState {
     fn session_store(&self) -> ConfiguredSessionStore {
         self.inner.session_store.lock().unwrap().clone()
     }
+
+    fn register_known_project(&self, path: &Path) {
+        self.inner
+            .known_projects
+            .lock()
+            .unwrap()
+            .insert(path.to_path_buf());
+    }
+
+    fn remember_binding(&self, session_id: &SessionId, binding: &SessionBinding) {
+        self.register_known_project(&binding.project_path);
+        self.inner
+            .session_bindings
+            .lock()
+            .unwrap()
+            .insert(session_id.clone(), binding.clone());
+    }
+
+    fn shell_binding(&self) -> SessionBinding {
+        let project_path = self.inner.project_path.lock().unwrap().clone();
+        self.register_known_project(&project_path);
+        SessionBinding {
+            project_path,
+            config: self.inner.config.lock().unwrap().clone(),
+            session_store: self.inner.session_store.lock().unwrap().clone(),
+        }
+    }
+
+    fn load_binding_for_project(&self, path: impl AsRef<Path>) -> Result<SessionBinding> {
+        let project_path = path.as_ref().canonicalize()?;
+        let config = ConfigLoader::load(Some(&project_path))?;
+        let session_store = build_session_store(&config)?;
+        self.register_known_project(&project_path);
+        Ok(SessionBinding {
+            project_path,
+            config,
+            session_store,
+        })
+    }
+
+    fn known_project_paths(&self) -> Vec<PathBuf> {
+        let shell = self.inner.project_path.lock().unwrap().clone();
+        let known_projects = self.inner.known_projects.lock().unwrap().clone();
+        let session_bindings = self.inner.session_bindings.lock().unwrap().clone();
+        collect_known_project_paths(&shell, &known_projects, &session_bindings)
+    }
+
+    fn resolve_session_binding(
+        &self,
+        session_query: Option<&str>,
+    ) -> Result<Option<(SessionId, SessionBinding)>> {
+        let current_session = self.inner.current_session.lock().unwrap().clone();
+        let owned_query = session_query
+            .map(ToOwned::to_owned)
+            .or_else(|| current_session.map(|id| id.as_str().to_owned()));
+        let Some(query) = owned_query.as_deref() else {
+            return Ok(None);
+        };
+
+        let project_paths = self.known_project_paths();
+        let mut bindings = self.inner.session_bindings.lock().unwrap().clone();
+        let resolved = resolve_session_binding_for_query(
+            query,
+            project_paths,
+            &mut bindings,
+            |project_path| self.load_binding_for_project(project_path),
+        )?;
+        *self.inner.session_bindings.lock().unwrap() = bindings;
+        if let Some((session_id, binding)) = &resolved {
+            self.register_known_project(&binding.project_path);
+            self.remember_binding(session_id, binding);
+        }
+        Ok(resolved)
+    }
+
+    fn require_session_binding(
+        &self,
+        session_query: Option<&str>,
+    ) -> Result<(SessionId, SessionBinding)> {
+        self.resolve_session_binding(session_query)?
+            .ok_or_else(|| anyhow::anyhow!("no active session"))
+    }
+
+    fn binding_for_scope(&self, session_query: Option<&str>) -> Result<(Option<SessionId>, SessionBinding)> {
+        if let Some((session_id, binding)) = self.resolve_session_binding(session_query)? {
+            return Ok((Some(session_id), binding));
+        }
+        Ok((None, self.shell_binding()))
+    }
+
+    fn permission_engine_for_binding(
+        &self,
+        binding: &SessionBinding,
+        session_id: &SessionId,
+    ) -> Arc<dyn PermissionEngine> {
+        Arc::new(DesktopPermissionEngine::for_session(
+            self.inner.permission_hub.clone(),
+            session_id.as_str().to_owned(),
+            binding.project_path.display().to_string(),
+            binding.config.permissions.mode,
+            binding.config.permissions.authorization_level,
+            binding.config.permissions.auto_allow.clone(),
+            binding.config.permissions.rules.clone(),
+        ))
+    }
 }
 
 pub fn run() {
@@ -125,6 +274,15 @@ pub fn run() {
             state.set_app_handle(app.handle().clone());
             install_crash_handler(state.inner.runtime_paths.clone());
             app.manage(state);
+            if let Some(window) = app.get_webview_window("main") {
+                let url = window.url().ok().map(|u| u.to_string());
+                eprintln!(
+                    "[opend-desktop] window=main url={}",
+                    url.unwrap_or("<unknown>".into())
+                );
+            } else {
+                eprintln!("[opend-desktop] window=main not found at setup()");
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -277,6 +435,8 @@ pub struct LogContentDto {
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct SendMessageInput {
+    #[serde(default)]
+    pub session_id: Option<String>,
     pub message: String,
     #[serde(default)]
     pub attachments: Vec<AttachmentInput>,
@@ -471,7 +631,95 @@ pub struct TaskPlanStepDto {
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct CreateTaskPlanInput {
+    #[serde(default)]
+    pub session_id: Option<String>,
     pub goal: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct SessionScopedMutationInput {
+    #[serde(default)]
+    pub session_id: Option<String>,
+    pub request: MutationApplyRequest,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct SessionScopedReadInput {
+    #[serde(default)]
+    pub session_id: Option<String>,
+    pub path: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct SessionScopedSaveInput {
+    #[serde(default)]
+    pub session_id: Option<String>,
+    pub path: String,
+    pub content: String,
+    #[serde(default)]
+    pub expected_hash: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct SessionScopedCheckpointInput {
+    #[serde(default)]
+    pub session_id: Option<String>,
+    pub id: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct SessionScopedDiffInput {
+    #[serde(default)]
+    pub session_id: Option<String>,
+    pub path: String,
+    pub content: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct SessionScopedGitDiffInput {
+    #[serde(default)]
+    pub session_id: Option<String>,
+    pub path: Option<String>,
+    #[serde(default)]
+    pub staged: bool,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct SessionScopedGitPathInput {
+    #[serde(default)]
+    pub session_id: Option<String>,
+    pub path: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct SessionScopedGitRestoreInput {
+    #[serde(default)]
+    pub session_id: Option<String>,
+    pub path: String,
+    #[serde(default)]
+    pub staged: bool,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct SessionScopedGitMessageInput {
+    #[serde(default)]
+    pub session_id: Option<String>,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct SessionScopedGitHashInput {
+    #[serde(default)]
+    pub session_id: Option<String>,
+    pub hash: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct SessionScopedGitShowFileDiffInput {
+    #[serde(default)]
+    pub session_id: Option<String>,
+    pub hash: String,
+    pub path: String,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -487,7 +735,10 @@ pub struct SetActiveModelInput {
 
 #[tauri::command]
 async fn get_app_state(state: State<'_, DesktopState>) -> Result<DesktopAppState, String> {
-    Ok(state.snapshot())
+    let mut trace = SnapshotTrace::start("get_app_state");
+    let app = state.snapshot_traced(Some(&mut trace));
+    trace.stage("end");
+    Ok(app)
 }
 
 #[tauri::command]
@@ -500,6 +751,7 @@ async fn open_project(
 
 #[tauri::command]
 async fn list_sessions(state: State<'_, DesktopState>) -> Result<Vec<SessionSummaryDto>, String> {
+    eprintln!("[opend-desktop] cmd=list_sessions");
     state.list_sessions().await.map_err(to_error)
 }
 
@@ -535,8 +787,11 @@ async fn send_message(
 }
 
 #[tauri::command]
-async fn stop_generation(state: State<'_, DesktopState>) -> Result<(), String> {
-    state.stop_generation();
+async fn stop_generation(
+    session_id: Option<String>,
+    state: State<'_, DesktopState>,
+) -> Result<(), String> {
+    state.stop_generation(session_id.as_deref());
     Ok(())
 }
 
@@ -547,16 +802,22 @@ async fn respond_permission(
 ) -> Result<(), String> {
     state
         .inner
-        .permissions
+        .permission_hub
         .respond(&input.request_id, input.allow, input.always_allow_session)
         .map_err(to_error)
 }
 
 #[tauri::command]
 async fn get_session_snapshot(
+    session_id: Option<String>,
     state: State<'_, DesktopState>,
 ) -> Result<SessionSnapshotDto, String> {
-    state.session_snapshot().map_err(to_error)
+    let mut trace = SnapshotTrace::start("get_session_snapshot");
+    let result = state
+        .session_snapshot_traced(session_id.as_deref(), &mut trace)
+        .map_err(to_error);
+    trace.stage("end");
+    result
 }
 
 #[tauri::command]
@@ -565,63 +826,94 @@ async fn get_session_history(
     event_tail: Option<usize>,
     state: State<'_, DesktopState>,
 ) -> Result<SessionSnapshotDto, String> {
-    state
-        .session_history(session_id.as_deref(), event_tail.unwrap_or(200))
-        .map_err(to_error)
+    let mut trace = SnapshotTrace::start("get_session_history");
+    eprintln!(
+        "[opend-desktop] cmd=get_session_history input session_id={} tail={}",
+        session_id.as_deref().unwrap_or("<none>"),
+        event_tail.unwrap_or(200)
+    );
+    let result = state
+        .session_history_traced(session_id.as_deref(), event_tail.unwrap_or(200), &mut trace)
+        .map_err(to_error);
+    trace.stage("end");
+    result
 }
 
 #[tauri::command]
-async fn list_checkpoints(state: State<'_, DesktopState>) -> Result<Vec<CheckpointDto>, String> {
-    state.list_checkpoints().map_err(to_error)
+async fn list_checkpoints(
+    session_id: Option<String>,
+    state: State<'_, DesktopState>,
+) -> Result<Vec<CheckpointDto>, String> {
+    state.list_checkpoints(session_id.as_deref()).map_err(to_error)
 }
 
 #[tauri::command]
 async fn list_files(
+    session_id: Option<String>,
     path: Option<String>,
     state: State<'_, DesktopState>,
 ) -> Result<Vec<FileEntryDto>, String> {
-    state.list_files(path.as_deref()).map_err(to_error)
+    eprintln!(
+        "[opend-desktop] cmd=list_files path={}",
+        path.as_deref().unwrap_or(".")
+    );
+    state
+        .list_files(session_id.as_deref(), path.as_deref())
+        .map_err(to_error)
 }
 
 #[tauri::command]
 async fn search_project_files(
+    session_id: Option<String>,
     query: String,
     state: State<'_, DesktopState>,
 ) -> Result<Vec<FileEntryDto>, String> {
-    state.search_files(&query).map_err(to_error)
+    state
+        .search_files(session_id.as_deref(), &query)
+        .map_err(to_error)
 }
 
 #[tauri::command]
 async fn read_file(
-    path: String,
+    input: SessionScopedReadInput,
     state: State<'_, DesktopState>,
 ) -> Result<FileContentDto, ErrorEnvelope> {
-    state.read_file(&path).map_err(to_error_envelope)
+    state
+        .read_file(input.session_id.as_deref(), &input.path)
+        .map_err(to_error_envelope)
 }
 
 #[tauri::command]
 async fn preview_mutation(
-    request: MutationApplyRequest,
+    input: SessionScopedMutationInput,
     state: State<'_, DesktopState>,
 ) -> Result<MutationPreview, String> {
-    state.preview_mutation(&request).await.map_err(to_error)
+    state
+        .preview_mutation(input.session_id.as_deref(), &input.request)
+        .await
+        .map_err(to_error)
 }
 
 #[tauri::command]
 async fn apply_mutation(
-    request: MutationApplyRequest,
+    input: SessionScopedMutationInput,
     state: State<'_, DesktopState>,
 ) -> Result<MutationApplyResult, String> {
-    state.apply_mutation(&request).await.map_err(to_error)
+    state
+        .apply_mutation(input.session_id.as_deref(), &input.request)
+        .await
+        .map_err(to_error)
 }
 
 #[tauri::command]
 async fn preview_diff(
-    path: String,
-    content: String,
+    input: SessionScopedDiffInput,
     state: State<'_, DesktopState>,
 ) -> Result<DiffPreviewDto, String> {
-    state.preview_diff(&path, &content).await.map_err(to_error)
+    state
+        .preview_diff(input.session_id.as_deref(), &input.path, &input.content)
+        .await
+        .map_err(to_error)
 }
 
 /// Save a file directly from the file panel editor, bypassing the
@@ -633,32 +925,43 @@ async fn preview_diff(
 /// still enforced so that stale writes are rejected.
 #[tauri::command]
 async fn direct_save_file(
-    path: String,
-    content: String,
-    expected_hash: Option<String>,
+    input: SessionScopedSaveInput,
     state: State<'_, DesktopState>,
 ) -> Result<FileContentDto, String> {
     state
-        .direct_save_file(&path, &content, expected_hash.as_deref())
+        .direct_save_file(
+            input.session_id.as_deref(),
+            &input.path,
+            &input.content,
+            input.expected_hash.as_deref(),
+        )
         .map_err(to_error)
 }
 
 #[tauri::command]
 async fn save_file(
-    path: String,
-    content: String,
-    expected_hash: Option<String>,
+    input: SessionScopedSaveInput,
     state: State<'_, DesktopState>,
 ) -> Result<(), String> {
     state
-        .save_file(&path, &content, expected_hash.as_deref())
+        .save_file(
+            input.session_id.as_deref(),
+            &input.path,
+            &input.content,
+            input.expected_hash.as_deref(),
+        )
         .await
         .map_err(to_error)
 }
 
 #[tauri::command]
-async fn revert_checkpoint(id: String, state: State<'_, DesktopState>) -> Result<String, String> {
-    state.revert_checkpoint(&id).map_err(to_error)
+async fn revert_checkpoint(
+    input: SessionScopedCheckpointInput,
+    state: State<'_, DesktopState>,
+) -> Result<String, String> {
+    state
+        .revert_checkpoint(input.session_id.as_deref(), &input.id)
+        .map_err(to_error)
 }
 
 #[tauri::command]
@@ -729,8 +1032,11 @@ async fn explain_error(
 }
 
 #[tauri::command]
-async fn get_task_plan(state: State<'_, DesktopState>) -> Result<Option<TaskPlanDto>, String> {
-    state.get_task_plan().map_err(to_error)
+async fn get_task_plan(
+    session_id: Option<String>,
+    state: State<'_, DesktopState>,
+) -> Result<Option<TaskPlanDto>, String> {
+    state.get_task_plan(session_id.as_deref()).map_err(to_error)
 }
 
 #[tauri::command]
@@ -738,12 +1044,18 @@ async fn create_task_plan(
     input: CreateTaskPlanInput,
     state: State<'_, DesktopState>,
 ) -> Result<TaskPlanDto, String> {
-    state.create_task_plan(input.goal).await.map_err(to_error)
+    state
+        .create_task_plan(input.session_id.as_deref(), input.goal)
+        .await
+        .map_err(to_error)
 }
 
 #[tauri::command]
-async fn clear_task_plan(state: State<'_, DesktopState>) -> Result<(), String> {
-    state.clear_task_plan().map_err(to_error)
+async fn clear_task_plan(
+    session_id: Option<String>,
+    state: State<'_, DesktopState>,
+) -> Result<(), String> {
+    state.clear_task_plan(session_id.as_deref()).map_err(to_error)
 }
 
 #[tauri::command]
@@ -763,115 +1075,165 @@ async fn read_log_file(
 }
 
 #[tauri::command]
-async fn git_status(state: State<'_, DesktopState>) -> Result<opend_tools::GitStatus, String> {
-    state.git_status().await.map_err(to_error)
+async fn git_status(
+    session_id: Option<String>,
+    state: State<'_, DesktopState>,
+) -> Result<opend_tools::GitStatus, String> {
+    state.git_status(session_id.as_deref()).await.map_err(to_error)
 }
 
 #[tauri::command]
 async fn git_diff(
-    input: GitDiffInput,
+    input: SessionScopedGitDiffInput,
     state: State<'_, DesktopState>,
 ) -> Result<opend_tools::GitDiffResult, String> {
     state
-        .git_diff(input.path.as_deref(), input.staged)
+        .git_diff(input.session_id.as_deref(), input.path.as_deref(), input.staged)
         .await
         .map_err(to_error)
 }
 
 #[tauri::command]
-async fn git_add(input: GitAddInput, state: State<'_, DesktopState>) -> Result<String, String> {
-    state.git_add(&input.path).await.map_err(to_error)
+async fn git_add(
+    input: SessionScopedGitPathInput,
+    state: State<'_, DesktopState>,
+) -> Result<String, String> {
+    state
+        .git_add(input.session_id.as_deref(), &input.path)
+        .await
+        .map_err(to_error)
 }
 
 #[tauri::command]
 async fn git_commit(
-    input: GitCommitInput,
+    input: SessionScopedGitMessageInput,
     state: State<'_, DesktopState>,
 ) -> Result<opend_tools::GitCommitResult, String> {
-    state.git_commit(&input.message).await.map_err(to_error)
+    state
+        .git_commit(input.session_id.as_deref(), &input.message)
+        .await
+        .map_err(to_error)
 }
 
 #[tauri::command]
 async fn git_restore(
-    input: GitRestoreInput,
+    input: SessionScopedGitRestoreInput,
     state: State<'_, DesktopState>,
 ) -> Result<String, String> {
     state
-        .git_restore(&input.path, input.staged)
+        .git_restore(input.session_id.as_deref(), &input.path, input.staged)
         .await
         .map_err(to_error)
 }
 
 #[tauri::command]
-async fn git_log(state: State<'_, DesktopState>) -> Result<String, String> {
-    state.git_log().await.map_err(to_error)
+async fn git_log(
+    session_id: Option<String>,
+    state: State<'_, DesktopState>,
+) -> Result<String, String> {
+    state.git_log(session_id.as_deref()).await.map_err(to_error)
 }
 
 #[tauri::command]
 async fn git_log_entries(
+    session_id: Option<String>,
     count: Option<usize>,
     state: State<'_, DesktopState>,
 ) -> Result<opend_tools::GitLogResult, String> {
     let n = count.unwrap_or(50);
-    state.git_log_entries(n).await.map_err(to_error)
-}
-
-#[tauri::command]
-async fn git_show_diff(
-    hash: String,
-    state: State<'_, DesktopState>,
-) -> Result<opend_tools::GitDiffResult, String> {
-    state.git_show_diff(&hash).await.map_err(to_error)
-}
-
-#[tauri::command]
-async fn git_commit_files(
-    hash: String,
-    state: State<'_, DesktopState>,
-) -> Result<opend_tools::GitCommitDetail, String> {
-    state.git_commit_files(&hash).await.map_err(to_error)
-}
-
-#[tauri::command]
-async fn git_show_file_diff(
-    hash: String,
-    path: String,
-    state: State<'_, DesktopState>,
-) -> Result<opend_tools::GitDiffResult, String> {
     state
-        .git_show_file_diff(&hash, &path)
+        .git_log_entries(session_id.as_deref(), n)
         .await
         .map_err(to_error)
 }
 
 #[tauri::command]
-async fn generate_commit_message(state: State<'_, DesktopState>) -> Result<String, String> {
-    state.generate_commit_message().await.map_err(to_error)
+async fn git_show_diff(
+    input: SessionScopedGitHashInput,
+    state: State<'_, DesktopState>,
+) -> Result<opend_tools::GitDiffResult, String> {
+    state
+        .git_show_diff(input.session_id.as_deref(), &input.hash)
+        .await
+        .map_err(to_error)
+}
+
+#[tauri::command]
+async fn git_commit_files(
+    input: SessionScopedGitHashInput,
+    state: State<'_, DesktopState>,
+) -> Result<opend_tools::GitCommitDetail, String> {
+    state
+        .git_commit_files(input.session_id.as_deref(), &input.hash)
+        .await
+        .map_err(to_error)
+}
+
+#[tauri::command]
+async fn git_show_file_diff(
+    input: SessionScopedGitShowFileDiffInput,
+    state: State<'_, DesktopState>,
+) -> Result<opend_tools::GitDiffResult, String> {
+    state
+        .git_show_file_diff(
+            input.session_id.as_deref(),
+            &input.hash,
+            &input.path,
+        )
+        .await
+        .map_err(to_error)
+}
+
+#[tauri::command]
+async fn generate_commit_message(
+    session_id: Option<String>,
+    state: State<'_, DesktopState>,
+) -> Result<String, String> {
+    state
+        .generate_commit_message(session_id.as_deref())
+        .await
+        .map_err(to_error)
 }
 
 impl DesktopState {
     fn snapshot(&self) -> DesktopAppState {
+        self.snapshot_traced(None)
+    }
+
+    fn snapshot_traced(&self, trace: Option<&mut SnapshotTrace>) -> DesktopAppState {
+        let mut trace = trace;
         let config = self.inner.config.lock().unwrap().clone();
+        if let Some(trace) = trace.as_deref_mut() {
+            trace.stage("read_config");
+        }
         let resolved_model = config.model.resolved().default;
+        let project_path = self
+            .inner
+            .project_path
+            .lock()
+            .unwrap()
+            .display()
+            .to_string();
+        if let Some(trace) = trace.as_deref_mut() {
+            trace.stage("read_project_path");
+        }
+        let current_session_id = self.inner.current_session.lock().unwrap().clone();
+        if let Some(trace) = trace.as_deref_mut() {
+            trace.stage("read_current_session");
+        }
+        let active_run = current_session_id
+            .as_ref()
+            .is_some_and(|session_id| self.session_has_active_run(session_id));
+        if let Some(trace) = trace.as_deref_mut() {
+            trace.stage("read_active_run");
+        }
         DesktopAppState {
             app_name: APP_NAME.to_owned(),
             app_version: env!("CARGO_PKG_VERSION").to_owned(),
             app_identifier: APP_IDENTIFIER.to_owned(),
-            project_path: self
-                .inner
-                .project_path
-                .lock()
-                .unwrap()
-                .display()
-                .to_string(),
-            current_session_id: self
-                .inner
-                .current_session
-                .lock()
-                .unwrap()
-                .as_ref()
-                .map(|id| id.as_str().to_owned()),
-            active_run: self.has_active_run(),
+            project_path,
+            current_session_id: current_session_id.map(|id| id.as_str().to_owned()),
+            active_run,
             model: resolved_model,
             permission_mode: config.permissions.mode,
             authorization_level: config.permissions.authorization_level,
@@ -885,63 +1247,60 @@ impl DesktopState {
         if !path.is_dir() {
             anyhow::bail!("project path is not a directory: {}", path.display());
         }
-        *self.inner.project_path.lock().unwrap() = path.clone();
-        let config = ConfigLoader::load(Some(&path))?;
-        let session_store = build_session_store(&config)?;
-        self.inner.permissions.set_policy(
-            config.permissions.mode,
-            config.permissions.auto_allow.clone(),
-            config.permissions.rules.clone(),
+        let active_run_count = self.inner.active_runs.lock().unwrap().len();
+        eprintln!(
+            "[opend-desktop] cmd=open_project path={} preserve_active_runs={}",
+            path.display(),
+            active_run_count
         );
-        self.inner
-            .permissions
-            .set_authorization_level(config.permissions.authorization_level);
-        *self.inner.config.lock().unwrap() = config;
-        *self.inner.session_store.lock().unwrap() = session_store;
-        *self.inner.current_session.lock().unwrap() = None;
-        if let Some(cancel) = self.inner.current_cancel.lock().unwrap().take() {
-            cancel.cancel();
-        }
+        let binding = self.load_binding_for_project(&path)?;
+        *self.inner.project_path.lock().unwrap() = binding.project_path.clone();
+        *self.inner.config.lock().unwrap() = binding.config.clone();
+        *self.inner.session_store.lock().unwrap() = binding.session_store.clone();
         Ok(self.snapshot())
     }
 
-    fn has_active_run(&self) -> bool {
+    fn session_has_active_run(&self, session_id: &SessionId) -> bool {
         self.inner
-            .current_cancel
+            .active_runs
             .lock()
             .unwrap()
-            .as_ref()
-            .is_some_and(|cancel| !cancel.is_cancelled())
+            .contains_key(session_id)
     }
 
     async fn list_sessions(&self) -> Result<Vec<SessionSummaryDto>> {
-        let project_path = self
-            .inner
-            .project_path
-            .lock()
-            .unwrap()
-            .display()
-            .to_string();
-        let sessions = self
-            .session_store()
-            .list_sessions(SessionQuery {
-                project_path: Some(project_path),
-                limit: Some(100),
-            })
-            .await?;
-        Ok(sessions
-            .into_iter()
-            .map(|item| SessionSummaryDto {
-                id: item.id.as_str().to_owned(),
-                updated_at: item.updated_at.to_rfc3339(),
-                project_path: item.project_path,
-                message_count: item.message_count,
-                model_name: item.model_name,
-                total_tokens: item.usage.total_tokens,
-                cost_usd: item.cost_usd,
-                first_message: item.first_message,
-            })
-            .collect())
+        let mut all = Vec::new();
+        let mut seen = HashSet::new();
+        for project_path in self.known_project_paths() {
+            let binding = self.load_binding_for_project(&project_path)?;
+            let sessions = binding
+                .session_store
+                .list_sessions(SessionQuery {
+                    project_path: Some(binding.project_path.display().to_string()),
+                    limit: Some(100),
+                })
+                .await?;
+            for item in sessions {
+                if seen.insert(item.id.as_str().to_owned()) {
+                    self.remember_binding(
+                        &item.id,
+                        &binding,
+                    );
+                    all.push(SessionSummaryDto {
+                        id: item.id.as_str().to_owned(),
+                        updated_at: item.updated_at.to_rfc3339(),
+                        project_path: item.project_path,
+                        message_count: item.message_count,
+                        model_name: item.model_name,
+                        total_tokens: item.usage.total_tokens,
+                        cost_usd: item.cost_usd,
+                        first_message: item.first_message,
+                    });
+                }
+            }
+        }
+        all.sort_by(|left, right| right.updated_at.cmp(&left.updated_at));
+        Ok(all)
     }
 
     async fn list_project_sessions(&self, path: String) -> Result<Vec<SessionSummaryDto>> {
@@ -949,62 +1308,63 @@ impl DesktopState {
         if !path.is_dir() {
             anyhow::bail!("project path is not a directory: {}", path.display());
         }
-        let project_path = path.display().to_string();
-        let config = ConfigLoader::load(Some(&path))?;
-        let session_store = build_session_store(&config)?;
-        let sessions = session_store
+        let binding = self.load_binding_for_project(&path)?;
+        let sessions = binding
+            .session_store
             .list_sessions(SessionQuery {
-                project_path: Some(project_path),
+                project_path: Some(binding.project_path.display().to_string()),
                 limit: Some(100),
             })
             .await?;
         Ok(sessions
             .into_iter()
-            .map(|item| SessionSummaryDto {
-                id: item.id.as_str().to_owned(),
-                updated_at: item.updated_at.to_rfc3339(),
-                project_path: item.project_path,
-                message_count: item.message_count,
-                model_name: item.model_name,
-                total_tokens: item.usage.total_tokens,
-                cost_usd: item.cost_usd,
-                first_message: item.first_message,
+            .map(|item| {
+                self.remember_binding(&item.id, &binding);
+                SessionSummaryDto {
+                    id: item.id.as_str().to_owned(),
+                    updated_at: item.updated_at.to_rfc3339(),
+                    project_path: item.project_path,
+                    message_count: item.message_count,
+                    model_name: item.model_name,
+                    total_tokens: item.usage.total_tokens,
+                    cost_usd: item.cost_usd,
+                    first_message: item.first_message,
+                }
             })
             .collect())
     }
 
     async fn new_session(&self) -> Result<String> {
-        let project_path = self
-            .inner
-            .project_path
-            .lock()
-            .unwrap()
-            .display()
-            .to_string();
-        let model_name = self.inner.config.lock().unwrap().model.resolved().default;
-        let session = self
-            .session_store()
+        let binding = self.shell_binding();
+        let project_path = binding.project_path.display().to_string();
+        let model_name = binding.config.model.resolved().default;
+        let session = binding
+            .session_store
             .create_session(CreateSession {
                 project_path,
                 model_name,
             })
             .await?;
         let id = session.id.as_str().to_owned();
+        self.remember_binding(&session.id, &binding);
         *self.inner.current_session.lock().unwrap() = Some(session.id);
         Ok(id)
     }
 
     fn resume_session(&self, id: &str) -> Result<String> {
-        let Some(session) = self.session_store().find_session(id)? else {
-            anyhow::bail!("session not found: {id}");
-        };
-        let id = session.id.as_str().to_owned();
-        *self.inner.current_session.lock().unwrap() = Some(session.id);
-        Ok(id)
+        let (session_id, binding) = self
+            .resolve_session_binding(Some(id))?
+            .ok_or_else(|| anyhow::anyhow!("session not found: {id}"))?;
+        self.remember_binding(&session_id, &binding);
+        *self.inner.current_session.lock().unwrap() = Some(session_id.clone());
+        Ok(session_id.as_str().to_owned())
     }
 
     fn delete_session(&self, id: &str) -> Result<()> {
         let session_id = opend_protocol::SessionId::from(id);
+        if let Some(lane) = self.inner.active_runs.lock().unwrap().remove(&session_id) {
+            lane.cancel.cancel();
+        }
         {
             let current = self.inner.current_session.lock().unwrap();
             if current.as_ref().is_some_and(|s| s.as_str() == id) {
@@ -1012,12 +1372,34 @@ impl DesktopState {
                 *self.inner.current_session.lock().unwrap() = None;
             }
         }
-        self.session_store().delete_session(&session_id)?;
+        let (_, binding) = self.require_session_binding(Some(id))?;
+        self.inner
+            .session_bindings
+            .lock()
+            .unwrap()
+            .remove(&session_id);
+        binding.session_store.delete_session(&session_id)?;
         Ok(())
     }
 
-    fn session_snapshot(&self) -> Result<SessionSnapshotDto> {
-        let Some(session_id) = self.inner.current_session.lock().unwrap().clone() else {
+    fn session_snapshot_traced(
+        &self,
+        session_query: Option<&str>,
+        trace: &mut SnapshotTrace,
+    ) -> Result<SessionSnapshotDto> {
+        self.session_snapshot_with_trace(session_query, Some(trace))
+    }
+
+    fn session_snapshot_with_trace(
+        &self,
+        session_query: Option<&str>,
+        trace: Option<&mut SnapshotTrace>,
+    ) -> Result<SessionSnapshotDto> {
+        let mut trace = trace;
+        let Some((session_id, _binding)) = self.resolve_session_binding(session_query)? else {
+            if let Some(trace) = trace.as_deref_mut() {
+                trace.stage("resolve_session");
+            }
             return Ok(SessionSnapshotDto {
                 session_id: None,
                 messages: Vec::new(),
@@ -1028,42 +1410,61 @@ impl DesktopState {
                 event_log_repair: None,
             });
         };
-        self.session_history(Some(session_id.as_str()), 200)
+        self.session_history_with_trace(Some(session_id.as_str()), 200, trace)
     }
 
-    fn session_history(
+    fn session_history_traced(
         &self,
         session_query: Option<&str>,
         event_tail: usize,
+        trace: &mut SnapshotTrace,
     ) -> Result<SessionSnapshotDto> {
-        let session_id = if let Some(query) = session_query {
-            let Some(session) = self.session_store().find_session(query)? else {
-                anyhow::bail!("session not found: {query}");
-            };
-            session.id
-        } else {
-            let Some(session_id) = self.inner.current_session.lock().unwrap().clone() else {
-                return Ok(SessionSnapshotDto {
-                    session_id: None,
-                    messages: Vec::new(),
-                    checkpoints: Vec::new(),
-                    events: Vec::new(),
-                    plan: None,
-                    event_log_diagnostics: Vec::new(),
-                    event_log_repair: None,
-                });
-            };
-            session_id
+        self.session_history_with_trace(session_query, event_tail, Some(trace))
+    }
+
+    fn session_history_with_trace(
+        &self,
+        session_query: Option<&str>,
+        event_tail: usize,
+        trace: Option<&mut SnapshotTrace>,
+    ) -> Result<SessionSnapshotDto> {
+        let mut trace = trace;
+        let Some((session_id, binding)) = self.resolve_session_binding(session_query)? else {
+            if let Some(trace) = trace.as_deref_mut() {
+                trace.stage("resolve_session");
+            }
+            return Ok(SessionSnapshotDto {
+                session_id: None,
+                messages: Vec::new(),
+                checkpoints: Vec::new(),
+                events: Vec::new(),
+                plan: None,
+                event_log_diagnostics: Vec::new(),
+                event_log_repair: None,
+            });
         };
-        let history = self.session_store().session_history(SessionHistoryQuery {
-            session_id,
-            event_tail: Some(event_tail),
+        if let Some(trace) = trace.as_deref_mut() {
+            trace.stage("resolve_session");
+        }
+        let session = binding.session_store.load(&session_id)?;
+        if let Some(trace) = trace.as_deref_mut() {
+            trace.stage("load_session");
+        }
+        let checkpoints = binding.session_store.list_checkpoints(&session_id)?;
+        if let Some(trace) = trace.as_deref_mut() {
+            trace.stage("list_checkpoints");
+        }
+        let event_page = binding.session_store.session_events(SessionEventQuery {
+            session_id: session_id.clone(),
+            tail: Some(event_tail),
         })?;
-        let plan = history.session.plan.as_ref().map(task_plan_dto);
-        Ok(SessionSnapshotDto {
-            session_id: Some(history.session.id.as_str().to_owned()),
-            messages: history
-                .session
+        if let Some(trace) = trace.as_deref_mut() {
+            trace.stage("read_event_tail");
+        }
+        let plan = session.plan.as_ref().map(task_plan_dto);
+        let snapshot = SessionSnapshotDto {
+            session_id: Some(session.id.as_str().to_owned()),
+            messages: session
                 .messages
                 .into_iter()
                 .map(|entry| SessionMessageDto {
@@ -1075,24 +1476,24 @@ impl DesktopState {
                     tool_call_id: entry.message.tool_call_id.map(|id| id.as_str().to_owned()),
                 })
                 .collect(),
-            checkpoints: history
-                .checkpoints
-                .into_iter()
-                .map(checkpoint_dto)
-                .collect(),
-            events: history.events.into_iter().map(redacted_event).collect(),
+            checkpoints: checkpoints.into_iter().map(checkpoint_dto).collect(),
+            events: event_page.events.into_iter().map(redacted_event).collect(),
             plan,
-            event_log_diagnostics: history.event_log_diagnostics,
-            event_log_repair: history.event_log_repair,
-        })
+            event_log_diagnostics: event_page.diagnostics,
+            event_log_repair: event_page.repair,
+        };
+        if let Some(trace) = trace.as_deref_mut() {
+            trace.stage("dto_redaction");
+        }
+        Ok(snapshot)
     }
 
-    fn list_checkpoints(&self) -> Result<Vec<CheckpointDto>> {
-        let Some(session_id) = self.inner.current_session.lock().unwrap().clone() else {
+    fn list_checkpoints(&self, session_query: Option<&str>) -> Result<Vec<CheckpointDto>> {
+        let Some((session_id, binding)) = self.resolve_session_binding(session_query)? else {
             return Ok(Vec::new());
         };
-        Ok(self
-            .session_store()
+        Ok(binding
+            .session_store
             .list_checkpoints(&session_id)?
             .into_iter()
             .map(checkpoint_dto)
@@ -1100,12 +1501,17 @@ impl DesktopState {
     }
 
     async fn send_message(&self, input: SendMessageInput) -> Result<()> {
-        let session_id = self.ensure_session().await?;
-        if self.has_active_run() {
+        let session_id = self.ensure_session(input.session_id.as_deref()).await?;
+        let (_, binding) = self.require_session_binding(Some(session_id.as_str()))?;
+        if self
+            .inner
+            .active_runs
+            .lock()
+            .unwrap()
+            .contains_key(&session_id)
+        {
             anyhow::bail!("session already has an active run");
         }
-        let project_path = self.inner.project_path.lock().unwrap().clone();
-        let config = self.inner.config.lock().unwrap().clone();
         let attachment_inputs = input
             .attachments
             .iter()
@@ -1113,75 +1519,115 @@ impl DesktopState {
                 path: PathBuf::from(&attachment.path),
             })
             .collect::<Vec<_>>();
-        let attachments = self.session_store().stage_attachments(
+        let attachments = binding.session_store.stage_attachments(
             &session_id,
-            &project_path,
+            &binding.project_path,
             &attachment_inputs,
-            config.context.max_file_size,
+            binding.config.context.max_file_size,
         )?;
-        let model = build_model_provider(&project_path, &config).await?;
+        let model = build_model_provider(&binding.project_path, &binding.config).await?;
         let tools =
-            Arc::new(ProjectToolRegistry::new(tool_runtime_config(&project_path, &config)).await?);
+            Arc::new(
+                ProjectToolRegistry::new(tool_runtime_config(&binding.project_path, &binding.config))
+                    .await?,
+            );
         let cancel = CancellationToken::new();
-        let resolved_model = config.model.resolved();
+        let run_lane_id = {
+            let mut n = self.inner.next_run_lane_id.lock().unwrap();
+            *n += 1;
+            *n
+        };
+        {
+            let mut runs = self.inner.active_runs.lock().unwrap();
+            if runs.contains_key(&session_id) {
+                anyhow::bail!("session already has an active run");
+            }
+            runs.insert(
+                session_id.clone(),
+                ActiveRunLane {
+                    lane_id: run_lane_id,
+                    cancel: cancel.clone(),
+                },
+            );
+        }
+        let resolved_model = binding.config.model.resolved();
+        let permission_engine = self.permission_engine_for_binding(&binding, &session_id);
 
         let runtime = AgentRuntime::new(
             model,
-            Arc::new(self.session_store()),
+            Arc::new(binding.session_store.clone()),
             tools,
-            self.inner.permissions.clone(),
+            permission_engine,
             self.inner.events.clone(),
             RuntimeConfig {
-                permission_mode: config.permissions.mode,
-                max_iterations: config.agent.max_iterations,
+                permission_mode: binding.config.permissions.mode,
+                max_iterations: binding.config.agent.max_iterations,
                 temperature: Some(resolved_model.temperature),
                 max_tokens: Some(resolved_model.max_tokens),
-                cost_ledger: cost_ledger(&config),
-                context_options: context_assembler_options(&config),
+                cost_ledger: cost_ledger(&binding.config),
+                context_options: context_assembler_options(&binding.config),
             },
         );
 
         let request = RunAgentRequest {
             session_id: session_id.clone(),
-            project_root: project_path.display().to_string(),
+            project_root: binding.project_path.display().to_string(),
             input: input.message,
             attachments,
         };
-        let session_store = self.session_store();
+        let session_store = binding.session_store.clone();
         let events = self.inner.events.clone();
         let inner = self.inner.clone();
-        *self.inner.current_cancel.lock().unwrap() = Some(cancel.clone());
         tokio::spawn(run_agent_task(RunAgentTask {
             runtime,
             request,
             cancel,
-            project_path,
-            config,
+            project_path: binding.project_path.clone(),
+            config: binding.config.clone(),
             session_store,
             events,
             session_id,
+            run_lane_id,
             inner,
         }));
         Ok(())
     }
 
-    fn stop_generation(&self) {
-        if let Some(cancel) = self.inner.current_cancel.lock().unwrap().take() {
-            cancel.cancel();
+    fn stop_generation(&self, session_id: Option<&str>) {
+        let target_session = match session_id {
+            Some(raw) => Some(SessionId::from(raw)),
+            None => self.inner.current_session.lock().unwrap().clone(),
+        };
+        let Some(sid) = target_session else {
+            eprintln!("[opend-desktop] cmd=stop_generation target_session=<none>");
+            return;
+        };
+        let target = sid.as_str().to_owned();
+        if let Some(lane) = self.inner.active_runs.lock().unwrap().remove(&sid) {
+            eprintln!(
+                "[opend-desktop] cmd=stop_generation target_session={} cancelled=true lane_id={}",
+                target, lane.lane_id
+            );
+            lane.cancel.cancel();
+        } else {
+            eprintln!(
+                "[opend-desktop] cmd=stop_generation target_session={} cancelled=false",
+                target
+            );
         }
-        self.inner.permissions.deny_all_pending();
     }
 
-    async fn ensure_session(&self) -> Result<SessionId> {
-        if let Some(id) = self.inner.current_session.lock().unwrap().clone() {
+    async fn ensure_session(&self, session_query: Option<&str>) -> Result<SessionId> {
+        if let Some((id, _binding)) = self.resolve_session_binding(session_query)? {
             return Ok(id);
         }
         let id = self.new_session().await?;
         Ok(SessionId::from(id.as_str()))
     }
 
-    fn list_files(&self, path: Option<&str>) -> Result<Vec<FileEntryDto>> {
-        let root = self.inner.project_path.lock().unwrap().clone();
+    fn list_files(&self, session_query: Option<&str>, path: Option<&str>) -> Result<Vec<FileEntryDto>> {
+        let (_, binding) = self.binding_for_scope(session_query)?;
+        let root = binding.project_path;
         let dir = safe_project_path(&root, path.unwrap_or("."))?;
         if !dir.is_dir() {
             anyhow::bail!("path is not a directory: {}", dir.display());
@@ -1205,11 +1651,12 @@ impl DesktopState {
         Ok(entries)
     }
 
-    fn search_files(&self, query: &str) -> Result<Vec<FileEntryDto>> {
+    fn search_files(&self, session_query: Option<&str>, query: &str) -> Result<Vec<FileEntryDto>> {
         if query.len() < 2 {
             return Ok(Vec::new());
         }
-        let root = self.inner.project_path.lock().unwrap().clone();
+        let (_, binding) = self.binding_for_scope(session_query)?;
+        let root = binding.project_path;
         let query_lower = query.to_lowercase();
         let skip_dirs: HashSet<&str> = [
             ".git",
@@ -1280,8 +1727,9 @@ impl DesktopState {
         Ok(results)
     }
 
-    fn read_file(&self, path: &str) -> Result<FileContentDto> {
-        let root = self.inner.project_path.lock().unwrap().clone();
+    fn read_file(&self, session_query: Option<&str>, path: &str) -> Result<FileContentDto> {
+        let (_, binding) = self.binding_for_scope(session_query)?;
+        let root = binding.project_path;
         let path = safe_project_path(&root, path)?;
         if !path.is_file() {
             anyhow::bail!("path is not a file: {}", path.display());
@@ -1299,7 +1747,12 @@ impl DesktopState {
         })
     }
 
-    async fn preview_diff(&self, path: &str, content: &str) -> Result<DiffPreviewDto> {
+    async fn preview_diff(
+        &self,
+        session_query: Option<&str>,
+        path: &str,
+        content: &str,
+    ) -> Result<DiffPreviewDto> {
         let request = MutationApplyRequest {
             path: path.to_owned(),
             mutation: MutationOperation::Write {
@@ -1308,29 +1761,38 @@ impl DesktopState {
             expected_hash: None,
             context_lines: Some(3),
         };
-        let preview = self.preview_mutation(&request).await?;
+        let preview = self.preview_mutation(session_query, &request).await?;
         Ok(DiffPreviewDto {
             path: path.to_owned(),
             diff: preview.diff,
         })
     }
 
-    async fn preview_mutation(&self, request: &MutationApplyRequest) -> Result<MutationPreview> {
-        let root = self.inner.project_path.lock().unwrap().clone();
-        let config = self.inner.config.lock().unwrap().clone();
-        let tools = BuiltInToolRegistry::new(tool_runtime_config(&root, &config))?;
+    async fn preview_mutation(
+        &self,
+        session_query: Option<&str>,
+        request: &MutationApplyRequest,
+    ) -> Result<MutationPreview> {
+        let (_, binding) = self.binding_for_scope(session_query)?;
+        let tools = BuiltInToolRegistry::new(tool_runtime_config(
+            &binding.project_path,
+            &binding.config,
+        ))?;
         tools
             .preview_mutation_request(request)
             .map_err(|error| anyhow::anyhow!(error))
     }
 
-    async fn apply_mutation(&self, request: &MutationApplyRequest) -> Result<MutationApplyResult> {
-        let Some(session_id) = self.inner.current_session.lock().unwrap().clone() else {
-            anyhow::bail!("cannot save without an active session");
-        };
-        let root = self.inner.project_path.lock().unwrap().clone();
-        let config = self.inner.config.lock().unwrap().clone();
-        let tools = BuiltInToolRegistry::new(tool_runtime_config(&root, &config))?;
+    async fn apply_mutation(
+        &self,
+        session_query: Option<&str>,
+        request: &MutationApplyRequest,
+    ) -> Result<MutationApplyResult> {
+        let (session_id, binding) = self.require_session_binding(session_query)?;
+        let tools = BuiltInToolRegistry::new(tool_runtime_config(
+            &binding.project_path,
+            &binding.config,
+        ))?;
         let preview = tools
             .preview_mutation_request(request)
             .map_err(|error| anyhow::anyhow!(error))?;
@@ -1354,7 +1816,7 @@ impl DesktopState {
         let permission_request = PermissionRequest {
             id: RequestId::new(),
             action,
-            mode: config.permissions.mode,
+            mode: binding.config.permissions.mode,
             risk: if dangerous {
                 PermissionRisk::Dangerous
             } else {
@@ -1369,21 +1831,29 @@ impl DesktopState {
                     format!("mutation {} (no diff)", request.path)
                 },
                 "permission_key": format!("Write:{}", request.path),
+                "session_id": session_id.as_str(),
+                "project_root": binding.project_path.display().to_string(),
                 "mutation": &request.mutation,
                 "before_hash": preview.before_hash,
                 "after_hash": preview.after_hash,
             }),
         };
+        let permission_engine = DesktopPermissionEngine::for_session(
+            self.inner.permission_hub.clone(),
+            session_id.as_str().to_owned(),
+            binding.project_path.display().to_string(),
+            binding.config.permissions.mode,
+            binding.config.permissions.authorization_level,
+            binding.config.permissions.auto_allow.clone(),
+            binding.config.permissions.rules.clone(),
+        );
         // Only surface the permission event to the UI when a human decision
         // is actually required. Auto-resolved permissions (full authorization,
         // mode-based auto-approve, rules, session-allow, auto-allow list) resolve
         // without emitting the event to avoid a one-frame dialog flicker.
-        if self
-            .inner
-            .permissions
-            .needs_user_prompt(&permission_request)
-        {
+        if permission_engine.needs_user_prompt(&permission_request) {
             self.emit_runtime_event(
+                &binding.session_store,
                 &run_id,
                 &session_id,
                 &mut sequence,
@@ -1391,15 +1861,12 @@ impl DesktopState {
             )
             .await?;
         }
-        let resolution = self
-            .inner
-            .permissions
-            .check(permission_request.clone())
-            .await;
+        let resolution = permission_engine.check(permission_request.clone()).await;
         let decision = resolution.decision;
         let record =
             permission_decision_record(&permission_request, &resolution, &run_id, &session_id);
         self.emit_runtime_event(
+            &binding.session_store,
             &run_id,
             &session_id,
             &mut sequence,
@@ -1414,15 +1881,15 @@ impl DesktopState {
             anyhow::bail!("permission denied for saving {}", request.path);
         }
 
-        let session_store = self.session_store();
-        let session = session_store.load(&session_id)?;
-        let checkpoint = session_store.create_checkpoint(
+        let session = binding.session_store.load(&session_id)?;
+        let checkpoint = binding.session_store.create_checkpoint(
             &session,
             "pre-file-save",
             CheckpointTrigger::PreEdit,
             format!("before saving {}", request.path),
         )?;
         self.emit_runtime_event(
+            &binding.session_store,
             &run_id,
             &session_id,
             &mut sequence,
@@ -1436,6 +1903,7 @@ impl DesktopState {
             .apply_mutation_request(request)
             .map_err(|error| anyhow::anyhow!(error))?;
         self.emit_runtime_event(
+            &binding.session_store,
             &run_id,
             &session_id,
             &mut sequence,
@@ -1449,6 +1917,7 @@ impl DesktopState {
 
     async fn save_file(
         &self,
+        session_query: Option<&str>,
         path: &str,
         content: &str,
         expected_hash: Option<&str>,
@@ -1461,7 +1930,7 @@ impl DesktopState {
             expected_hash: expected_hash.map(ToOwned::to_owned),
             context_lines: Some(3),
         };
-        self.apply_mutation(&request).await.map(|_| ())
+        self.apply_mutation(session_query, &request).await.map(|_| ())
     }
 
     /// Write a file directly from the file-panel editor without going
@@ -1473,11 +1942,13 @@ impl DesktopState {
     /// still enforced so that stale or malicious writes are rejected.
     fn direct_save_file(
         &self,
+        session_query: Option<&str>,
         path: &str,
         content: &str,
         expected_hash: Option<&str>,
     ) -> Result<FileContentDto> {
-        let root = self.inner.project_path.lock().unwrap().clone();
+        let (_, binding) = self.binding_for_scope(session_query)?;
+        let root = binding.project_path;
         let path = safe_project_path(&root, path)?;
 
         // Hash validation — reject stale writes.
@@ -1513,6 +1984,7 @@ impl DesktopState {
 
     async fn emit_runtime_event(
         &self,
+        session_store: &ConfiguredSessionStore,
         run_id: &RunId,
         session_id: &SessionId,
         sequence: &mut u64,
@@ -1521,18 +1993,16 @@ impl DesktopState {
         let event = RuntimeEvent::new(run_id.clone(), session_id.clone(), *sequence, payload);
         *sequence += 1;
         let event = redacted_event(event);
-        self.session_store().append_event(event.clone()).await?;
+        session_store.append_event(event.clone()).await?;
         self.inner.events.publish(event).await?;
         Ok(())
     }
 
-    fn revert_checkpoint(&self, id: &str) -> Result<String> {
-        let Some(session_id) = self.inner.current_session.lock().unwrap().clone() else {
-            anyhow::bail!("no active session");
-        };
+    fn revert_checkpoint(&self, session_query: Option<&str>, id: &str) -> Result<String> {
+        let (session_id, binding) = self.require_session_binding(session_query)?;
         let checkpoint_id = CheckpointId::from(id);
-        let session = self
-            .session_store()
+        let session = binding
+            .session_store
             .restore_checkpoint(&session_id, &checkpoint_id)?;
         Ok(session.id.as_str().to_owned())
     }
@@ -1543,11 +2013,6 @@ impl DesktopState {
             persist_project_config(&project_path, &input)?;
             let mut config = self.inner.config.lock().unwrap();
             config.permissions.mode = permission_mode;
-            self.inner.permissions.set_policy(
-                permission_mode,
-                config.permissions.auto_allow.clone(),
-                config.permissions.rules.clone(),
-            );
             drop(config);
         }
         if let Some(authorization_level) = input.authorization_level {
@@ -1555,9 +2020,6 @@ impl DesktopState {
             persist_project_config(&project_path, &input)?;
             let mut config = self.inner.config.lock().unwrap();
             config.permissions.authorization_level = authorization_level;
-            self.inner
-                .permissions
-                .set_authorization_level(authorization_level);
             drop(config);
         }
         Ok(self.snapshot())
@@ -1580,14 +2042,6 @@ impl DesktopState {
         let project_path = self.inner.project_path.lock().unwrap().clone();
         persist_provider_settings(&project_path, &input)?;
         let config = ConfigLoader::load(Some(&project_path))?;
-        self.inner.permissions.set_policy(
-            config.permissions.mode,
-            config.permissions.auto_allow.clone(),
-            config.permissions.rules.clone(),
-        );
-        self.inner
-            .permissions
-            .set_authorization_level(config.permissions.authorization_level);
         *self.inner.config.lock().unwrap() = config;
         Ok(self.snapshot())
     }
@@ -1614,7 +2068,7 @@ impl DesktopState {
                 report,
             )),
             Err(error) => {
-                self.save_last_error(&error.to_string())?;
+                self.save_last_error(None, &error.to_string())?;
                 Err(error.into())
             }
         }
@@ -1625,14 +2079,6 @@ impl DesktopState {
         set_global_config_string(&project_path, "model.active_provider", &input.provider)?;
         set_global_config_string(&project_path, "model.active_model", &input.model)?;
         let config = ConfigLoader::load(Some(&project_path))?;
-        self.inner.permissions.set_policy(
-            config.permissions.mode,
-            config.permissions.auto_allow.clone(),
-            config.permissions.rules.clone(),
-        );
-        self.inner
-            .permissions
-            .set_authorization_level(config.permissions.authorization_level);
         *self.inner.config.lock().unwrap() = config;
         Ok(self.snapshot())
     }
@@ -1657,21 +2103,13 @@ impl DesktopState {
                 set_global_config_value(&project_path, "model.active_model", active_model)?;
             }
             let config = ConfigLoader::load(Some(&project_path))?;
-            self.inner.permissions.set_policy(
-                config.permissions.mode,
-                config.permissions.auto_allow.clone(),
-                config.permissions.rules.clone(),
-            );
-            self.inner
-                .permissions
-                .set_authorization_level(config.permissions.authorization_level);
             *self.inner.config.lock().unwrap() = config;
         }
         self.model_diagnostics().await
     }
 
     fn explain_error(&self, text: &str) -> Result<ErrorDiagnostic> {
-        self.save_last_error(text)?;
+        self.save_last_error(None, text)?;
         let project_path = self.inner.project_path.lock().unwrap().clone();
         let paths = ConfigLoader::paths(Some(&project_path))?;
         // Project config is disabled 鈥?only pass global config path.
@@ -1682,20 +2120,21 @@ impl DesktopState {
         ))
     }
 
-    fn get_task_plan(&self) -> Result<Option<TaskPlanDto>> {
-        let Some(session_id) = self.inner.current_session.lock().unwrap().clone() else {
+    fn get_task_plan(&self, session_query: Option<&str>) -> Result<Option<TaskPlanDto>> {
+        let Some((session_id, binding)) = self.resolve_session_binding(session_query)? else {
             return Ok(None);
         };
-        Ok(self
-            .session_store()
+        Ok(binding
+            .session_store
             .load(&session_id)?
             .plan
             .as_ref()
             .map(task_plan_dto))
     }
 
-    async fn create_task_plan(&self, goal: String) -> Result<TaskPlanDto> {
-        let session_id = self.ensure_session().await?;
+    async fn create_task_plan(&self, session_query: Option<&str>, goal: String) -> Result<TaskPlanDto> {
+        let session_id = self.ensure_session(session_query).await?;
+        let (_, binding) = self.require_session_binding(Some(session_id.as_str()))?;
         let plan = TaskPlan {
             goal: goal.clone(),
             steps: vec![TaskPlanStep {
@@ -1705,100 +2144,119 @@ impl DesktopState {
             }],
             updated_at: chrono::Utc::now(),
         };
-        let plan = self.session_store().set_task_plan(&session_id, plan)?;
+        let plan = binding.session_store.set_task_plan(&session_id, plan)?;
         Ok(task_plan_dto(&plan))
     }
 
-    fn clear_task_plan(&self) -> Result<()> {
-        let Some(session_id) = self.inner.current_session.lock().unwrap().clone() else {
-            anyhow::bail!("no active session");
-        };
-        self.session_store().clear_task_plan(&session_id)?;
+    fn clear_task_plan(&self, session_query: Option<&str>) -> Result<()> {
+        let (session_id, binding) = self.require_session_binding(session_query)?;
+        binding.session_store.clear_task_plan(&session_id)?;
         Ok(())
     }
 
-    fn save_last_error(&self, error: &str) -> Result<()> {
-        let project_path = self.inner.project_path.lock().unwrap().clone();
-        let config = self.inner.config.lock().unwrap().clone();
-        save_last_error_file(&project_path, &config, error)
+    fn save_last_error(&self, session_query: Option<&str>, error: &str) -> Result<()> {
+        let (_, binding) = self.binding_for_scope(session_query)?;
+        save_last_error_file(&binding.project_path, &binding.config, error)
     }
 
-    async fn git_status(&self) -> Result<opend_tools::GitStatus> {
-        let project_path = self.inner.project_path.lock().unwrap().clone();
-        let git = GitService::new(&project_path);
+    async fn git_status(&self, session_query: Option<&str>) -> Result<opend_tools::GitStatus> {
+        let (_, binding) = self.binding_for_scope(session_query)?;
+        let git = GitService::new(&binding.project_path);
         git.status().await.map_err(|e| anyhow::anyhow!(e))
     }
 
     async fn git_diff(
         &self,
+        session_query: Option<&str>,
         path: Option<&str>,
         staged: bool,
     ) -> Result<opend_tools::GitDiffResult> {
-        let project_path = self.inner.project_path.lock().unwrap().clone();
-        let git = GitService::new(&project_path);
+        let (_, binding) = self.binding_for_scope(session_query)?;
+        let git = GitService::new(&binding.project_path);
         git.diff(path, staged).await.map_err(|e| anyhow::anyhow!(e))
     }
 
-    async fn git_add(&self, path: &str) -> Result<String> {
-        let project_path = self.inner.project_path.lock().unwrap().clone();
-        let git = GitService::new(&project_path);
+    async fn git_add(&self, session_query: Option<&str>, path: &str) -> Result<String> {
+        let (_, binding) = self.binding_for_scope(session_query)?;
+        let git = GitService::new(&binding.project_path);
         git.add(path).await.map_err(|e| anyhow::anyhow!(e))
     }
 
-    async fn git_commit(&self, message: &str) -> Result<opend_tools::GitCommitResult> {
-        let project_path = self.inner.project_path.lock().unwrap().clone();
-        let git = GitService::new(&project_path);
+    async fn git_commit(
+        &self,
+        session_query: Option<&str>,
+        message: &str,
+    ) -> Result<opend_tools::GitCommitResult> {
+        let (_, binding) = self.binding_for_scope(session_query)?;
+        let git = GitService::new(&binding.project_path);
         git.commit(message).await.map_err(|e| anyhow::anyhow!(e))
     }
 
-    async fn git_restore(&self, path: &str, staged: bool) -> Result<String> {
-        let project_path = self.inner.project_path.lock().unwrap().clone();
-        let git = GitService::new(&project_path);
+    async fn git_restore(
+        &self,
+        session_query: Option<&str>,
+        path: &str,
+        staged: bool,
+    ) -> Result<String> {
+        let (_, binding) = self.binding_for_scope(session_query)?;
+        let git = GitService::new(&binding.project_path);
         git.restore(path, staged)
             .await
             .map_err(|e| anyhow::anyhow!(e))
     }
 
-    async fn git_log(&self) -> Result<String> {
-        let project_path = self.inner.project_path.lock().unwrap().clone();
-        let git = GitService::new(&project_path);
+    async fn git_log(&self, session_query: Option<&str>) -> Result<String> {
+        let (_, binding) = self.binding_for_scope(session_query)?;
+        let git = GitService::new(&binding.project_path);
         git.log(10).await.map_err(|e| anyhow::anyhow!(e))
     }
 
-    async fn git_log_entries(&self, count: usize) -> Result<opend_tools::GitLogResult> {
-        let project_path = self.inner.project_path.lock().unwrap().clone();
-        let git = GitService::new(&project_path);
+    async fn git_log_entries(
+        &self,
+        session_query: Option<&str>,
+        count: usize,
+    ) -> Result<opend_tools::GitLogResult> {
+        let (_, binding) = self.binding_for_scope(session_query)?;
+        let git = GitService::new(&binding.project_path);
         git.log_entries(count).await.map_err(|e| anyhow::anyhow!(e))
     }
 
-    async fn git_show_diff(&self, hash: &str) -> Result<opend_tools::GitDiffResult> {
-        let project_path = self.inner.project_path.lock().unwrap().clone();
-        let git = GitService::new(&project_path);
+    async fn git_show_diff(
+        &self,
+        session_query: Option<&str>,
+        hash: &str,
+    ) -> Result<opend_tools::GitDiffResult> {
+        let (_, binding) = self.binding_for_scope(session_query)?;
+        let git = GitService::new(&binding.project_path);
         git.show_diff(hash).await.map_err(|e| anyhow::anyhow!(e))
     }
 
-    async fn git_commit_files(&self, hash: &str) -> Result<opend_tools::GitCommitDetail> {
-        let project_path = self.inner.project_path.lock().unwrap().clone();
-        let git = GitService::new(&project_path);
+    async fn git_commit_files(
+        &self,
+        session_query: Option<&str>,
+        hash: &str,
+    ) -> Result<opend_tools::GitCommitDetail> {
+        let (_, binding) = self.binding_for_scope(session_query)?;
+        let git = GitService::new(&binding.project_path);
         git.commit_files(hash).await.map_err(|e| anyhow::anyhow!(e))
     }
 
     async fn git_show_file_diff(
         &self,
+        session_query: Option<&str>,
         hash: &str,
         path: &str,
     ) -> Result<opend_tools::GitDiffResult> {
-        let project_path = self.inner.project_path.lock().unwrap().clone();
-        let git = GitService::new(&project_path);
+        let (_, binding) = self.binding_for_scope(session_query)?;
+        let git = GitService::new(&binding.project_path);
         git.show_file_diff(hash, path)
             .await
             .map_err(|e| anyhow::anyhow!(e))
     }
 
-    async fn generate_commit_message(&self) -> Result<String> {
-        let project_path = self.inner.project_path.lock().unwrap().clone();
-        let config = self.inner.config.lock().unwrap().clone();
-        let git = GitService::new(&project_path);
+    async fn generate_commit_message(&self, session_query: Option<&str>) -> Result<String> {
+        let (_, binding) = self.binding_for_scope(session_query)?;
+        let git = GitService::new(&binding.project_path);
 
         // Get staged diff
         let diff_result = git.diff(None, true).await.map_err(|e| anyhow::anyhow!(e))?;
@@ -1823,7 +2281,7 @@ impl DesktopState {
         );
 
         // Call model
-        let model = build_model_provider(&project_path, &config).await?;
+        let model = build_model_provider(&binding.project_path, &binding.config).await?;
         let request = ModelRequest::new(vec![opend_protocol::Message {
             role: opend_protocol::MessageRole::User,
             content: Some(prompt),
@@ -2218,6 +2676,7 @@ struct RunAgentTask {
     session_store: ConfiguredSessionStore,
     events: Arc<DesktopEventTransport>,
     session_id: SessionId,
+    run_lane_id: u64,
     inner: Arc<DesktopStateInner>,
 }
 
@@ -2231,28 +2690,48 @@ async fn run_agent_task(task: RunAgentTask) {
         session_store,
         events,
         session_id,
+        run_lane_id,
         inner,
     } = task;
 
     match runtime.run_agent(request, cancel.clone()).await {
-        Ok(_) => {}
+        Ok(outcome) => {
+            eprintln!(
+                "[opend-desktop] run_agent_task session={} lane_id={} cancelled={} interrupted={}",
+                session_id.as_str(),
+                run_lane_id,
+                outcome.cancelled,
+                outcome.interrupted
+            );
+        }
         Err(error) => {
+            eprintln!(
+                "[opend-desktop] run_agent_task session={} lane_id={} error={}",
+                session_id.as_str(),
+                run_lane_id,
+                error
+            );
             let _ = save_last_error_file(&project_path, &config, &error.to_string());
             let _ =
-                publish_runtime_error_fallback(&session_store, &events, session_id, error).await;
+                publish_runtime_error_fallback(&session_store, &events, session_id.clone(), error)
+                    .await;
         }
     }
-    clear_completed_run_cancel(&inner, &cancel);
+    clear_completed_run_cancel(&inner, &session_id, run_lane_id, &cancel);
 }
 
-fn clear_completed_run_cancel(inner: &DesktopStateInner, cancel: &CancellationToken) {
-    cancel.cancel();
-    let mut current_cancel = inner.current_cancel.lock().unwrap();
-    if current_cancel
-        .as_ref()
-        .is_some_and(|current| current.is_cancelled())
-    {
-        current_cancel.take();
+fn clear_completed_run_cancel(
+    inner: &DesktopStateInner,
+    session_id: &SessionId,
+    run_lane_id: u64,
+    _cancel: &CancellationToken,
+) {
+    let mut runs = inner.active_runs.lock().unwrap();
+    let matches = runs
+        .get(session_id)
+        .is_some_and(|lane| lane.lane_id == run_lane_id);
+    if matches {
+        runs.remove(session_id);
     }
 }
 
@@ -2289,14 +2768,10 @@ impl EventTransport for DesktopEventTransport {
     }
 }
 
-struct DesktopPermissionEngine {
-    mode: Mutex<PermissionMode>,
-    authorization_level: Mutex<AuthorizationLevel>,
-    auto_allow: Mutex<HashSet<String>>,
-    rules: Mutex<Vec<PermissionRule>>,
-    pending: Mutex<HashMap<String, PendingPermission>>,
-    early_responses: Mutex<HashMap<String, PermissionResponse>>,
-    session_allow: Mutex<HashSet<String>>,
+struct DesktopPermissionHub {
+    pending: Arc<Mutex<HashMap<String, PendingPermission>>>,
+    early_responses: Arc<Mutex<HashMap<String, PermissionResponse>>>,
+    session_allow: Mutex<HashMap<String, Arc<Mutex<HashSet<String>>>>>,
 }
 
 struct PendingPermission {
@@ -2310,37 +2785,20 @@ struct PermissionResponse {
     always_allow_session: bool,
 }
 
-impl DesktopPermissionEngine {
-    fn new(
-        mode: PermissionMode,
-        authorization_level: AuthorizationLevel,
-        auto_allow: Vec<String>,
-        rules: Vec<PermissionRule>,
-    ) -> Self {
+impl DesktopPermissionHub {
+    fn new() -> Self {
         Self {
-            mode: Mutex::new(mode),
-            authorization_level: Mutex::new(authorization_level),
-            auto_allow: Mutex::new(auto_allow.into_iter().collect()),
-            rules: Mutex::new(rules),
-            pending: Mutex::new(HashMap::new()),
-            early_responses: Mutex::new(HashMap::new()),
-            session_allow: Mutex::new(HashSet::new()),
+            pending: Arc::new(Mutex::new(HashMap::new())),
+            early_responses: Arc::new(Mutex::new(HashMap::new())),
+            session_allow: Mutex::new(HashMap::new()),
         }
     }
 
-    fn set_policy(
-        &self,
-        mode: PermissionMode,
-        auto_allow: Vec<String>,
-        rules: Vec<PermissionRule>,
-    ) {
-        *self.mode.lock().unwrap() = mode;
-        *self.auto_allow.lock().unwrap() = auto_allow.into_iter().collect();
-        *self.rules.lock().unwrap() = rules;
-    }
-
-    fn set_authorization_level(&self, level: AuthorizationLevel) {
-        *self.authorization_level.lock().unwrap() = level;
+    fn session_allow_for(&self, session_id: &str) -> Arc<Mutex<HashSet<String>>> {
+        let mut all = self.session_allow.lock().unwrap();
+        all.entry(session_id.to_owned())
+            .or_insert_with(|| Arc::new(Mutex::new(HashSet::new())))
+            .clone()
     }
 
     fn respond(&self, request_id: &str, allow: bool, always_allow_session: bool) -> Result<()> {
@@ -2374,7 +2832,8 @@ impl DesktopPermissionEngine {
         response: PermissionResponse,
     ) -> PermissionResolution {
         if response.allow && response.always_allow_session {
-            self.session_allow
+            let session_id = permission_context_session_id(request);
+            self.session_allow_for(&session_id)
                 .lock()
                 .unwrap()
                 .insert(permission_key(request));
@@ -2398,6 +2857,7 @@ impl DesktopPermissionEngine {
         }
     }
 
+    #[cfg(test)]
     fn deny_all_pending(&self) {
         self.early_responses.lock().unwrap().clear();
         let pending = std::mem::take(&mut *self.pending.lock().unwrap());
@@ -2409,51 +2869,130 @@ impl DesktopPermissionEngine {
     }
 }
 
+struct DesktopPermissionEngine {
+    mode: PermissionMode,
+    authorization_level: AuthorizationLevel,
+    auto_allow: HashSet<String>,
+    rules: Vec<PermissionRule>,
+    pending: Arc<Mutex<HashMap<String, PendingPermission>>>,
+    early_responses: Arc<Mutex<HashMap<String, PermissionResponse>>>,
+    session_allow: Arc<Mutex<HashSet<String>>>,
+    hub: Arc<DesktopPermissionHub>,
+    session_id: String,
+    project_root: String,
+}
+
+impl DesktopPermissionEngine {
+    fn new(
+        mode: PermissionMode,
+        authorization_level: AuthorizationLevel,
+        auto_allow: Vec<String>,
+        rules: Vec<PermissionRule>,
+    ) -> Self {
+        let hub = Arc::new(DesktopPermissionHub::new());
+        Self::for_session(
+            hub,
+            "test-session",
+            ".",
+            mode,
+            authorization_level,
+            auto_allow,
+            rules,
+        )
+    }
+
+    fn for_session(
+        hub: Arc<DesktopPermissionHub>,
+        session_id: impl Into<String>,
+        project_root: impl Into<String>,
+        mode: PermissionMode,
+        authorization_level: AuthorizationLevel,
+        auto_allow: Vec<String>,
+        rules: Vec<PermissionRule>,
+    ) -> Self {
+        let session_id = session_id.into();
+        let pending = hub.pending.clone();
+        let early_responses = hub.early_responses.clone();
+        let session_allow = hub.session_allow_for(&session_id);
+        Self {
+            mode,
+            authorization_level,
+            auto_allow: auto_allow.into_iter().collect(),
+            rules,
+            pending,
+            early_responses,
+            session_allow,
+            hub,
+            session_id,
+            project_root: project_root.into(),
+        }
+    }
+
+    fn respond(&self, request_id: &str, allow: bool, always_allow_session: bool) -> Result<()> {
+        self.hub.respond(request_id, allow, always_allow_session)
+    }
+
+    fn take_early_response(&self, request_id: &str) -> Option<PermissionResponse> {
+        self.hub.take_early_response(request_id)
+    }
+
+    fn resolve_pending(&self, pending: PendingPermission, response: PermissionResponse) {
+        self.hub.resolve_pending(pending, response);
+    }
+
+    fn resolution_from_response(
+        &self,
+        request: &PermissionRequest,
+        response: PermissionResponse,
+    ) -> PermissionResolution {
+        self.hub.resolution_from_response(request, response)
+    }
+
+    fn augment_request(&self, mut request: PermissionRequest) -> PermissionRequest {
+        request.mode = self.mode;
+        let mut context = request.context.as_object().cloned().unwrap_or_default();
+        context.insert("session_id".into(), json!(self.session_id));
+        context.insert("project_root".into(), json!(self.project_root));
+        request.context = Value::Object(context);
+        request
+    }
+
+    #[cfg(test)]
+    fn deny_all_pending(&self) {
+        self.hub.deny_all_pending();
+    }
+}
+
 #[async_trait::async_trait]
 impl PermissionEngine for DesktopPermissionEngine {
     fn needs_user_prompt(&self, request: &PermissionRequest) -> bool {
-        let mode = *self.mode.lock().unwrap();
-        let authorization_level = *self.authorization_level.lock().unwrap();
-        // Full authorization: never need a user prompt.
+        let request = self.augment_request(request.clone());
+        let mode = self.mode;
+        let authorization_level = self.authorization_level;
         if authorization_level == AuthorizationLevel::Full {
             return false;
         }
-        // A matching permission rule auto-resolves the request without a prompt.
-        if evaluate_permission_rules(request, &self.rules.lock().unwrap(), chrono::Utc::now())
-            .is_some()
-        {
+        if evaluate_permission_rules(&request, &self.rules, chrono::Utc::now()).is_some() {
             return false;
         }
-        // In Strict mode, skip mode-based auto-approve — everything needs a prompt
-        // unless already covered by rules, auto-allow, or session-allow below.
         if authorization_level != AuthorizationLevel::Strict {
-            // Operations that the current mode auto-approves never need a prompt.
             match mode {
                 PermissionMode::Auto if !request.dangerous => return false,
                 PermissionMode::Plan if request.risk == PermissionRisk::Read => return false,
                 _ => {}
             }
         }
-        // Non-dangerous tools in the auto-allow list are approved without a prompt.
-        if !request.dangerous
-            && self
-                .auto_allow
-                .lock()
-                .unwrap()
-                .contains(&tool_name(request))
-        {
+        if !request.dangerous && self.auto_allow.contains(&tool_name(&request)) {
             return false;
         }
-        // Session-allowed keys never need a prompt.
         if self
             .session_allow
             .lock()
             .unwrap()
-            .contains(&permission_key(request))
+            .contains(&permission_key(&request))
         {
             return false;
         }
-        // A pre-answered early response is already in the queue — no prompt needed.
         if self
             .early_responses
             .lock()
@@ -2465,28 +3004,22 @@ impl PermissionEngine for DesktopPermissionEngine {
         true
     }
 
-    async fn check(&self, mut request: PermissionRequest) -> PermissionResolution {
-        let mode = *self.mode.lock().unwrap();
-        let authorization_level = *self.authorization_level.lock().unwrap();
-        request.mode = mode;
-        // Explicit permission rules take highest priority.
-        if let Some(matched) =
-            evaluate_permission_rules(&request, &self.rules.lock().unwrap(), chrono::Utc::now())
+    async fn check(&self, request: PermissionRequest) -> PermissionResolution {
+        let request = self.augment_request(request);
+        let mode = self.mode;
+        let authorization_level = self.authorization_level;
+        if let Some(matched) = evaluate_permission_rules(&request, &self.rules, chrono::Utc::now())
         {
             return PermissionResolution::new(matched.decision)
                 .with_scope(matched.scope)
                 .with_matched_rule(matched.rule_id.clone())
                 .with_reason(format!("matched permission rule {}", matched.rule_id));
         }
-        // Full authorization: auto-approve everything.
         if authorization_level == AuthorizationLevel::Full {
             return PermissionResolution::allow()
                 .with_scope(PermissionRuleScope::Global)
                 .with_reason("allowed by full authorization");
         }
-        // Auto-approve operations that the current mode considers safe.
-        // Nothing is ever auto-denied here — only auto-approved or forwarded to the user.
-        // In Strict mode, skip mode-based auto-approve.
         if authorization_level != AuthorizationLevel::Strict {
             match mode {
                 PermissionMode::Auto if !request.dangerous => {
@@ -2502,34 +3035,25 @@ impl PermissionEngine for DesktopPermissionEngine {
                 _ => {}
             }
         }
-        // All remaining operations — dangerous in Auto, non-read in Plan, everything in Ask —
-        // require an explicit user decision. Check fast-path caches before blocking.
-        //
-        // Non-dangerous tools in the auto-allow list are approved without a prompt.
-        if !request.dangerous
-            && self
-                .auto_allow
-                .lock()
-                .unwrap()
-                .contains(&tool_name(&request))
-        {
+        if !request.dangerous && self.auto_allow.contains(&tool_name(&request)) {
             return PermissionResolution::allow()
                 .with_scope(PermissionRuleScope::Global)
                 .with_reason("allowed by configured auto-allow tool list");
         }
-        // Session-allowed key — user already said “always allow this session”.
-        let key = permission_key(&request);
-        if self.session_allow.lock().unwrap().contains(&key) {
+        if self
+            .session_allow
+            .lock()
+            .unwrap()
+            .contains(&permission_key(&request))
+        {
             return PermissionResolution::allow()
                 .with_scope(PermissionRuleScope::Session)
                 .with_reason("allowed by session permission");
         }
         let id = request.id.as_str().to_owned();
-        // Early response — frontend answered before the backend started waiting.
         if let Some(response) = self.take_early_response(&id) {
             return self.resolution_from_response(&request, response);
         }
-        // Block waiting for the user to respond in the UI.
         let (sender, receiver) = oneshot::channel();
         self.pending.lock().unwrap().insert(
             id.clone(),
@@ -2538,7 +3062,6 @@ impl PermissionEngine for DesktopPermissionEngine {
                 sender,
             },
         );
-        // Re-check for a race between inserting and the frontend responding.
         if let Some(response) = self.take_early_response(&id) {
             if let Some(pending) = self.pending.lock().unwrap().remove(&id) {
                 self.resolve_pending(pending, response);
@@ -2562,6 +3085,15 @@ fn permission_key(request: &PermissionRequest) -> String {
         .and_then(serde_json::Value::as_str)
         .map(ToOwned::to_owned)
         .unwrap_or_else(|| format!("{:?}:{}", request.risk, action_summary(&request.action)))
+}
+
+fn permission_context_session_id(request: &PermissionRequest) -> String {
+    request
+        .context
+        .get("session_id")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("default-session")
+        .to_owned()
 }
 
 fn tool_name(request: &PermissionRequest) -> String {
@@ -3045,11 +3577,54 @@ fn to_error(error: impl std::fmt::Display) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::Utc;
     use opend_protocol::{
-        Action, ErrorCode, PermissionRuleAction, PermissionRuleEffect, RunStartedPayload,
+        Action, ErrorCode, Message, PermissionRuleAction, PermissionRuleEffect, RunStartedPayload,
+        SessionMessage,
     };
     use std::collections::BTreeMap;
     use tempfile::tempdir;
+
+    fn test_state(
+        config: AppConfig,
+        project_path: PathBuf,
+        session_store: ConfiguredSessionStore,
+        current_session: Option<SessionId>,
+        runtime_path: &Path,
+    ) -> DesktopState {
+        let mut known_projects = HashSet::new();
+        known_projects.insert(project_path.clone());
+        DesktopState {
+            inner: Arc::new(DesktopStateInner {
+                config: Mutex::new(config),
+                project_path: Mutex::new(project_path),
+                session_store: Mutex::new(session_store),
+                current_session: Mutex::new(current_session),
+                session_bindings: Mutex::new(HashMap::new()),
+                known_projects: Mutex::new(known_projects),
+                active_runs: Mutex::new(HashMap::new()),
+                next_run_lane_id: Mutex::new(0),
+                permission_hub: Arc::new(DesktopPermissionHub::new()),
+                events: Arc::new(DesktopEventTransport::default()),
+                runtime_paths: DesktopRuntimePaths::from_base(runtime_path),
+            }),
+        }
+    }
+
+    fn user_message(content: &str) -> SessionMessage {
+        SessionMessage {
+            message: Message {
+                role: MessageRole::User,
+                content: Some(content.to_owned()),
+                reasoning_content: None,
+                attachments: Vec::new(),
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+            },
+            timestamp: Utc::now(),
+            metadata: Value::Null,
+        }
+    }
 
     #[test]
     fn safe_project_path_blocks_escape() {
@@ -3087,26 +3662,16 @@ mod tests {
             })
             .await
             .unwrap();
-        let state = DesktopState {
-            inner: Arc::new(DesktopStateInner {
-                config: Mutex::new(config),
-                project_path: Mutex::new(project.path().canonicalize().unwrap()),
-                session_store: Mutex::new(session_store),
-                current_session: Mutex::new(Some(session.id.clone())),
-                current_cancel: Mutex::new(None),
-                permissions: Arc::new(DesktopPermissionEngine::new(
-                    PermissionMode::Auto,
-                    AuthorizationLevel::Auto,
-                    Vec::new(),
-                    Vec::new(),
-                )),
-                events: Arc::new(DesktopEventTransport::default()),
-                runtime_paths: DesktopRuntimePaths::from_base(runtime.path()),
-            }),
-        };
+        let state = test_state(
+            config,
+            project.path().canonicalize().unwrap(),
+            session_store,
+            Some(session.id.clone()),
+            runtime.path(),
+        );
 
         state
-            .save_file("nested/a.txt", "hello\n", None)
+            .save_file(None, "nested/a.txt", "hello\n", None)
             .await
             .unwrap();
 
@@ -3153,25 +3718,15 @@ mod tests {
             })
             .await
             .unwrap();
-        let state = DesktopState {
-            inner: Arc::new(DesktopStateInner {
-                config: Mutex::new(config),
-                project_path: Mutex::new(project.path().canonicalize().unwrap()),
-                session_store: Mutex::new(session_store),
-                current_session: Mutex::new(Some(session.id)),
-                current_cancel: Mutex::new(None),
-                permissions: Arc::new(DesktopPermissionEngine::new(
-                    PermissionMode::Auto,
-                    AuthorizationLevel::Auto,
-                    Vec::new(),
-                    Vec::new(),
-                )),
-                events: Arc::new(DesktopEventTransport::default()),
-                runtime_paths: DesktopRuntimePaths::from_base(runtime.path()),
-            }),
-        };
+        let state = test_state(
+            config,
+            project.path().canonicalize().unwrap(),
+            session_store,
+            Some(session.id),
+            runtime.path(),
+        );
 
-        let result = state.save_file(".env", "secret", None).await;
+        let result = state.save_file(None, ".env", "secret", None).await;
 
         assert!(result.is_err());
         assert!(!project.path().join(".env").exists());
@@ -3194,26 +3749,16 @@ mod tests {
             })
             .await
             .unwrap();
-        let state = DesktopState {
-            inner: Arc::new(DesktopStateInner {
-                config: Mutex::new(config),
-                project_path: Mutex::new(project.path().canonicalize().unwrap()),
-                session_store: Mutex::new(session_store),
-                current_session: Mutex::new(Some(session.id)),
-                current_cancel: Mutex::new(None),
-                permissions: Arc::new(DesktopPermissionEngine::new(
-                    PermissionMode::Auto,
-                    AuthorizationLevel::Auto,
-                    Vec::new(),
-                    Vec::new(),
-                )),
-                events: Arc::new(DesktopEventTransport::default()),
-                runtime_paths: DesktopRuntimePaths::from_base(runtime.path()),
-            }),
-        };
+        let state = test_state(
+            config,
+            project.path().canonicalize().unwrap(),
+            session_store,
+            Some(session.id),
+            runtime.path(),
+        );
 
         let result = state
-            .save_file("a.txt", "updated", Some("definitely-not-the-current-hash"))
+            .save_file(None, "a.txt", "updated", Some("definitely-not-the-current-hash"))
             .await;
 
         assert!(result.is_err());
@@ -3243,26 +3788,27 @@ mod tests {
             })
             .await
             .unwrap();
-        let state = DesktopState {
-            inner: Arc::new(DesktopStateInner {
-                config: Mutex::new(config),
-                project_path: Mutex::new(project.path().canonicalize().unwrap()),
-                session_store: Mutex::new(session_store),
-                current_session: Mutex::new(Some(session.id)),
-                current_cancel: Mutex::new(Some(CancellationToken::new())),
-                permissions: Arc::new(DesktopPermissionEngine::new(
-                    PermissionMode::Auto,
-                    AuthorizationLevel::Auto,
-                    Vec::new(),
-                    Vec::new(),
-                )),
-                events: Arc::new(DesktopEventTransport::default()),
-                runtime_paths: DesktopRuntimePaths::from_base(runtime.path()),
-            }),
-        };
+        let mut active_runs_a = HashMap::new();
+        active_runs_a.insert(
+            session.id.clone(),
+            ActiveRunLane {
+                lane_id: 1,
+                cancel: CancellationToken::new(),
+            },
+        );
+        let state = test_state(
+            config,
+            project.path().canonicalize().unwrap(),
+            session_store,
+            Some(session.id.clone()),
+            runtime.path(),
+        );
+        *state.inner.active_runs.lock().unwrap() = active_runs_a;
+        *state.inner.next_run_lane_id.lock().unwrap() = 1;
 
         let result = state
             .send_message(SendMessageInput {
+                session_id: Some(session.id.as_str().to_owned()),
                 message: "second run".to_owned(),
                 attachments: Vec::new(),
             })
@@ -3276,36 +3822,151 @@ mod tests {
     }
 
     #[test]
-    fn completed_old_run_does_not_clear_new_active_cancel() {
+    fn clear_completed_run_does_not_cancel_completed_or_other_sessions() {
         let project = tempdir().unwrap();
         let sessions = tempdir().unwrap();
         let runtime = tempdir().unwrap();
         let config = AppConfig::default();
         let old_cancel = CancellationToken::new();
         let next_cancel = CancellationToken::new();
+        let session_a = SessionId::from("session-a-deadbeef");
+        let session_b = SessionId::from("session-b-deadbeef");
         let inner = DesktopStateInner {
             config: Mutex::new(config),
             project_path: Mutex::new(project.path().canonicalize().unwrap()),
             session_store: Mutex::new(ConfiguredSessionStore::json(sessions.path()).unwrap()),
             current_session: Mutex::new(None),
-            current_cancel: Mutex::new(Some(next_cancel)),
-            permissions: Arc::new(DesktopPermissionEngine::new(
-                PermissionMode::Auto,
-                AuthorizationLevel::Auto,
-                Vec::new(),
-                Vec::new(),
-            )),
+            active_runs: Mutex::new(HashMap::from([
+                (
+                    session_a.clone(),
+                    ActiveRunLane {
+                        lane_id: 1,
+                        cancel: old_cancel.clone(),
+                    },
+                ),
+                (
+                    session_b.clone(),
+                    ActiveRunLane {
+                        lane_id: 2,
+                        cancel: next_cancel.clone(),
+                    },
+                ),
+            ])),
+            session_bindings: Mutex::new(HashMap::new()),
+            known_projects: Mutex::new(HashSet::from([
+                project.path().canonicalize().unwrap(),
+            ])),
+            next_run_lane_id: Mutex::new(2),
+            permission_hub: Arc::new(DesktopPermissionHub::new()),
             events: Arc::new(DesktopEventTransport::default()),
             runtime_paths: DesktopRuntimePaths::from_base(runtime.path()),
         };
 
-        clear_completed_run_cancel(&inner, &old_cancel);
+        clear_completed_run_cancel(&inner, &session_a, 1, &old_cancel);
 
-        let current_cancel = inner.current_cancel.lock().unwrap();
-        let current_cancel = current_cancel
-            .as_ref()
-            .expect("new active run cancellation token should remain");
-        assert!(!current_cancel.is_cancelled());
+        let runs = inner.active_runs.lock().unwrap();
+        assert!(!runs.contains_key(&session_a));
+        assert!(!old_cancel.is_cancelled());
+        assert!(runs.contains_key(&session_b));
+        let b = runs.get(&session_b).expect("session b still active");
+        assert!(!b.cancel.is_cancelled());
+    }
+
+    #[test]
+    fn stop_generation_removes_only_requested_session() {
+        let project = tempdir().unwrap();
+        let sessions = tempdir().unwrap();
+        let runtime = tempdir().unwrap();
+        let config = AppConfig::default();
+        let cancel_a = CancellationToken::new();
+        let cancel_b = CancellationToken::new();
+        let session_a = SessionId::from("stop-session-a");
+        let session_b = SessionId::from("stop-session-b");
+        let state = DesktopState {
+            inner: Arc::new(DesktopStateInner {
+                config: Mutex::new(config),
+                project_path: Mutex::new(project.path().canonicalize().unwrap()),
+                session_store: Mutex::new(ConfiguredSessionStore::json(sessions.path()).unwrap()),
+                current_session: Mutex::new(Some(session_b.clone())),
+                session_bindings: Mutex::new(HashMap::new()),
+                known_projects: Mutex::new(HashSet::from([
+                    project.path().canonicalize().unwrap(),
+                ])),
+                active_runs: Mutex::new(HashMap::from([
+                    (
+                        session_a.clone(),
+                        ActiveRunLane {
+                            lane_id: 1,
+                            cancel: cancel_a,
+                        },
+                    ),
+                    (
+                        session_b.clone(),
+                        ActiveRunLane {
+                            lane_id: 2,
+                            cancel: cancel_b,
+                        },
+                    ),
+                ])),
+                next_run_lane_id: Mutex::new(2),
+                permission_hub: Arc::new(DesktopPermissionHub::new()),
+                events: Arc::new(DesktopEventTransport::default()),
+                runtime_paths: DesktopRuntimePaths::from_base(runtime.path()),
+            }),
+        };
+
+        state.stop_generation(Some(session_a.as_str()));
+
+        let runs = state.inner.active_runs.lock().unwrap();
+        assert!(!runs.contains_key(&session_a));
+        assert!(runs.contains_key(&session_b));
+        let lane_b = runs.get(&session_b).expect("lane b");
+        assert!(!lane_b.cancel.is_cancelled());
+    }
+
+    #[test]
+    fn snapshot_active_run_reflects_only_current_session() {
+        let project = tempdir().unwrap();
+        let sessions = tempdir().unwrap();
+        let runtime = tempdir().unwrap();
+        let config = AppConfig::default();
+        let session_a = SessionId::from("snapshot-session-a");
+        let session_b = SessionId::from("snapshot-session-b");
+        let state = DesktopState {
+            inner: Arc::new(DesktopStateInner {
+                config: Mutex::new(config),
+                project_path: Mutex::new(project.path().canonicalize().unwrap()),
+                session_store: Mutex::new(ConfiguredSessionStore::json(sessions.path()).unwrap()),
+                current_session: Mutex::new(Some(session_b.clone())),
+                session_bindings: Mutex::new(HashMap::new()),
+                known_projects: Mutex::new(HashSet::from([
+                    project.path().canonicalize().unwrap(),
+                ])),
+                active_runs: Mutex::new(HashMap::from([(
+                    session_a.clone(),
+                    ActiveRunLane {
+                        lane_id: 1,
+                        cancel: CancellationToken::new(),
+                    },
+                )])),
+                next_run_lane_id: Mutex::new(1),
+                permission_hub: Arc::new(DesktopPermissionHub::new()),
+                events: Arc::new(DesktopEventTransport::default()),
+                runtime_paths: DesktopRuntimePaths::from_base(runtime.path()),
+            }),
+        };
+
+        assert!(!state.snapshot().active_run);
+
+        state.inner.active_runs.lock().unwrap().insert(
+            session_b.clone(),
+            ActiveRunLane {
+                lane_id: 2,
+                cancel: CancellationToken::new(),
+            },
+        );
+
+        assert!(state.snapshot().active_run);
     }
 
     #[tokio::test]
@@ -3479,25 +4140,13 @@ mod tests {
         .unwrap();
         let mut config = AppConfig::default();
         config.session.save_dir = sessions_one.path().display().to_string();
-        let state = DesktopState {
-            inner: Arc::new(DesktopStateInner {
-                config: Mutex::new(config),
-                project_path: Mutex::new(project_one.path().canonicalize().unwrap()),
-                session_store: Mutex::new(
-                    ConfiguredSessionStore::json(sessions_one.path()).unwrap(),
-                ),
-                current_session: Mutex::new(None),
-                current_cancel: Mutex::new(None),
-                permissions: Arc::new(DesktopPermissionEngine::new(
-                    PermissionMode::Auto,
-                    AuthorizationLevel::Auto,
-                    Vec::new(),
-                    Vec::new(),
-                )),
-                events: Arc::new(DesktopEventTransport::default()),
-                runtime_paths: DesktopRuntimePaths::from_base(runtime.path()),
-            }),
-        };
+        let state = test_state(
+            config,
+            project_one.path().canonicalize().unwrap(),
+            ConfiguredSessionStore::json(sessions_one.path()).unwrap(),
+            None,
+            runtime.path(),
+        );
 
         state
             .open_project(project_two.path().display().to_string())
@@ -3506,6 +4155,57 @@ mod tests {
 
         assert!(sessions_two.path().join("index.json").exists());
         assert!(!sessions_one.path().join("index.json").exists());
+    }
+
+    #[tokio::test]
+    async fn open_project_keeps_background_active_runs() {
+        let project_one = tempdir().unwrap();
+        let project_two = tempdir().unwrap();
+        let sessions_one = tempdir().unwrap();
+        let sessions_two = tempdir().unwrap();
+        let runtime = tempdir().unwrap();
+        fs::create_dir_all(project_two.path().join(".opend")).unwrap();
+        fs::write(
+            project_two.path().join(".opend").join("config.yaml"),
+            format!(
+                "session:\n  save_dir: \"{}\"\n",
+                sessions_two
+                    .path()
+                    .display()
+                    .to_string()
+                    .replace('\\', "\\\\")
+            ),
+        )
+        .unwrap();
+
+        let mut config = AppConfig::default();
+        config.session.save_dir = sessions_one.path().display().to_string();
+        let session_id = SessionId::from("session-active");
+        let cancel = CancellationToken::new();
+        let state = test_state(
+            config,
+            project_one.path().canonicalize().unwrap(),
+            ConfiguredSessionStore::json(sessions_one.path()).unwrap(),
+            Some(session_id.clone()),
+            runtime.path(),
+        );
+        state.inner.active_runs.lock().unwrap().insert(
+            session_id.clone(),
+            ActiveRunLane {
+                lane_id: 7,
+                cancel: cancel.clone(),
+            },
+        );
+        *state.inner.next_run_lane_id.lock().unwrap() = 8;
+
+        state
+            .open_project(project_two.path().display().to_string())
+            .unwrap();
+
+        let runs = state.inner.active_runs.lock().unwrap();
+        assert!(runs.contains_key(&session_id));
+        assert!(!cancel.is_cancelled());
+        assert!(state.inner.current_session.lock().unwrap().is_none());
     }
 
     #[tokio::test]
@@ -3529,23 +4229,13 @@ permissions:
         let mut config = AppConfig::default();
         config.model.active_model = Some("gpt-original".to_owned());
         config.session.save_dir = sessions.path().display().to_string();
-        let state = DesktopState {
-            inner: Arc::new(DesktopStateInner {
-                config: Mutex::new(config),
-                project_path: Mutex::new(project.path().canonicalize().unwrap()),
-                session_store: Mutex::new(ConfiguredSessionStore::json(sessions.path()).unwrap()),
-                current_session: Mutex::new(None),
-                current_cancel: Mutex::new(None),
-                permissions: Arc::new(DesktopPermissionEngine::new(
-                    PermissionMode::Ask,
-                    AuthorizationLevel::Auto,
-                    Vec::new(),
-                    Vec::new(),
-                )),
-                events: Arc::new(DesktopEventTransport::default()),
-                runtime_paths: DesktopRuntimePaths::from_base(runtime.path()),
-            }),
-        };
+        let state = test_state(
+            config,
+            project.path().canonicalize().unwrap(),
+            ConfiguredSessionStore::json(sessions.path()).unwrap(),
+            None,
+            runtime.path(),
+        );
 
         let snapshot = state
             .update_settings(SettingsInput {
@@ -3591,23 +4281,13 @@ context:
         .unwrap();
         let mut config = AppConfig::default();
         config.session.save_dir = sessions.path().display().to_string();
-        let state = DesktopState {
-            inner: Arc::new(DesktopStateInner {
-                config: Mutex::new(config),
-                project_path: Mutex::new(project.path().canonicalize().unwrap()),
-                session_store: Mutex::new(ConfiguredSessionStore::json(sessions.path()).unwrap()),
-                current_session: Mutex::new(None),
-                current_cancel: Mutex::new(None),
-                permissions: Arc::new(DesktopPermissionEngine::new(
-                    PermissionMode::Ask,
-                    AuthorizationLevel::Auto,
-                    Vec::new(),
-                    Vec::new(),
-                )),
-                events: Arc::new(DesktopEventTransport::default()),
-                runtime_paths: DesktopRuntimePaths::from_base(runtime.path()),
-            }),
-        };
+        let state = test_state(
+            config,
+            project.path().canonicalize().unwrap(),
+            ConfiguredSessionStore::json(sessions.path()).unwrap(),
+            None,
+            runtime.path(),
+        );
 
         let snapshot = state
             .save_provider_settings(ProviderSettingsInput {
@@ -3718,23 +4398,13 @@ model:
         .unwrap();
         let mut config = AppConfig::default();
         config.session.save_dir = sessions.path().display().to_string();
-        let state = DesktopState {
-            inner: Arc::new(DesktopStateInner {
-                config: Mutex::new(config),
-                project_path: Mutex::new(project.path().canonicalize().unwrap()),
-                session_store: Mutex::new(ConfiguredSessionStore::json(sessions.path()).unwrap()),
-                current_session: Mutex::new(None),
-                current_cancel: Mutex::new(None),
-                permissions: Arc::new(DesktopPermissionEngine::new(
-                    PermissionMode::Ask,
-                    AuthorizationLevel::Auto,
-                    Vec::new(),
-                    Vec::new(),
-                )),
-                events: Arc::new(DesktopEventTransport::default()),
-                runtime_paths: DesktopRuntimePaths::from_base(runtime.path()),
-            }),
-        };
+        let state = test_state(
+            config,
+            project.path().canonicalize().unwrap(),
+            ConfiguredSessionStore::json(sessions.path()).unwrap(),
+            None,
+            runtime.path(),
+        );
 
         let snapshot = state
             .save_provider_settings(ProviderSettingsInput {
@@ -3803,25 +4473,13 @@ model:
         .unwrap();
         let mut config = AppConfig::default();
         config.session.save_dir = sessions_one.path().display().to_string();
-        let state = DesktopState {
-            inner: Arc::new(DesktopStateInner {
-                config: Mutex::new(config),
-                project_path: Mutex::new(project_one.path().canonicalize().unwrap()),
-                session_store: Mutex::new(
-                    ConfiguredSessionStore::json(sessions_one.path()).unwrap(),
-                ),
-                current_session: Mutex::new(Some(SessionId::from("current-one"))),
-                current_cancel: Mutex::new(None),
-                permissions: Arc::new(DesktopPermissionEngine::new(
-                    PermissionMode::Auto,
-                    AuthorizationLevel::Auto,
-                    Vec::new(),
-                    Vec::new(),
-                )),
-                events: Arc::new(DesktopEventTransport::default()),
-                runtime_paths: DesktopRuntimePaths::from_base(runtime.path()),
-            }),
-        };
+        let state = test_state(
+            config,
+            project_one.path().canonicalize().unwrap(),
+            ConfiguredSessionStore::json(sessions_one.path()).unwrap(),
+            Some(SessionId::from("current-one")),
+            runtime.path(),
+        );
         let target_store = ConfiguredSessionStore::json(sessions_two.path()).unwrap();
         let target_session = target_store
             .create_session(CreateSession {
@@ -3861,6 +4519,169 @@ model:
     }
 
     #[tokio::test]
+    async fn resolve_session_binding_routes_snapshot_to_owning_project() {
+        let project_one = tempdir().unwrap();
+        let project_two = tempdir().unwrap();
+        let sessions_one = tempdir().unwrap();
+        let sessions_two = tempdir().unwrap();
+        let runtime = tempdir().unwrap();
+        fs::create_dir_all(project_two.path().join(".opend")).unwrap();
+        fs::write(
+            project_two.path().join(".opend").join("config.yaml"),
+            format!(
+                "session:\n  save_dir: \"{}\"\n",
+                sessions_two
+                    .path()
+                    .display()
+                    .to_string()
+                    .replace('\\', "\\\\")
+            ),
+        )
+        .unwrap();
+        let mut config = AppConfig::default();
+        config.session.save_dir = sessions_one.path().display().to_string();
+        let state = test_state(
+            config,
+            project_one.path().canonicalize().unwrap(),
+            ConfiguredSessionStore::json(sessions_one.path()).unwrap(),
+            None,
+            runtime.path(),
+        );
+        let store_one = ConfiguredSessionStore::json(sessions_one.path()).unwrap();
+        let session_one = store_one
+            .create_session(CreateSession {
+                project_path: project_one
+                    .path()
+                    .canonicalize()
+                    .unwrap()
+                    .display()
+                    .to_string(),
+                model_name: "gpt-one".to_owned(),
+            })
+            .await
+            .unwrap();
+        store_one
+            .append_session_message(&session_one.id, user_message("project one"))
+            .unwrap();
+        let store_two = ConfiguredSessionStore::json(sessions_two.path()).unwrap();
+        let session_two = store_two
+            .create_session(CreateSession {
+                project_path: project_two
+                    .path()
+                    .canonicalize()
+                    .unwrap()
+                    .display()
+                    .to_string(),
+                model_name: "gpt-two".to_owned(),
+            })
+            .await
+            .unwrap();
+        store_two
+            .append_session_message(&session_two.id, user_message("project two"))
+            .unwrap();
+        state
+            .list_project_sessions(project_two.path().display().to_string())
+            .await
+            .unwrap();
+
+        let snapshot_two = state
+            .session_snapshot_with_trace(Some(session_two.id.as_str()), None)
+            .unwrap();
+        let snapshot_one = state
+            .session_snapshot_with_trace(Some(session_one.id.as_str()), None)
+            .unwrap();
+
+        assert_eq!(snapshot_two.session_id.as_deref(), Some(session_two.id.as_str()));
+        assert_eq!(snapshot_two.messages[0].content, "project two");
+        assert_eq!(snapshot_one.session_id.as_deref(), Some(session_one.id.as_str()));
+        assert_eq!(snapshot_one.messages[0].content, "project one");
+        assert_eq!(
+            state.inner.project_path.lock().unwrap().as_path(),
+            project_one.path().canonicalize().unwrap().as_path()
+        );
+    }
+
+    #[tokio::test]
+    async fn list_sessions_keeps_cross_project_summaries_in_their_own_projects() {
+        let project_one = tempdir().unwrap();
+        let project_two = tempdir().unwrap();
+        let sessions_one = tempdir().unwrap();
+        let sessions_two = tempdir().unwrap();
+        let runtime = tempdir().unwrap();
+        fs::create_dir_all(project_two.path().join(".opend")).unwrap();
+        fs::write(
+            project_two.path().join(".opend").join("config.yaml"),
+            format!(
+                "session:\n  save_dir: \"{}\"\n",
+                sessions_two
+                    .path()
+                    .display()
+                    .to_string()
+                    .replace('\\', "\\\\")
+            ),
+        )
+        .unwrap();
+        let mut config = AppConfig::default();
+        config.session.save_dir = sessions_one.path().display().to_string();
+        let state = test_state(
+            config,
+            project_one.path().canonicalize().unwrap(),
+            ConfiguredSessionStore::json(sessions_one.path()).unwrap(),
+            None,
+            runtime.path(),
+        );
+        let store_one = ConfiguredSessionStore::json(sessions_one.path()).unwrap();
+        let session_one = store_one
+            .create_session(CreateSession {
+                project_path: project_one
+                    .path()
+                    .canonicalize()
+                    .unwrap()
+                    .display()
+                    .to_string(),
+                model_name: "gpt-one".to_owned(),
+            })
+            .await
+            .unwrap();
+        let store_two = ConfiguredSessionStore::json(sessions_two.path()).unwrap();
+        let session_two = store_two
+            .create_session(CreateSession {
+                project_path: project_two
+                    .path()
+                    .canonicalize()
+                    .unwrap()
+                    .display()
+                    .to_string(),
+                model_name: "gpt-two".to_owned(),
+            })
+            .await
+            .unwrap();
+        state
+            .list_project_sessions(project_two.path().display().to_string())
+            .await
+            .unwrap();
+
+        let listed = state.list_sessions().await.unwrap();
+
+        let one = listed
+            .iter()
+            .find(|item| item.id == session_one.id.as_str())
+            .expect("project one session listed");
+        let two = listed
+            .iter()
+            .find(|item| item.id == session_two.id.as_str())
+            .expect("project two session listed");
+        assert_eq!(
+            PathBuf::from(&one.project_path).canonicalize().unwrap(),
+            project_one.path().canonicalize().unwrap()
+        );
+        assert_eq!(
+            PathBuf::from(&two.project_path).canonicalize().unwrap(),
+            project_two.path().canonicalize().unwrap()
+        );
+    }
+
+    #[tokio::test]
     async fn list_project_sessions_rejects_non_directory_path() {
         let project = tempdir().unwrap();
         let file = project.path().join("README.md");
@@ -3869,23 +4690,13 @@ model:
         let runtime = tempdir().unwrap();
         let mut config = AppConfig::default();
         config.session.save_dir = sessions.path().display().to_string();
-        let state = DesktopState {
-            inner: Arc::new(DesktopStateInner {
-                config: Mutex::new(config),
-                project_path: Mutex::new(project.path().canonicalize().unwrap()),
-                session_store: Mutex::new(ConfiguredSessionStore::json(sessions.path()).unwrap()),
-                current_session: Mutex::new(None),
-                current_cancel: Mutex::new(None),
-                permissions: Arc::new(DesktopPermissionEngine::new(
-                    PermissionMode::Auto,
-                    AuthorizationLevel::Auto,
-                    Vec::new(),
-                    Vec::new(),
-                )),
-                events: Arc::new(DesktopEventTransport::default()),
-                runtime_paths: DesktopRuntimePaths::from_base(runtime.path()),
-            }),
-        };
+        let state = test_state(
+            config,
+            project.path().canonicalize().unwrap(),
+            ConfiguredSessionStore::json(sessions.path()).unwrap(),
+            None,
+            runtime.path(),
+        );
 
         let error = state
             .list_project_sessions(file.display().to_string())
@@ -4113,7 +4924,12 @@ model:
         assert_eq!(write_resolution.decision, PermissionDecision::Deny);
 
         // Auto mode: non-dangerous operations are auto-approved.
-        engine.set_policy(PermissionMode::Auto, Vec::new(), Vec::new());
+        let auto_engine = DesktopPermissionEngine::new(
+            PermissionMode::Auto,
+            AuthorizationLevel::Auto,
+            Vec::new(),
+            Vec::new(),
+        );
         let safe = PermissionRequest {
             id: RequestId::from("request-safe"),
             action: Action::Read {
@@ -4137,15 +4953,15 @@ model:
             context: serde_json::Value::Null,
         };
 
-        assert_eq!(engine.check(safe).await.decision, PermissionDecision::Allow);
+        assert_eq!(auto_engine.check(safe).await.decision, PermissionDecision::Allow);
 
         // Auto+dangerous: requires user input; pre-register an allow response.
-        engine
+        auto_engine
             .respond(dangerous.id.as_str(), true, false)
             .expect("queuing early allow response must succeed");
         let danger_resolution = tokio::time::timeout(
             std::time::Duration::from_millis(100),
-            engine.check(dangerous),
+            auto_engine.check(dangerous),
         )
         .await
         .expect("early response must resolve auto-mode dangerous request immediately");
