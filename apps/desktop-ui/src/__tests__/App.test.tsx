@@ -720,6 +720,183 @@ describe("App", () => {
     expect(api.openProject).not.toHaveBeenCalled();
   });
 
+  it("loads and saves topbar run config through the selected session binding", async () => {
+    localStorage.setItem(
+      "opend.projects",
+      JSON.stringify([
+        { path: "F:/workspace/home/doWill", updatedAt: "2026-05-01T00:00:00Z" },
+        { path: "F:/workspace/home/next", updatedAt: "2026-05-01T00:00:00Z" },
+      ]),
+    );
+    const doWillSettings = modelSettingsSnapshot();
+    const nextSettings: ProviderSettingsSnapshot = {
+      ...modelSettingsSnapshot(),
+      scope: "project",
+      config_path: "F:/workspace/home/next/.opend/config.yaml",
+      project_config_path: "F:/workspace/home/next/.opend/config.yaml",
+      active_provider: "next-provider",
+      active_model: "gpt-next",
+      providers: [
+        {
+          name: "next-provider",
+          kind: "openai-compatible",
+          api_base: "https://next.example.test/v1",
+          api_key_present: true,
+          models: [
+            {
+              name: "gpt-next",
+              temperature: 0.1,
+              max_tokens: 8192,
+            },
+          ],
+        },
+      ],
+    };
+    const getProviderSettings = vi
+      .fn()
+      .mockImplementation(async (scope: string, sessionId?: string) => {
+        if (sessionId === "next-session") {
+          return scope === "project" ? nextSettings : doWillSettings;
+        }
+        return doWillSettings;
+      });
+    const getAppState = vi.fn().mockImplementation(async (sessionId?: string) => {
+      if (sessionId === "next-session") {
+        return {
+          ...appState,
+          project_path: "F:/workspace/home/next",
+          current_session_id: "next-session",
+          model: "gpt-next",
+          permission_mode: "plan",
+          authorization_level: "strict",
+        };
+      }
+      return {
+        ...appState,
+        authorization_level: "auto",
+      };
+    });
+    const updateSettings = vi.fn().mockResolvedValue({
+      ...appState,
+      current_session_id: "next-session",
+      project_path: "F:/workspace/home/next",
+      model: "gpt-next",
+      permission_mode: "auto",
+      authorization_level: "strict",
+    });
+    const setActiveModel = vi.fn().mockResolvedValue({
+      ...appState,
+      current_session_id: "next-session",
+      project_path: "F:/workspace/home/next",
+      model: "gpt-next",
+      permission_mode: "auto",
+      authorization_level: "strict",
+    });
+    const api = createApi({
+      getAppState,
+      getProviderSettings,
+      updateSettings,
+      setActiveModel,
+      listSessions: vi.fn().mockResolvedValue([
+        {
+          id: "session-1",
+          updated_at: "2026-05-01T00:00:00Z",
+          project_path: "F:/workspace/home/doWill",
+          message_count: 1,
+          model_name: "gpt-test",
+          total_tokens: 10,
+          cost_usd: 0,
+          first_message: "current task",
+        },
+        {
+          id: "next-session",
+          updated_at: "2026-05-01T00:00:00Z",
+          project_path: "F:/workspace/home/next",
+          message_count: 1,
+          model_name: "gpt-next",
+          total_tokens: 10,
+          cost_usd: 0,
+          first_message: "next task",
+        },
+      ]),
+      resumeSession: vi.fn().mockResolvedValue("next-session"),
+      listProjectSessions: vi.fn().mockImplementation(async (path: string) => {
+        if (path === "F:/workspace/home/next") {
+          return [
+            {
+              id: "next-session",
+              updated_at: "2026-05-01T00:00:00Z",
+              project_path: "F:/workspace/home/next",
+              message_count: 1,
+              model_name: "gpt-next",
+              total_tokens: 10,
+              cost_usd: 0,
+              first_message: "next task",
+            },
+          ];
+        }
+        return [
+          {
+            id: "session-1",
+            updated_at: "2026-05-01T00:00:00Z",
+            project_path: "F:/workspace/home/doWill",
+            message_count: 1,
+            model_name: "gpt-test",
+            total_tokens: 10,
+            cost_usd: 0,
+            first_message: "current task",
+          },
+        ];
+      }),
+      getSessionSnapshot: vi.fn().mockImplementation(async (sessionId?: string) => ({
+        session_id: sessionId ?? "session-1",
+        messages: [],
+        checkpoints: [],
+        events: [],
+      })),
+    });
+    render(<App api={api} listenRuntimeEvent={async () => () => undefined} />);
+
+    fireEvent.click(await screen.findByText("next task"));
+
+    await waitFor(() => expect(api.resumeSession).toHaveBeenCalledWith("next-session"));
+    await waitFor(() =>
+      expect(getAppState).toHaveBeenCalledWith("next-session"),
+    );
+    expect(
+      await screen.findByRole("button", { name: /next-provider \/ gpt-next/ }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole("combobox", { name: /Permission mode|权限模式/ }),
+    ).toHaveValue("plan");
+    expect(
+      screen.getByRole("combobox", { name: /Authorization|授权级别/ }),
+    ).toHaveValue("strict");
+
+    fireEvent.change(
+      screen.getByRole("combobox", { name: /Permission mode|权限模式/ }),
+      { target: { value: "auto" } },
+    );
+    await waitFor(() =>
+      expect(updateSettings).toHaveBeenCalledWith(
+        "auto",
+        undefined,
+        "next-session",
+      ),
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: /next-provider \/ gpt-next/ }));
+    fireEvent.click(await screen.findByRole("option", { name: "gpt-next" }));
+    await waitFor(() =>
+      expect(setActiveModel).toHaveBeenCalledWith(
+        "next-provider",
+        "gpt-next",
+        "next-session",
+      ),
+    );
+    expect(getProviderSettings).toHaveBeenCalledWith("project", "next-session");
+  });
+
   it("moves theme and locale controls to the topbar and persists locale changes", async () => {
     const api = createApi();
     render(<App api={api} listenRuntimeEvent={async () => () => undefined} />);
@@ -1883,7 +2060,11 @@ describe("App", () => {
     );
 
     await waitFor(() =>
-      expect(api.updateSettings).toHaveBeenCalledWith("auto"),
+      expect(api.updateSettings).toHaveBeenCalledWith(
+        "auto",
+        undefined,
+        "session-1",
+      ),
     );
   });
 
@@ -1919,8 +2100,11 @@ describe("App", () => {
       name: /global-relay \/ c-drive-model/,
     });
     expect(trigger).toBeInTheDocument();
-    expect(api.getProviderSettings).toHaveBeenCalledWith("global");
-    expect(api.getProviderSettings).toHaveBeenCalledWith("project");
+    expect(api.getProviderSettings).toHaveBeenCalledWith("global", "session-1");
+    expect(api.getProviderSettings).toHaveBeenCalledWith(
+      "project",
+      "session-1",
+    );
   });
 
   it("opens the settings dialog and saves provider configuration", async () => {

@@ -100,8 +100,7 @@ mod tests {
             project_two.path().canonicalize().unwrap(),
         ]);
         let mut session_bindings = HashMap::new();
-        let project_paths =
-            collect_known_project_paths(&shell, &known_projects, &session_bindings);
+        let project_paths = collect_known_project_paths(&shell, &known_projects, &session_bindings);
 
         let resolved = resolve_session_binding_for_query(
             session_two.id.as_str(),
