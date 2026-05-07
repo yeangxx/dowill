@@ -142,6 +142,16 @@ function ModelSelector({
   );
   const containerRef = useRef<HTMLDivElement>(null);
 
+  useEffect(() => {
+    if (!activeProvider) return;
+    setExpandedProviders((prev) => {
+      if (prev.has(activeProvider)) return prev;
+      const next = new Set(prev);
+      next.add(activeProvider);
+      return next;
+    });
+  }, [activeProvider]);
+
   const displayLabel = activeProvider
     ? `${activeProvider} / ${activeModel || "default"}`
     : t("selectModel");

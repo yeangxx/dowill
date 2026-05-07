@@ -254,6 +254,7 @@ export function useWorkbenchController({
     startWidth: number;
     _nextWidth?: number;
   } | null>(null);
+  const activatedProjectPathRef = useRef("");
   const stateRef = useRef(state);
   const pendingLegacyEventsRef = useRef<RuntimeEvent[]>([]);
   const composerRef = useRef<HTMLTextAreaElement>(null);
@@ -417,11 +418,12 @@ export function useWorkbenchController({
     }
   }, [state.selectedSessionId, state.app?.current_session_id]);
 
-  const hydrateWorkbenchModelProviders = useCallback(async () => {
+  const hydrateWorkbenchModelProviders = useCallback(async (sessionId?: string | null) => {
+    const scopedSessionId = sessionId === null ? undefined : (sessionId ?? selectedSessionId);
     let globalSettings: ProviderSettingsSnapshot | undefined;
     try {
       globalSettings = await withTimeout(
-        api.getProviderSettings("global"),
+        api.getProviderSettings("global", scopedSessionId),
         PROVIDER_SETTINGS_TIMEOUT_MS,
       );
     } catch {
@@ -429,17 +431,28 @@ export function useWorkbenchController({
     }
     try {
       const projectSettings = await withTimeout(
-        api.getProviderSettings("project"),
+        api.getProviderSettings("project", scopedSessionId),
         PROVIDER_SETTINGS_TIMEOUT_MS,
       );
-      setWorkbenchModelSettings(
-        effectiveProviderSettings(projectSettings, globalSettings),
-      );
+      const effective = effectiveProviderSettings(projectSettings, globalSettings);
+      setWorkbenchModelSettings(effective);
+      setModelDraft(effective?.active_model ?? "");
       return;
     } catch {
       setWorkbenchModelSettings(globalSettings);
+      setModelDraft(globalSettings?.active_model ?? "");
     }
-  }, [api]);
+  }, [api, selectedSessionId]);
+
+  async function hydrateWorkbenchRunConfig(sessionId = selectedSessionId) {
+    const app = await withTimeout(api.getAppState(sessionId), BOOTSTRAP_TIMEOUT_MS);
+    dispatch({ type: "set_app", app });
+    setPermissionDraft(app.permission_mode);
+    setAuthorizationDraft(app.authorization_level);
+    setModelDraft(app.model);
+    await hydrateWorkbenchModelProviders(sessionId);
+    return app;
+  }
 
   useEffect(() => {
     setDocumentLocale(locale);
@@ -496,6 +509,7 @@ export function useWorkbenchController({
       try {
         const app = await withTimeout(api.getAppState(), BOOTSTRAP_TIMEOUT_MS);
         if (disposed) return;
+        activatedProjectPathRef.current = app.project_path;
         dispatch({ type: "set_app", app });
         selectProject(app.project_path);
         setModelDraft(app.model);
@@ -561,7 +575,11 @@ export function useWorkbenchController({
         if (app.current_session_id && !app.active_run) {
           dispatch({ type: "clear_permission", sessionId: app.current_session_id });
         }
-        await hydrateWorkbenchModelProviders();
+        if (app.current_session_id) {
+          await hydrateWorkbenchRunConfig(app.current_session_id);
+        } else {
+          await hydrateWorkbenchModelProviders();
+        }
         await refreshGitStatus();
       } catch (error) {
         dispatch({ type: "set_error", error });
@@ -764,8 +782,13 @@ export function useWorkbenchController({
   }
 
   async function refreshRuntimeState(sessionId = selectedSessionId) {
-    const app = await api.getAppState();
+    const app = await api.getAppState(sessionId);
     dispatch({ type: "set_app", app });
+    if (!sessionId || sessionId === selectedSessionId) {
+      setPermissionDraft(app.permission_mode);
+      setAuthorizationDraft(app.authorization_level);
+      setModelDraft(app.model);
+    }
     await refreshSnapshot(sessionId);
     if (sessionId && app.current_session_id === sessionId && !app.active_run) {
       dispatch({ type: "clear_permission", sessionId });
@@ -889,10 +912,11 @@ export function useWorkbenchController({
     if (
       !targetPath ||
       normalizeProjectPath(targetPath) ===
-        normalizeProjectPath(stateRef.current.app?.project_path ?? "")
+        normalizeProjectPath(activatedProjectPathRef.current)
     )
       return false;
-    await api.openProject(targetPath);
+    const app = await api.openProject(targetPath);
+    activatedProjectPathRef.current = app.project_path || targetPath;
     return true;
   }
 
@@ -910,7 +934,7 @@ export function useWorkbenchController({
       await activateProjectIfNeeded(session?.project_path);
       await api.resumeSession(id);
       const [app, sessions] = await Promise.all([
-        api.getAppState(),
+        api.getAppState(id),
         api.listSessions(),
       ]);
       dispatch({ type: "set_app", app });
@@ -938,6 +962,7 @@ export function useWorkbenchController({
       );
       setModelDraft(app.model);
       setPermissionDraft(app.permission_mode);
+      setAuthorizationDraft(app.authorization_level);
       setDraftTask(false);
       await refreshSnapshot(id, {
         reportError: true,
@@ -945,7 +970,7 @@ export function useWorkbenchController({
       });
       await refreshFiles(".", id);
       await refreshGitStatus(id);
-      await hydrateWorkbenchModelProviders();
+      await hydrateWorkbenchModelProviders(id);
     });
   }
 
@@ -1073,16 +1098,20 @@ export function useWorkbenchController({
   async function savePermissionMode(mode: PermissionMode) {
     setPermissionDraft(mode);
     await runAction(async () => {
-      const app = await api.updateSettings(mode);
+      const app = await api.updateSettings(mode, undefined, selectedSessionId);
       dispatch({ type: "set_app", app });
+      setPermissionDraft(app.permission_mode);
+      setAuthorizationDraft(app.authorization_level);
     });
   }
 
   async function saveAuthorizationLevel(level: AuthorizationLevel) {
     setAuthorizationDraft(level);
     await runAction(async () => {
-      const app = await api.updateSettings(undefined, level);
+      const app = await api.updateSettings(undefined, level, selectedSessionId);
       dispatch({ type: "set_app", app });
+      setPermissionDraft(app.permission_mode);
+      setAuthorizationDraft(app.authorization_level);
     });
   }
 
@@ -1101,7 +1130,7 @@ export function useWorkbenchController({
 
   async function loadModelSettings(scope: ModelSettingsScope) {
     await runAction(async () => {
-      setModelSettings(await api.getProviderSettings(scope));
+      setModelSettings(await api.getProviderSettings(scope, selectedSessionId));
       setModelSettingsScope(scope);
       setModelSettingsResult("");
       setModelSettingsTestResult(undefined);
@@ -1110,18 +1139,23 @@ export function useWorkbenchController({
 
   async function saveModelSettings(input: ProviderSettingsInput) {
     await runAction(async () => {
-      const app = await api.saveProviderSettings(input);
+      const scopedInput = { ...input, session_id: selectedSessionId };
+      const app = await api.saveProviderSettings(scopedInput);
       dispatch({ type: "set_app", app });
       setModelDraft(app.model);
-      setModelSettings(await api.getProviderSettings(input.scope));
+      setModelSettings(await api.getProviderSettings(input.scope, selectedSessionId));
       setModelSettingsResult(t("saveState"));
       setModelSettingsTestResult(undefined);
+      await hydrateWorkbenchModelProviders(selectedSessionId);
     });
   }
 
   async function testModelSettings(input: ProviderSettingsInput) {
     await runAction(async () => {
-      const result = await api.testProviderSettings(input);
+      const result = await api.testProviderSettings({
+        ...input,
+        session_id: selectedSessionId,
+      });
       setModelSettingsResult(result.message);
       setModelSettingsTestResult(result);
     });
@@ -1150,9 +1184,6 @@ export function useWorkbenchController({
       const switched = shouldActivateSelectedProjectForDraft()
         ? await activateProjectIfNeeded(selectedProjectPath)
         : false;
-      if (switched) {
-        await hydrateWorkbenchModelProviders();
-      }
       if (draftTask || !targetSessionId) {
         targetSessionId = await api.newSession();
       dispatch({
@@ -1181,7 +1212,7 @@ export function useWorkbenchController({
       // are visible without waiting for the trailing getAppState/listSessions round-trips.
       setDraftTask(false);
       const [app, sessions] = await Promise.all([
-        api.getAppState(),
+        api.getAppState(targetSessionId),
         api.listSessions(),
       ]);
       dispatch({ type: "set_app", app });
@@ -1206,6 +1237,8 @@ export function useWorkbenchController({
       );
       setModelDraft(app.model);
       setPermissionDraft(app.permission_mode);
+      setAuthorizationDraft(app.authorization_level);
+      void hydrateWorkbenchModelProviders(targetSessionId).catch(() => {});
       void refreshSnapshot(targetSessionId).catch(() => {});
     } catch (error) {
       if (isActiveRunError(error)) {
@@ -1283,9 +1316,6 @@ export function useWorkbenchController({
       const switched = shouldActivateSelectedProjectForDraft()
         ? await activateProjectIfNeeded(selectedProjectPath)
         : false;
-      if (switched) {
-        await hydrateWorkbenchModelProviders();
-      }
       if (draftTask || !targetSessionId) {
         targetSessionId = await api.newSession();
         dispatch({
@@ -1299,7 +1329,7 @@ export function useWorkbenchController({
       // Drop draftTask immediately so permission dialogs are visible right away.
       setDraftTask(false);
       const [app, sessions] = await Promise.all([
-        api.getAppState(),
+        api.getAppState(targetSessionId),
         api.listSessions(),
       ]);
       dispatch({ type: "set_app", app });
@@ -1324,6 +1354,8 @@ export function useWorkbenchController({
       );
       setModelDraft(app.model);
       setPermissionDraft(app.permission_mode);
+      setAuthorizationDraft(app.authorization_level);
+      await hydrateWorkbenchModelProviders(targetSessionId);
       await refreshSnapshot(targetSessionId, {
         reportError: true,
         messagePrefix: t("snapshotRefreshTimeout"),
@@ -1494,10 +1526,12 @@ export function useWorkbenchController({
 
   async function switchActiveModel(provider: string, model: string) {
     await runAction(async () => {
-      const app = await api.setActiveModel(provider, model);
+      const app = await api.setActiveModel(provider, model, selectedSessionId);
       dispatch({ type: "set_app", app });
       setModelDraft(app.model);
-      await hydrateWorkbenchModelProviders();
+      setPermissionDraft(app.permission_mode);
+      setAuthorizationDraft(app.authorization_level);
+      await hydrateWorkbenchModelProviders(selectedSessionId);
     });
   }
 
@@ -1591,13 +1625,10 @@ export function useWorkbenchController({
     });
     setDraftTask(false);
     await runAction(async () => {
-      const switched = await activateProjectIfNeeded(projectPath);
-      if (switched) {
-        await hydrateWorkbenchModelProviders();
-      }
+      await activateProjectIfNeeded(projectPath);
       const sessionId = await api.newSession();
       const [app, sessions] = await Promise.all([
-        api.getAppState(),
+        api.getAppState(sessionId),
         api.listSessions(),
       ]);
       dispatch({ type: "set_app", app });
@@ -1614,13 +1645,14 @@ export function useWorkbenchController({
       rememberProject(projectPath, sessions, true);
       setModelDraft(app.model);
       setPermissionDraft(app.permission_mode);
+      setAuthorizationDraft(app.authorization_level);
       await refreshSnapshot(sessionId, {
         reportError: true,
         messagePrefix: t("snapshotRefreshTimeout"),
       });
       await refreshFiles(".", sessionId);
       await refreshGitStatus(sessionId);
-      await hydrateWorkbenchModelProviders();
+      await hydrateWorkbenchModelProviders(sessionId);
       void refreshKnownProjectSessions(
         app.project_path,
         sessions,

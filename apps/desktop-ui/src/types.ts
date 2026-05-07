@@ -305,6 +305,7 @@ export interface ModelVariantDraft {
 
 export interface ProviderSettingsInput {
   scope: ModelSettingsScope;
+  session_id?: string;
   active_provider?: string;
   active_model?: string;
   context?: ContextSettingsInput;

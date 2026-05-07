@@ -241,11 +241,31 @@ impl DesktopState {
             .ok_or_else(|| anyhow::anyhow!("no active session"))
     }
 
-    fn binding_for_scope(&self, session_query: Option<&str>) -> Result<(Option<SessionId>, SessionBinding)> {
+    fn binding_for_scope(
+        &self,
+        session_query: Option<&str>,
+    ) -> Result<(Option<SessionId>, SessionBinding)> {
         if let Some((session_id, binding)) = self.resolve_session_binding(session_query)? {
             return Ok((Some(session_id), binding));
         }
         Ok((None, self.shell_binding()))
+    }
+
+    fn refresh_binding_after_config_write(
+        &self,
+        session_id: Option<&SessionId>,
+        project_path: &Path,
+    ) -> Result<()> {
+        let binding = self.load_binding_for_project(project_path)?;
+        if let Some(session_id) = session_id {
+            self.remember_binding(session_id, &binding);
+        }
+        let shell_project = self.inner.project_path.lock().unwrap().clone();
+        if shell_project == binding.project_path {
+            *self.inner.config.lock().unwrap() = binding.config.clone();
+            *self.inner.session_store.lock().unwrap() = binding.session_store.clone();
+        }
+        Ok(())
     }
 
     fn permission_engine_for_binding(
@@ -457,6 +477,8 @@ pub struct PermissionResponseInput {
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct SettingsInput {
+    #[serde(default)]
+    pub session_id: Option<String>,
     pub permission_mode: Option<PermissionMode>,
     #[serde(default)]
     pub authorization_level: Option<AuthorizationLevel>,
@@ -549,6 +571,8 @@ pub struct ModelVariantDraft {
 #[derive(Clone, Debug, Deserialize)]
 pub struct ProviderSettingsInput {
     pub scope: ModelSettingsScope,
+    #[serde(default)]
+    pub session_id: Option<String>,
     #[serde(default)]
     pub active_provider: Option<String>,
     #[serde(default)]
@@ -729,14 +753,21 @@ pub struct ExplainErrorInput {
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct SetActiveModelInput {
+    #[serde(default)]
+    pub session_id: Option<String>,
     pub provider: String,
     pub model: String,
 }
 
 #[tauri::command]
-async fn get_app_state(state: State<'_, DesktopState>) -> Result<DesktopAppState, String> {
+async fn get_app_state(
+    session_id: Option<String>,
+    state: State<'_, DesktopState>,
+) -> Result<DesktopAppState, String> {
     let mut trace = SnapshotTrace::start("get_app_state");
-    let app = state.snapshot_traced(Some(&mut trace));
+    let app = state
+        .snapshot_for_session_traced(session_id.as_deref(), Some(&mut trace))
+        .map_err(to_error)?;
     trace.stage("end");
     Ok(app)
 }
@@ -844,7 +875,9 @@ async fn list_checkpoints(
     session_id: Option<String>,
     state: State<'_, DesktopState>,
 ) -> Result<Vec<CheckpointDto>, String> {
-    state.list_checkpoints(session_id.as_deref()).map_err(to_error)
+    state
+        .list_checkpoints(session_id.as_deref())
+        .map_err(to_error)
 }
 
 #[tauri::command]
@@ -965,8 +998,13 @@ async fn revert_checkpoint(
 }
 
 #[tauri::command]
-async fn get_settings(state: State<'_, DesktopState>) -> Result<DesktopAppState, String> {
-    Ok(state.snapshot())
+async fn get_settings(
+    session_id: Option<String>,
+    state: State<'_, DesktopState>,
+) -> Result<DesktopAppState, String> {
+    state
+        .snapshot_for_session(session_id.as_deref())
+        .map_err(to_error)
 }
 
 #[tauri::command]
@@ -980,9 +1018,12 @@ async fn update_settings(
 #[tauri::command]
 async fn get_provider_settings(
     scope: ModelSettingsScope,
+    session_id: Option<String>,
     state: State<'_, DesktopState>,
 ) -> Result<ProviderSettingsSnapshot, String> {
-    state.provider_settings(scope).map_err(to_error)
+    state
+        .provider_settings(scope, session_id.as_deref())
+        .map_err(to_error)
 }
 
 #[tauri::command]
@@ -1055,7 +1096,9 @@ async fn clear_task_plan(
     session_id: Option<String>,
     state: State<'_, DesktopState>,
 ) -> Result<(), String> {
-    state.clear_task_plan(session_id.as_deref()).map_err(to_error)
+    state
+        .clear_task_plan(session_id.as_deref())
+        .map_err(to_error)
 }
 
 #[tauri::command]
@@ -1079,7 +1122,10 @@ async fn git_status(
     session_id: Option<String>,
     state: State<'_, DesktopState>,
 ) -> Result<opend_tools::GitStatus, String> {
-    state.git_status(session_id.as_deref()).await.map_err(to_error)
+    state
+        .git_status(session_id.as_deref())
+        .await
+        .map_err(to_error)
 }
 
 #[tauri::command]
@@ -1088,7 +1134,11 @@ async fn git_diff(
     state: State<'_, DesktopState>,
 ) -> Result<opend_tools::GitDiffResult, String> {
     state
-        .git_diff(input.session_id.as_deref(), input.path.as_deref(), input.staged)
+        .git_diff(
+            input.session_id.as_deref(),
+            input.path.as_deref(),
+            input.staged,
+        )
         .await
         .map_err(to_error)
 }
@@ -1175,11 +1225,7 @@ async fn git_show_file_diff(
     state: State<'_, DesktopState>,
 ) -> Result<opend_tools::GitDiffResult, String> {
     state
-        .git_show_file_diff(
-            input.session_id.as_deref(),
-            &input.hash,
-            &input.path,
-        )
+        .git_show_file_diff(input.session_id.as_deref(), &input.hash, &input.path)
         .await
         .map_err(to_error)
 }
@@ -1201,23 +1247,40 @@ impl DesktopState {
     }
 
     fn snapshot_traced(&self, trace: Option<&mut SnapshotTrace>) -> DesktopAppState {
+        self.snapshot_from_binding(self.shell_binding(), None, trace)
+    }
+
+    fn snapshot_for_session(&self, session_query: Option<&str>) -> Result<DesktopAppState> {
+        self.snapshot_for_session_traced(session_query, None)
+    }
+
+    fn snapshot_for_session_traced(
+        &self,
+        session_query: Option<&str>,
+        trace: Option<&mut SnapshotTrace>,
+    ) -> Result<DesktopAppState> {
+        let (session_id, binding) = self.binding_for_scope(session_query)?;
+        Ok(self.snapshot_from_binding(binding, session_id, trace))
+    }
+
+    fn snapshot_from_binding(
+        &self,
+        binding: SessionBinding,
+        session_id: Option<SessionId>,
+        trace: Option<&mut SnapshotTrace>,
+    ) -> DesktopAppState {
         let mut trace = trace;
-        let config = self.inner.config.lock().unwrap().clone();
+        let config = binding.config;
         if let Some(trace) = trace.as_deref_mut() {
             trace.stage("read_config");
         }
         let resolved_model = config.model.resolved().default;
-        let project_path = self
-            .inner
-            .project_path
-            .lock()
-            .unwrap()
-            .display()
-            .to_string();
+        let project_path = binding.project_path.display().to_string();
         if let Some(trace) = trace.as_deref_mut() {
             trace.stage("read_project_path");
         }
-        let current_session_id = self.inner.current_session.lock().unwrap().clone();
+        let current_session_id =
+            session_id.or_else(|| self.inner.current_session.lock().unwrap().clone());
         if let Some(trace) = trace.as_deref_mut() {
             trace.stage("read_current_session");
         }
@@ -1282,10 +1345,7 @@ impl DesktopState {
                 .await?;
             for item in sessions {
                 if seen.insert(item.id.as_str().to_owned()) {
-                    self.remember_binding(
-                        &item.id,
-                        &binding,
-                    );
+                    self.remember_binding(&item.id, &binding);
                     all.push(SessionSummaryDto {
                         id: item.id.as_str().to_owned(),
                         updated_at: item.updated_at.to_rfc3339(),
@@ -1526,11 +1586,10 @@ impl DesktopState {
             binding.config.context.max_file_size,
         )?;
         let model = build_model_provider(&binding.project_path, &binding.config).await?;
-        let tools =
-            Arc::new(
-                ProjectToolRegistry::new(tool_runtime_config(&binding.project_path, &binding.config))
-                    .await?,
-            );
+        let tools = Arc::new(
+            ProjectToolRegistry::new(tool_runtime_config(&binding.project_path, &binding.config))
+                .await?,
+        );
         let cancel = CancellationToken::new();
         let run_lane_id = {
             let mut n = self.inner.next_run_lane_id.lock().unwrap();
@@ -1625,7 +1684,11 @@ impl DesktopState {
         Ok(SessionId::from(id.as_str()))
     }
 
-    fn list_files(&self, session_query: Option<&str>, path: Option<&str>) -> Result<Vec<FileEntryDto>> {
+    fn list_files(
+        &self,
+        session_query: Option<&str>,
+        path: Option<&str>,
+    ) -> Result<Vec<FileEntryDto>> {
         let (_, binding) = self.binding_for_scope(session_query)?;
         let root = binding.project_path;
         let dir = safe_project_path(&root, path.unwrap_or("."))?;
@@ -1774,10 +1837,8 @@ impl DesktopState {
         request: &MutationApplyRequest,
     ) -> Result<MutationPreview> {
         let (_, binding) = self.binding_for_scope(session_query)?;
-        let tools = BuiltInToolRegistry::new(tool_runtime_config(
-            &binding.project_path,
-            &binding.config,
-        ))?;
+        let tools =
+            BuiltInToolRegistry::new(tool_runtime_config(&binding.project_path, &binding.config))?;
         tools
             .preview_mutation_request(request)
             .map_err(|error| anyhow::anyhow!(error))
@@ -1789,10 +1850,8 @@ impl DesktopState {
         request: &MutationApplyRequest,
     ) -> Result<MutationApplyResult> {
         let (session_id, binding) = self.require_session_binding(session_query)?;
-        let tools = BuiltInToolRegistry::new(tool_runtime_config(
-            &binding.project_path,
-            &binding.config,
-        ))?;
+        let tools =
+            BuiltInToolRegistry::new(tool_runtime_config(&binding.project_path, &binding.config))?;
         let preview = tools
             .preview_mutation_request(request)
             .map_err(|error| anyhow::anyhow!(error))?;
@@ -1930,7 +1989,9 @@ impl DesktopState {
             expected_hash: expected_hash.map(ToOwned::to_owned),
             context_lines: Some(3),
         };
-        self.apply_mutation(session_query, &request).await.map(|_| ())
+        self.apply_mutation(session_query, &request)
+            .await
+            .map(|_| ())
     }
 
     /// Write a file directly from the file-panel editor without going
@@ -2008,26 +2069,22 @@ impl DesktopState {
     }
 
     fn update_settings(&self, input: SettingsInput) -> Result<DesktopAppState> {
-        if let Some(permission_mode) = input.permission_mode {
-            let project_path = self.inner.project_path.lock().unwrap().clone();
-            persist_project_config(&project_path, &input)?;
-            let mut config = self.inner.config.lock().unwrap();
-            config.permissions.mode = permission_mode;
-            drop(config);
+        let session_query = input.session_id.as_deref();
+        let (target_session_id, binding) = self.binding_for_scope(session_query)?;
+        if input.permission_mode.is_some() || input.authorization_level.is_some() {
+            persist_project_config(&binding.project_path, &input)?;
         }
-        if let Some(authorization_level) = input.authorization_level {
-            let project_path = self.inner.project_path.lock().unwrap().clone();
-            persist_project_config(&project_path, &input)?;
-            let mut config = self.inner.config.lock().unwrap();
-            config.permissions.authorization_level = authorization_level;
-            drop(config);
-        }
-        Ok(self.snapshot())
+        self.refresh_binding_after_config_write(target_session_id.as_ref(), &binding.project_path)?;
+        self.snapshot_for_session(session_query)
     }
 
-    fn provider_settings(&self, scope: ModelSettingsScope) -> Result<ProviderSettingsSnapshot> {
-        let project_path = self.inner.project_path.lock().unwrap().clone();
-        let paths = ConfigLoader::paths(Some(&project_path))?;
+    fn provider_settings(
+        &self,
+        scope: ModelSettingsScope,
+        session_query: Option<&str>,
+    ) -> Result<ProviderSettingsSnapshot> {
+        let (_, binding) = self.binding_for_scope(session_query)?;
+        let paths = ConfigLoader::paths(Some(&binding.project_path))?;
         let path = model_settings_path(&paths, scope)?;
         let config = load_scoped_config(&path)?;
         Ok(build_provider_settings_snapshot(
@@ -2039,19 +2096,20 @@ impl DesktopState {
         &self,
         input: ProviderSettingsInput,
     ) -> Result<DesktopAppState> {
-        let project_path = self.inner.project_path.lock().unwrap().clone();
-        persist_provider_settings(&project_path, &input)?;
-        let config = ConfigLoader::load(Some(&project_path))?;
-        *self.inner.config.lock().unwrap() = config;
-        Ok(self.snapshot())
+        let session_query = input.session_id.as_deref();
+        let (target_session_id, binding) = self.binding_for_scope(session_query)?;
+        persist_provider_settings(&binding.project_path, &input)?;
+        self.refresh_binding_after_config_write(target_session_id.as_ref(), &binding.project_path)?;
+        self.snapshot_for_session(session_query)
     }
 
     async fn test_provider_settings(
         &self,
         input: ProviderSettingsInput,
     ) -> Result<ProviderSettingsTestResult> {
-        let project_path = self.inner.project_path.lock().unwrap().clone();
-        let mut config = self.inner.config.lock().unwrap().clone();
+        let (_, binding) = self.binding_for_scope(input.session_id.as_deref())?;
+        let project_path = binding.project_path;
+        let mut config = binding.config;
         apply_provider_settings(&mut config, &input);
         let provider = build_model_provider(&project_path, &config).await?;
         let tools =
@@ -2075,12 +2133,16 @@ impl DesktopState {
     }
 
     async fn set_active_model(&self, input: SetActiveModelInput) -> Result<DesktopAppState> {
-        let project_path = self.inner.project_path.lock().unwrap().clone();
-        set_global_config_string(&project_path, "model.active_provider", &input.provider)?;
-        set_global_config_string(&project_path, "model.active_model", &input.model)?;
-        let config = ConfigLoader::load(Some(&project_path))?;
-        *self.inner.config.lock().unwrap() = config;
-        Ok(self.snapshot())
+        let session_query = input.session_id.as_deref();
+        let (target_session_id, binding) = self.binding_for_scope(session_query)?;
+        set_project_config_string(
+            &binding.project_path,
+            "model.active_provider",
+            &input.provider,
+        )?;
+        set_project_config_string(&binding.project_path, "model.active_model", &input.model)?;
+        self.refresh_binding_after_config_write(target_session_id.as_ref(), &binding.project_path)?;
+        self.snapshot_for_session(session_query)
     }
 
     async fn model_diagnostics(&self) -> Result<ModelDiagnosticReport> {
@@ -2132,7 +2194,11 @@ impl DesktopState {
             .map(task_plan_dto))
     }
 
-    async fn create_task_plan(&self, session_query: Option<&str>, goal: String) -> Result<TaskPlanDto> {
+    async fn create_task_plan(
+        &self,
+        session_query: Option<&str>,
+        goal: String,
+    ) -> Result<TaskPlanDto> {
         let session_id = self.ensure_session(session_query).await?;
         let (_, binding) = self.require_session_binding(Some(session_id.as_str()))?;
         let plan = TaskPlan {
@@ -3304,15 +3370,9 @@ fn set_global_config_value(project_path: &Path, key: &str, raw_value: &str) -> R
     Ok(())
 }
 
-fn set_global_config_string(project_path: &Path, key: &str, value: &str) -> Result<()> {
-    let paths = ConfigLoader::paths(Some(project_path))?;
-    let path = paths.global;
-    let mut config_value = if path.exists() {
-        let text = fs::read_to_string(&path)?;
-        serde_yaml::from_str::<Value>(&text)?
-    } else {
-        Value::Object(Default::default())
-    };
+fn set_project_config_string(project_path: &Path, key: &str, value: &str) -> Result<()> {
+    let path = project_path.join(".opend").join("config.yaml");
+    let mut config_value = read_config_value(&path)?;
     set_nested_value(&mut config_value, key, Value::String(value.to_owned()));
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
@@ -3758,7 +3818,12 @@ mod tests {
         );
 
         let result = state
-            .save_file(None, "a.txt", "updated", Some("definitely-not-the-current-hash"))
+            .save_file(
+                None,
+                "a.txt",
+                "updated",
+                Some("definitely-not-the-current-hash"),
+            )
             .await;
 
         assert!(result.is_err());
@@ -3853,9 +3918,7 @@ mod tests {
                 ),
             ])),
             session_bindings: Mutex::new(HashMap::new()),
-            known_projects: Mutex::new(HashSet::from([
-                project.path().canonicalize().unwrap(),
-            ])),
+            known_projects: Mutex::new(HashSet::from([project.path().canonicalize().unwrap()])),
             next_run_lane_id: Mutex::new(2),
             permission_hub: Arc::new(DesktopPermissionHub::new()),
             events: Arc::new(DesktopEventTransport::default()),
@@ -3889,9 +3952,7 @@ mod tests {
                 session_store: Mutex::new(ConfiguredSessionStore::json(sessions.path()).unwrap()),
                 current_session: Mutex::new(Some(session_b.clone())),
                 session_bindings: Mutex::new(HashMap::new()),
-                known_projects: Mutex::new(HashSet::from([
-                    project.path().canonicalize().unwrap(),
-                ])),
+                known_projects: Mutex::new(HashSet::from([project.path().canonicalize().unwrap()])),
                 active_runs: Mutex::new(HashMap::from([
                     (
                         session_a.clone(),
@@ -3939,9 +4000,7 @@ mod tests {
                 session_store: Mutex::new(ConfiguredSessionStore::json(sessions.path()).unwrap()),
                 current_session: Mutex::new(Some(session_b.clone())),
                 session_bindings: Mutex::new(HashMap::new()),
-                known_projects: Mutex::new(HashSet::from([
-                    project.path().canonicalize().unwrap(),
-                ])),
+                known_projects: Mutex::new(HashSet::from([project.path().canonicalize().unwrap()])),
                 active_runs: Mutex::new(HashMap::from([(
                     session_a.clone(),
                     ActiveRunLane {
@@ -4239,6 +4298,7 @@ permissions:
 
         let snapshot = state
             .update_settings(SettingsInput {
+                session_id: None,
                 permission_mode: Some(PermissionMode::Auto),
                 authorization_level: None,
             })
@@ -4292,6 +4352,7 @@ context:
         let snapshot = state
             .save_provider_settings(ProviderSettingsInput {
                 scope: ModelSettingsScope::Project,
+                session_id: None,
                 active_provider: Some("relay".to_owned()),
                 active_model: Some("gpt-profile".to_owned()),
                 context: Some(ContextSettingsInput {
@@ -4346,7 +4407,7 @@ context:
         )
         .unwrap();
         let settings = state
-            .provider_settings(ModelSettingsScope::Project)
+            .provider_settings(ModelSettingsScope::Project, None)
             .unwrap();
 
         assert_eq!(snapshot.model, "gpt-profile");
@@ -4409,6 +4470,7 @@ model:
         let snapshot = state
             .save_provider_settings(ProviderSettingsInput {
                 scope: ModelSettingsScope::Project,
+                session_id: None,
                 active_provider: Some("missing".to_owned()),
                 active_model: Some("gpt-updated".to_owned()),
                 context: None,
@@ -4591,14 +4653,116 @@ model:
             .session_snapshot_with_trace(Some(session_one.id.as_str()), None)
             .unwrap();
 
-        assert_eq!(snapshot_two.session_id.as_deref(), Some(session_two.id.as_str()));
+        assert_eq!(
+            snapshot_two.session_id.as_deref(),
+            Some(session_two.id.as_str())
+        );
         assert_eq!(snapshot_two.messages[0].content, "project two");
-        assert_eq!(snapshot_one.session_id.as_deref(), Some(session_one.id.as_str()));
+        assert_eq!(
+            snapshot_one.session_id.as_deref(),
+            Some(session_one.id.as_str())
+        );
         assert_eq!(snapshot_one.messages[0].content, "project one");
         assert_eq!(
             state.inner.project_path.lock().unwrap().as_path(),
             project_one.path().canonicalize().unwrap().as_path()
         );
+    }
+
+    #[tokio::test]
+    async fn explicit_session_settings_use_owning_project_config() {
+        let project_one = tempdir().unwrap();
+        let project_two = tempdir().unwrap();
+        let sessions_one = tempdir().unwrap();
+        let sessions_two = tempdir().unwrap();
+        let runtime = tempdir().unwrap();
+        fs::create_dir_all(project_one.path().join(".opend")).unwrap();
+        fs::create_dir_all(project_two.path().join(".opend")).unwrap();
+        fs::write(
+            project_one.path().join(".opend").join("config.yaml"),
+            format!(
+                "model:\n  active_provider: one\n  active_model: gpt-one\npermissions:\n  mode: ask\n  authorization_level: auto\nsession:\n  save_dir: \"{}\"\n",
+                sessions_one
+                    .path()
+                    .display()
+                    .to_string()
+                    .replace('\\', "\\\\")
+            ),
+        )
+        .unwrap();
+        fs::write(
+            project_two.path().join(".opend").join("config.yaml"),
+            format!(
+                "model:\n  active_provider: two\n  active_model: gpt-two\npermissions:\n  mode: plan\n  authorization_level: strict\nsession:\n  save_dir: \"{}\"\n",
+                sessions_two
+                    .path()
+                    .display()
+                    .to_string()
+                    .replace('\\', "\\\\")
+            ),
+        )
+        .unwrap();
+        let config = ConfigLoader::load(Some(project_one.path())).unwrap();
+        let state = test_state(
+            config,
+            project_one.path().canonicalize().unwrap(),
+            ConfiguredSessionStore::json(sessions_one.path()).unwrap(),
+            None,
+            runtime.path(),
+        );
+        let store_two = ConfiguredSessionStore::json(sessions_two.path()).unwrap();
+        let session_two = store_two
+            .create_session(CreateSession {
+                project_path: project_two
+                    .path()
+                    .canonicalize()
+                    .unwrap()
+                    .display()
+                    .to_string(),
+                model_name: "gpt-two".to_owned(),
+            })
+            .await
+            .unwrap();
+        state
+            .list_project_sessions(project_two.path().display().to_string())
+            .await
+            .unwrap();
+
+        let session_state = state
+            .snapshot_for_session(Some(session_two.id.as_str()))
+            .unwrap();
+        assert_eq!(session_state.model, "gpt-two");
+        assert_eq!(session_state.permission_mode, PermissionMode::Plan);
+        assert_eq!(
+            session_state.authorization_level,
+            AuthorizationLevel::Strict
+        );
+
+        state
+            .update_settings(SettingsInput {
+                session_id: Some(session_two.id.as_str().to_owned()),
+                permission_mode: Some(PermissionMode::Auto),
+                authorization_level: Some(AuthorizationLevel::Full),
+            })
+            .unwrap();
+        state
+            .set_active_model(SetActiveModelInput {
+                session_id: Some(session_two.id.as_str().to_owned()),
+                provider: "two".to_owned(),
+                model: "gpt-two-updated".to_owned(),
+            })
+            .await
+            .unwrap();
+
+        let project_one_config =
+            fs::read_to_string(project_one.path().join(".opend").join("config.yaml")).unwrap();
+        let project_two_config =
+            fs::read_to_string(project_two.path().join(".opend").join("config.yaml")).unwrap();
+        assert!(project_one_config.contains("gpt-one"));
+        assert!(project_one_config.contains("mode: ask"));
+        assert!(project_two_config.contains("gpt-two-updated"));
+        assert!(project_two_config.contains("mode: auto"));
+        assert!(project_two_config.contains("authorization_level: full"));
     }
 
     #[tokio::test]
@@ -4953,7 +5117,10 @@ model:
             context: serde_json::Value::Null,
         };
 
-        assert_eq!(auto_engine.check(safe).await.decision, PermissionDecision::Allow);
+        assert_eq!(
+            auto_engine.check(safe).await.decision,
+            PermissionDecision::Allow
+        );
 
         // Auto+dangerous: requires user input; pre-register an allow response.
         auto_engine

@@ -46,7 +46,8 @@ function invokeTauri<T>(cmd: string, args?: Record<string, unknown>) {
 }
 
 export const api = {
-  getAppState: () => invokeTauri<DesktopAppState>("get_app_state"),
+  getAppState: (sessionId?: string) =>
+    invokeTauri<DesktopAppState>("get_app_state", { session_id: sessionId }),
   openProject: (path: string) =>
     invokeTauri<DesktopAppState>("open_project", { path }),
   listSessions: () => invokeTauri<SessionSummary[]>("list_sessions"),
@@ -127,22 +128,27 @@ export const api = {
   updateSettings: (
     permissionMode?: PermissionMode,
     authorizationLevel?: AuthorizationLevel,
+    sessionId?: string,
   ) =>
     invokeTauri<DesktopAppState>("update_settings", {
       input: {
+        session_id: sessionId,
         permission_mode: permissionMode,
         authorization_level: authorizationLevel,
       },
     }),
-  getProviderSettings: (scope: ModelSettingsScope) =>
-    invokeTauri<ProviderSettingsSnapshot>("get_provider_settings", { scope }),
+  getProviderSettings: (scope: ModelSettingsScope, sessionId?: string) =>
+    invokeTauri<ProviderSettingsSnapshot>("get_provider_settings", {
+      scope,
+      session_id: sessionId,
+    }),
   saveProviderSettings: (input: ProviderSettingsInput) =>
     invokeTauri<DesktopAppState>("save_provider_settings", { input }),
   testProviderSettings: (input: ProviderSettingsInput) =>
     invokeTauri<ProviderSettingsTestResult>("test_provider_settings", { input }),
-  setActiveModel: (provider: string, model: string) =>
+  setActiveModel: (provider: string, model: string, sessionId?: string) =>
     invokeTauri<DesktopAppState>("set_active_model", {
-      input: { provider, model },
+      input: { provider, model, session_id: sessionId },
     }),
   getModelDiagnostics: () =>
     invokeTauri<ModelDiagnosticReport>("get_model_diagnostics"),
