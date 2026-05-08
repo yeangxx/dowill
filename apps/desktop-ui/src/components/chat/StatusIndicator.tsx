@@ -105,8 +105,9 @@ export function StatusIndicator({
 }
 
 function isExecutionRecordItem(item: RunTimelineItem) {
-  if (item.kind === "model") return false;
-  if (item.id.includes("tool_call_start")) return false;
+  if (item.type === "tool_call_start") return false;
+  if (item.type === "run_started") return true;
+  if (item.kind === "model") return true;
   if (item.kind === "runtime" && !item.status) return false;
   return ["tool", "file", "permission", "verification", "runtime"].includes(
     item.kind,

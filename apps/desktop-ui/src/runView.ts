@@ -222,9 +222,10 @@ export function deriveRunTimeline(events: RuntimeEvent[]): RunTimelineItem[] {
       const status = statusText(event, exitCode);
       return {
         id: event.id ?? `${event.sequence ?? index}-${event.type}-${event.timestamp ?? ""}`,
+        type: event.type,
         kind: eventKind(event, command),
         title: itemTitle(event, command, toolCallNames),
-        detail: itemDetail(event),
+        detail: timelineItemDetail(event),
         timestamp: event.timestamp,
         status,
         command,
@@ -460,6 +461,9 @@ function eventKind(event: RuntimeEvent, command?: string): RunTimelineItem["kind
 
 function itemTitle(event: RuntimeEvent, command?: string, toolCallNames?: Map<string, string>) {
   if (command) return humanizeToolName(command);
+  if (event.type === "run_started") return t("running");
+  if (event.type === "done") return t("runComplete");
+  if (event.type === "usage_updated") return t("tokensUsed");
   if (event.type === "permission_request") return t("permission");
   if (event.type === "file_change") return t("changes");
   if (event.type === "tool_call_start" || event.type === "tool_call_completed") {
@@ -487,6 +491,20 @@ function itemDetail(event: RuntimeEvent) {
     messageContent(valueAt(payload, "message")),
     event.type,
   );
+}
+
+function timelineItemDetail(event: RuntimeEvent) {
+  if (event.type === "done") return t("agentComplete");
+  if (event.type === "usage_updated") {
+    const totalTokens = numberValue(event.payload, [
+      "usage.total_tokens",
+      "usage.totalTokens",
+      "total_tokens",
+      "totalTokens",
+    ]);
+    return totalTokens ? `${totalTokens} ${t("tokensUsed")}` : t("tokensUsed");
+  }
+  return itemDetail(event);
 }
 
 function commandText(payload: Record<string, unknown>) {
