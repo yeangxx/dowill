@@ -72,6 +72,8 @@ pub struct AppConfig {
 pub struct ToolConfig {
     #[serde(default)]
     pub builtins: BTreeMap<String, BuiltInToolConfig>,
+    #[serde(default)]
+    pub web: WebToolConfig,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -90,6 +92,52 @@ impl Default for BuiltInToolConfig {
 
 fn default_tool_enabled() -> bool {
     true
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebToolConfig {
+    #[serde(default = "default_web_user_agent")]
+    pub user_agent: String,
+    #[serde(default = "default_web_timeout_ms")]
+    pub timeout_ms: u64,
+    #[serde(default = "default_web_max_pages")]
+    pub max_pages: usize,
+    #[serde(default = "default_web_cache_ttl_seconds")]
+    pub cache_ttl_seconds: u64,
+    #[serde(default = "default_web_rate_limit_ms")]
+    pub rate_limit_ms: u64,
+}
+
+impl Default for WebToolConfig {
+    fn default() -> Self {
+        Self {
+            user_agent: default_web_user_agent(),
+            timeout_ms: default_web_timeout_ms(),
+            max_pages: default_web_max_pages(),
+            cache_ttl_seconds: default_web_cache_ttl_seconds(),
+            rate_limit_ms: default_web_rate_limit_ms(),
+        }
+    }
+}
+
+fn default_web_user_agent() -> String {
+    "OpenD-WebTool/0.1 (+https://opend.local)".to_owned()
+}
+
+fn default_web_timeout_ms() -> u64 {
+    15_000
+}
+
+fn default_web_max_pages() -> usize {
+    8
+}
+
+fn default_web_cache_ttl_seconds() -> u64 {
+    600
+}
+
+fn default_web_rate_limit_ms() -> u64 {
+    500
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1817,6 +1865,37 @@ tools:
                 .map(|tool| tool.enabled),
             Some(false)
         );
+    }
+
+    #[test]
+    fn parses_optional_web_tool_config() {
+        let path = Path::new("config.yaml");
+        let config = parse_config_text(
+            path,
+            r#"
+tools:
+  web:
+    user_agent: OpenD-Test/1.0
+    timeout_ms: 5000
+    max_pages: 12
+    cache_ttl_seconds: 60
+    rate_limit_ms: 25
+"#,
+        )
+        .unwrap();
+
+        assert_eq!(config.tools.web.user_agent, "OpenD-Test/1.0");
+        assert_eq!(config.tools.web.timeout_ms, 5000);
+        assert_eq!(config.tools.web.max_pages, 12);
+        assert_eq!(config.tools.web.cache_ttl_seconds, 60);
+        assert_eq!(config.tools.web.rate_limit_ms, 25);
+
+        let old_config = parse_config_text(
+            path,
+            "tools:\n  builtins:\n    read_file:\n      enabled: true\n",
+        )
+        .unwrap();
+        assert_eq!(old_config.tools.web.timeout_ms, 15_000);
     }
 
     #[test]

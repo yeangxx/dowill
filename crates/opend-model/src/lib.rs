@@ -716,7 +716,6 @@ impl ModelProvider for OpenAICompatibleProvider {
     async fn smoke_test_report(&self, tools: Vec<ToolDefinition>) -> ModelResult<ModelProbeReport> {
         let initial_compatibility = self.default_compatibility();
         let mut compatibility = initial_compatibility;
-        let tools = tools;
 
         let mut stream = loop {
             let result = self
@@ -1288,7 +1287,6 @@ impl ModelProvider for OpenAIResponsesProvider {
     async fn smoke_test_report(&self, tools: Vec<ToolDefinition>) -> ModelResult<ModelProbeReport> {
         let initial_compatibility = self.default_compatibility();
         let mut compatibility = initial_compatibility;
-        let tools = tools;
 
         let mut stream = loop {
             let result = self

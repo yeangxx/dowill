@@ -1,0 +1,157 @@
+use std::{
+    collections::BTreeMap,
+    time::{Duration, Instant},
+};
+
+use reqwest::{header, StatusCode};
+use tokio::time;
+use tracing::debug;
+use url::Url;
+
+use super::tool::WebRuntimeConfig;
+
+const DEFAULT_RETRIES: usize = 2;
+
+#[derive(Clone, Debug)]
+pub struct WebClient {
+    client: reqwest::Client,
+    config: WebRuntimeConfig,
+    last_access_by_host: BTreeMap<String, Instant>,
+}
+
+#[derive(Clone, Debug)]
+pub struct FetchRequest {
+    pub url: String,
+    pub timeout: Duration,
+    pub max_bytes: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct FetchResponse {
+    pub requested_url: String,
+    pub final_url: String,
+    pub status: u16,
+    pub content_type: Option<String>,
+    pub body: String,
+}
+
+impl WebClient {
+    pub fn new(config: WebRuntimeConfig) -> Result<Self, String> {
+        let client = reqwest::Client::builder()
+            .user_agent(config.user_agent.clone())
+            .redirect(reqwest::redirect::Policy::limited(8))
+            .build()
+            .map_err(|error| format!("failed to build web client: {error}"))?;
+        Ok(Self {
+            client,
+            config,
+            last_access_by_host: BTreeMap::new(),
+        })
+    }
+
+    pub async fn fetch(&mut self, request: FetchRequest) -> Result<FetchResponse, String> {
+        let parsed = Url::parse(&request.url).map_err(|error| format!("invalid url: {error}"))?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return Err(format!("unsupported url scheme: {}", parsed.scheme()));
+        }
+        let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
+        self.wait_for_host(&host).await;
+
+        let mut last_error = None;
+        for attempt in 0..=DEFAULT_RETRIES {
+            let result = time::timeout(
+                request.timeout,
+                self.client
+                    .get(parsed.clone())
+                    .header(header::ACCEPT, "text/html,application/xhtml+xml,application/json,application/yaml,text/yaml,text/plain;q=0.9,*/*;q=0.5")
+                    .send(),
+            )
+            .await;
+            match result {
+                Ok(Ok(response)) => {
+                    let status = response.status();
+                    let final_url = response.url().to_string();
+                    let content_type = response
+                        .headers()
+                        .get(header::CONTENT_TYPE)
+                        .and_then(|value| value.to_str().ok())
+                        .map(ToOwned::to_owned);
+                    if is_retryable_status(status) && attempt < DEFAULT_RETRIES {
+                        debug!(
+                            url = request.url,
+                            attempt,
+                            status = status.as_u16(),
+                            "retrying web fetch"
+                        );
+                        time::sleep(retry_delay(attempt)).await;
+                        continue;
+                    }
+                    if !status.is_success() {
+                        return Err(format!(
+                            "http status {} for {}",
+                            status.as_u16(),
+                            request.url
+                        ));
+                    }
+                    let bytes = response
+                        .bytes()
+                        .await
+                        .map_err(|error| format!("failed to read response body: {error}"))?;
+                    if bytes.len() > request.max_bytes {
+                        return Err(format!(
+                            "response is too large ({} bytes, limit {} bytes)",
+                            bytes.len(),
+                            request.max_bytes
+                        ));
+                    }
+                    let body = String::from_utf8_lossy(&bytes).to_string();
+                    return Ok(FetchResponse {
+                        requested_url: request.url,
+                        final_url,
+                        status: status.as_u16(),
+                        content_type,
+                        body,
+                    });
+                }
+                Ok(Err(error)) => {
+                    last_error = Some(format!("http error: {error}"));
+                    if attempt < DEFAULT_RETRIES {
+                        time::sleep(retry_delay(attempt)).await;
+                    }
+                }
+                Err(_) => {
+                    last_error = Some(format!(
+                        "request timed out after {} ms",
+                        request.timeout.as_millis()
+                    ));
+                    if attempt < DEFAULT_RETRIES {
+                        time::sleep(retry_delay(attempt)).await;
+                    }
+                }
+            }
+        }
+        Err(last_error.unwrap_or_else(|| "web fetch failed".to_owned()))
+    }
+
+    async fn wait_for_host(&mut self, host: &str) {
+        if host.is_empty() {
+            return;
+        }
+        if let Some(last_access) = self.last_access_by_host.get(host) {
+            let elapsed = last_access.elapsed();
+            if elapsed < self.config.rate_limit {
+                time::sleep(self.config.rate_limit - elapsed).await;
+            }
+        }
+        self.last_access_by_host
+            .insert(host.to_owned(), Instant::now());
+    }
+}
+
+fn is_retryable_status(status: StatusCode) -> bool {
+    status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error()
+}
+
+fn retry_delay(attempt: usize) -> Duration {
+    Duration::from_millis(500 * (attempt as u64 + 1))
+}
