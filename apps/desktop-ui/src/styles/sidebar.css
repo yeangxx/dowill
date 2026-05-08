@@ -43,10 +43,52 @@
     align-items: center;
     gap: 6px;
     min-width: 0;
+    width: 100%;
 }
 
 .app-sidebar .session-label-row .session-label {
     flex: 1;
+}
+
+.session-activity-indicator {
+    display: flex;
+    align-items: center;
+    gap: 3px;
+    height: 8px;
+    margin: 0 0 2px 1px;
+}
+
+.session-activity-dot {
+    width: 4px;
+    height: 4px;
+    border-radius: 999px;
+    background: var(--success);
+    opacity: 0.35;
+    transform: translateY(0) scale(0.8);
+    animation: session-activity-wave 1.05s var(--ease-standard) infinite;
+    animation-delay: calc(var(--dot-index) * 95ms);
+}
+
+@keyframes session-activity-wave {
+    0%,
+    70%,
+    100% {
+        opacity: 0.35;
+        transform: translateY(0) scale(0.8);
+    }
+
+    35% {
+        opacity: 1;
+        transform: translateY(-2px) scale(1);
+    }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .session-activity-dot {
+        animation: none;
+        opacity: 0.85;
+        transform: none;
+    }
 }
 
 .session-run-status {
@@ -58,12 +100,6 @@
     line-height: 1.4;
     color: var(--muted);
     background: var(--panel-muted);
-}
-
-.session-run-status.running,
-.session-run-status.planning {
-    color: var(--accent);
-    background: color-mix(in srgb, var(--accent) 12%, transparent);
 }
 
 .session-run-status.blocked {

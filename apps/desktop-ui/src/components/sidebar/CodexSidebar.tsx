@@ -30,6 +30,7 @@ import { Button, IconButton } from "../ui";
 export function CodexSidebar({
   app,
   projects,
+  hiddenProjectKeys,
   sessionsByPath,
   activeProjectPath,
   activeSessionId,
@@ -51,6 +52,7 @@ export function CodexSidebar({
 }: {
   app?: DesktopAppState;
   projects: ProjectRegistryEntry[];
+  hiddenProjectKeys: ReadonlySet<string>;
   sessionsByPath: Record<string, SessionSummary[]>;
   activeProjectPath: string;
   activeSessionId?: string;
@@ -78,8 +80,11 @@ export function CodexSidebar({
   // The incoming activeProjectPath may be a raw backend path with a UNC prefix
   // or a previously-selected path. We normalise for comparison and return
   // the display path from the registry so the UI always shows a clean path.
+  const visibleProjects = projects.filter(
+    (project) => !hiddenProjectKeys.has(normalizeProjectPath(project.path)),
+  );
   const registryKeys = new Map(
-    projects.map((p) => [normalizeProjectPath(p.path), p.path]),
+    visibleProjects.map((p) => [normalizeProjectPath(p.path), p.path]),
   );
   const backendRaw = app?.project_path ?? "";
   const backendKey = backendRaw ? normalizeProjectPath(backendRaw) : "";
@@ -91,14 +96,16 @@ export function CodexSidebar({
     (registryKeys.get(incomingKey) ??
       registryKeys.get(backendKey) ??
       (backendKey ? cleanDisplayPath(backendRaw) : "")) ||
-    projects[0]?.path ||
+    visibleProjects[0]?.path ||
     "";
-  // Build the project list from the registry only.
-  // If the backend project is not already registered, add it (cleaned).
+  // Include the backend project as an implicit current group unless the user
+  // explicitly removed it from the sidebar in this window.
   const allProjectPaths =
-    backendKey && !registryKeys.has(backendKey)
-      ? [cleanDisplayPath(backendRaw), ...projects.map((p) => p.path)]
-      : projects.map((p) => p.path);
+    backendKey &&
+    !registryKeys.has(backendKey) &&
+    !hiddenProjectKeys.has(backendKey)
+      ? [cleanDisplayPath(backendRaw), ...visibleProjects.map((p) => p.path)]
+      : visibleProjects.map((p) => p.path);
   // Build a lookup from normalized key → sessions so that even if the
   // registry display path and sessionsByPath key were stored at different
   // times, the correct sessions are found.
@@ -320,7 +327,9 @@ const ProjectGroup = memo(function ProjectGroup2({
           {sessions.length === 0 && !draftTask ? (
             <div className="sidebar-empty">{t("empty")}</div>
           ) : (
-            sessions.map((session) => (
+            sessions.map((session) => {
+              const runStatus = sessionRunStatuses[session.id];
+              return (
               <div
                 key={session.id}
                 className={`sidebar-session-row ${
@@ -336,9 +345,10 @@ const ProjectGroup = memo(function ProjectGroup2({
                   onClick={() => onResume(session.id)}
                   disabled={busy}
                 >
+                  <SessionActivityIndicator status={runStatus} />
                   <span className="session-label-row">
                     <span className="session-label">{sessionTitle(session)}</span>
-                    <SessionStatus status={sessionRunStatuses[session.id]} />
+                    <SessionBlockedStatus status={runStatus} />
                   </span>
                 </Button>
                 {deletingSessionId === session.id ? (
@@ -386,7 +396,8 @@ const ProjectGroup = memo(function ProjectGroup2({
                   onResume={onResume}
                 />
               </div>
-            ))
+              );
+            })
           )}
         </div>
       </div>
@@ -394,16 +405,33 @@ const ProjectGroup = memo(function ProjectGroup2({
   );
 });
 
-function SessionStatus({ status }: { status?: AgentRunStatus }) {
-  if (!status || status === "idle" || status === "complete") return null;
-  const label =
-    status === "blocked"
-      ? t("blocked")
-      : status === "running" || status === "planning"
-        ? t("running")
-        : status;
+function SessionActivityIndicator({ status }: { status?: AgentRunStatus }) {
+  if (status !== "running" && status !== "planning") return null;
+  const label = t("running");
   return (
-    <span className={`session-run-status ${status}`} title={label}>
+    <span
+      className="session-activity-indicator"
+      role="status"
+      aria-label={label}
+      title={label}
+    >
+      {Array.from({ length: 6 }, (_, index) => (
+        <span
+          key={index}
+          className="session-activity-dot"
+          aria-hidden="true"
+          style={{ "--dot-index": index } as React.CSSProperties}
+        />
+      ))}
+    </span>
+  );
+}
+
+function SessionBlockedStatus({ status }: { status?: AgentRunStatus }) {
+  if (status !== "blocked") return null;
+  const label = t("blocked");
+  return (
+    <span className="session-run-status blocked" title={label}>
       {label}
     </span>
   );

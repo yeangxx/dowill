@@ -1081,6 +1081,43 @@ describe("App", () => {
     expect(api.openProject).not.toHaveBeenCalled();
   });
 
+  it("hides the current project immediately after removing it from the sidebar", async () => {
+    localStorage.setItem(
+      "opend.projects",
+      JSON.stringify([
+        {
+          path: "F:/workspace/home/doWill",
+          updatedAt: "2026-05-01T00:00:00Z",
+        },
+      ]),
+    );
+    const api = createApi();
+    render(<App api={api} listenRuntimeEvent={async () => () => undefined} />);
+
+    const projectTree = await screen.findByLabelText(/Projects|项目/);
+    expect(within(projectTree).getByText("home/doWill")).toBeInTheDocument();
+
+    fireEvent.click(
+      within(projectTree).getByRole("button", {
+        name: /Remove project|移除项目/,
+      }),
+    );
+    fireEvent.click(
+      within(projectTree).getByRole("button", {
+        name: /Confirm remove|确认移除/,
+      }),
+    );
+
+    await waitFor(() =>
+      expect(
+        within(projectTree).queryByText("home/doWill"),
+      ).not.toBeInTheDocument(),
+    );
+    expect(localStorage.getItem("opend.projects")).not.toContain(
+      "F:/workspace/home/doWill",
+    );
+  });
+
   it("does not duplicate sessions into the selected project when global session refresh returns multiple projects", async () => {
     localStorage.setItem(
       "opend.projects",
@@ -1553,7 +1590,7 @@ describe("App", () => {
     expect(await screen.findByRole("textbox", { name: /Ask DoWill/ })).toHaveValue("");
   });
 
-  it("shows a sidebar running marker and background permission card per session", async () => {
+  it("shows sidebar activity dots and a background permission card per session", async () => {
     let listener: ((event: { payload: RuntimeEvent }) => void) | undefined;
     const api = createApi({
       listSessions: vi.fn().mockResolvedValue([
@@ -1598,6 +1635,26 @@ describe("App", () => {
           payload: {},
         },
       });
+    });
+
+    const backgroundRow = screen
+      .getAllByText("background task")
+      .find((node) => node.closest(".sidebar-session-row"))
+      ?.closest(".sidebar-session-row");
+    expect(backgroundRow).toBeTruthy();
+    await waitFor(() =>
+      expect(
+        within(backgroundRow as HTMLElement).getByRole("status", {
+          name: /Running|运行中/,
+        }),
+      ).toBeInTheDocument(),
+    );
+    expect(
+      (backgroundRow as HTMLElement).querySelectorAll(".session-activity-dot"),
+    ).toHaveLength(6);
+    expect(backgroundRow).not.toHaveTextContent(/Running|运行中/);
+
+    await act(async () => {
       listener?.({
         payload: {
           type: "permission_request",
@@ -1612,10 +1669,6 @@ describe("App", () => {
       });
     });
 
-    const backgroundRow = screen
-      .getAllByText("background task")
-      .find((node) => node.closest(".sidebar-session-row"))
-      ?.closest(".sidebar-session-row");
     expect(backgroundRow).toHaveTextContent(/Blocked|等待审批/);
     const flyout = screen
       .getAllByLabelText(/Permission|权限/)

@@ -118,6 +118,7 @@ export function App({ api = defaultApi, listenRuntimeEvent }: AppProps) {
     projectRegistry,
     selectedProjectPath,
     setSelectedProjectPath,
+    hiddenProjectKeys,
     projectSessionsByPath,
     sessionRunStatuses,
     globalPendingPermissions,
@@ -246,6 +247,7 @@ export function App({ api = defaultApi, listenRuntimeEvent }: AppProps) {
       <CodexSidebar
         app={state.app}
         projects={projectRegistry}
+        hiddenProjectKeys={hiddenProjectKeys}
         sessionsByPath={projectSessionsByPath}
         activeProjectPath={selectedProjectPath || activeProjectPath}
         activeSessionId={state.selectedSessionId ?? state.app?.current_session_id}
