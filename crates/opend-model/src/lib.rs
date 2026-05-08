@@ -2482,7 +2482,7 @@ fn prepared_attachment_parts(attachment: &MessageAttachment) -> Vec<PreparedCont
         }
         _ => vec![PreparedContentPart::Text(attachment_metadata_text(
             attachment,
-            Some("binary content omitted"),
+            binary_attachment_note(attachment),
         ))],
     }
 }
@@ -2500,10 +2500,41 @@ fn attachment_metadata_text(attachment: &MessageAttachment, note: Option<&str>) 
     let note = note
         .map(|value| format!(" note={value}"))
         .unwrap_or_default();
+    let path = attachment
+        .local_path
+        .as_deref()
+        .map(|value| format!(" local_path={}", value.replace('\\', "\\\\")))
+        .unwrap_or_default();
     format!(
-        "[attachment: {} type={} size={} sha256={}{}]",
-        attachment.name, attachment.mime_type, attachment.size, attachment.sha256, note
+        "[attachment: {} type={} size={} sha256={}{}{}]",
+        attachment.name, attachment.mime_type, attachment.size, attachment.sha256, path, note
     )
+}
+
+fn binary_attachment_note(attachment: &MessageAttachment) -> Option<&'static str> {
+    if attachment.local_path.is_some() && is_document_mime(&attachment.mime_type) {
+        Some("document content not inlined; use read_document with local_path to inspect it")
+    } else {
+        Some("binary content omitted")
+    }
+}
+
+fn is_document_mime(mime_type: &str) -> bool {
+    mime_type.starts_with("text/")
+        || matches!(
+            mime_type,
+            "application/pdf"
+                | "application/json"
+                | "application/xml"
+                | "application/zip"
+                | "application/epub+zip"
+                | "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                | "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+                | "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                | "application/msword"
+                | "application/vnd.ms-excel"
+                | "application/vnd.ms-powerpoint"
+        )
 }
 
 fn is_supported_image_mime(mime_type: &str) -> bool {
@@ -3729,7 +3760,7 @@ mod tests {
                     "report.pdf",
                     "application/pdf",
                     MessageAttachmentKind::Binary,
-                    None,
+                    Some(&dir.path().join("report.pdf")),
                 ),
             ],
         )]);
@@ -3741,10 +3772,9 @@ mod tests {
         assert_eq!(content[1]["type"], "image_url");
         assert_eq!(content[1]["image_url"]["url"], "data:image/png;base64,AQID");
         assert_eq!(content[2]["type"], "text");
-        assert!(content[2]["text"]
-            .as_str()
-            .unwrap()
-            .contains("binary content omitted"));
+        let binary_text = content[2]["text"].as_str().unwrap();
+        assert!(binary_text.contains("local_path="));
+        assert!(binary_text.contains("use read_document with local_path"));
     }
 
     #[test]
@@ -3772,6 +3802,57 @@ mod tests {
         assert_eq!(content[0], json!({"type": "input_text", "text": "inspect"}));
         assert_eq!(content[1]["type"], "input_image");
         assert_eq!(content[1]["image_url"], "data:image/png;base64,AQID");
+    }
+
+    #[test]
+    fn binary_attachment_without_local_path_still_reports_omitted_content() {
+        let provider =
+            OpenAICompatibleProvider::new(OpenAICompatibleConfig::new("sk-test", "gpt-test"))
+                .unwrap();
+        let request = ModelRequest::new(vec![user_message(
+            "inspect",
+            vec![test_attachment(
+                "binary-1",
+                "archive.bin",
+                "application/octet-stream",
+                MessageAttachmentKind::Binary,
+                None,
+            )],
+        )]);
+
+        let body = provider.request_body(&request);
+        let content = body["messages"][0]["content"].as_array().unwrap();
+        let text = content[1]["text"].as_str().unwrap();
+
+        assert!(text.contains("binary content omitted"));
+        assert!(!text.contains("local_path="));
+    }
+
+    #[test]
+    fn pdf_attachment_metadata_points_agent_to_read_document() {
+        let dir = tempfile::tempdir().unwrap();
+        let pdf_path = dir.path().join("report.pdf");
+        fs::write(&pdf_path, b"%PDF").unwrap();
+        let provider =
+            OpenAICompatibleProvider::new(OpenAICompatibleConfig::new("sk-test", "gpt-test"))
+                .unwrap();
+        let request = ModelRequest::new(vec![user_message(
+            "inspect",
+            vec![test_attachment(
+                "binary-1",
+                "report.pdf",
+                "application/pdf",
+                MessageAttachmentKind::Binary,
+                Some(&pdf_path),
+            )],
+        )]);
+
+        let body = provider.request_body(&request);
+        let content = body["messages"][0]["content"].as_array().unwrap();
+        let text = content[1]["text"].as_str().unwrap();
+
+        assert!(text.contains("local_path="));
+        assert!(text.contains("use read_document with local_path"));
     }
 
     #[test]
@@ -3852,7 +3933,7 @@ mod tests {
                 "report.pdf",
                 "application/pdf",
                 MessageAttachmentKind::Binary,
-                None,
+                Some(Path::new("C:/tmp/report.pdf")),
             )],
         )]);
 
@@ -3860,10 +3941,11 @@ mod tests {
         let content = rendered.body["messages"][0]["content"].as_array().unwrap();
 
         assert_eq!(content[0], json!({"type": "text", "text": "inspect"}));
+        assert!(content[1]["text"].as_str().unwrap().contains("local_path="));
         assert!(content[1]["text"]
             .as_str()
             .unwrap()
-            .contains("binary content omitted"));
+            .contains("use read_document with local_path"));
     }
 
     #[test]

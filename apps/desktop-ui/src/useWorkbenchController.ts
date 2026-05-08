@@ -116,6 +116,12 @@ const BUILT_IN_TOOL_FALLBACKS: Omit<
     permission_level: "write",
   },
   {
+    name: "read_document",
+    description:
+      "Read documents through format routing, parser fallback, cache, and unified Markdown plus structured JSON output.",
+    permission_level: "read",
+  },
+  {
     name: "run_command",
     description: "Run a non-interactive command with timeout, cwd boundary, and captured output.",
     permission_level: "execute",

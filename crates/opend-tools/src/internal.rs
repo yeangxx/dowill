@@ -2,6 +2,7 @@
 
 mod web;
 
+use crate::{read_document_tool_schema, DocumentRuntimeConfig, DocumentTool};
 use async_trait::async_trait;
 use opend_core::ToolRegistry;
 use opend_credentials::redact_text;
@@ -243,6 +244,7 @@ pub struct ToolRuntimeConfig {
     pub denied_command_patterns: Vec<String>,
     pub built_in_tools: BTreeMap<String, bool>,
     pub web: web::WebRuntimeConfig,
+    pub document: DocumentRuntimeConfig,
 }
 
 impl ToolRuntimeConfig {
@@ -264,6 +266,7 @@ impl ToolRuntimeConfig {
             ],
             built_in_tools: BTreeMap::new(),
             web: web::WebRuntimeConfig::default(),
+            document: DocumentRuntimeConfig::new(project_root.as_ref()),
         }
     }
 }
@@ -370,6 +373,7 @@ pub struct BuiltInToolRegistry {
     validator: PathValidator,
     config: ToolRuntimeConfig,
     definitions: BTreeMap<String, ToolDefinition>,
+    document_tool: DocumentTool,
 }
 
 impl BuiltInToolRegistry {
@@ -382,10 +386,13 @@ impl BuiltInToolRegistry {
             .map(|definition| (definition.name.clone(), definition))
             .collect();
 
+        let document_tool = DocumentTool::new(config.document.clone());
+
         Ok(Self {
             validator,
             config,
             definitions,
+            document_tool,
         })
     }
 
@@ -405,6 +412,11 @@ impl BuiltInToolRegistry {
             "edit_file" => self.edit_file(&arguments),
             "apply_patch" => self.apply_patch(&arguments),
             "run_command" => self.run_command(&arguments).await,
+            "read_document" => {
+                self.document_tool
+                    .execute(&arguments, self.validator.project_root())
+                    .await
+            }
             "web_search" => web::execute_web_search(&self.config.web, &arguments).await,
             "web_open_page" => web::execute_web_open_page(&self.config.web, &arguments).await,
             "web_extract_links" => {
@@ -2380,6 +2392,12 @@ fn core_tool_definitions() -> Vec<ToolDefinition> {
                 },
                 "required": ["path", "patch"]
             }),
+        ),
+        tool_definition(
+            "read_document",
+            "Read a document through format routing, specialized parsers, fallback, cache, and a unified Markdown plus structured JSON output.",
+            PermissionLevel::Read,
+            read_document_tool_schema(),
         ),
         tool_definition(
             "web_search",
