@@ -14,6 +14,8 @@ import type {
   LogContent,
   LogEntry,
   ErrorDiagnostic,
+  BuiltInToolSettingsInput,
+  BuiltInToolSettingsSnapshot,
   ModelDiagnosticReport,
   ProviderSettingsInput,
   ProviderSettingsTestResult,
@@ -142,8 +144,15 @@ export const api = {
       scope,
       session_id: sessionId,
     }),
+  getBuiltinToolSettings: (scope: ModelSettingsScope, sessionId?: string) =>
+    invokeTauri<BuiltInToolSettingsSnapshot>("get_builtin_tool_settings", {
+      scope,
+      session_id: sessionId,
+    }),
   saveProviderSettings: (input: ProviderSettingsInput) =>
     invokeTauri<DesktopAppState>("save_provider_settings", { input }),
+  saveBuiltinToolSettings: (input: BuiltInToolSettingsInput) =>
+    invokeTauri<DesktopAppState>("save_builtin_tool_settings", { input }),
   testProviderSettings: (input: ProviderSettingsInput) =>
     invokeTauri<ProviderSettingsTestResult>("test_provider_settings", { input }),
   setActiveModel: (provider: string, model: string, sessionId?: string) =>

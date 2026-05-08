@@ -1,6 +1,7 @@
 export type PermissionMode = "ask" | "plan" | "auto";
 export type AuthorizationLevel = "auto" | "strict" | "full";
 export type ModelSettingsScope = "global" | "project";
+export type ToolPermissionLevel = "read" | "write" | "execute";
 export type ModelProviderKind =
   | "openai-compatible"
   | "custom-http"
@@ -281,6 +282,21 @@ export interface ProviderSettingsSnapshot {
   providers: ProviderDraft[];
 }
 
+export interface BuiltInToolSettingsSnapshot {
+  scope: ModelSettingsScope;
+  config_path: string;
+  global_config_path: string;
+  project_config_path?: string;
+  tools: BuiltInToolDraft[];
+}
+
+export interface BuiltInToolDraft {
+  name: string;
+  description: string;
+  permission_level: ToolPermissionLevel;
+  enabled: boolean;
+}
+
 export interface ContextSettingsDraft {
   max_file_size: number;
 }
@@ -309,7 +325,19 @@ export interface ProviderSettingsInput {
   active_provider?: string;
   active_model?: string;
   context?: ContextSettingsInput;
+  built_in_tools?: BuiltInToolInput[];
   providers: ProviderInput[];
+}
+
+export interface BuiltInToolSettingsInput {
+  scope: ModelSettingsScope;
+  session_id?: string;
+  tools: BuiltInToolInput[];
+}
+
+export interface BuiltInToolInput {
+  name: string;
+  enabled: boolean;
 }
 
 export interface ContextSettingsInput {

@@ -28,6 +28,9 @@ import {
 import type {
   AgentRunStatus,
   AuthorizationLevel,
+  DesktopAppState,
+  BuiltInToolSettingsInput,
+  BuiltInToolSettingsSnapshot,
   FileEntry,
   FileReviewState,
   InspectorTab,
@@ -44,6 +47,7 @@ import type {
   ThemeMode,
 } from "./types";
 import { isConversationMessage } from "./components/chat/ChatMessage";
+import type { SettingsSaveInput } from "./components/settings/SettingsDialog";
 import {
   loadProjectRegistry,
   normalizeProjectPath,
@@ -56,6 +60,114 @@ import {
   type ListenRuntimeEvent,
 } from "./runtimeEvents";
 import { findSessionById, sessionTitle } from "./utils";
+
+const BUILT_IN_TOOL_FALLBACKS: Omit<
+  BuiltInToolSettingsSnapshot["tools"][number],
+  "enabled"
+>[] = [
+  {
+    name: "read_file",
+    description: "Read a UTF-8 file, optionally by line range.",
+    permission_level: "read",
+  },
+  {
+    name: "list_directory",
+    description: "List directory entries.",
+    permission_level: "read",
+  },
+  {
+    name: "find_files",
+    description: "Find files using a glob-like pattern.",
+    permission_level: "read",
+  },
+  {
+    name: "search_files",
+    description: "Search file contents using a regular expression.",
+    permission_level: "read",
+  },
+  {
+    name: "show_diff",
+    description: "Show a unified diff for a file and replacement text or file.",
+    permission_level: "read",
+  },
+  {
+    name: "preview_mutation",
+    description: "Preview a file mutation and return diff plus hashes without writing.",
+    permission_level: "write",
+  },
+  {
+    name: "apply_mutation",
+    description: "Apply a file mutation with hash validation and return diff plus hashes.",
+    permission_level: "write",
+  },
+  {
+    name: "write_file",
+    description: "Write a UTF-8 file and record file hashes and diff.",
+    permission_level: "write",
+  },
+  {
+    name: "edit_file",
+    description: "Replace exact text in a file and record file hashes.",
+    permission_level: "write",
+  },
+  {
+    name: "apply_patch",
+    description: "Apply a unified diff patch with hunk context checks and record file hashes.",
+    permission_level: "write",
+  },
+  {
+    name: "run_command",
+    description: "Run a non-interactive command with timeout, cwd boundary, and captured output.",
+    permission_level: "execute",
+  },
+];
+
+function fallbackBuiltinToolSettings(
+  scope: ModelSettingsScope,
+  providerSettings?: ProviderSettingsSnapshot,
+): BuiltInToolSettingsSnapshot {
+  return {
+    scope,
+    config_path: providerSettings?.config_path ?? "",
+    global_config_path: providerSettings?.global_config_path ?? "",
+    project_config_path: providerSettings?.project_config_path,
+    tools: BUILT_IN_TOOL_FALLBACKS.map((tool) => ({ ...tool, enabled: true })),
+  };
+}
+
+function fallbackProviderSettings(
+  scope: ModelSettingsScope,
+  app?: DesktopAppState,
+  providerSettings?: ProviderSettingsSnapshot,
+): ProviderSettingsSnapshot {
+  return {
+    scope,
+    config_path: providerSettings?.config_path ?? "",
+    global_config_path: providerSettings?.global_config_path ?? "",
+    project_config_path: providerSettings?.project_config_path,
+    active_provider: providerSettings?.active_provider ?? app?.model,
+    active_model: providerSettings?.active_model ?? app?.model,
+    context: {
+      max_file_size: providerSettings?.context?.max_file_size ?? 1_000_000,
+    },
+    providers: providerSettings?.providers ?? [],
+  };
+}
+
+function primeSettingsDraft(
+  scope: ModelSettingsScope,
+  app: DesktopAppState | undefined,
+  providerSettings?: ProviderSettingsSnapshot,
+): {
+  providers: ProviderSettingsSnapshot;
+  builtins: BuiltInToolSettingsSnapshot;
+} {
+  const providers = fallbackProviderSettings(scope, app, providerSettings);
+  return {
+    providers,
+    builtins: fallbackBuiltinToolSettings(scope, providerSettings ?? providers),
+  };
+}
 
 function runtimeEventTargetsCurrentSession(
   event: RuntimeEvent,
@@ -232,6 +344,8 @@ export function useWorkbenchController({
     useState<ModelSettingsScope>("global");
   const [modelSettings, setModelSettings] =
     useState<ProviderSettingsSnapshot>();
+  const [builtinToolSettings, setBuiltinToolSettings] =
+    useState<BuiltInToolSettingsSnapshot>();
   const [workbenchModelSettings, setWorkbenchModelSettings] =
     useState<ProviderSettingsSnapshot>();
   const [modelSettingsResult, setModelSettingsResult] = useState("");
@@ -1117,9 +1231,14 @@ export function useWorkbenchController({
 
   async function openSettingsPage() {
     setSettingsPageOpen(true);
-    if (!modelSettings || modelSettings.scope !== modelSettingsScope) {
-      await loadModelSettings(modelSettingsScope);
-    }
+    const primed = primeSettingsDraft(
+      modelSettingsScope,
+      state.app,
+      modelSettings ?? workbenchModelSettings,
+    );
+    setModelSettings(primed.providers);
+    setBuiltinToolSettings(primed.builtins);
+    void loadModelSettings(modelSettingsScope);
   }
 
   function closeSettingsDialog() {
@@ -1129,12 +1248,45 @@ export function useWorkbenchController({
   }
 
   async function loadModelSettings(scope: ModelSettingsScope) {
-    await runAction(async () => {
-      setModelSettings(await api.getProviderSettings(scope, selectedSessionId));
+    const primed = primeSettingsDraft(
+      scope,
+      state.app,
+      modelSettings ?? workbenchModelSettings,
+    );
+    setModelSettings(primed.providers);
+    setBuiltinToolSettings(primed.builtins);
+    setModelSettingsScope(scope);
+    setModelSettingsResult("");
+    setModelSettingsTestResult(undefined);
+    try {
+      const providers = await api.getProviderSettings(scope, selectedSessionId);
+      setModelSettings(providers);
+      setBuiltinToolSettings(fallbackBuiltinToolSettings(scope, providers));
       setModelSettingsScope(scope);
       setModelSettingsResult("");
       setModelSettingsTestResult(undefined);
-    });
+      void loadBuiltinToolSettings(scope, providers);
+    } catch (error) {
+      dispatch({ type: "set_error", error });
+      await explainError(error);
+    }
+  }
+
+  async function loadBuiltinToolSettings(
+    scope: ModelSettingsScope,
+    providerSettings?: ProviderSettingsSnapshot,
+  ) {
+    const fallback = fallbackBuiltinToolSettings(scope, providerSettings);
+    setBuiltinToolSettings(fallback);
+    try {
+      const tools = await api.getBuiltinToolSettings(
+        scope,
+        selectedSessionId,
+      );
+      setBuiltinToolSettings(tools);
+    } catch {
+      setBuiltinToolSettings(fallback);
+    }
   }
 
   async function saveModelSettings(input: ProviderSettingsInput) {
@@ -1146,6 +1298,45 @@ export function useWorkbenchController({
       setModelSettings(await api.getProviderSettings(input.scope, selectedSessionId));
       setModelSettingsResult(t("saveState"));
       setModelSettingsTestResult(undefined);
+      await hydrateWorkbenchModelProviders(selectedSessionId);
+    });
+  }
+
+  async function saveSettingsDialog(input: SettingsSaveInput) {
+    await runAction(async () => {
+      const app = await api.saveProviderSettings({
+        ...input.provider,
+        built_in_tools: input.builtinTools?.tools,
+        session_id: selectedSessionId,
+      });
+      dispatch({ type: "set_app", app });
+      setModelDraft(app.model);
+      const providers = await api.getProviderSettings(
+        input.provider.scope,
+        selectedSessionId,
+      );
+      setModelSettings(providers);
+      setBuiltinToolSettings(
+        input.builtinTools
+          ? {
+              ...fallbackBuiltinToolSettings(input.provider.scope, providers),
+              tools: input.builtinTools.tools.map((tool) => {
+                const fallback = BUILT_IN_TOOL_FALLBACKS.find(
+                  (candidate) => candidate.name === tool.name,
+                );
+                return {
+                  name: tool.name,
+                  description: fallback?.description ?? tool.name,
+                  permission_level: fallback?.permission_level ?? "read",
+                  enabled: tool.enabled,
+                };
+              }),
+            }
+          : fallbackBuiltinToolSettings(input.provider.scope, providers),
+      );
+      setModelSettingsResult(t("saveState"));
+      setModelSettingsTestResult(undefined);
+      void loadBuiltinToolSettings(input.provider.scope, providers);
       await hydrateWorkbenchModelProviders(selectedSessionId);
     });
   }
@@ -1690,6 +1881,7 @@ export function useWorkbenchController({
     closeProjectSwitcher: () => setProjectSwitcherOpen(false),
     settingsPageOpen,
     modelSettings,
+    builtinToolSettings,
     workbenchModelSettings,
     modelSettingsScope,
     modelSettingsResult,
@@ -1744,6 +1936,7 @@ export function useWorkbenchController({
     closeSettingsDialog,
     loadModelSettings,
     saveModelSettings,
+    saveSettingsDialog,
     testModelSettings,
     sendMessage,
     sendAgentAction,

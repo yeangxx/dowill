@@ -10,6 +10,8 @@ import { X, Bot, Settings, Shield, Plug, Info } from "lucide-react";
 import { t } from "../../i18n";
 import type {
   AuthorizationLevel,
+  BuiltInToolSettingsInput,
+  BuiltInToolSettingsSnapshot,
   ModelProviderKind,
   ModelSettingsScope,
   ModelVariantDraft,
@@ -41,7 +43,7 @@ export type SettingsCategory =
   | "general"
   | "model"
   | "security"
-  | "plugins"
+  | "tools"
   | "about";
 
 interface CategoryItem {
@@ -55,7 +57,7 @@ function categories(): CategoryItem[] {
     { id: "general", label: t("general"), icon: <Settings size={16} /> },
     { id: "model", label: t("model"), icon: <Bot size={16} /> },
     { id: "security", label: t("security"), icon: <Shield size={16} /> },
-    { id: "plugins", label: t("plugins"), icon: <Plug size={16} /> },
+    { id: "tools", label: t("builtinTools"), icon: <Plug size={16} /> },
     { id: "about", label: t("about"), icon: <Info size={16} /> },
   ];
 }
@@ -132,8 +134,18 @@ interface ModelSettingsPanelHandle {
   applyTestResult: (result: ProviderSettingsTestResult) => void;
 }
 
+interface BuiltInToolsPanelHandle {
+  buildInput: () => BuiltInToolSettingsInput;
+}
+
+export interface SettingsSaveInput {
+  provider: ProviderSettingsInput;
+  builtinTools?: BuiltInToolSettingsInput;
+}
+
 export function SettingsDialog({
   settings,
+  builtinTools,
   scope,
   result,
   testResult,
@@ -153,6 +165,7 @@ export function SettingsDialog({
   onLocaleChange,
 }: {
   settings?: ProviderSettingsSnapshot;
+  builtinTools?: BuiltInToolSettingsSnapshot;
   scope: ModelSettingsScope;
   result: string;
   testResult?: ProviderSettingsTestResult;
@@ -163,7 +176,7 @@ export function SettingsDialog({
   theme: ThemeMode;
   locale: LocaleMode;
   onScope: (scope: ModelSettingsScope) => void;
-  onSave: (input: ProviderSettingsInput) => void;
+  onSave: (input: SettingsSaveInput) => void;
   onTest: (input: ProviderSettingsInput) => void;
   onClose: () => void;
   onPermissionModeChange: (mode: PermissionMode) => void;
@@ -175,12 +188,12 @@ export function SettingsDialog({
     useState<SettingsCategory>("general");
   const [maxFileSize, setMaxFileSize] = useState("");
   const modelSettingsRef = useRef<ModelSettingsPanelHandle>(null);
+  const builtinToolsRef = useRef<BuiltInToolsPanelHandle>(null);
   const parsedMaxFileSize = Number(maxFileSize);
   const canSaveSettings =
     Boolean(settings) &&
     Number.isSafeInteger(parsedMaxFileSize) &&
-    parsedMaxFileSize > 0 &&
-    !busy;
+    parsedMaxFileSize > 0;
 
   useEffect(() => {
     if (testResult) {
@@ -204,8 +217,19 @@ export function SettingsDialog({
       testResult,
     );
     onSave({
-      ...input,
-      context: { max_file_size: parsedMaxFileSize },
+      provider: {
+        ...input,
+        context: { max_file_size: parsedMaxFileSize },
+      },
+      builtinTools: builtinTools
+        ? builtinToolsRef.current?.buildInput() ?? {
+            scope,
+            tools: builtinTools.tools.map((tool) => ({
+              name: tool.name,
+              enabled: tool.enabled,
+            })),
+          }
+        : undefined,
     });
   }
 
@@ -316,9 +340,13 @@ export function SettingsDialog({
           </div>
           <div
             className="settings-tab-panel"
-            hidden={activeCategory !== "plugins"}
+            hidden={activeCategory !== "tools"}
           >
-            <PluginsSettingsPanel />
+            <BuiltInToolsSettingsPanel
+              ref={builtinToolsRef}
+              settings={builtinTools}
+              scope={scope}
+            />
           </div>
           <div
             className="settings-tab-panel"
@@ -806,18 +834,70 @@ function SecuritySettingsPanel() {
   );
 }
 
-function PluginsSettingsPanel() {
+const BuiltInToolsSettingsPanel = forwardRef<
+  BuiltInToolsPanelHandle,
+  {
+    settings?: BuiltInToolSettingsSnapshot;
+    scope: ModelSettingsScope;
+  }
+>(function BuiltInToolsSettingsPanel({ settings, scope }, ref) {
+  const [tools, setTools] = useState(settings?.tools ?? []);
+
+  useEffect(() => {
+    setTools(settings?.tools ?? []);
+  }, [settings]);
+
+  const buildInput = useCallback(
+    (): BuiltInToolSettingsInput => ({
+      scope,
+      tools: tools.map((tool) => ({
+        name: tool.name,
+        enabled: tool.enabled,
+      })),
+    }),
+    [scope, tools],
+  );
+
+  useImperativeHandle(ref, () => ({ buildInput }), [buildInput]);
+
+  function toggleTool(name: string) {
+    setTools((prev) =>
+      prev.map((tool) =>
+        tool.name === name ? { ...tool, enabled: !tool.enabled } : tool,
+      ),
+    );
+  }
+
   return (
     <div className="settings-panel">
       <div className="settings-section-title">
-        <h2>{t("plugins")}</h2>
+        <h2>{t("builtinTools")}</h2>
       </div>
-      <div className="settings-placeholder">
-        <p>{t("pluginsSettingsPlaceholder")}</p>
-      </div>
+      {settings ? (
+        <div className="builtin-tool-list">
+          {tools.map((tool) => (
+            <label key={tool.name} className="builtin-tool-row">
+              <input
+                type="checkbox"
+                checked={tool.enabled}
+                onChange={() => toggleTool(tool.name)}
+              />
+              <span className="builtin-tool-main">
+                <span className="item-title">{tool.name}</span>
+                <span className="item-meta">{tool.description}</span>
+              </span>
+              <span className={`tool-risk-badge ${tool.permission_level}`}>
+                {t(tool.permission_level)}
+              </span>
+            </label>
+          ))}
+        </div>
+      ) : (
+        <div className="muted">{t("loading")}</div>
+      )}
     </div>
   );
-}
+});
 
 function AboutSettingsPanel({
   settings,

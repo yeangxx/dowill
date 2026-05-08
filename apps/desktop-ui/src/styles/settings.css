@@ -700,3 +700,52 @@
 .settings-probe-step p {
     margin: 0;
 }
+
+.builtin-tool-list {
+    display: grid;
+    gap: 10px;
+}
+
+.builtin-tool-row {
+    display: grid;
+    grid-template-columns: 18px minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 12px;
+    padding: 12px 14px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--panel);
+}
+
+.builtin-tool-row input {
+    margin: 0;
+}
+
+.builtin-tool-main {
+    display: grid;
+    gap: 3px;
+    min-width: 0;
+}
+
+.tool-risk-badge {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 56px;
+    height: 24px;
+    padding: 0 8px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border);
+    color: var(--muted);
+    font-size: 12px;
+}
+
+.tool-risk-badge.write {
+    color: var(--warning);
+    border-color: color-mix(in srgb, var(--warning) 40%, var(--border));
+}
+
+.tool-risk-badge.execute {
+    color: var(--danger);
+    border-color: color-mix(in srgb, var(--danger) 40%, var(--border));
+}
