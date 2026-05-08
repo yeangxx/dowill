@@ -2,6 +2,7 @@ import type React from "react";
 import { MarkdownMessage } from "./MarkdownMessage";
 import { MessageActions } from "./MessageActions";
 import type { MessageAttachment, SessionMessage } from "../../types";
+import { Button } from "../ui";
 
 export function ChatMessage({
   message,
@@ -37,14 +38,16 @@ export function ChatMessage({
             <AttachmentList attachments={attachments} align="end" />
           ) : null}
           <div className="content-card-user-actions">
-            <button
+            <Button
               type="button"
+              variant="ghost"
+              size="sm"
               className="content-card-hover-btn"
               onClick={() => copyText(content)}
               title="Copy"
             >
               Copy
-            </button>
+            </Button>
           </div>
         </div>
       </article>

@@ -1,5 +1,6 @@
 import { useState, useCallback } from "react";
 import { Copy, Check, RefreshCw, ArrowDown } from "lucide-react";
+import { Button } from "../ui";
 
 interface CopyButtonProps {
   text: string;
@@ -17,14 +18,16 @@ export function CopyButton({ text, className, label = "Copy" }: CopyButtonProps)
   }, [text]);
 
   return (
-    <button
+    <Button
       type="button"
+      variant="ghost"
+      size="sm"
       className={`message-action-btn${className ? ` ${className}` : ""}`}
       onClick={handleCopy}
     >
       {copied ? <Check size={14} /> : <Copy size={14} />}
       {copied ? "Copied!" : label}
-    </button>
+    </Button>
   );
 }
 
@@ -39,16 +42,28 @@ export function MessageActions({ content, onRegenerate, onContinue }: MessageAct
     <div className="message-actions">
       <CopyButton text={content} />
       {onRegenerate && (
-        <button type="button" className="message-action-btn" onClick={onRegenerate}>
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          className="message-action-btn"
+          onClick={onRegenerate}
+        >
           <RefreshCw size={14} />
           Regenerate
-        </button>
+        </Button>
       )}
       {onContinue && (
-        <button type="button" className="message-action-btn" onClick={onContinue}>
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          className="message-action-btn"
+          onClick={onContinue}
+        >
           <ArrowDown size={14} />
           Continue
-        </button>
+        </Button>
       )}
     </div>
   );

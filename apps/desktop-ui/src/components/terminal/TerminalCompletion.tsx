@@ -1,4 +1,5 @@
 import type { TermCompletionItem } from "../../types";
+import { Button } from "../ui";
 
 interface TerminalCompletionProps {
   items: TermCompletionItem[];
@@ -29,9 +30,13 @@ export function TerminalCompletion({
   return (
     <div className="term-completion">
       {items.map((item, idx) => (
-        <button
+        <Button
           key={`${item.kind}-${item.text}`}
           type="button"
+          variant="ghost"
+          align="start"
+          fullWidth
+          selected={idx === activeIndex}
           className={`term-completion-item ${idx === activeIndex ? "term-completion-active" : ""}`}
           onClick={() => onSelect(item.text)}
         >
@@ -43,7 +48,7 @@ export function TerminalCompletion({
             <span className="term-completion-detail">{item.detail}</span>
           )}
           <span className="term-completion-kind">{item.kind}</span>
-        </button>
+        </Button>
       ))}
     </div>
   );

@@ -1,4 +1,13 @@
 import { useState, useCallback, useMemo } from "react";
+import {
+  Activity,
+  Columns2,
+  Gauge,
+  History,
+  Star,
+  TriangleAlert,
+  X,
+} from "lucide-react";
 import { t } from "../../i18n";
 import type {
   FileEntry,
@@ -18,6 +27,7 @@ import { TerminalHistory } from "./TerminalHistory";
 import { TerminalDiagnostics } from "./TerminalDiagnostics";
 import { TerminalProcessManager } from "./TerminalProcessManager";
 import { TerminalMonitor } from "./TerminalMonitor";
+import { Button, IconButton } from "../ui";
 import "../../styles/terminal.css";
 
 interface TerminalPanelProps {
@@ -127,67 +137,78 @@ export function TerminalPanel({
           />
         ))}
         <div className="term-toolbar-actions">
-          <button
+          <IconButton
             type="button"
+            size="sm"
             className="term-tool-btn"
             onClick={() => engine.splitRight()}
             title={t("termSplitRight")}
           >
-            ⊞
-          </button>
-          <button
+            <Columns2 size={14} aria-hidden="true" />
+          </IconButton>
+          <IconButton
             type="button"
+            size="sm"
+            selected={engine.diagOpen}
             className={`term-tool-btn ${engine.diagOpen ? "active" : ""}`}
             onClick={() => engine.setDiagOpen(!engine.diagOpen)}
             title={t("termDiagnostics")}
           >
-            ⚡
+            <TriangleAlert size={14} aria-hidden="true" />
             {(errorCount > 0 || warningCount > 0) && (
               <span className="term-diag-badge">
                 {errorCount + warningCount}
               </span>
             )}
-          </button>
-          <button
+          </IconButton>
+          <IconButton
             type="button"
+            size="sm"
+            selected={sidePanel === "history"}
             className={`term-tool-btn ${sidePanel === "history" ? "active" : ""}`}
             onClick={() =>
               setSidePanel(sidePanel === "history" ? null : "history")
             }
             title={t("termSearchHistory")}
           >
-            ⏱
-          </button>
-          <button
+            <History size={14} aria-hidden="true" />
+          </IconButton>
+          <IconButton
             type="button"
+            size="sm"
+            selected={sidePanel === "processes"}
             className={`term-tool-btn ${sidePanel === "processes" ? "active" : ""}`}
             onClick={() =>
               setSidePanel(sidePanel === "processes" ? null : "processes")
             }
             title={t("termProcessManager")}
           >
-            ⚙
-          </button>
-          <button
+            <Activity size={14} aria-hidden="true" />
+          </IconButton>
+          <IconButton
             type="button"
+            size="sm"
+            selected={sidePanel === "monitor"}
             className={`term-tool-btn ${sidePanel === "monitor" ? "active" : ""}`}
             onClick={() =>
               setSidePanel(sidePanel === "monitor" ? null : "monitor")
             }
             title={t("termMonitor")}
           >
-            📊
-          </button>
-          <button
+            <Gauge size={14} aria-hidden="true" />
+          </IconButton>
+          <IconButton
             type="button"
+            size="sm"
+            selected={sidePanel === "bookmarks"}
             className={`term-tool-btn ${sidePanel === "bookmarks" ? "active" : ""}`}
             onClick={() =>
               setSidePanel(sidePanel === "bookmarks" ? null : "bookmarks")
             }
             title={t("termBookmarks")}
           >
-            ★
-          </button>
+            <Star size={14} aria-hidden="true" />
+          </IconButton>
         </div>
       </div>
 
@@ -224,25 +245,29 @@ export function TerminalPanel({
           <span className="term-nl-draft">{engine.nlDraft}</span>
           <div className="term-nl-suggestions">
             {engine.nlSuggestions.map((suggestion, i) => (
-              <button
+              <Button
                 key={i}
                 type="button"
+                variant="secondary"
+                size="sm"
                 className="term-nl-suggestion"
                 onClick={() => engine.applyNlCommand(suggestion)}
               >
                 {t("termNlApply")}: {suggestion}
-              </button>
+              </Button>
             ))}
           </div>
-          <button
+          <Button
             type="button"
+            variant="ghost"
+            size="sm"
             className="term-nl-cancel"
             onClick={() => {
               engine.handleNlInput("");
             }}
           >
             {t("termNlCancel")}
-          </button>
+          </Button>
         </div>
       )}
 
@@ -329,13 +354,14 @@ function TerminalBookmarksPanel({
     <div className="term-side-panel">
       <div className="term-side-panel-header">
         <span className="term-side-panel-title">{t("termBookmarks")}</span>
-        <button
+        <IconButton
           type="button"
+          size="sm"
           className="term-side-panel-close"
           onClick={onClose}
         >
-          ×
-        </button>
+          <X size={13} aria-hidden="true" />
+        </IconButton>
       </div>
       <div className="term-side-panel-body">
         {bookmarks.length === 0 ? (
@@ -362,20 +388,24 @@ function TerminalBookmarksPanel({
                 </span>
               </div>
               <div className="term-bookmark-actions">
-                <button
+                <Button
                   type="button"
+                  variant="secondary"
+                  size="sm"
                   className="term-bookmark-btn"
                   onClick={() => onRestore(bm)}
                 >
                   {t("termRestoreBookmark")}
-                </button>
-                <button
+                </Button>
+                <Button
                   type="button"
+                  variant="danger"
+                  size="sm"
                   className="term-bookmark-btn term-bookmark-delete"
                   onClick={() => onDelete(bm.id)}
                 >
                   {t("termDeleteBookmark")}
-                </button>
+                </Button>
               </div>
             </div>
           ))

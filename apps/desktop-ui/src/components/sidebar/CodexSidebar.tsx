@@ -6,7 +6,6 @@ import {
   Folder,
   FolderOpen,
   MessageSquarePlus,
-  PanelLeft,
   Plus,
   Settings,
   Trash2,
@@ -26,6 +25,7 @@ import {
   sessionTitle,
   shortPath,
 } from "../../utils";
+import { Button, IconButton } from "../ui";
 
 export function CodexSidebar({
   app,
@@ -135,30 +135,6 @@ export function CodexSidebar({
     >
       <div className="sidebar-resize-handle" onMouseDown={onResizeStart} />
 
-      <div className="brand-row">
-        <span className="brand-mark" aria-hidden="true">
-          <PanelLeft size={15} />
-        </span>
-        <strong>DoWill</strong>
-        <span className="muted">{app?.app_version ?? "0.1.0"}</span>
-        <span className="sr-only">DoWill {app?.app_version ?? "0.1.0"}</span>
-      </div>
-
-      <button
-        type="button"
-        className={draftTask ? "new-task active" : "new-task"}
-        onClick={() => onNewSessionForProject(activeProject)}
-        disabled={busy || !activeProject}
-      >
-        <MessageSquarePlus size={16} aria-hidden="true" />
-        <span>+ {t("newTask")}</span>
-      </button>
-
-      <div className="sidebar-section-title">
-        <FolderOpen size={13} aria-hidden="true" />
-        <span>{t("projects")}</span>
-      </div>
-
       <div className="sidebar-project-tree" aria-label={t("projects")}>
         {projectGroups.length === 0 ? (
           <div className="sidebar-empty">{t("openProject")}</div>
@@ -187,14 +163,28 @@ export function CodexSidebar({
       </div>
 
       <div className="sidebar-footer">
-        <button type="button" className="nav-item" onClick={onOpenFolderPicker}>
+        <Button
+          type="button"
+          variant="ghost"
+          align="start"
+          fullWidth
+          className="nav-item"
+          onClick={onOpenFolderPicker}
+        >
           <FolderOpen size={15} aria-hidden="true" />
           <span>{t("openProject")}</span>
-        </button>
-        <button type="button" className="nav-item" onClick={onSettings}>
+        </Button>
+        <Button
+          type="button"
+          variant="ghost"
+          align="start"
+          fullWidth
+          className="nav-item"
+          onClick={onSettings}
+        >
           <Settings size={15} aria-hidden="true" />
           <span>{t("settings")}</span>
-        </button>
+        </Button>
       </div>
     </aside>
   );
@@ -256,8 +246,11 @@ const ProjectGroup = memo(function ProjectGroup2({
   return (
     <section className="sidebar-project-group">
       <div className={`sidebar-project-header ${active ? "active" : ""}`}>
-        <button
+        <Button
           type="button"
+          variant="ghost"
+          align="between"
+          fullWidth
           className="sidebar-project-toggle"
           onClick={() => onToggleProject(projectPath)}
           disabled={busy}
@@ -276,37 +269,41 @@ const ProjectGroup = memo(function ProjectGroup2({
             ) : null}
           </span>
           <span className="project-count">{sessions.length}</span>
-        </button>
+        </Button>
         <div className="sidebar-project-actions">
-          <button
+          <IconButton
             type="button"
+            size="sm"
             className="sidebar-new-chat-btn"
             aria-label={`${t("newTask")} ${projectName}`}
             onClick={() => onNewSessionForProject(projectPath)}
             disabled={busy}
           >
             <Plus size={13} aria-hidden="true" />
-          </button>
+          </IconButton>
           {confirmRemoveProject ? (
-            <button
+            <IconButton
               type="button"
+              size="sm"
+              variant="danger"
               className="sidebar-action-btn danger"
               aria-label={t("confirmRemoveProject")}
               onClick={handleRemoveProject}
               disabled={busy}
             >
               <X size={13} aria-hidden="true" />
-            </button>
+            </IconButton>
           ) : (
-            <button
+            <IconButton
               type="button"
+              size="sm"
               className="sidebar-action-btn"
               aria-label={t("removeProject")}
               onClick={() => setConfirmRemoveProject(true)}
               disabled={busy}
             >
               <Trash2 size={13} aria-hidden="true" />
-            </button>
+            </IconButton>
           )}
         </div>
       </div>
@@ -330,8 +327,11 @@ const ProjectGroup = memo(function ProjectGroup2({
                   activeSessionId === session.id ? "active" : ""
                 }`}
               >
-                <button
+                <Button
                   type="button"
+                  variant="ghost"
+                  align="start"
+                  fullWidth
                   className="sidebar-session-item"
                   onClick={() => onResume(session.id)}
                   disabled={busy}
@@ -340,15 +340,13 @@ const ProjectGroup = memo(function ProjectGroup2({
                     <span className="session-label">{sessionTitle(session)}</span>
                     <SessionStatus status={sessionRunStatuses[session.id]} />
                   </span>
-                  <span className="session-meta">
-                    {shortPath(session.project_path)} task ·{" "}
-                    {session.message_count} msg · {session.total_tokens} tok
-                  </span>
-                </button>
+                </Button>
                 {deletingSessionId === session.id ? (
                   <div className="sidebar-delete-confirm">
-                    <button
+                    <IconButton
                       type="button"
+                      size="sm"
+                      variant="danger"
                       className="sidebar-action-btn danger"
                       onClick={() => {
                         onDeleteSession(session.id);
@@ -357,18 +355,20 @@ const ProjectGroup = memo(function ProjectGroup2({
                       disabled={busy}
                     >
                       <Trash2 size={12} aria-hidden="true" />
-                    </button>
-                    <button
+                    </IconButton>
+                    <IconButton
                       type="button"
+                      size="sm"
                       className="sidebar-action-btn"
                       onClick={() => setDeletingSessionId(null)}
                     >
                       <X size={12} aria-hidden="true" />
-                    </button>
+                    </IconButton>
                   </div>
                 ) : (
-                  <button
+                  <IconButton
                     type="button"
+                    size="sm"
                     className="sidebar-session-delete"
                     aria-label={t("deleteSession")}
                     onClick={(e) => {
@@ -378,7 +378,7 @@ const ProjectGroup = memo(function ProjectGroup2({
                     disabled={busy}
                   >
                     <Trash2 size={12} aria-hidden="true" />
-                  </button>
+                  </IconButton>
                 )}
                 <SessionPermissionFlyout
                   items={backgroundPermissionsBySession[session.id] ?? []}
@@ -453,30 +453,37 @@ function SessionPermissionFlyout({
     >
       {items.map((item) => (
         <div key={item.requestId} className="sidebar-permission-card">
-          <button
+          <Button
             type="button"
+            variant="ghost"
+            align="start"
+            fullWidth
             className="permission-card-main"
             onClick={() => item.sessionId && onResume(item.sessionId)}
           >
             <span>{t("agentWaitingPermission")}</span>
             <strong>{item.sessionTitle}</strong>
             <small>{item.review?.affected || shortPath(item.projectPath)}</small>
-          </button>
+          </Button>
           <div className="permission-card-actions">
-            <button
+            <Button
               type="button"
+              variant="secondary"
+              size="sm"
               className="permission-card-btn"
               onClick={() => onRespond(item.requestId, false, false)}
             >
               {t("deny")}
-            </button>
-            <button
+            </Button>
+            <Button
               type="button"
+              variant="primary"
+              size="sm"
               className="permission-card-btn primary"
               onClick={() => onRespond(item.requestId, true, false)}
             >
               {t("allow")}
-            </button>
+            </Button>
           </div>
         </div>
       ))}

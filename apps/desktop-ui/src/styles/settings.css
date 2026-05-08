@@ -279,13 +279,8 @@
 /* ── Settings Dialog (modal) ── */
 
 .settings-dialog-backdrop {
-    position: fixed;
-    inset: 0;
-    background: rgba(0, 0, 0, 0.5);
-    z-index: 50;
-    display: flex;
-    align-items: center;
-    justify-content: center;
+    z-index: var(--z-modal);
+    background: var(--color-bg-overlay);
 }
 
 .settings-dialog {
@@ -298,7 +293,6 @@
     display: flex;
     flex-direction: column;
     overflow: hidden;
-    z-index: 51;
 }
 
 .settings-dialog-header {
@@ -318,28 +312,17 @@
 }
 
 .settings-dialog-scope {
-    display: inline-flex;
-    overflow: hidden;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-sm);
-    background: var(--panel-muted);
+    flex: 0 0 auto;
 }
 
 .settings-dialog-scope button {
-    min-height: 28px;
-    border: 0;
-    border-radius: 0;
-    background: transparent;
-    color: var(--muted);
-    padding: 4px 10px;
-    font-size: 12px;
-    font-weight: 650;
-    cursor: pointer;
+    border-radius: var(--radius-1);
 }
 
-.settings-dialog-scope button.segmented-active {
-    background: var(--panel);
-    color: var(--text);
+.settings-dialog-scope button.segmented-active,
+.settings-dialog-scope button.active {
+    background: var(--color-bg-surface);
+    color: var(--color-text-primary);
 }
 
 .settings-dialog-actions {
@@ -350,16 +333,10 @@
 }
 
 .dialog-close-btn {
-    display: flex;
-    align-items: center;
-    justify-content: center;
     width: 30px;
+    min-width: 30px;
     height: 30px;
-    border: 0;
-    border-radius: var(--radius-sm);
-    background: transparent;
     color: var(--muted);
-    cursor: pointer;
 }
 
 .dialog-close-btn:hover {
@@ -390,18 +367,11 @@
 .settings-category-item {
     display: flex;
     align-items: center;
+    justify-content: flex-start;
     gap: 10px;
-    border: 0;
-    border-radius: var(--radius-sm);
-    background: transparent;
-    color: var(--muted);
+    width: 100%;
     padding: 8px 10px;
-    font: inherit;
-    font-size: 13px;
-    font-weight: 500;
     text-align: left;
-    cursor: pointer;
-    transition: background 0.12s, color 0.12s;
 }
 
 .settings-category-item:hover {
@@ -572,7 +542,7 @@
 }
 
 .tree-expand-btn svg {
-    transition: transform 0.15s;
+    transition: transform var(--duration-base) var(--ease-standard);
 }
 
 .tree-expand-btn svg.expanded {

@@ -2,6 +2,7 @@ import { useMemo, useState } from "react";
 import { ChevronDown, ChevronUp, ListChecks } from "lucide-react";
 import { t } from "../../i18n";
 import type { RunTimelineItem } from "../../types";
+import { Button } from "../ui";
 
 export function StatusIndicator({
   timelineItems,
@@ -29,8 +30,11 @@ export function StatusIndicator({
       className={`status-indicator open${className ? ` ${className}` : ""}`}
     >
       <div className="status-indicator-inner">
-        <button
+        <Button
           type="button"
+          variant="ghost"
+          align="between"
+          fullWidth
           className="status-indicator-bar"
           onClick={() => setExpanded((prev) => !prev)}
           aria-expanded={expanded}
@@ -52,7 +56,7 @@ export function StatusIndicator({
           ) : (
             <ChevronDown size={14} aria-hidden="true" />
           )}
-        </button>
+        </Button>
         {expanded && (
           <div className="status-details">
             {executionItems.length === 0 ? (

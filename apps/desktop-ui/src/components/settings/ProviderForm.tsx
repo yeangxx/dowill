@@ -1,5 +1,6 @@
 import { t } from "../../i18n";
 import type { ModelProviderKind, ProviderDraft } from "../../types";
+import { Input } from "../ui";
 import { ApiKeyField, Field, ProviderSelect } from "./SettingsHelpers";
 
 export function ProviderForm({
@@ -24,7 +25,7 @@ export function ProviderForm({
       </div>
       <div className="settings-form-grid">
         <Field label={t("providerName")}>
-          <input
+          <Input
             value={draft.name}
             onChange={(e) => update({ name: e.target.value })}
           />
@@ -36,14 +37,14 @@ export function ProviderForm({
           />
         </Field>
         <Field label="API Base URL">
-          <input
+          <Input
             placeholder="https://api.example.com/v1"
             value={draft.api_base ?? ""}
             onChange={(e) => update({ api_base: e.target.value || undefined })}
           />
         </Field>
         <Field label={t("credentialProvider")}>
-          <input
+          <Input
             placeholder="env"
             value={draft.credential_provider ?? ""}
             onChange={(e) =>

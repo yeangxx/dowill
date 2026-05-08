@@ -8,7 +8,10 @@ import type {
   LocaleMode,
   PermissionMode,
   ProviderDraft,
+  ThemeMode,
 } from "../../types";
+import { shortPath } from "../../utils";
+import { Button, IconButton, Select } from "../ui";
 
 export function TaskTopbar({
   app,
@@ -42,14 +45,14 @@ export function TaskTopbar({
   onAuthorizationLevel: (value: AuthorizationLevel) => void;
   onModelChange: (provider: string, model: string) => void;
   onStop: () => void;
-  onTheme: () => void;
-  onLocale: () => void;
-  theme: string;
+  onTheme: (value: ThemeMode) => void;
+  onLocale: (value: LocaleMode) => void;
+  theme: ThemeMode;
   locale: LocaleMode;
 }) {
-  const title = app?.current_session_id
-    ? `${runView.title} ${app.current_session_id.slice(0, 8)}`
-    : runView.title || t("openDWorkbench");
+  const title = app?.project_path
+    ? shortPath(app.project_path)
+    : t("openDWorkbench");
 
   return (
     <header className="task-topbar">
@@ -66,7 +69,8 @@ export function TaskTopbar({
           activeModel={activeModel}
           onModelChange={onModelChange}
         />
-        <select
+        <Select
+          className="topbar-control topbar-select topbar-select-permission"
           aria-label={t("permissionMode")}
           value={permissionDraft}
           onChange={(event) =>
@@ -76,8 +80,9 @@ export function TaskTopbar({
           <option value="ask">{t("permissionAsk")}</option>
           <option value="plan">{t("permissionPlan")}</option>
           <option value="auto">{t("permissionAuto")}</option>
-        </select>
-        <select
+        </Select>
+        <Select
+          className="topbar-control topbar-select topbar-select-authorization"
           aria-label={t("authorizationLevel")}
           value={authorizationDraft}
           onChange={(event) =>
@@ -87,31 +92,36 @@ export function TaskTopbar({
           <option value="auto">{t("authorizationAuto")}</option>
           <option value="strict">{t("authorizationStrict")}</option>
           <option value="full">{t("authorizationFull")}</option>
-        </select>
-        <button
+        </Select>
+        <IconButton
           type="button"
-          className="icon-command"
+          className="topbar-control topbar-icon-button"
+          variant="secondary"
           aria-label={t("theme")}
-          onClick={onTheme}
+          onClick={() => onTheme(theme === "light" ? "dark" : "light")}
         >
           {theme === "light" ? (
             <Moon size={15} aria-hidden="true" />
           ) : (
             <Sun size={15} aria-hidden="true" />
           )}
-        </button>
-        <button
+        </IconButton>
+        <Button
           type="button"
-          className="icon-command"
+          variant="secondary"
+          size="sm"
+          className="topbar-control topbar-language-button"
           aria-label={t("language")}
-          onClick={onLocale}
+          onClick={() => onLocale(locale === "zh-CN" ? "en-US" : "zh-CN")}
         >
           <Languages size={15} aria-hidden="true" />
           <span>{locale === "zh-CN" ? "EN" : "ZH"}</span>
-        </button>
-        <button
+        </Button>
+        <Button
           type="button"
-          className="command danger"
+          variant="danger"
+          size="sm"
+          className="topbar-control topbar-stop-button"
           onClick={onStop}
           style={{ visibility: hasActiveRun ? "visible" : "hidden" }}
           tabIndex={hasActiveRun ? 0 : -1}
@@ -119,7 +129,7 @@ export function TaskTopbar({
         >
           <CircleStop size={14} aria-hidden="true" />
           <span>{t("stop")}</span>
-        </button>
+        </Button>
       </div>
     </header>
   );
@@ -182,16 +192,20 @@ function ModelSelector({
 
   return (
     <div className="model-selector" ref={containerRef}>
-      <button
+      <Button
         type="button"
-        className="model-selector-trigger"
+        className="topbar-control model-selector-trigger"
+        variant="secondary"
+        size="sm"
         onClick={() => setOpen((prev) => !prev)}
         aria-haspopup="listbox"
         aria-expanded={open}
       >
-        <span className="model-selector-label">{displayLabel}</span>
+        <span className="model-selector-label" title={displayLabel}>
+          {displayLabel}
+        </span>
         <ChevronDown size={14} aria-hidden="true" />
-      </button>
+      </Button>
       {open && (
         <div className="model-selector-dropdown" role="listbox">
           {providers.length === 0 && (
@@ -199,8 +213,12 @@ function ModelSelector({
           )}
           {providers.map((provider) => (
             <div key={provider.name} className="model-selector-group">
-              <button
+              <Button
                 type="button"
+                variant="ghost"
+                size="sm"
+                align="between"
+                fullWidth
                 className="model-selector-group-header"
                 onClick={() => toggleProvider(provider.name)}
               >
@@ -212,20 +230,20 @@ function ModelSelector({
                     transform: expandedProviders.has(provider.name)
                       ? "rotate(180deg)"
                       : "rotate(0deg)",
-                    transition: "transform 0.15s",
                   }}
                 />
-              </button>
+              </Button>
               {expandedProviders.has(provider.name) && (
                 <div className="model-selector-options">
                   {provider.models.length === 0 ? (
-                    <button
+                    <Button
                       type="button"
-                      className={
-                        activeProvider === provider.name && !activeModel
-                          ? "model-selector-option active"
-                          : "model-selector-option"
-                      }
+                      variant="ghost"
+                      size="sm"
+                      align="start"
+                      fullWidth
+                      selected={activeProvider === provider.name && !activeModel}
+                      className="model-selector-option"
                       onClick={() => {
                         onModelChange(provider.name, "");
                         setOpen(false);
@@ -236,21 +254,22 @@ function ModelSelector({
                       }
                     >
                       default
-                    </button>
+                    </Button>
                   ) : (
                     provider.models.map((model) => {
                       const isActive =
                         activeProvider === provider.name &&
                         activeModel === model.name;
                       return (
-                        <button
+                        <Button
                           key={model.name}
                           type="button"
-                          className={
-                            isActive
-                              ? "model-selector-option active"
-                              : "model-selector-option"
-                          }
+                          variant="ghost"
+                          size="sm"
+                          align="start"
+                          fullWidth
+                          selected={isActive}
+                          className="model-selector-option"
                           onClick={() => {
                             onModelChange(provider.name, model.name);
                             setOpen(false);
@@ -259,7 +278,7 @@ function ModelSelector({
                           aria-selected={isActive}
                         >
                           {model.name}
-                        </button>
+                        </Button>
                       );
                     })
                   )}

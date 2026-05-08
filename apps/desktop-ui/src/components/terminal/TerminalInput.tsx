@@ -3,6 +3,7 @@ import { t } from "../../i18n";
 import type { TermCompletionItem } from "../../types";
 import { isNaturalLanguage } from "./outputFormatter";
 import { TerminalCompletion } from "./TerminalCompletion";
+import { Input } from "../ui";
 
 interface TerminalInputProps {
   onSubmit: (command: string) => void;
@@ -82,7 +83,7 @@ export function TerminalInput({
       <span className="term-input-prompt" aria-hidden="true">
         ›
       </span>
-      <input
+      <Input
         ref={inputRef}
         className="term-input"
         type="text"

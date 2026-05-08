@@ -22,6 +22,17 @@ import type {
   ThemeMode,
   LocaleMode,
 } from "../../types";
+import {
+  Button,
+  Dialog,
+  IconButton,
+  Input,
+  Select,
+  Segmented,
+  SegmentedButton,
+  TabButton,
+  Tabs,
+} from "../ui";
 import { ModelForm } from "./ModelForm";
 import { ProviderForm } from "./ProviderForm";
 import { ProviderTree, type TreeSelection } from "./ProviderTree";
@@ -157,8 +168,8 @@ export function SettingsDialog({
   onClose: () => void;
   onPermissionModeChange: (mode: PermissionMode) => void;
   onAuthorizationLevelChange: (level: AuthorizationLevel) => void;
-  onThemeChange: () => void;
-  onLocaleChange: () => void;
+  onThemeChange: (value: ThemeMode) => void;
+  onLocaleChange: (value: LocaleMode) => void;
 }) {
   const [activeCategory, setActiveCategory] =
     useState<SettingsCategory>("general");
@@ -199,135 +210,125 @@ export function SettingsDialog({
   }
 
   return (
-    <div className="settings-dialog-backdrop" onClick={onClose}>
-      <div
-        className="settings-dialog"
-        onClick={(e) => e.stopPropagation()}
-        role="dialog"
-        aria-label={t("settings")}
-      >
-        <div className="settings-dialog-header">
-          <h2>{t("settings")}</h2>
-          <div className="settings-dialog-scope">
-            <button
-              type="button"
-              className={scope === "global" ? "segmented-active" : "segmented"}
-              onClick={() => onScope("global")}
-            >
-              {t("globalScope")}
-            </button>
-            <button
-              type="button"
-              className={scope === "project" ? "segmented-active" : "segmented"}
-              onClick={() => onScope("project")}
-            >
-              {t("projectScope")}
-            </button>
-          </div>
-          <div className="settings-dialog-actions">
-            <button
-              type="button"
-              className="command"
-              onClick={handleSaveSettings}
-              disabled={!canSaveSettings}
-            >
-              {t("save")}
-            </button>
-            <button
-              type="button"
-              className="dialog-close-btn"
-              onClick={onClose}
-              aria-label={t("close")}
-            >
-              <X size={18} />
-            </button>
-          </div>
-        </div>
-
-        {(error || result) && (
-          <div className={`settings-banner ${error ? "error" : ""}`}>
-            {error || result}
-          </div>
-        )}
-
-        <div className="settings-dialog-body">
-          <nav
-            className="settings-category-nav"
-            aria-label="Settings categories"
+    <Dialog
+      title={t("settings")}
+      className="settings-dialog"
+      backdropClassName="settings-dialog-backdrop"
+      onClose={onClose}
+    >
+      <div className="settings-dialog-header">
+        <h2>{t("settings")}</h2>
+        <Tabs className="settings-dialog-scope">
+          <TabButton
+            type="button"
+            active={scope === "global"}
+            onClick={() => onScope("global")}
           >
-            {categories().map((cat) => (
-              <button
-                key={cat.id}
-                type="button"
-                className={
-                  activeCategory === cat.id
-                    ? "settings-category-item active"
-                    : "settings-category-item"
-                }
-                onClick={() => setActiveCategory(cat.id)}
-              >
-                {cat.icon}
-                <span>{cat.label}</span>
-              </button>
-            ))}
-          </nav>
+            {t("globalScope")}
+          </TabButton>
+          <TabButton
+            type="button"
+            active={scope === "project"}
+            onClick={() => onScope("project")}
+          >
+            {t("projectScope")}
+          </TabButton>
+        </Tabs>
+        <div className="settings-dialog-actions">
+          <Button
+            type="button"
+            variant="primary"
+            onClick={handleSaveSettings}
+            disabled={!canSaveSettings}
+          >
+            {t("save")}
+          </Button>
+          <IconButton type="button" onClick={onClose} aria-label={t("close")}>
+            <X size={18} />
+          </IconButton>
+        </div>
+      </div>
 
-          <div className="settings-content-panel">
-            <div
-              className="settings-tab-panel"
-              hidden={activeCategory !== "general"}
+      {(error || result) && (
+        <div className={`settings-banner ${error ? "error" : ""}`}>
+          {error || result}
+        </div>
+      )}
+
+      <div className="settings-dialog-body">
+        <nav className="settings-category-nav" aria-label="Settings categories">
+          {categories().map((cat) => (
+            <Button
+              key={cat.id}
+              type="button"
+              variant="ghost"
+              align="start"
+              fullWidth
+              selected={activeCategory === cat.id}
+              className="settings-category-item"
+              onClick={() => setActiveCategory(cat.id)}
             >
-              <GeneralSettingsPanel
-                maxFileSize={maxFileSize}
-                maxFileSizeDisabled={!settings}
-                permissionMode={permissionMode}
-                authorizationLevel={authorizationLevel}
-                theme={theme}
-                locale={locale}
-                onMaxFileSizeChange={setMaxFileSize}
-                onPermissionModeChange={onPermissionModeChange}
-                onAuthorizationLevelChange={onAuthorizationLevelChange}
-                onThemeChange={onThemeChange}
-                onLocaleChange={onLocaleChange}
-              />
-            </div>
-            <div
-              className="settings-tab-panel"
-              hidden={activeCategory !== "model"}
-            >
-              <ModelSettingsPanel
-                ref={modelSettingsRef}
-                settings={settings}
-                scope={scope}
-                result={result}
-                testResult={testResult}
-                busy={busy}
-                error={error}
-                onTest={onTest}
-              />
-            </div>
-            <div
-              className="settings-tab-panel"
-              hidden={activeCategory !== "security"}
-            >
-              <SecuritySettingsPanel />
-            </div>
-            <div
-              className="settings-tab-panel"
-              hidden={activeCategory !== "plugins"}
-            >
-              <PluginsSettingsPanel />
-            </div>
-            <div
-              className="settings-tab-panel"
-              hidden={activeCategory !== "about"}
-            >
-              <AboutSettingsPanel settings={settings} />
-            </div>
+              {cat.icon}
+              <span>{cat.label}</span>
+            </Button>
+          ))}
+        </nav>
+
+        <div className="settings-content-panel">
+          <div
+            className="settings-tab-panel"
+            hidden={activeCategory !== "general"}
+          >
+            <GeneralSettingsPanel
+              maxFileSize={maxFileSize}
+              maxFileSizeDisabled={!settings}
+              permissionMode={permissionMode}
+              authorizationLevel={authorizationLevel}
+              theme={theme}
+              locale={locale}
+              onMaxFileSizeChange={setMaxFileSize}
+              onPermissionModeChange={onPermissionModeChange}
+              onAuthorizationLevelChange={onAuthorizationLevelChange}
+              onThemeChange={onThemeChange}
+              onLocaleChange={onLocaleChange}
+            />
+          </div>
+          <div
+            className="settings-tab-panel"
+            hidden={activeCategory !== "model"}
+          >
+            <ModelSettingsPanel
+              ref={modelSettingsRef}
+              settings={settings}
+              scope={scope}
+              result={result}
+              testResult={testResult}
+              busy={busy}
+              error={error}
+              onTest={onTest}
+            />
+          </div>
+          <div
+            className="settings-tab-panel"
+            hidden={activeCategory !== "security"}
+          >
+            <SecuritySettingsPanel />
+          </div>
+          <div
+            className="settings-tab-panel"
+            hidden={activeCategory !== "plugins"}
+          >
+            <PluginsSettingsPanel />
+          </div>
+          <div
+            className="settings-tab-panel"
+            hidden={activeCategory !== "about"}
+          >
+            <AboutSettingsPanel settings={settings} />
           </div>
         </div>
       </div>
-    </div>
+    </Dialog>
   );
 }
 
@@ -353,8 +354,8 @@ function GeneralSettingsPanel({
   onMaxFileSizeChange: (value: string) => void;
   onPermissionModeChange: (mode: PermissionMode) => void;
   onAuthorizationLevelChange: (level: AuthorizationLevel) => void;
-  onThemeChange: () => void;
-  onLocaleChange: () => void;
+  onThemeChange: (value: ThemeMode) => void;
+  onLocaleChange: (value: LocaleMode) => void;
 }) {
   return (
     <div className="settings-panel">
@@ -365,7 +366,7 @@ function GeneralSettingsPanel({
       <div className="settings-form-grid">
         <label className="field">
           <span className="field-label">{t("permissionMode")}</span>
-          <select
+          <Select
             value={permissionMode}
             onChange={(e) =>
               onPermissionModeChange(e.target.value as PermissionMode)
@@ -374,12 +375,12 @@ function GeneralSettingsPanel({
             <option value="ask">{t("permissionAsk")}</option>
             <option value="plan">{t("permissionPlan")}</option>
             <option value="auto">{t("permissionAuto")}</option>
-          </select>
+          </Select>
         </label>
 
         <label className="field">
           <span className="field-label">{t("authorizationLevel")}</span>
-          <select
+          <Select
             value={authorizationLevel}
             onChange={(e) =>
               onAuthorizationLevelChange(e.target.value as AuthorizationLevel)
@@ -388,54 +389,50 @@ function GeneralSettingsPanel({
             <option value="auto">{t("authorizationAuto")}</option>
             <option value="strict">{t("authorizationStrict")}</option>
             <option value="full">{t("authorizationFull")}</option>
-          </select>
+          </Select>
         </label>
 
         <label className="field">
           <span className="field-label">{t("theme")}</span>
-          <div className="row">
-            <button
-              type="button"
-              className={theme === "light" ? "segmented-active" : "segmented"}
-              onClick={onThemeChange}
+          <Segmented>
+            <SegmentedButton
+              active={theme === "light"}
+              onClick={() => onThemeChange("light")}
             >
               {t("light")}
-            </button>
-            <button
-              type="button"
-              className={theme === "dark" ? "segmented-active" : "segmented"}
-              onClick={onThemeChange}
+            </SegmentedButton>
+            <SegmentedButton
+              active={theme === "dark"}
+              onClick={() => onThemeChange("dark")}
             >
               {t("dark")}
-            </button>
-          </div>
+            </SegmentedButton>
+          </Segmented>
         </label>
 
         <label className="field">
           <span className="field-label">{t("language")}</span>
-          <div className="row">
-            <button
-              type="button"
-              className={locale === "zh-CN" ? "segmented-active" : "segmented"}
-              onClick={onLocaleChange}
+          <Segmented>
+            <SegmentedButton
+              active={locale === "zh-CN"}
+              onClick={() => onLocaleChange("zh-CN")}
             >
               中文
-            </button>
-            <button
-              type="button"
-              className={locale === "en-US" ? "segmented-active" : "segmented"}
-              onClick={onLocaleChange}
+            </SegmentedButton>
+            <SegmentedButton
+              active={locale === "en-US"}
+              onClick={() => onLocaleChange("en-US")}
             >
               English
-            </button>
-          </div>
+            </SegmentedButton>
+          </Segmented>
         </label>
 
         <div className="field settings-wide-field">
           <label className="field-label" htmlFor="settings-max-file-size">
             {t("attachmentMaxFileSize")}
           </label>
-          <input
+          <Input
             id="settings-max-file-size"
             type="number"
             min={1}
@@ -728,14 +725,14 @@ const ModelSettingsPanel = forwardRef<
           <h2>{t("modelConfiguration")}</h2>
         </div>
         <div className="settings-actions">
-          <button
+          <Button
             type="button"
-            className="command"
+            variant="secondary"
             onClick={handleTest}
             disabled={busy}
           >
             {t("testConnection")}
-          </button>
+          </Button>
         </div>
       </div>
 

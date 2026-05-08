@@ -4,6 +4,7 @@ import { t } from "../../i18n";
 import type { SessionSummary } from "../../types";
 import type { ProjectRegistryEntry } from "../../projectRegistry";
 import { normalizeProjectPath, shortPath } from "../../utils";
+import { Button, Dialog, IconButton, Input } from "../ui";
 
 export function ProjectSwitcher({
   open,
@@ -44,51 +45,55 @@ export function ProjectSwitcher({
     await onOpen(path);
   }
   return (
-    <div
+    <Dialog
+      title={t("openProject")}
       className="project-switcher"
-      role="dialog"
-      aria-label={t("openProject")}
+      backdropClassName="project-switcher-backdrop"
+      closeOnBackdrop={false}
+      onClose={onClose}
     >
       <form onSubmit={submit}>
         <div className="project-switcher-header">
           <strong>{t("addProject")}</strong>
-          <button
+          <IconButton
             type="button"
-            className="icon-command"
+            size="sm"
             onClick={onClose}
             aria-label={t("close")}
           >
             <X size={15} aria-hidden="true" />
-          </button>
+          </IconButton>
         </div>
         <label className="field">
           <span>{t("projectPath")}</span>
-          <input
+          <Input
             value={path}
             onChange={(event) => setPath(event.target.value)}
             placeholder={currentPath ?? t("projectPath")}
           />
         </label>
-        <button
+        <Button
           type="submit"
-          className="command"
+          variant="primary"
           disabled={busy || path.trim().length === 0}
         >
           {t("addProject")}
-        </button>
+        </Button>
       </form>
       <div className="recent-projects">
         <div className="section-title">{t("recentProjects")}</div>
         {projects.map((project) => (
-          <button
+          <Button
             key={project.path}
             type="button"
-            className={
+            variant="secondary"
+            align="start"
+            fullWidth
+            selected={
               normalizeProjectPath(selectedProjectPath) ===
               normalizeProjectPath(project.path)
-                ? "item selected"
-                : "item"
             }
+            className="item ui-button-stack"
             disabled={busy}
             onClick={() => {
               onSelectProject(project.path);
@@ -100,9 +105,9 @@ export function ProjectSwitcher({
             <span className="item-meta">
               {getSessionCount(project.path)} {t("sessions")}
             </span>
-          </button>
+          </Button>
         ))}
       </div>
-    </div>
+    </Dialog>
   );
 }

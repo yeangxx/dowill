@@ -4,6 +4,7 @@ import type {
   ProviderCompatibilityConfig,
   ProviderSettingsTestResult,
 } from "../../types";
+import { Input } from "../ui";
 import { Field } from "./SettingsHelpers";
 
 export function ModelForm({
@@ -26,13 +27,13 @@ export function ModelForm({
       </div>
       <div className="settings-form-grid compact">
         <Field label={t("modelName")}>
-          <input
+          <Input
             value={draft.name}
             onChange={(e) => update({ name: e.target.value })}
           />
         </Field>
         <Field label="Temperature">
-          <input
+          <Input
             type="number"
             min={0}
             max={2}
@@ -50,7 +51,7 @@ export function ModelForm({
           />
         </Field>
         <Field label="Max Tokens">
-          <input
+          <Input
             type="number"
             min={1}
             step={1}

@@ -10,6 +10,7 @@ import type {
 import type { ApiClient } from "../../ipc";
 import { api as defaultApi } from "../../ipc";
 import { DiffView } from "./DiffView";
+import { Button, IconButton, Input, Textarea } from "../ui";
 
 /* ------------------------------------------------------------------ */
 /*  Status letter → color class                                         */
@@ -368,32 +369,39 @@ export function ChangesPanel({
               {behind > 0 && <span className="gc-behind">↓{behind}</span>}
             </span>
           )}
-          <button
+          <IconButton
             type="button"
+            size="sm"
             className="gc-icon-btn"
             onClick={() => setRefreshKey((k) => k + 1)}
             title={t("refreshStatus")}
           >
             ↻
-          </button>
+          </IconButton>
         </div>
 
         {/* ---- tabs ---- */}
         <div className="gc-tabs">
-          <button
+          <Button
             type="button"
+            variant="ghost"
+            size="sm"
+            selected={activeTab === "changes"}
             className={activeTab === "changes" ? "gc-tab active" : "gc-tab"}
             onClick={() => setActiveTab("changes")}
           >
             {t("changes")}
-          </button>
-          <button
+          </Button>
+          <Button
             type="button"
+            variant="ghost"
+            size="sm"
+            selected={activeTab === "log"}
             className={activeTab === "log" ? "gc-tab active" : "gc-tab"}
             onClick={() => setActiveTab("log")}
           >
             {t("commitHistory")}
-          </button>
+          </Button>
         </div>
 
         {/* ---- tab content (scrollable) ---- */}
@@ -468,7 +476,7 @@ export function ChangesPanel({
             <>
               {/* search bar */}
               <div className="gc-log-search">
-                <input
+                <Input
                   type="text"
                   className="gc-log-search-input"
                   placeholder={t("searchCommits")}
@@ -476,14 +484,15 @@ export function ChangesPanel({
                   onChange={(e) => setLogSearch(e.target.value)}
                 />
                 {logSearch && (
-                  <button
+                  <IconButton
                     type="button"
+                    size="sm"
                     className="gc-log-search-clear"
                     onClick={() => setLogSearch("")}
                     aria-label={t("clear")}
                   >
                     ×
-                  </button>
+                  </IconButton>
                 )}
               </div>
 
@@ -542,7 +551,7 @@ export function ChangesPanel({
         {/* ---- commit input (fixed at bottom, only on changes tab) ---- */}
         {activeTab === "changes" && (
           <div className="gc-commit-bar">
-            <textarea
+            <Textarea
               className="gc-commit-input"
               placeholder={t("commitMessage")}
               value={commitMsg}
@@ -550,22 +559,26 @@ export function ChangesPanel({
               rows={2}
             />
             <div className="gc-commit-actions">
-              <button
+              <Button
                 type="button"
+                variant="secondary"
+                size="sm"
                 className="gc-ai-btn"
                 onClick={() => void handleAiGenerate()}
                 disabled={aiBusy || !hasStaged}
               >
                 {aiBusy ? t("aiGenerating") : t("aiGenerate")}
-              </button>
-              <button
+              </Button>
+              <Button
                 type="button"
+                variant="primary"
+                size="sm"
                 className="gc-commit-btn"
                 onClick={handleCommit}
                 disabled={!commitMsg.trim() || !hasStaged}
               >
                 {t("commit")}
-              </button>
+              </Button>
             </div>
           </div>
         )}
@@ -586,13 +599,15 @@ export function ChangesPanel({
                   <span className="gc-diff-title">
                     {diffResult.path || t("allChanges")}
                   </span>
-                  <button
+                  <Button
                     type="button"
+                    variant="ghost"
+                    size="sm"
                     className="gc-text-btn"
                     onClick={() => setDiffResult(null)}
                   >
                     {t("close")}
-                  </button>
+                  </Button>
                 </div>
                 <div className="gc-diff-scroll">
                   <DiffView diff={diffResult.diff} />
@@ -621,8 +636,10 @@ export function ChangesPanel({
                     {t("commitDetails")}
                     <span className="gc-diff-hash"> {selectedCommit}</span>
                   </span>
-                  <button
+                  <Button
                     type="button"
+                    variant="ghost"
+                    size="sm"
                     className="gc-text-btn"
                     onClick={() => {
                       setCommitDiff("");
@@ -632,14 +649,17 @@ export function ChangesPanel({
                     }}
                   >
                     {t("close")}
-                  </button>
+                  </Button>
                 </div>
 
                 {/* file selector tabs */}
                 {commitFiles.length > 1 && (
                   <div className="gc-file-tabs">
-                    <button
+                    <Button
                       type="button"
+                      variant="ghost"
+                      size="sm"
+                      selected={selectedCommitFile === null}
                       className={
                         selectedCommitFile === null
                           ? "gc-file-tab active"
@@ -648,11 +668,14 @@ export function ChangesPanel({
                       onClick={() => viewCommitAllDiff()}
                     >
                       {t("showAllFiles")}
-                    </button>
+                    </Button>
                     {commitFiles.map((f) => (
-                      <button
+                      <Button
                         key={f.path}
                         type="button"
+                        variant="ghost"
+                        size="sm"
+                        selected={selectedCommitFile === f.path}
                         className={
                           selectedCommitFile === f.path
                             ? "gc-file-tab active"
@@ -672,7 +695,7 @@ export function ChangesPanel({
                             ? f.path.slice(f.path.lastIndexOf("/") + 1)
                             : f.path}
                         </span>
-                      </button>
+                      </Button>
                     ))}
                   </div>
                 )}
@@ -742,13 +765,15 @@ function GitTreeSection({
           {title} ({count})
         </span>
         {headerAction && (
-          <button
+          <Button
             type="button"
+            variant="ghost"
+            size="sm"
             className="gc-text-btn"
             onClick={headerAction.onClick}
           >
             {headerAction.label}
-          </button>
+          </Button>
         )}
       </div>
       <DirNode
@@ -812,8 +837,10 @@ function DirNode({
   const dirActions = (
     <div className="gc-dir-actions">
       {onUnstageDir && (
-        <button
+        <Button
           type="button"
+          variant="secondary"
+          size="sm"
           className="gc-file-action"
           onClick={(e) => {
             e.stopPropagation();
@@ -821,11 +848,13 @@ function DirNode({
           }}
         >
           {t("unstage")}
-        </button>
+        </Button>
       )}
       {section !== "staged" && onStageDir && (
-        <button
+        <Button
           type="button"
+          variant="secondary"
+          size="sm"
           className="gc-file-action"
           onClick={(e) => {
             e.stopPropagation();
@@ -833,11 +862,13 @@ function DirNode({
           }}
         >
           {t("stage")}
-        </button>
+        </Button>
       )}
       {onDiscardDir && (
-        <button
+        <Button
           type="button"
+          variant="danger"
+          size="sm"
           className="gc-file-action gc-action-danger"
           onClick={(e) => {
             e.stopPropagation();
@@ -845,7 +876,7 @@ function DirNode({
           }}
         >
           {t("discard")}
-        </button>
+        </Button>
       )}
     </div>
   );
@@ -902,8 +933,10 @@ function DirNode({
               </span>
               <div className="gc-file-actions">
                 {onUnstage && (
-                  <button
+                  <Button
                     type="button"
+                    variant="secondary"
+                    size="sm"
                     className="gc-file-action"
                     onClick={(e) => {
                       e.stopPropagation();
@@ -911,11 +944,13 @@ function DirNode({
                     }}
                   >
                     {t("unstage")}
-                  </button>
+                  </Button>
                 )}
                 {section !== "staged" && onStage && (
-                  <button
+                  <Button
                     type="button"
+                    variant="secondary"
+                    size="sm"
                     className="gc-file-action"
                     onClick={(e) => {
                       e.stopPropagation();
@@ -923,11 +958,13 @@ function DirNode({
                     }}
                   >
                     {t("stage")}
-                  </button>
+                  </Button>
                 )}
                 {onDiscard && (
-                  <button
+                  <Button
                     type="button"
+                    variant="danger"
+                    size="sm"
                     className="gc-file-action gc-action-danger"
                     onClick={(e) => {
                       e.stopPropagation();
@@ -935,7 +972,7 @@ function DirNode({
                     }}
                   >
                     {t("discard")}
-                  </button>
+                  </Button>
                 )}
               </div>
             </div>

@@ -4,6 +4,7 @@ import type { TermSplit, TermCompletionItem } from "../../types";
 import { TerminalTabBar } from "./TerminalTabBar";
 import { TerminalOutput } from "./TerminalOutput";
 import { TerminalInput } from "./TerminalInput";
+import { IconButton } from "../ui";
 
 interface TerminalSplitViewProps {
   split: TermSplit;
@@ -95,14 +96,15 @@ export function TerminalSplitView({
         onNlInput={onNlInput}
       />
       {onClose && (
-        <button
+        <IconButton
           type="button"
+          size="sm"
           className="term-split-close"
           onClick={onClose}
           aria-label={t("termCloseSplit")}
         >
           ×
-        </button>
+        </IconButton>
       )}
     </div>
   );

@@ -173,6 +173,17 @@ describe("App", () => {
     expect(
       (await screen.findAllByText("F:/workspace/home/doWill")).length,
     ).toBeGreaterThan(0);
+    expect(container.querySelector(".task-title-wrap h1")).toHaveTextContent(
+      "home/doWill",
+    );
+    expect(container.querySelector(".task-title-wrap h1")).not.toHaveTextContent(
+      "Review repository status",
+    );
+    expect(
+      await screen.findByRole("button", { name: /Review repository status/ }),
+    ).toBeInTheDocument();
+    expect(container.querySelector(".session-meta")).toBeNull();
+    expect(screen.queryByText(/2 msg.*42 tok/)).not.toBeInTheDocument();
     expect(container.querySelector(".window-dot")).toBeNull();
     fireEvent.click(await screen.findByRole("button", { name: /^Files$/ }));
     // The new FilesPanel tree auto-loads root on mount and renders file nodes.
@@ -490,10 +501,14 @@ describe("App", () => {
     });
     render(<App api={api} listenRuntimeEvent={async () => () => undefined} />);
 
-    fireEvent.click(await screen.findByRole("button", { name: /\+ New task/ }));
+    fireEvent.click(
+      await screen.findByRole("button", { name: /New task home\/doWill/ }),
+    );
 
     await waitFor(() => expect(api.newSession).toHaveBeenCalledTimes(1));
-    expect(screen.getAllByText(/New task|新任务/).length).toBeGreaterThan(0);
+    expect(
+      screen.getByRole("button", { name: /New task home\/doWill/ }),
+    ).toBeInTheDocument();
 
     const composer = await screen.findByRole("textbox", { name: /Ask DoWill/ });
     fireEvent.change(composer, { target: { value: "draft task message" } });
@@ -616,7 +631,9 @@ describe("App", () => {
       ),
     );
 
-    fireEvent.click(await screen.findByRole("button", { name: /\+ New task/ }));
+    fireEvent.click(
+      await screen.findByRole("button", { name: /New task home\/next/ }),
+    );
     await waitFor(() =>
       expect(api.openProject).toHaveBeenCalledWith("F:/workspace/home/next"),
     );
@@ -640,6 +657,26 @@ describe("App", () => {
     );
     expect(newSession.mock.invocationCallOrder[0]).toBeLessThan(
       sendMessage.mock.invocationCallOrder[0],
+    );
+  });
+
+  it("closes the project switcher with Escape", async () => {
+    const api = createApi();
+    render(<App api={api} listenRuntimeEvent={async () => () => undefined} />);
+
+    fireEvent.click(
+      await screen.findByRole("button", { name: /Open project/ }),
+    );
+    expect(
+      await screen.findByRole("dialog", { name: /Open project/ }),
+    ).toBeInTheDocument();
+
+    fireEvent.keyDown(document, { key: "Escape" });
+
+    await waitFor(() =>
+      expect(
+        screen.queryByRole("dialog", { name: /Open project/ }),
+      ).not.toBeInTheDocument(),
     );
   });
 
@@ -866,6 +903,9 @@ describe("App", () => {
     expect(
       await screen.findByRole("button", { name: /next-provider \/ gpt-next/ }),
     ).toBeInTheDocument();
+    expect(document.querySelector(".task-title-wrap h1")).toHaveTextContent(
+      "home/next",
+    );
     expect(
       screen.getByRole("combobox", { name: /Permission mode|权限模式/ }),
     ).toHaveValue("plan");
@@ -1034,7 +1074,7 @@ describe("App", () => {
           model_name: "gpt-test",
           total_tokens: 20,
           cost_usd: 0.001,
-          first_message: "hi",
+          first_message: "medical task",
         },
         {
           id: "test1-session",
@@ -1044,7 +1084,7 @@ describe("App", () => {
           model_name: "gpt-test",
           total_tokens: 20,
           cost_usd: 0.001,
-          first_message: "hi",
+          first_message: "test1 task",
         },
       ]),
       listProjectSessions: vi
@@ -1060,7 +1100,7 @@ describe("App", () => {
                 model_name: "gpt-test",
                 total_tokens: 20,
                 cost_usd: 0.001,
-                first_message: "hi",
+                first_message: "medical task",
               },
             ];
           }
@@ -1073,7 +1113,7 @@ describe("App", () => {
               model_name: "gpt-test",
               total_tokens: 20,
               cost_usd: 0.001,
-              first_message: "hi",
+              first_message: "test1 task",
             },
           ];
         }),
@@ -1099,18 +1139,19 @@ describe("App", () => {
 
     render(<App api={api} listenRuntimeEvent={async () => () => undefined} />);
 
-    expect(await screen.findByText("home/medical-c")).toBeInTheDocument();
-    expect(await screen.findByText("testspace/test1")).toBeInTheDocument();
+    const projectTree = await screen.findByLabelText(/Projects/);
+    expect(within(projectTree).getByText("home/medical-c")).toBeInTheDocument();
+    expect(within(projectTree).getByText("testspace/test1")).toBeInTheDocument();
 
-    const medicalGroup = screen
+    const medicalGroup = within(projectTree)
       .getByText("home/medical-c")
       .closest("section");
-    const testGroup = screen
+    const testGroup = within(projectTree)
       .getByText("testspace/test1")
       .closest("section");
 
-    expect(medicalGroup).toHaveTextContent("home/medical-c task");
-    expect(testGroup).toHaveTextContent("testspace/test1 task");
+    expect(medicalGroup).toHaveTextContent("medical task");
+    expect(testGroup).toHaveTextContent("test1 task");
     expect(medicalGroup).not.toHaveTextContent("testspace/test1 task");
     expect(testGroup).not.toHaveTextContent("medical-c task");
   });
@@ -1311,7 +1352,7 @@ describe("App", () => {
       />,
     );
 
-    await screen.findByText(/DoWill 0.1.0/);
+    await screen.findByLabelText(/DoWill navigation/);
     await act(async () => {
       listener?.({
         payload: {
@@ -1345,7 +1386,7 @@ describe("App", () => {
       />,
     );
 
-    await screen.findByText(/DoWill 0.1.0/);
+    await screen.findByLabelText(/DoWill navigation/);
     await act(async () => {
       listener?.({
         payload: {
@@ -1623,7 +1664,7 @@ describe("App", () => {
       />,
     );
 
-    await screen.findByText(/DoWill 0.1.0/);
+    await screen.findByLabelText(/DoWill navigation/);
     await act(async () => {
       listener?.({
         payload: {
@@ -1658,7 +1699,7 @@ describe("App", () => {
       />,
     );
 
-    await screen.findByText(/DoWill 0.1.0/);
+    await screen.findByLabelText(/DoWill navigation/);
     await act(async () => {
       listener?.({
         payload: {
@@ -1827,7 +1868,9 @@ describe("App", () => {
       ),
     );
 
-    fireEvent.click(await screen.findByRole("button", { name: /\+ New task/ }));
+    fireEvent.click(
+      await screen.findByRole("button", { name: /New task home\/next/ }),
+    );
     fireEvent.click(await screen.findByRole("button", { name: /^DoWill$/ }));
     fireEvent.click(await screen.findByRole("button", { name: /Run tests/ }));
 

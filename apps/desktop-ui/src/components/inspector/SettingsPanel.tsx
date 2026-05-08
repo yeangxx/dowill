@@ -1,6 +1,7 @@
 import { t } from "../../i18n";
 import type { DesktopAppState, PermissionMode } from "../../types";
 import { Panel } from "../common/Panel";
+import { Button, Input, Select } from "../ui";
 
 export function SettingsPanel({
   app,
@@ -21,14 +22,14 @@ export function SettingsPanel({
     <Panel title={t("settings")}>
       <label className="field">
         <span>{t("model")}</span>
-        <input
+        <Input
           value={modelDraft}
           onChange={(event) => onModelDraft(event.target.value)}
         />
       </label>
       <label className="field">
         <span>{t("permissionMode")}</span>
-        <select
+        <Select
           value={permissionDraft}
           onChange={(event) =>
             onPermissionDraft(event.target.value as PermissionMode)
@@ -37,7 +38,7 @@ export function SettingsPanel({
           <option value="ask">{t("permissionAsk")}</option>
           <option value="plan">{t("permissionPlan")}</option>
           <option value="auto">{t("permissionAuto")}</option>
-        </select>
+        </Select>
       </label>
       <div className="settings-grid">
         <span>{t("project")}</span>
@@ -47,9 +48,9 @@ export function SettingsPanel({
         <span>{t("version")}</span>
         <strong>{app?.app_version ?? "<none>"}</strong>
       </div>
-      <button type="button" className="command" onClick={onSave}>
+      <Button type="button" variant="primary" onClick={onSave}>
         {t("save")}
-      </button>
+      </Button>
     </Panel>
   );
 }

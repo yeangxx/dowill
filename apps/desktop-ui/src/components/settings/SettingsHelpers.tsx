@@ -1,4 +1,5 @@
 import type { ReactNode } from "react";
+import { Field as UiField, Input, Select } from "../ui";
 
 export function Field({
   label,
@@ -8,10 +9,9 @@ export function Field({
   children: ReactNode;
 }) {
   return (
-    <label className="field">
-      <span className="field-label">{label}</span>
+    <UiField label={label} className="field">
       {children}
-    </label>
+    </UiField>
   );
 }
 
@@ -23,12 +23,12 @@ export function ProviderSelect({
   onChange: (v: string) => void;
 }) {
   return (
-    <select value={value} onChange={(e) => onChange(e.target.value)}>
+    <Select value={value} onChange={(e) => onChange(e.target.value)}>
       <option value="openai-responses">openai-responses</option>
       <option value="openai-compatible">openai-compatible</option>
       <option value="anthropic">anthropic</option>
       <option value="custom-http">custom-http</option>
-    </select>
+    </Select>
   );
 }
 
@@ -43,7 +43,7 @@ export function ApiKeyField({
 }) {
   return (
     <div className="api-key-row">
-      <input
+      <Input
         type="password"
         placeholder={present ? "(configured)" : "(not set)"}
         value={value}

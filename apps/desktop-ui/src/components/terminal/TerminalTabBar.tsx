@@ -1,5 +1,7 @@
+import { Plus, X } from "lucide-react";
 import { t } from "../../i18n";
 import type { TermTab } from "../../types";
+import { Button, IconButton } from "../ui";
 
 interface TerminalTabBarProps {
   splitId: string;
@@ -32,16 +34,19 @@ export function TerminalTabBar({
           key={tab.id}
           className={`term-tab ${tab.id === activeTabId ? "term-tab-active" : ""}`}
         >
-          <button
+          <Button
             type="button"
+            variant="ghost"
+            size="sm"
             className="term-tab-label"
             onClick={() => onSelectTab(splitId, tab.id)}
           >
             {tab.label}
-          </button>
+          </Button>
           {tabs.length > 1 && (
-            <button
+            <IconButton
               type="button"
+              size="sm"
               className="term-tab-close"
               onClick={(e) => {
                 e.stopPropagation();
@@ -49,19 +54,20 @@ export function TerminalTabBar({
               }}
               aria-label={t("termCloseTab")}
             >
-              ×
-            </button>
+              <X size={12} aria-hidden="true" />
+            </IconButton>
           )}
         </div>
       ))}
-      <button
+      <IconButton
         type="button"
+        size="sm"
         className="term-tab-add"
         onClick={() => onAddTab(splitId)}
         aria-label={t("termNewTab")}
       >
-        +
-      </button>
+        <Plus size={13} aria-hidden="true" />
+      </IconButton>
     </div>
   );
 }

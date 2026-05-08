@@ -43,8 +43,8 @@
     font-size: 14px;
     cursor: pointer;
     transition:
-        background 0.15s,
-        color 0.15s;
+        background var(--duration-base) var(--ease-standard),
+        color var(--duration-base) var(--ease-standard);
 }
 
 .term-tool-btn:hover {
@@ -67,7 +67,7 @@
     padding: 0 4px;
     border-radius: var(--radius-full);
     background: var(--danger);
-    color: #fff;
+    color: var(--color-text-inverse);
     font-size: 9px;
     font-weight: 700;
     line-height: 14px;
@@ -391,7 +391,7 @@
     font-size: 13px;
     text-align: left;
     cursor: pointer;
-    transition: background 0.1s;
+    transition: background var(--duration-fast) var(--ease-standard);
 }
 
 .term-completion-item:hover,
@@ -479,8 +479,8 @@
     cursor: pointer;
     white-space: nowrap;
     transition:
-        background 0.15s,
-        border-color 0.15s;
+        background var(--duration-base) var(--ease-standard),
+        border-color var(--duration-base) var(--ease-standard);
 }
 
 .term-nl-suggestion:hover,
@@ -521,7 +521,7 @@
     display: flex;
     flex-direction: column;
     z-index: 30;
-    box-shadow: -4px 0 16px rgba(0, 0, 0, 0.2);
+    box-shadow: -4px 0 16px color-mix(in srgb, var(--color-bg-app) 20%, transparent);
 }
 
 .term-history-header {
@@ -588,7 +588,7 @@
     color: var(--text);
     text-align: left;
     cursor: pointer;
-    transition: background 0.1s;
+    transition: background var(--duration-fast) var(--ease-standard);
 }
 
 .term-history-item:hover {
@@ -630,7 +630,7 @@
 }
 
 .term-history-bookmark.active {
-    color: #eab308;
+    color: var(--warning);
 }
 
 .term-history-nl {
@@ -686,8 +686,8 @@
 }
 
 .term-diag-warnings {
-    background: color-mix(in srgb, #eab308 15%, transparent);
-    color: #eab308;
+    background: var(--warning-bg);
+    color: var(--warning);
 }
 
 .term-diag-close {
@@ -746,8 +746,8 @@
 }
 
 .term-diag-severity-warning {
-    background: color-mix(in srgb, #eab308 15%, transparent);
-    color: #eab308;
+    background: var(--warning-bg);
+    color: var(--warning);
 }
 
 .term-diag-severity-info {
@@ -817,7 +817,7 @@
 
 .term-diag-apply:hover {
     background: var(--accent);
-    color: #fff;
+    color: var(--color-text-inverse);
 }
 
 /* ---- Side Panel (shared) ---- */
@@ -832,7 +832,7 @@
     display: flex;
     flex-direction: column;
     z-index: 30;
-    box-shadow: -4px 0 16px rgba(0, 0, 0, 0.2);
+    box-shadow: -4px 0 16px color-mix(in srgb, var(--color-bg-app) 20%, transparent);
 }
 
 .term-side-header {
@@ -912,8 +912,8 @@
 }
 
 .term-proc-status-stopping {
-    background: color-mix(in srgb, #eab308 15%, transparent);
-    color: #eab308;
+    background: var(--warning-bg);
+    color: var(--warning);
 }
 
 .term-proc-status-exited {
@@ -1009,8 +1009,8 @@
     height: 100%;
     border-radius: var(--radius-full);
     transition:
-        width 0.3s ease,
-        background 0.3s ease;
+        width var(--duration-slow) var(--ease-standard),
+        background var(--duration-slow) var(--ease-standard);
 }
 
 /* ---- Bookmarks ---- */
@@ -1120,8 +1120,8 @@
     cursor: pointer;
     white-space: nowrap;
     transition:
-        background 0.15s,
-        border-color 0.15s;
+        background var(--duration-base) var(--ease-standard),
+        border-color var(--duration-base) var(--ease-standard);
 }
 
 .term-quick-btn:hover {
@@ -1224,7 +1224,7 @@
 }
 
 .term-status-behind {
-    color: #eab308;
+    color: var(--warning);
 }
 
 .term-status-metrics {
@@ -1249,7 +1249,7 @@
 
 .term-status-dot-active {
     background: var(--accent);
-    animation: term-pulse 1.5s ease-in-out infinite;
+    animation: term-pulse 1.5s var(--ease-standard) infinite;
 }
 
 .term-status-running .term-status-text {

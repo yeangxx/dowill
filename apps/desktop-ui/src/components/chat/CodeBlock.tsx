@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { Copy, Check, Download, ChevronDown, ChevronUp } from "lucide-react";
+import { Button, IconButton } from "../ui";
 
 interface CodeBlockProps {
   code: string;
@@ -74,21 +75,26 @@ export function CodeBlock({
           <span className="codeblock-lang">{language.toUpperCase()}</span>
         )}
         <div className="codeblock-actions">
-          <button
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
             className="codeblock-action-btn"
             onClick={handleCopy}
             title={copied ? "Copied!" : "Copy"}
           >
             {copied ? <Check size={14} /> : <Copy size={14} />}
             {copied ? "Copied!" : "Copy"}
-          </button>
-          <button
+          </Button>
+          <IconButton
+            type="button"
+            size="sm"
             className="codeblock-action-btn"
             onClick={handleDownload}
             title="Download"
           >
             <Download size={14} />
-          </button>
+          </IconButton>
         </div>
       </div>
       <div className={`codeblock-body${isCollapsible && !expanded ? " codeblock-collapsed" : ""}`}>
@@ -100,7 +106,10 @@ export function CodeBlock({
         )}
       </div>
       {isCollapsible && (
-        <button
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
           className="codeblock-expand-btn"
           onClick={() => setExpanded((prev) => !prev)}
         >
@@ -115,7 +124,7 @@ export function CodeBlock({
               Expand ({lineCount} lines)
             </>
           )}
-        </button>
+        </Button>
       )}
     </div>
   );

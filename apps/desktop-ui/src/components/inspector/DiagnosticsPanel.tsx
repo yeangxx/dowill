@@ -1,6 +1,7 @@
 import type { ApiClient } from "../../ipc";
 import { t } from "../../i18n";
 import { List, Panel } from "../common/Panel";
+import { Button } from "../ui";
 
 export function DiagnosticsPanel({
   report,
@@ -62,19 +63,18 @@ export function DiagnosticsPanel({
         </>
       )}
       <div className="row">
-        <button type="button" className="command" onClick={onRefresh}>
+        <Button type="button" onClick={onRefresh}>
           {t("refresh")}
-        </button>
-        <button type="button" className="command" onClick={() => void onTest()}>
+        </Button>
+        <Button type="button" onClick={() => void onTest()}>
           {t("testConnection")}
-        </button>
-        <button
+        </Button>
+        <Button
           type="button"
-          className="command"
           onClick={() => void onCalibrate()}
         >
           {t("calibrate")}
-        </button>
+        </Button>
       </div>
     </Panel>
   );

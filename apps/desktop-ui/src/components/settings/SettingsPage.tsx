@@ -4,6 +4,7 @@ import type {
   ProviderSettingsInput,
   ProviderSettingsSnapshot,
 } from "../../types";
+import { Button, Segmented, SegmentedButton } from "../ui";
 
 export function SettingsPage({
   settings,
@@ -60,22 +61,22 @@ export function SettingsPage({
     <div className="settings-page">
       <div className="settings-header">
         <h2>{t("settings")}</h2>
-        <div className="row">
-          <button
+        <Segmented className="row">
+          <SegmentedButton
             type="button"
-            className={scope === "global" ? "segmented-active" : "segmented"}
+            active={scope === "global"}
             onClick={() => onScope("global")}
           >
             {t("globalScope")}
-          </button>
-          <button
+          </SegmentedButton>
+          <SegmentedButton
             type="button"
-            className={scope === "project" ? "segmented-active" : "segmented"}
+            active={scope === "project"}
             onClick={() => onScope("project")}
           >
             {t("projectScope")}
-          </button>
-        </div>
+          </SegmentedButton>
+        </Segmented>
       </div>
 
       {settings ? (
@@ -118,12 +119,12 @@ export function SettingsPage({
       {result && <div className="success">{result}</div>}
 
       <div className="settings-footer row">
-        <button type="button" className="command" onClick={handleTest} disabled={busy}>
+        <Button type="button" onClick={handleTest} disabled={busy}>
           {t("testConnection")}
-        </button>
-        <button type="button" className="command" onClick={handleSave} disabled={busy}>
+        </Button>
+        <Button type="button" variant="primary" onClick={handleSave} disabled={busy}>
           {t("save")}
-        </button>
+        </Button>
       </div>
     </div>
   );

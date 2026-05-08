@@ -1,5 +1,6 @@
 import { t } from "../../i18n";
 import type { TermProcess } from "../../types";
+import { Button, IconButton } from "../ui";
 
 interface TerminalProcessManagerProps {
   processes: TermProcess[];
@@ -27,9 +28,14 @@ export function TerminalProcessManager({
     <div className="term-side-panel">
       <div className="term-side-header">
         <span className="term-side-title">{t("termProcessManager")}</span>
-        <button type="button" className="term-side-close" onClick={onClose}>
+        <IconButton
+          type="button"
+          size="sm"
+          className="term-side-close"
+          onClick={onClose}
+        >
           ×
-        </button>
+        </IconButton>
       </div>
       <div className="term-side-body">
         {processes.length === 0 ? (
@@ -57,22 +63,26 @@ export function TerminalProcessManager({
               </div>
               <div className="term-proc-actions">
                 {onStop && proc.status === "running" && (
-                  <button
+                  <Button
                     type="button"
+                    variant="danger"
+                    size="sm"
                     className="term-proc-btn term-proc-stop"
                     onClick={() => onStop(proc.id)}
                   >
                     {t("termStopProcess")}
-                  </button>
+                  </Button>
                 )}
                 {onRestart && proc.status === "exited" && (
-                  <button
+                  <Button
                     type="button"
+                    variant="secondary"
+                    size="sm"
                     className="term-proc-btn term-proc-restart"
                     onClick={() => onRestart(proc.id)}
                   >
                     {t("termRestartProcess")}
-                  </button>
+                  </Button>
                 )}
               </div>
             </div>

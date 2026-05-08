@@ -1,5 +1,6 @@
 import { useState } from "react";
 import { Copy, Download, Check } from "lucide-react";
+import { Button } from "../ui";
 
 interface TableCardProps {
   rows: string[][];
@@ -71,14 +72,26 @@ export function TableCard({ rows }: TableCardProps) {
         </tbody>
       </table>
       <div className="tablecard-actions">
-        <button className="tablecard-btn" onClick={handleCopyCsv}>
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          className="tablecard-btn"
+          onClick={handleCopyCsv}
+        >
           {copied ? <Check size={14} /> : <Copy size={14} />}
           {copied ? "Copied!" : "Copy CSV"}
-        </button>
-        <button className="tablecard-btn" onClick={handleDownloadCsv}>
+        </Button>
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          className="tablecard-btn"
+          onClick={handleDownloadCsv}
+        >
           <Download size={14} />
           Download CSV
-        </button>
+        </Button>
       </div>
     </div>
   );

@@ -2,6 +2,7 @@ import { useCallback, useRef, useEffect, useState } from "react";
 import { t } from "../../i18n";
 import type { TermOutputLine } from "../../types";
 import { formatJson, formatCsv, lineCount } from "./outputFormatter";
+import { Button, IconButton } from "../ui";
 
 interface TerminalOutputProps {
   lines: TermOutputLine[];
@@ -71,25 +72,28 @@ function OutputBlock({
           <span className="term-out-badge term-out-badge-info">ℹ</span>
         )}
         {line.collapsible && isLong && (
-          <button
+          <Button
             type="button"
+            variant="ghost"
+            size="sm"
             className="term-out-collapse-btn"
             onClick={() => onToggleCollapse(line.id)}
           >
             {showCollapsed
               ? `${t("termOutputExpand")} (${lineCountVal} ${t("termOutputLines")})`
               : t("termOutputCollapse")}
-          </button>
+          </Button>
         )}
         {line.type !== "command" && (
-          <button
+          <IconButton
             type="button"
+            size="sm"
             className="term-out-copy-btn"
             onClick={handleCopy}
             title={t("termOutputCopy")}
           >
             {copied ? "✓" : "⎘"}
-          </button>
+          </IconButton>
         )}
       </div>
       <pre
