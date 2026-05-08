@@ -68,7 +68,7 @@ impl<'a> ToolFactory<'a> {
             ToolDiscoveryEngine::new(self.available_tools.clone(), Vec::new(), Vec::new());
         let candidates = discovery.discover(&request.task_description);
         let reuse = ReuseAnalyzer::new().analyze(&request.task_description, candidates.clone());
-        let gap = CapabilityGapAnalyzer::default().analyze(
+        let gap = CapabilityGapAnalyzer.analyze(
             &request.task_description,
             &self.available_tools,
             &candidates,
