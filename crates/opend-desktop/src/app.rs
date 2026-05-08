@@ -24,7 +24,7 @@ use opend_model::{ModelEvent, ModelProbeReport, ModelProvider, ModelRequest, Too
 use opend_protocol::{
     path_risk_reason, Action, AuthorizationLevel, CheckpointCreatedPayload, CheckpointId,
     CleanupReport, CreateSession, ErrorCode, ErrorEnvelope, ErrorPayload, EventPayload,
-    FileChangePayload, GeneratedToolsLoadMode, MessageAttachment, MessageRole,
+    FileChangePayload, GeneratedToolsLoadMode, InterruptedPayload, MessageAttachment, MessageRole,
     MutationApplyRequest, MutationApplyResult, MutationOperation, MutationPreview,
     PermissionDecision, PermissionLevel, PermissionMode, PermissionRequest,
     PermissionResolvedPayload, PermissionRisk, PermissionRule, PermissionRuleScope, RequestId,
@@ -294,6 +294,10 @@ pub fn run() {
             let state = DesktopState::new(project_path)?;
             state.set_app_handle(app.handle().clone());
             install_crash_handler(state.inner.runtime_paths.clone());
+            let startup_state = state.clone();
+            tauri::async_runtime::spawn(async move {
+                startup_state.interrupt_unfinished_runs_on_startup().await;
+            });
             app.manage(state);
             if let Some(window) = app.get_webview_window("main") {
                 let url = window.url().ok().map(|u| u.to_string());
@@ -305,6 +309,13 @@ pub fn run() {
                 eprintln!("[opend-desktop] window=main not found at setup()");
             }
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            if matches!(event, tauri::WindowEvent::CloseRequested { .. }) {
+                if let Some(state) = window.try_state::<DesktopState>() {
+                    state.cancel_all_active_runs("window close requested");
+                }
+            }
         })
         .invoke_handler(tauri::generate_handler![
             get_app_state,
@@ -361,8 +372,18 @@ pub fn run() {
             git_show_file_diff,
             generate_commit_message
         ])
-        .run(tauri::generate_context!())
-        .expect("failed to run OpenD desktop");
+        .build(tauri::generate_context!())
+        .expect("failed to build OpenD desktop")
+        .run(|app, event| {
+            if matches!(
+                event,
+                tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit
+            ) {
+                if let Some(state) = app.try_state::<DesktopState>() {
+                    state.cancel_all_active_runs("app exit");
+                }
+            }
+        });
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -888,7 +909,7 @@ async fn open_project(
     path: String,
     state: State<'_, DesktopState>,
 ) -> Result<DesktopAppState, String> {
-    state.open_project(path).map_err(to_error)
+    state.open_project(path).await.map_err(to_error)
 }
 
 #[tauri::command]
@@ -1478,7 +1499,7 @@ impl DesktopState {
         }
     }
 
-    fn open_project(&self, path: String) -> Result<DesktopAppState> {
+    async fn open_project(&self, path: String) -> Result<DesktopAppState> {
         let path = PathBuf::from(path).canonicalize()?;
         if !path.is_dir() {
             anyhow::bail!("project path is not a directory: {}", path.display());
@@ -1490,6 +1511,14 @@ impl DesktopState {
             active_run_count
         );
         let binding = self.load_binding_for_project(&path)?;
+        let repaired = self.interrupt_unfinished_runs_for_binding(&binding).await;
+        if repaired > 0 {
+            eprintln!(
+                "[opend-desktop] unfinished_run_repair project={} repaired={}",
+                binding.project_path.display(),
+                repaired
+            );
+        }
         *self.inner.project_path.lock().unwrap() = binding.project_path.clone();
         *self.inner.config.lock().unwrap() = binding.config.clone();
         *self.inner.session_store.lock().unwrap() = binding.session_store.clone();
@@ -1502,6 +1531,79 @@ impl DesktopState {
             .lock()
             .unwrap()
             .contains_key(session_id)
+    }
+
+    fn cancel_all_active_runs(&self, reason: &str) {
+        let runs = std::mem::take(&mut *self.inner.active_runs.lock().unwrap());
+        let count = runs.len();
+        for (session_id, lane) in runs {
+            eprintln!(
+                "[opend-desktop] active_run_cleanup reason={} session={} lane_id={}",
+                reason,
+                session_id.as_str(),
+                lane.lane_id
+            );
+            lane.cancel.cancel();
+        }
+        self.inner.permission_hub.deny_all_pending(reason);
+        eprintln!(
+            "[opend-desktop] active_run_cleanup reason={} cancelled_runs={}",
+            reason, count
+        );
+    }
+
+    async fn interrupt_unfinished_runs_on_startup(&self) {
+        let mut repaired = 0usize;
+        for project_path in self.known_project_paths() {
+            let Ok(binding) = self.load_binding_for_project(&project_path) else {
+                continue;
+            };
+            repaired += self.interrupt_unfinished_runs_for_binding(&binding).await;
+        }
+        if repaired > 0 {
+            eprintln!("[opend-desktop] unfinished_run_repair repaired={repaired}");
+        }
+    }
+
+    async fn interrupt_unfinished_runs_for_binding(&self, binding: &SessionBinding) -> usize {
+        let Ok(sessions) = binding
+            .session_store
+            .list_sessions(SessionQuery {
+                project_path: Some(binding.project_path.display().to_string()),
+                limit: None,
+            })
+            .await
+        else {
+            return 0;
+        };
+        let mut repaired = 0usize;
+        for session in sessions {
+            if self
+                .inner
+                .active_runs
+                .lock()
+                .unwrap()
+                .contains_key(&session.id)
+            {
+                continue;
+            }
+            match interrupt_unfinished_run(
+                &binding.session_store,
+                &session.id,
+                "previous desktop process exited before the run finished",
+            )
+            .await
+            {
+                Ok(true) => repaired += 1,
+                Ok(false) => {}
+                Err(error) => eprintln!(
+                    "[opend-desktop] unfinished_run_repair session={} error={}",
+                    session.id.as_str(),
+                    error
+                ),
+            }
+        }
+        repaired
     }
 
     async fn list_sessions(&self) -> Result<Vec<SessionSummaryDto>> {
@@ -2978,6 +3080,37 @@ fn latest_run_state(
     Ok(Some((run_id, terminal_event)))
 }
 
+async fn interrupt_unfinished_run(
+    session_store: &ConfiguredSessionStore,
+    session_id: &SessionId,
+    message: &str,
+) -> Result<bool> {
+    let Some((run_id, None)) = latest_run_state(session_store, session_id)? else {
+        return Ok(false);
+    };
+    let sequence = session_store
+        .session_events(SessionEventQuery {
+            session_id: session_id.clone(),
+            tail: None,
+        })?
+        .events
+        .last()
+        .map(|event| event.sequence + 1)
+        .unwrap_or(1);
+    let event = RuntimeEvent::new(
+        run_id,
+        session_id.clone(),
+        sequence,
+        EventPayload::Interrupted(InterruptedPayload {
+            message: Some(message.to_owned()),
+            error: None,
+            envelope: None,
+        }),
+    );
+    session_store.append_event(event).await?;
+    Ok(true)
+}
+
 struct RunAgentTask {
     runtime: AgentRuntime,
     request: RunAgentRequest,
@@ -3168,14 +3301,13 @@ impl DesktopPermissionHub {
         }
     }
 
-    #[cfg(test)]
-    fn deny_all_pending(&self) {
+    fn deny_all_pending(&self, reason: &str) {
         self.early_responses.lock().unwrap().clear();
         let pending = std::mem::take(&mut *self.pending.lock().unwrap());
         for (_, pending) in pending {
             let _ = pending
                 .sender
-                .send(PermissionResolution::deny().with_reason("generation stopped"));
+                .send(PermissionResolution::deny().with_reason(reason));
         }
     }
 }
@@ -3272,7 +3404,7 @@ impl DesktopPermissionEngine {
 
     #[cfg(test)]
     fn deny_all_pending(&self) {
-        self.hub.deny_all_pending();
+        self.hub.deny_all_pending("generation stopped");
     }
 }
 
@@ -4384,6 +4516,66 @@ mod tests {
     }
 
     #[test]
+    fn cancel_all_active_runs_cancels_and_clears_every_lane() {
+        let project = tempdir().unwrap();
+        let sessions = tempdir().unwrap();
+        let runtime = tempdir().unwrap();
+        let config = AppConfig::default();
+        let cancel_a = CancellationToken::new();
+        let cancel_b = CancellationToken::new();
+        let session_a = SessionId::from("shutdown-session-a");
+        let session_b = SessionId::from("shutdown-session-b");
+        let state = DesktopState {
+            inner: Arc::new(DesktopStateInner {
+                config: Mutex::new(config),
+                project_path: Mutex::new(project.path().canonicalize().unwrap()),
+                session_store: Mutex::new(ConfiguredSessionStore::json(sessions.path()).unwrap()),
+                current_session: Mutex::new(Some(session_a.clone())),
+                session_bindings: Mutex::new(HashMap::new()),
+                known_projects: Mutex::new(HashSet::from([project.path().canonicalize().unwrap()])),
+                active_runs: Mutex::new(HashMap::from([
+                    (
+                        session_a.clone(),
+                        ActiveRunLane {
+                            lane_id: 1,
+                            cancel: cancel_a.clone(),
+                        },
+                    ),
+                    (
+                        session_b.clone(),
+                        ActiveRunLane {
+                            lane_id: 2,
+                            cancel: cancel_b.clone(),
+                        },
+                    ),
+                ])),
+                next_run_lane_id: Mutex::new(2),
+                permission_hub: Arc::new(DesktopPermissionHub::new()),
+                events: Arc::new(DesktopEventTransport::default()),
+                runtime_paths: DesktopRuntimePaths::from_base(runtime.path()),
+            }),
+        };
+        state
+            .inner
+            .permission_hub
+            .respond("early-response", true, true)
+            .unwrap();
+
+        state.cancel_all_active_runs("test shutdown");
+
+        assert!(state.inner.active_runs.lock().unwrap().is_empty());
+        assert!(cancel_a.is_cancelled());
+        assert!(cancel_b.is_cancelled());
+        assert!(state
+            .inner
+            .permission_hub
+            .early_responses
+            .lock()
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
     fn snapshot_active_run_reflects_only_current_session() {
         let project = tempdir().unwrap();
         let sessions = tempdir().unwrap();
@@ -4576,6 +4768,109 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn interrupt_unfinished_run_appends_interrupted_terminal_event() {
+        let project = tempdir().unwrap();
+        let sessions = tempdir().unwrap();
+        let store = ConfiguredSessionStore::json(sessions.path()).unwrap();
+        let session = store
+            .create_session(CreateSession {
+                project_path: project.path().display().to_string(),
+                model_name: "gpt-test".to_owned(),
+            })
+            .await
+            .unwrap();
+        let run_id = RunId::new();
+        store
+            .append_event(RuntimeEvent::new(
+                run_id.clone(),
+                session.id.clone(),
+                1,
+                EventPayload::RunStarted(RunStartedPayload {
+                    input: None,
+                    attachments: Vec::new(),
+                }),
+            ))
+            .await
+            .unwrap();
+
+        assert!(
+            interrupt_unfinished_run(&store, &session.id, "desktop closed")
+                .await
+                .unwrap()
+        );
+
+        let events = store
+            .session_events(SessionEventQuery {
+                session_id: session.id.clone(),
+                tail: None,
+            })
+            .unwrap()
+            .events;
+        assert_eq!(events.len(), 2);
+        assert_eq!(events.last().unwrap().run_id, run_id);
+        assert!(matches!(
+            &events.last().unwrap().payload,
+            EventPayload::Interrupted(_)
+        ));
+        let (_state_run_id, terminal_event) =
+            latest_run_state(&store, &session.id).unwrap().unwrap();
+        assert_eq!(terminal_event, Some(RuntimeEventType::Interrupted));
+    }
+
+    #[tokio::test]
+    async fn unfinished_run_repair_skips_in_memory_active_run() {
+        let project = tempdir().unwrap();
+        let sessions = tempdir().unwrap();
+        let runtime = tempdir().unwrap();
+        let mut config = AppConfig::default();
+        config.session.save_dir = sessions.path().display().to_string();
+        let store = ConfiguredSessionStore::json(sessions.path()).unwrap();
+        let session = store
+            .create_session(CreateSession {
+                project_path: project.path().display().to_string(),
+                model_name: "gpt-test".to_owned(),
+            })
+            .await
+            .unwrap();
+        store
+            .append_event(RuntimeEvent::new(
+                RunId::new(),
+                session.id.clone(),
+                1,
+                EventPayload::RunStarted(RunStartedPayload {
+                    input: None,
+                    attachments: Vec::new(),
+                }),
+            ))
+            .await
+            .unwrap();
+        let state = test_state(
+            config,
+            project.path().canonicalize().unwrap(),
+            store.clone(),
+            Some(session.id.clone()),
+            runtime.path(),
+        );
+        state.inner.active_runs.lock().unwrap().insert(
+            session.id.clone(),
+            ActiveRunLane {
+                lane_id: 1,
+                cancel: CancellationToken::new(),
+            },
+        );
+        let binding = state.shell_binding();
+
+        assert_eq!(
+            state.interrupt_unfinished_runs_for_binding(&binding).await,
+            0
+        );
+
+        let (_state_run_id, terminal_event) =
+            latest_run_state(&store, &session.id).unwrap().unwrap();
+        assert_eq!(terminal_event, None);
+    }
+
+    #[tokio::test]
     async fn open_project_rebuilds_session_store_from_project_config() {
         let project_one = tempdir().unwrap();
         let project_two = tempdir().unwrap();
@@ -4607,6 +4902,7 @@ mod tests {
 
         state
             .open_project(project_two.path().display().to_string())
+            .await
             .unwrap();
         state.new_session().await.unwrap();
 
@@ -4657,6 +4953,7 @@ mod tests {
 
         state
             .open_project(project_two.path().display().to_string())
+            .await
             .unwrap();
 
         let runs = state.inner.active_runs.lock().unwrap();
