@@ -160,10 +160,6 @@ impl DesktopState {
         self.inner.events.set_app_handle(app);
     }
 
-    fn session_store(&self) -> ConfiguredSessionStore {
-        self.inner.session_store.lock().unwrap().clone()
-    }
-
     fn register_known_project(&self, path: &Path) {
         self.inner
             .known_projects
@@ -1448,23 +1444,23 @@ impl DesktopState {
     ) -> DesktopAppState {
         let mut trace = trace;
         let config = binding.config;
-        if let Some(trace) = trace.as_deref_mut() {
+        if let Some(trace) = trace.as_mut() {
             trace.stage("read_config");
         }
         let resolved_model = config.model.resolved().default;
         let project_path = binding.project_path.display().to_string();
-        if let Some(trace) = trace.as_deref_mut() {
+        if let Some(trace) = trace.as_mut() {
             trace.stage("read_project_path");
         }
         let current_session_id =
             session_id.or_else(|| self.inner.current_session.lock().unwrap().clone());
-        if let Some(trace) = trace.as_deref_mut() {
+        if let Some(trace) = trace.as_mut() {
             trace.stage("read_current_session");
         }
         let active_run = current_session_id
             .as_ref()
             .is_some_and(|session_id| self.session_has_active_run(session_id));
-        if let Some(trace) = trace.as_deref_mut() {
+        if let Some(trace) = trace.as_mut() {
             trace.stage("read_active_run");
         }
         DesktopAppState {
@@ -1688,14 +1684,14 @@ impl DesktopState {
             trace.stage("load_session");
         }
         let checkpoints = binding.session_store.list_checkpoints(&session_id)?;
-        if let Some(trace) = trace.as_deref_mut() {
+        if let Some(trace) = trace.as_mut() {
             trace.stage("list_checkpoints");
         }
         let event_page = binding.session_store.session_events(SessionEventQuery {
             session_id: session_id.clone(),
             tail: Some(event_tail),
         })?;
-        if let Some(trace) = trace.as_deref_mut() {
+        if let Some(trace) = trace.as_mut() {
             trace.stage("read_event_tail");
         }
         let plan = session.plan.as_ref().map(task_plan_dto);
@@ -1719,7 +1715,7 @@ impl DesktopState {
             event_log_diagnostics: event_page.diagnostics,
             event_log_repair: event_page.repair,
         };
-        if let Some(trace) = trace.as_deref_mut() {
+        if let Some(trace) = trace.as_mut() {
             trace.stage("dto_redaction");
         }
         Ok(snapshot)
@@ -3198,6 +3194,7 @@ struct DesktopPermissionEngine {
 }
 
 impl DesktopPermissionEngine {
+    #[cfg(test)]
     fn new(
         mode: PermissionMode,
         authorization_level: AuthorizationLevel,
@@ -3243,6 +3240,7 @@ impl DesktopPermissionEngine {
         }
     }
 
+    #[cfg(test)]
     fn respond(&self, request_id: &str, allow: bool, always_allow_session: bool) -> Result<()> {
         self.hub.respond(request_id, allow, always_allow_session)
     }

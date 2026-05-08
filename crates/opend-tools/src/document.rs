@@ -104,7 +104,7 @@ impl DocumentTool {
         match request {
             DocumentToolRequest::Single(request) => {
                 let output = self.read_document(request, project_root).await?;
-                Ok(DocumentToolOutput::Single(output))
+                Ok(DocumentToolOutput::Single(Box::new(output)))
             }
             DocumentToolRequest::Batch(requests) => {
                 let mut handles = Vec::new();
@@ -802,7 +802,7 @@ struct BatchDocumentOutput {
 }
 
 enum DocumentToolOutput {
-    Single(DocumentOutput),
+    Single(Box<DocumentOutput>),
     Batch(BatchDocumentOutput),
 }
 
