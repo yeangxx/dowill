@@ -37,7 +37,7 @@
     font-weight: 700;
     flex-shrink: 0;
     background: var(--accent);
-    color: #fff;
+    color: var(--color-text-inverse);
 }
 
 .content-card-agent-name {
@@ -79,7 +79,7 @@
 }
 
 .content-card-user-body {
-    background: #f4f4f5;
+    background: var(--panel-muted);
     border-radius: 12px 12px 4px 12px;
     padding: 10px 16px;
     font-size: 14px;
@@ -109,7 +109,7 @@
     gap: 4px;
     margin-top: 4px;
     opacity: 0;
-    transition: opacity 150ms ease;
+    transition: opacity var(--duration-base) var(--ease-standard);
 }
 
 .content-card-user-inner:hover .content-card-user-actions {
@@ -125,8 +125,8 @@
     padding: 2px 8px;
     border-radius: 4px;
     transition:
-        background 120ms ease,
-        color 120ms ease;
+        background var(--duration-fast) var(--ease-standard),
+        color var(--duration-fast) var(--ease-standard);
 }
 
 .content-card-hover-btn:hover {
@@ -136,7 +136,7 @@
 
 /* --- Streaming card --- */
 .content-card-streaming .content-card-agent-avatar {
-    animation: pulse-avatar 2s ease-in-out infinite;
+    animation: pulse-avatar 2s var(--ease-standard) infinite;
 }
 
 @keyframes pulse-avatar {
@@ -154,7 +154,7 @@
     margin: 10px 0;
     border-radius: var(--radius-md, 8px);
     border: 1px solid var(--border);
-    background: var(--code-bg, #1e1e2e);
+    background: var(--code-bg, var(--code-bg));
     overflow: hidden;
 }
 
@@ -209,8 +209,8 @@
     padding: 2px 8px;
     border-radius: 4px;
     transition:
-        background 120ms ease,
-        color 120ms ease;
+        background var(--duration-fast) var(--ease-standard),
+        color var(--duration-fast) var(--ease-standard);
 }
 
 .codeblock-action-btn:hover {
@@ -222,7 +222,7 @@
     position: relative;
     overflow-x: auto;
     max-height: none;
-    transition: max-height 300ms ease;
+    transition: max-height var(--duration-slow) var(--ease-standard);
 }
 
 .codeblock-body.codeblock-collapsed {
@@ -255,7 +255,7 @@
     background: linear-gradient(
         to bottom,
         transparent,
-        var(--code-bg, #1e1e2e) 100%
+        var(--code-bg, var(--code-bg)) 100%
     );
     pointer-events: none;
 }
@@ -274,8 +274,8 @@
     padding: 6px 0;
     cursor: pointer;
     transition:
-        background 120ms ease,
-        color 120ms ease;
+        background var(--duration-fast) var(--ease-standard),
+        color var(--duration-fast) var(--ease-standard);
 }
 
 .codeblock-expand-btn:hover {
@@ -342,8 +342,8 @@
     padding: 4px 10px;
     border-radius: 4px;
     transition:
-        background 120ms ease,
-        color 120ms ease;
+        background var(--duration-fast) var(--ease-standard),
+        color var(--duration-fast) var(--ease-standard);
 }
 
 .tablecard-btn:hover {
@@ -370,8 +370,8 @@
     padding: 3px 8px;
     border-radius: 4px;
     transition:
-        background 120ms ease,
-        color 120ms ease;
+        background var(--duration-fast) var(--ease-standard),
+        color var(--duration-fast) var(--ease-standard);
     white-space: nowrap;
 }
 
@@ -418,7 +418,7 @@
     overflow-wrap: anywhere;
     font-size: 15px;
     line-height: 1.72;
-    color: #18181b;
+    color: var(--text);
 }
 
 [data-theme="dark"] .markdown-message {
@@ -490,7 +490,7 @@
 .markdown-message a {
     color: var(--accent);
     text-decoration: none;
-    transition: color 120ms ease;
+    transition: color var(--duration-fast) var(--ease-standard);
 }
 
 .markdown-message a:hover {
@@ -501,7 +501,7 @@
     padding: 2px 6px;
     border: 1px solid var(--border);
     border-radius: 5px;
-    background: var(--code-bg, #f4f4f5);
+    background: var(--code-bg, var(--panel-muted));
     color: var(--code-text);
     font-family: "Sohne Mono", "SFMono-Regular", Consolas, monospace;
     font-size: 0.9em;

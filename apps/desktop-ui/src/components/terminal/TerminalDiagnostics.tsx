@@ -1,5 +1,6 @@
 import { t } from "../../i18n";
 import type { TermDiagnostic } from "../../types";
+import { Button, IconButton } from "../ui";
 
 interface TerminalDiagnosticsProps {
   diagnostics: TermDiagnostic[];
@@ -44,9 +45,14 @@ export function TerminalDiagnostics({
             </span>
           )}
         </div>
-        <button type="button" className="term-diag-close" onClick={onClose}>
+        <IconButton
+          type="button"
+          size="sm"
+          className="term-diag-close"
+          onClick={onClose}
+        >
           ×
-        </button>
+        </IconButton>
       </div>
       <div className="term-diag-list">
         {diagnostics.length === 0 ? (
@@ -80,13 +86,15 @@ export function TerminalDiagnostics({
                   <code className="term-diag-suggest-cmd">
                     {diag.suggestedCommand}
                   </code>
-                  <button
+                  <Button
                     type="button"
+                    variant="secondary"
+                    size="sm"
                     className="term-diag-apply"
                     onClick={() => onApplyCommand(diag.suggestedCommand!)}
                   >
                     {t("termDiagApply")}
-                  </button>
+                  </Button>
                 </div>
               )}
             </div>

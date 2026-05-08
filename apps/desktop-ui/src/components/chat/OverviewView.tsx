@@ -4,6 +4,7 @@ import { FileText, Paperclip, Send, X } from "lucide-react";
 import { t } from "../../i18n";
 import { Panel } from "../common/Panel";
 import { TaskProgress } from "../inspector/TaskProgress";
+import { Button, IconButton, Input, Textarea } from "../ui";
 import { ChatMessage } from "./ChatMessage";
 import { MessageBookmarks } from "./MessageBookmarks";
 import { StreamingText } from "./StreamingText";
@@ -84,6 +85,7 @@ export function OverviewView({
     userMessageIndexes,
     timelineItems,
   );
+  const hasMessageBookmarks = userMessageIndexes.length > 1;
   const canSubmit =
     composerValue.trim().length > 0 || pendingAttachments.length > 0;
 
@@ -130,7 +132,9 @@ export function OverviewView({
   );
 
   return (
-    <div className="codex-chat overview-shell">
+    <div
+      className={`codex-chat overview-shell ${hasMessageBookmarks ? "has-message-bookmarks" : ""}`}
+    >
       <details className="run-details">
         <summary>
           <span className={`run-status-dot run-status-${runView.status}`} />
@@ -171,19 +175,19 @@ export function OverviewView({
             <form className="inline-plan-form" onSubmit={submitPlan}>
               <label className="field">
                 <span>{t("planGoal")}</span>
-                <input
+                <Input
                   value={goal}
                   onChange={(e) => setGoal(e.target.value)}
                   placeholder={t("planGoal")}
                 />
               </label>
-              <button
+              <Button
                 type="submit"
-                className="command"
+                variant="primary"
                 disabled={busy || goal.trim().length === 0}
               >
                 {t("create")}
-              </button>
+              </Button>
             </form>
           </Panel>
           <Panel title={t("activityTimeline")} className="overview-card">
@@ -294,59 +298,64 @@ export function OverviewView({
       </div>
 
       <div className="codex-composer">
-        {pendingAttachments.length > 0 ? (
-          <div className="composer-attachments">
-            {pendingAttachments.map((attachment) => (
-              <span key={attachment.path} className="composer-attachment">
-                <FileText size={14} aria-hidden="true" />
-                <span>{attachment.name}</span>
-                <small>{attachmentDetail(attachment)}</small>
-                <button
-                  type="button"
-                  aria-label={`${t("delete")} ${attachment.name}`}
-                  onClick={() => onRemoveAttachment(attachment.path)}
-                >
-                  <X size={13} aria-hidden="true" />
-                </button>
-              </span>
-            ))}
-          </div>
-        ) : null}
-        <form
-          className="codex-composer-form"
-          onSubmit={onSubmit}
-          onDragOver={(event) => event.preventDefault()}
-          onDrop={handleDrop}
-        >
-          <button
-            type="button"
-            className="codex-attach-btn"
-            aria-label={t("addAttachment")}
-            title={t("addAttachment")}
-            disabled={busy}
-            onClick={onAttachFiles}
+        <div className="codex-composer-shell">
+          {pendingAttachments.length > 0 ? (
+            <div className="composer-attachments">
+              {pendingAttachments.map((attachment) => (
+                <span key={attachment.path} className="composer-attachment">
+                  <FileText size={14} aria-hidden="true" />
+                  <span>{attachment.name}</span>
+                  <small>{attachmentDetail(attachment)}</small>
+                  <IconButton
+                    type="button"
+                    size="sm"
+                    aria-label={`${t("delete")} ${attachment.name}`}
+                    onClick={() => onRemoveAttachment(attachment.path)}
+                  >
+                    <X size={13} aria-hidden="true" />
+                  </IconButton>
+                </span>
+              ))}
+            </div>
+          ) : null}
+          <form
+            className="codex-composer-form"
+            onSubmit={onSubmit}
+            onDragOver={(event) => event.preventDefault()}
+            onDrop={handleDrop}
           >
-            <Paperclip size={17} aria-hidden="true" />
-          </button>
-          <textarea
-            ref={composerRef}
-            aria-label={t("askOpenD")}
-            value={composerValue}
-            rows={1}
-            placeholder={t("askOpenD")}
-            onChange={(event) => onComposerChange(event.target.value)}
-            onKeyDown={handleKeyDown}
-          />
-          <button
-            type="submit"
-            className="codex-send-btn"
-            aria-label={t("send")}
-            disabled={busy || !canSubmit}
-          >
-            <Send size={17} aria-hidden="true" />
-            <span className="sr-only">{t("send")}</span>
-          </button>
-        </form>
+            <IconButton
+              type="button"
+              size="md"
+              className="codex-attach-btn"
+              aria-label={t("addAttachment")}
+              title={t("addAttachment")}
+              disabled={busy}
+              onClick={onAttachFiles}
+            >
+              <Paperclip size={17} aria-hidden="true" />
+            </IconButton>
+            <Textarea
+              ref={composerRef}
+              aria-label={t("askOpenD")}
+              value={composerValue}
+              rows={1}
+              placeholder={t("askOpenD")}
+              onChange={(event) => onComposerChange(event.target.value)}
+              onKeyDown={handleKeyDown}
+            />
+            <IconButton
+              type="submit"
+              size="md"
+              className="codex-send-btn"
+              aria-label={t("send")}
+              disabled={busy || !canSubmit}
+            >
+              <Send size={17} aria-hidden="true" />
+              <span className="sr-only">{t("send")}</span>
+            </IconButton>
+          </form>
+        </div>
       </div>
     </div>
   );

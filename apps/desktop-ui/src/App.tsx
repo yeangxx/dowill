@@ -11,6 +11,7 @@ import { FilesPanel } from "./components/inspector/FilesPanel";
 import { PermissionDialog } from "./components/inspector/PermissionDialog";
 import { TerminalPanel } from "./components/inspector/TerminalPanel";
 import { SettingsDialog } from "./components/settings/SettingsDialog";
+import { TabButton } from "./components/ui";
 import type { InspectorTab } from "./types";
 
 // Memoize layout shells so streaming text changes (which only affect OverviewView)
@@ -290,9 +291,9 @@ export function App({ api = defaultApi, listenRuntimeEvent }: AppProps) {
         />
         <nav className="cockpit-tabs" aria-label="Task views">
           {cockpitTabs().map((tab) => (
-            <button
+            <TabButton
               key={tab.tab}
-              type="button"
+              active={currentInspectorTab === tab.tab}
               className={
                 currentInspectorTab === tab.tab
                   ? "cockpit-tab active"
@@ -301,7 +302,7 @@ export function App({ api = defaultApi, listenRuntimeEvent }: AppProps) {
               onClick={() => setInspectorTab(tab.tab)}
             >
               {tab.label}
-            </button>
+            </TabButton>
           ))}
         </nav>
         <section className="cockpit-content">

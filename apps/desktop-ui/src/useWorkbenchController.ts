@@ -149,7 +149,7 @@ const GIT_STATUS_TIMEOUT_MS = 8_000;
 const ACTION_TIMEOUT_MS = 20_000;
 
 async function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
-  let id: ReturnType<typeof window.setTimeout> | undefined;
+  let id: number | undefined;
   try {
     return await Promise.race([
       promise,
@@ -1512,16 +1512,16 @@ export function useWorkbenchController({
     return api.gitDiff(path, staged, selectedSessionId);
   }
 
-  function switchTheme() {
-    const theme = state.theme === "light" ? "dark" : "light";
+  function switchTheme(nextTheme?: ThemeMode) {
+    const theme = nextTheme ?? (state.theme === "light" ? "dark" : "light");
     persistTheme(theme);
     dispatch({ type: "set_theme", theme });
   }
 
-  function switchLocale() {
-    const nextLocale = locale === "zh-CN" ? "en-US" : "zh-CN";
-    persistLocale(nextLocale);
-    setLocale(nextLocale);
+  function switchLocale(nextLocale?: LocaleMode) {
+    const resolvedLocale = nextLocale ?? (locale === "zh-CN" ? "en-US" : "zh-CN");
+    persistLocale(resolvedLocale);
+    setLocale(resolvedLocale);
   }
 
   async function switchActiveModel(provider: string, model: string) {

@@ -1,5 +1,6 @@
 import { t } from "../../i18n";
 import type { TermMetrics } from "../../types";
+import { IconButton } from "../ui";
 
 interface TerminalMonitorProps {
   metrics: TermMetrics;
@@ -19,7 +20,11 @@ function MetricBar({
 }) {
   const pct = Math.min(100, Math.round((value / max) * 100));
   const color =
-    pct > 80 ? "var(--danger)" : pct > 50 ? "#eab308" : "var(--accent)";
+    pct > 80
+      ? "var(--color-intent-danger)"
+      : pct > 50
+        ? "var(--color-intent-warning)"
+        : "var(--color-intent-accent)";
 
   return (
     <div className="term-monitor-metric">
@@ -45,9 +50,14 @@ export function TerminalMonitor({ metrics, onClose }: TerminalMonitorProps) {
     <div className="term-side-panel">
       <div className="term-side-header">
         <span className="term-side-title">{t("termMonitor")}</span>
-        <button type="button" className="term-side-close" onClick={onClose}>
+        <IconButton
+          type="button"
+          size="sm"
+          className="term-side-close"
+          onClick={onClose}
+        >
           ×
-        </button>
+        </IconButton>
       </div>
       <div className="term-side-body term-monitor-body">
         <MetricBar

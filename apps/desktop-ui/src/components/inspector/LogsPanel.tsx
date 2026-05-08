@@ -1,6 +1,7 @@
 import { t } from "../../i18n";
 import type { LogEntry } from "../../types";
 import { List, Panel } from "../common/Panel";
+import { Button } from "../ui";
 
 export function LogsPanel({
   logs,
@@ -19,16 +20,20 @@ export function LogsPanel({
         items={logs}
         empty={t("empty")}
         render={(log) => (
-          <button
+          <Button
             key={log.path}
             type="button"
-            className={selectedPath === log.path ? "item selected" : "item"}
+            variant="secondary"
+            align="start"
+            fullWidth
+            selected={selectedPath === log.path}
+            className="item ui-button-stack"
             onClick={() => onOpen(log.path)}
           >
             <span className="item-title">
               {log.kind}: {log.name}
             </span>
-          </button>
+          </Button>
         )}
       />
       {content ? <pre className="log-content">{content}</pre> : null}

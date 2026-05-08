@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type React from "react";
 import type { SessionMessage } from "../../types";
+import { Button } from "../ui";
 
 /**
  * Left-side bookmark strip showing user messages as clickable entries.
@@ -59,9 +60,12 @@ export function MessageBookmarks({ messages }: { messages: SessionMessage[] }) {
     >
       <div className="msg-bookmarks-inner">
         {bookmarks.map(({ message, index }, i) => (
-          <button
+          <Button
             key={message.timestamp}
             type="button"
+            variant="ghost"
+            align="start"
+            selected={activeIdx === index}
             className={`msg-bookmark ${activeIdx === index ? "active" : ""}`}
             title={truncate(message.content, 120)}
             onClick={() => scrollTo(message, index)}
@@ -70,7 +74,7 @@ export function MessageBookmarks({ messages }: { messages: SessionMessage[] }) {
             <span className="msg-bookmark-text">
               {truncate(message.content, 36)}
             </span>
-          </button>
+          </Button>
         ))}
       </div>
     </nav>

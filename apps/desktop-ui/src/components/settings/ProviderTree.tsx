@@ -1,6 +1,7 @@
 import { ChevronRight, Plus, Trash2 } from "lucide-react";
 import { t } from "../../i18n";
 import type { ProviderDraft, ModelVariantDraft } from "../../types";
+import { Button, IconButton } from "../ui";
 
 export type TreeSelection =
   | { kind: "provider"; name: string }
@@ -36,9 +37,15 @@ export function ProviderTree({
     <div className="provider-tree">
       <div className="provider-tree-header">
         <span className="item-title">{t("providers")}</span>
-        <button type="button" className="tree-add-btn" onClick={onAddProvider} title={t("addProvider")}>
+        <IconButton
+          type="button"
+          size="sm"
+          onClick={onAddProvider}
+          title={t("addProvider")}
+          aria-label={t("addProvider")}
+        >
           <Plus size={14} />
-        </button>
+        </IconButton>
       </div>
       {providers.length === 0 ? (
         <div className="muted">{t("noProviders")}</div>
@@ -94,8 +101,9 @@ function ProviderNode({
   return (
     <li className={`tree-node provider-node ${isActive ? "active" : ""}`}>
       <div className={`tree-row ${isSelected ? "selected" : ""}`}>
-        <button
+        <IconButton
           type="button"
+          size="sm"
           className="tree-expand-btn"
           onClick={onToggleExpand}
           aria-expanded={expanded}
@@ -104,23 +112,30 @@ function ProviderNode({
             size={14}
             className={expanded ? "expanded" : ""}
           />
-        </button>
-        <button
+        </IconButton>
+        <Button
           type="button"
+          variant="ghost"
+          size="sm"
+          align="start"
+          fullWidth
+          selected={isSelected}
           className="tree-label"
           onClick={() => onSelect({ kind: "provider", name: provider.name })}
         >
           <span className="tree-provider-name">{provider.name}</span>
           <span className="tree-badge">{provider.models.length}</span>
-        </button>
-        <button
+        </Button>
+        <IconButton
           type="button"
+          size="sm"
           className="tree-delete-btn"
           onClick={onDeleteProvider}
           title={t("deleteProvider")}
+          aria-label={t("deleteProvider")}
         >
           <Trash2 size={12} />
-        </button>
+        </IconButton>
       </div>
       {expanded && (
         <ul className="tree-list tree-sub-list">
@@ -145,14 +160,17 @@ function ProviderNode({
             />
           ))}
           <li className="tree-node">
-            <button
+            <Button
               type="button"
+              variant="ghost"
+              size="sm"
+              align="start"
               className="tree-add-model-btn"
               onClick={onAddModel}
             >
               <Plus size={12} />
               <span>{t("addModel")}</span>
-            </button>
+            </Button>
           </li>
         </ul>
       )}
@@ -177,21 +195,28 @@ function ModelNode({
     <li className={`tree-node model-node ${isActive ? "active" : ""}`}>
       <div className={`tree-row ${isSelected ? "selected" : ""}`}>
         <span className="tree-indent" />
-        <button
+        <Button
           type="button"
+          variant="ghost"
+          size="sm"
+          align="start"
+          fullWidth
+          selected={isSelected}
           className="tree-label"
           onClick={onSelect}
         >
           {model.name}
-        </button>
-        <button
+        </Button>
+        <IconButton
           type="button"
+          size="sm"
           className="tree-delete-btn"
           onClick={onDelete}
           title={t("deleteModel")}
+          aria-label={t("deleteModel")}
         >
           <Trash2 size={12} />
-        </button>
+        </IconButton>
       </div>
     </li>
   );

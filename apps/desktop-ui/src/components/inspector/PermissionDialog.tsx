@@ -1,6 +1,7 @@
 import { derivePermissionReview } from "../../runView";
 import { t } from "../../i18n";
 import type { RuntimeEvent } from "../../types";
+import { Button } from "../ui";
 
 export function PermissionDialog({
   event,
@@ -45,29 +46,28 @@ export function PermissionDialog({
         <pre className="json">{JSON.stringify(review.payload, null, 2)}</pre>
       </details>
       <div className="row">
-        <button
+        <Button
           type="button"
-          className="command"
+          variant="primary"
           onClick={() => onRespond(true, false)}
         >
           {t("allow")}
-        </button>
-        <button
+        </Button>
+        <Button
           type="button"
-          className="command"
+          variant="secondary"
           onClick={() => onRespond(true, true)}
         >
           {t("sessionAllow")}
-        </button>
-        <button
+        </Button>
+        <Button
           type="button"
-          className="command danger"
+          variant="danger"
           onClick={() => onRespond(false, false)}
         >
           {t("deny")}
-        </button>
+        </Button>
       </div>
     </div>
   );
 }
-

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api as defaultApi, type ApiClient } from "../../ipc";
 import { t } from "../../i18n";
 import type { FileEntry } from "../../types";
+import { Button, IconButton, Input, Textarea } from "../ui";
 
 type DirRef = {
   expanded: Set<string>;
@@ -54,8 +55,11 @@ function TreeNode({
           .filter(Boolean)
           .join(" ")}
       >
-        <button
+        <Button
           type="button"
+          variant="ghost"
+          align="start"
+          fullWidth
           className="ft-row"
           style={{ paddingLeft: depth * 16 + 8 }}
           onClick={() => onToggle(entry.path)}
@@ -70,7 +74,7 @@ function TreeNode({
           {isLoading && (
             <span className="ft-loading label">{t("loading")}</span>
           )}
-        </button>
+        </Button>
         {isOpen && children && (
           <ul role="group" className="ft-children">
             {sorted.length === 0 && !isLoading ? (
@@ -112,8 +116,12 @@ function TreeNode({
         .filter(Boolean)
         .join(" ")}
     >
-      <button
+      <Button
         type="button"
+        variant="ghost"
+        align="start"
+        fullWidth
+        selected={selectedPath === entry.path}
         className="ft-row"
         style={{ paddingLeft: depth * 16 + 8 }}
         onClick={() => onSelectFile(entry)}
@@ -123,7 +131,7 @@ function TreeNode({
           {t("file")}
         </span>
         <span className="ft-name">{entry.name}</span>
-      </button>
+      </Button>
     </li>
   );
 }
@@ -519,7 +527,7 @@ export function FilesPanel({
 
         {/* ---- search input ---- */}
         <div className="ft-search">
-          <input
+          <Input
             type="text"
             className="ft-search-input"
             placeholder={t("searchFiles")}
@@ -527,14 +535,15 @@ export function FilesPanel({
             onChange={(e) => handleSearchChange(e.target.value)}
           />
           {searchQuery && (
-            <button
+            <IconButton
               type="button"
+              size="sm"
               className="ft-search-clear"
               onClick={handleClearSearch}
               aria-label={t("clear")}
             >
               ×
-            </button>
+            </IconButton>
           )}
         </div>
 
@@ -551,9 +560,12 @@ export function FilesPanel({
               </div>
             ) : (
               searchResults.map((entry) => (
-                <button
+                <Button
                   key={entry.path}
                   type="button"
+                  variant="ghost"
+                  align="start"
+                  fullWidth
                   className="ft-search-item"
                   onClick={() => handleSearchSelect(entry)}
                 >
@@ -568,7 +580,7 @@ export function FilesPanel({
                         : "/"}
                     </span>
                   </span>
-                </button>
+                </Button>
               ))
             )}
           </div>
@@ -587,8 +599,11 @@ export function FilesPanel({
                   .filter(Boolean)
                   .join(" ")}
               >
-                <button
+                <Button
                   type="button"
+                  variant="ghost"
+                  align="start"
+                  fullWidth
                   className="ft-row ft-root-row"
                   onClick={() => handleToggle(".")}
                 >
@@ -602,7 +617,7 @@ export function FilesPanel({
                   {loading.has(".") && (
                     <span className="ft-loading label">{t("loading")}</span>
                   )}
-                </button>
+                </Button>
 
                 {expanded.has(".") && rootEntries.length > 0 && (
                   <ul role="group" className="ft-children">
@@ -655,21 +670,21 @@ export function FilesPanel({
                 </span>
               </div>
               <div className="row" style={{ marginTop: 0 }}>
-                <button
+                <Button
                   type="button"
-                  className="command"
+                  variant="primary"
                   onClick={handleSave}
                   disabled={!dirty || editorBusy}
                 >
                   {t("save")}
-                </button>
-                <button
+                </Button>
+                <Button
                   type="button"
-                  className="command"
+                  variant="secondary"
                   onClick={handleCloseEditor}
                 >
                   {t("close")}
-                </button>
+                </Button>
               </div>
             </div>
 
@@ -680,7 +695,7 @@ export function FilesPanel({
                 {t("loading")}
               </div>
             ) : (
-              <textarea
+              <Textarea
                 className="file-content ft-editor-textarea"
                 spellCheck={false}
                 value={fileDraft}

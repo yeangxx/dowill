@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "OpenD",
+  "productName": "doWill",
   "version": "0.1.0",
   "identifier": "dev.opend.desktop",
   "mainBinaryName": "opend-desktop",
@@ -13,7 +13,7 @@
   "app": {
     "windows": [
       {
-        "title": "OpenD",
+        "title": "doWill",
         "width": 1280,
         "height": 820,
         "minWidth": 960,
@@ -32,6 +32,14 @@
     "copyright": "Copyright (c) 2026 OpenD Contributors",
     "shortDescription": "Local-first coding agent runtime",
     "longDescription": "OpenD packages the local-first coding agent runtime with a Rust CLI and Tauri desktop shell.",
-    "icon": []
+    "icon": [
+      "icons/32x32.png",
+      "icons/64x64.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ]
   }
 }

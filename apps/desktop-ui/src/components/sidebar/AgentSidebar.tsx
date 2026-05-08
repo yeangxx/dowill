@@ -1,6 +1,5 @@
 import { useState } from "react";
 import {
-  Bot,
   Code2,
   FileText,
   Hammer,
@@ -12,6 +11,7 @@ import {
 import { t } from "../../i18n";
 import type { AgentRunView, DesktopAppState } from "../../types";
 import { Panel } from "../common/Panel";
+import { Button } from "../ui";
 
 export function AgentSidebar({
   app,
@@ -72,17 +72,19 @@ export function AgentSidebar({
       className={`agent-sidebar ${expanded ? "expanded" : "collapsed"}`}
       aria-label={t("agentPanel")}
     >
-      <button
+      <Button
         type="button"
+        variant="secondary"
+        fullWidth
         className="agent-sidebar-toggle"
-        aria-label={expanded ? t("close") : undefined}
+        aria-label="DoWill"
         aria-expanded={expanded}
         onClick={() => setExpanded((value) => !value)}
       >
         <PanelRight size={17} aria-hidden="true" />
         <span className={`agent-status ${runView.status}`} aria-hidden="true" />
-        <span>DoWill</span>
-      </button>
+        <span className="agent-sidebar-toggle-label">DoWill</span>
+      </Button>
       <div
         className="agent-sidebar-content"
         aria-hidden={!expanded}
@@ -91,7 +93,7 @@ export function AgentSidebar({
         <Panel title={t("agent")}>
           <div className="agent-identity">
             <span className="agent-logo">
-              <Bot size={22} aria-hidden="true" />
+              <img src="/logo1.png" alt="" aria-hidden="true" />
             </span>
             <div>
               <strong>DoWill-1</strong>
@@ -111,28 +113,34 @@ export function AgentSidebar({
             <span>{t("sessions")}</span>
             <strong>{sessionCount}</strong>
           </div>
-          <button
+          <Button
             type="button"
-            className="command full-command"
+            variant="secondary"
+            align="start"
+            fullWidth
+            className="full-command"
             onClick={onSettings}
           >
             <Code2 size={14} aria-hidden="true" />
             <span>{t("editInstructions")}</span>
-          </button>
+          </Button>
         </Panel>
         <Panel title={t("actions")}>
           <div className="action-grid">
             {actions.map((action) => (
-              <button
+              <Button
                 key={action.label}
                 type="button"
+                variant="secondary"
+                align="start"
+                fullWidth
                 className="action-button"
                 disabled={busy}
                 onClick={() => void onAction(action.prompt)}
               >
                 {action.icon}
                 <span>{action.label}</span>
-              </button>
+              </Button>
             ))}
           </div>
         </Panel>
