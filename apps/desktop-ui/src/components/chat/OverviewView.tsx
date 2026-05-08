@@ -475,7 +475,7 @@ function groupTimelineItemsByRun(timelineItems: RunTimelineItem[]) {
 
 function isRunBoundaryItem(item: RunTimelineItem) {
   return (
-    item.id.includes("run_started") ||
+    item.type === "run_started" ||
     (item.kind === "runtime" &&
       typeof item.payload.input === "string" &&
       !item.status &&

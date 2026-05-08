@@ -455,6 +455,7 @@ export interface RunPhaseSummary {
 
 export interface RunTimelineItem {
   id: string;
+  type: string;
   kind: RunTimelineKind;
   title: string;
   detail: string;

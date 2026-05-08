@@ -1327,7 +1327,14 @@ describe("App", () => {
     const api = createApi({
       getSessionSnapshot: vi.fn().mockResolvedValue({
         session_id: "session-1",
-        messages: [],
+        messages: [
+          {
+            role: "assistant",
+            content: "final assistant answer",
+            timestamp: "2026-05-01T00:00:00Z",
+            tool_calls: 0,
+          },
+        ],
         checkpoints: [],
         events: [
           {
