@@ -39,6 +39,20 @@ export const Input = forwardRef<
   return <input ref={ref} className={cx("ui-input", className)} {...props} />;
 });
 
+export const Checkbox = forwardRef<
+  HTMLInputElement,
+  React.InputHTMLAttributes<HTMLInputElement>
+>(function Checkbox({ className, type: _type, ...props }, ref) {
+  return (
+    <input
+      ref={ref}
+      type="checkbox"
+      className={cx("ui-checkbox", className)}
+      {...props}
+    />
+  );
+});
+
 export const Textarea = forwardRef<
   HTMLTextAreaElement,
   React.TextareaHTMLAttributes<HTMLTextAreaElement>

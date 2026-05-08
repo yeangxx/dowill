@@ -111,9 +111,11 @@ export function App({ api = defaultApi, listenRuntimeEvent }: AppProps) {
     settingsPageOpen,
     modelSettings,
     builtinToolSettings,
+    dynamicToolSettings,
     workbenchModelSettings,
     modelSettingsScope,
     modelSettingsResult,
+    modelSettingsError,
     modelSettingsTestResult,
     projectRegistry,
     selectedProjectPath,
@@ -166,6 +168,7 @@ export function App({ api = defaultApi, listenRuntimeEvent }: AppProps) {
     closeSettingsDialog,
     loadModelSettings,
     saveSettingsDialog,
+    validateDynamicToolSettings,
     testModelSettings,
     sendMessage,
     sendAgentAction,
@@ -358,17 +361,19 @@ export function App({ api = defaultApi, listenRuntimeEvent }: AppProps) {
         <SettingsDialog
           settings={modelSettings}
           builtinTools={builtinToolSettings}
+          dynamicTools={dynamicToolSettings}
           scope={modelSettingsScope}
           result={modelSettingsResult}
           testResult={modelSettingsTestResult}
           busy={state.busy}
-          error={currentError}
+          error={modelSettingsError || currentError}
           permissionMode={permissionDraft}
           authorizationLevel={authorizationDraft}
           theme={state.theme}
           locale={locale}
           onScope={(scope) => void loadModelSettings(scope)}
           onSave={(input) => void saveSettingsDialog(input)}
+          onValidateDynamicTools={validateDynamicToolSettings}
           onTest={(input) => void testModelSettings(input)}
           onClose={closeSettingsDialog}
           onPermissionModeChange={(mode) => void savePermissionMode(mode)}

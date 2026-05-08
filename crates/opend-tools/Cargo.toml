@@ -11,6 +11,7 @@ async-trait.workspace = true
 base64.workspace = true
 chrono.workspace = true
 opend-core = { path = "../opend-core" }
+opend-config = { path = "../opend-config" }
 opend-credentials = { path = "../opend-credentials" }
 opend-protocol = { path = "../opend-protocol" }
 regex.workspace = true

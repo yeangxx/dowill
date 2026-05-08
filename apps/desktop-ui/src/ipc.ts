@@ -16,6 +16,9 @@ import type {
   ErrorDiagnostic,
   BuiltInToolSettingsInput,
   BuiltInToolSettingsSnapshot,
+  DynamicToolSettingsInput,
+  DynamicToolSettingsSnapshot,
+  DynamicToolSettingsDraft,
   ModelDiagnosticReport,
   ProviderSettingsInput,
   ProviderSettingsTestResult,
@@ -149,10 +152,24 @@ export const api = {
       scope,
       session_id: sessionId,
     }),
+  getDynamicToolSettings: (scope: ModelSettingsScope, sessionId?: string) =>
+    invokeTauri<DynamicToolSettingsSnapshot>("get_dynamic_tool_settings", {
+      scope,
+      session_id: sessionId,
+    }),
   saveProviderSettings: (input: ProviderSettingsInput) =>
     invokeTauri<DesktopAppState>("save_provider_settings", { input }),
   saveBuiltinToolSettings: (input: BuiltInToolSettingsInput) =>
     invokeTauri<DesktopAppState>("save_builtin_tool_settings", { input }),
+  validateGeneratedToolsRoot: (
+    settings: DynamicToolSettingsDraft,
+    sessionId?: string,
+  ) =>
+    invokeTauri<void>("validate_generated_tools_root", {
+      input: { settings, session_id: sessionId },
+    }),
+  saveDynamicToolSettings: (input: DynamicToolSettingsInput) =>
+    invokeTauri<DesktopAppState>("save_dynamic_tool_settings", { input }),
   testProviderSettings: (input: ProviderSettingsInput) =>
     invokeTauri<ProviderSettingsTestResult>("test_provider_settings", { input }),
   setActiveModel: (provider: string, model: string, sessionId?: string) =>

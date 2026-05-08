@@ -42,7 +42,13 @@ pub use session::{
     TaskPlan, TaskPlanStatus, TaskPlanStep,
 };
 pub use tool::{
-    CommandOutput, FileChange, MutationApplyRequest, MutationApplyResult, MutationOperation,
-    MutationPreview, PermissionLevel, ToolCall, ToolContext, ToolDefinition, ToolResult,
+    CapabilityGapReport, CleanupReport, CommandOutput, FileChange, GeneratedToolInstallStatus,
+    GeneratedToolKind, GeneratedToolManifest, GeneratedToolMetadata, GeneratedToolRiskLevel,
+    GeneratedToolSourceType, GeneratedToolStatus, GeneratedToolTestCase, GeneratedToolTests,
+    GeneratedToolValidationStatus, GeneratedToolsLoadMode, MutationApplyRequest,
+    MutationApplyResult, MutationOperation, MutationPreview, PermissionLevel, ReuseDecisionReport,
+    ReuseRecommendedAction, ToolAcquisitionStrategy, ToolCall, ToolContext, ToolDefinition,
+    ToolDiscoveryCandidate, ToolDiscoveryCandidateType, ToolDiscoverySource, ToolProposal,
+    ToolResult, ValidationReport,
 };
 pub use usage::TokenUsage;

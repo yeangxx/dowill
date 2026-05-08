@@ -318,6 +318,7 @@ pub fn tool_runtime_config(project_path: &Path, config: &AppConfig) -> ToolRunti
     runtime_config.web.cache_ttl = Duration::from_secs(config.tools.web.cache_ttl_seconds);
     runtime_config.web.rate_limit = Duration::from_millis(config.tools.web.rate_limit_ms);
     runtime_config.document.session_root = Some(PathBuf::from(&config.session.save_dir));
+    runtime_config.dynamic_tools = config.tools.dynamic.clone();
     runtime_config.built_in_tools = config
         .tools
         .builtins

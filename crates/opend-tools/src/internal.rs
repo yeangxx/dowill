@@ -2,15 +2,18 @@
 
 mod web;
 
-use crate::{read_document_tool_schema, DocumentRuntimeConfig, DocumentTool};
+use crate::{
+    read_document_tool_schema, DocumentRuntimeConfig, DocumentTool, DynamicToolPolicy,
+    DynamicToolRegistry, ToolFactory, ToolFactoryInstallRequest,
+};
 use async_trait::async_trait;
 use opend_core::ToolRegistry;
 use opend_credentials::redact_text;
 use opend_protocol::{
-    path_escapes_project_root, ChangeId, CommandOutput, FileChange, McpAdapterConfig,
-    McpServerConfig, MutationApplyRequest, MutationApplyResult, MutationOperation, MutationPreview,
-    PermissionLevel, PluginEntrypoint, PluginManifest, ToolCall, ToolContext, ToolDefinition,
-    ToolResult,
+    path_escapes_project_root, ChangeId, CommandOutput, FileChange, GeneratedToolKind,
+    GeneratedToolRiskLevel, McpAdapterConfig, McpServerConfig, MutationApplyRequest,
+    MutationApplyResult, MutationOperation, MutationPreview, PermissionLevel, PluginEntrypoint,
+    PluginManifest, ToolCall, ToolContext, ToolDefinition, ToolProposal, ToolResult,
 };
 use regex::Regex;
 use serde_json::{json, Value};
@@ -20,12 +23,14 @@ use std::{
     ffi::OsString,
     fs, io,
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 use thiserror::Error;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     process::Command,
+    sync::Mutex as AsyncMutex,
     time,
 };
 
@@ -81,8 +86,14 @@ pub enum ToolsError {
     PluginManifest { path: String, message: String },
     #[error("mcp config error at {path}: {message}")]
     McpConfig { path: String, message: String },
+    #[error("generated tools path error: {0}")]
+    GeneratedToolPath(String),
+    #[error("generated tool validation failed: {0}")]
+    GeneratedToolValidation(String),
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
+    #[error("json error: {0}")]
+    Json(#[from] serde_json::Error),
 }
 
 #[derive(Clone, Debug)]
@@ -243,6 +254,7 @@ pub struct ToolRuntimeConfig {
     pub default_command_timeout: Duration,
     pub denied_command_patterns: Vec<String>,
     pub built_in_tools: BTreeMap<String, bool>,
+    pub dynamic_tools: opend_config::DynamicToolSettings,
     pub web: web::WebRuntimeConfig,
     pub document: DocumentRuntimeConfig,
 }
@@ -265,6 +277,7 @@ impl ToolRuntimeConfig {
                 "format ".to_owned(),
             ],
             built_in_tools: BTreeMap::new(),
+            dynamic_tools: opend_config::DynamicToolSettings::default(),
             web: web::WebRuntimeConfig::default(),
             document: DocumentRuntimeConfig::new(project_root.as_ref()),
         }
@@ -276,6 +289,7 @@ pub struct ProjectToolRegistry {
     built_in: BuiltInToolRegistry,
     plugin_tools: BTreeMap<String, LoadedPluginTool>,
     mcp_servers: BTreeMap<String, LoadedMcpServer>,
+    dynamic_tools: Option<Arc<AsyncMutex<DynamicToolRegistry>>>,
     definitions: BTreeMap<String, ToolDefinition>,
 }
 
@@ -307,6 +321,11 @@ impl ProjectToolRegistry {
             .into_iter()
             .map(|definition| (definition.name.clone(), definition))
             .collect::<BTreeMap<_, _>>();
+        if config.dynamic_tools.enable_dynamic_tool_creation {
+            for definition in dynamic_factory_tool_definitions() {
+                definitions.insert(definition.name.clone(), definition);
+            }
+        }
         let plugin_tools = load_plugin_manifests(built_in.validator.project_root())?;
         for tool in plugin_tools.values() {
             definitions.insert(tool.definition.name.clone(), tool.definition.clone());
@@ -317,10 +336,29 @@ impl ProjectToolRegistry {
                 definitions.insert(definition.name.clone(), definition.clone());
             }
         }
+        let dynamic_policy = DynamicToolPolicy::new(config.dynamic_tools.clone());
+        let dynamic_tools = if dynamic_policy.enabled()
+            && !dynamic_policy
+                .settings
+                .generated_tools_root_path
+                .trim()
+                .is_empty()
+        {
+            DynamicToolRegistry::load(built_in.validator.project_root(), dynamic_policy, true)?
+        } else {
+            None
+        };
+        if let Some(dynamic) = dynamic_tools.as_ref() {
+            for definition in dynamic.list_tools() {
+                definitions.insert(definition.name.clone(), definition);
+            }
+        }
+        let dynamic_tools = dynamic_tools.map(|registry| Arc::new(AsyncMutex::new(registry)));
         Ok(Self {
             built_in,
             plugin_tools,
             mcp_servers,
+            dynamic_tools,
             definitions,
         })
     }
@@ -335,11 +373,27 @@ impl ProjectToolRegistry {
         if self.built_in.definitions.contains_key(name) {
             return self.built_in.execute_named(name, arguments).await;
         }
+        if is_dynamic_factory_tool_name(name) {
+            return self.execute_factory_tool(name, arguments).await;
+        }
         if let Some(tool) = self.plugin_tools.get(name) {
             return ToolResult::fail(format!(
                 "plugin tool execution is not enabled yet: {} from {}",
                 tool.definition.name, tool.plugin_id
             ));
+        }
+        if let Some(dynamic) = self.dynamic_tools.as_ref() {
+            let invocation = {
+                let dynamic = dynamic.lock().await;
+                dynamic.invocation(name)
+            };
+            if let Some((runtime, tool_dir, manifest)) = invocation {
+                let ctx = ToolContext {
+                    session_id: opend_protocol::SessionId::from("dynamic-tool"),
+                    project_root: self.built_in.validator.project_root().display().to_string(),
+                };
+                return runtime.invoke(tool_dir, manifest, ctx, arguments).await;
+            }
         }
         if let Some((server_name, tool_name)) = parse_mcp_tool_name(name) {
             let Some(server) = self.mcp_servers.get(server_name) else {
@@ -355,6 +409,144 @@ impl ProjectToolRegistry {
         }
         ToolResult::fail(format!("Tool not found: {name}"))
     }
+
+    async fn execute_with_context(
+        &self,
+        ctx: ToolContext,
+        name: &str,
+        arguments: Value,
+    ) -> ToolResult {
+        if name.is_empty() {
+            return ToolResult::fail(
+                "tool name is empty - the model response may be malformed. \
+                 This usually means the model provider did not include the function name in its tool call response.",
+            );
+        }
+        if self.built_in.definitions.contains_key(name) {
+            return self.built_in.execute_named(name, arguments).await;
+        }
+        if is_dynamic_factory_tool_name(name) {
+            return self.execute_factory_tool(name, arguments).await;
+        }
+        if let Some(tool) = self.plugin_tools.get(name) {
+            return ToolResult::fail(format!(
+                "plugin tool execution is not enabled yet: {} from {}",
+                tool.definition.name, tool.plugin_id
+            ));
+        }
+        if let Some(dynamic) = self.dynamic_tools.as_ref() {
+            let invocation = {
+                let dynamic = dynamic.lock().await;
+                dynamic.invocation(name)
+            };
+            if let Some((runtime, tool_dir, manifest)) = invocation {
+                return runtime.invoke(tool_dir, manifest, ctx, arguments).await;
+            }
+        }
+        if let Some((server_name, tool_name)) = parse_mcp_tool_name(name) {
+            let Some(server) = self.mcp_servers.get(server_name) else {
+                return ToolResult::fail(format!("MCP server not loaded: {server_name}"));
+            };
+            return call_mcp_tool(
+                &server.config,
+                tool_name,
+                arguments,
+                self.built_in.validator.project_root(),
+            )
+            .await;
+        }
+        ToolResult::fail(format!("Tool not found: {name}"))
+    }
+
+    async fn execute_factory_tool(&self, name: &str, arguments: Value) -> ToolResult {
+        let Some(dynamic) = self.dynamic_tools.as_ref() else {
+            return ToolResult::fail("dynamic tool creation is not configured");
+        };
+        match name {
+            "tool_registry_list" => ToolResult::ok(
+                serde_json::to_string_pretty(
+                    &dynamic
+                        .lock()
+                        .await
+                        .list_tools()
+                        .into_iter()
+                        .map(|tool| {
+                            json!({
+                                "name": tool.name,
+                                "description": tool.description,
+                                "permission_level": tool.permission_level,
+                            })
+                        })
+                        .collect::<Vec<_>>(),
+                )
+                .unwrap_or_else(|_| "[]".to_owned()),
+            ),
+            "tool_discovery_analysis" => {
+                let task = arguments
+                    .get("task_description")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let engine = crate::ToolDiscoveryEngine::new(
+                    self.built_in.list_tools(),
+                    dynamic.lock().await.list_tools(),
+                    self.mcp_servers
+                        .values()
+                        .flat_map(|server| server.tools.values().cloned())
+                        .collect(),
+                );
+                let candidates = engine.discover(task);
+                ToolResult::ok(serde_json::to_string_pretty(&candidates).unwrap_or_default())
+            }
+            "tool_factory_install" => {
+                let request = match parse_tool_factory_install_request(&arguments) {
+                    Ok(request) => request,
+                    Err(error) => return ToolResult::fail(error),
+                };
+                let policy = DynamicToolPolicy::new(self.built_in.config.dynamic_tools.clone());
+                let available_tools = self.definitions.values().cloned().collect();
+                let mut dynamic = dynamic.lock().await;
+                let mut factory = ToolFactory {
+                    registry: &mut dynamic,
+                    policy,
+                    available_tools,
+                };
+                match factory.install(request) {
+                    Ok(result) => ToolResult::ok(
+                        serde_json::to_string_pretty(&json!({
+                            "reuse": result.reuse,
+                            "validation": result.validation,
+                            "manifest": result.manifest,
+                            "registered": result.registered
+                        }))
+                        .unwrap_or_default(),
+                    ),
+                    Err(error) => ToolResult::fail(error.to_string()),
+                }
+            }
+            "tool_registry_invoke" => {
+                let tool_name = arguments
+                    .get("tool_name")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let input = arguments.get("input").cloned().unwrap_or(Value::Null);
+                let ctx = ToolContext {
+                    session_id: opend_protocol::SessionId::from("dynamic-tool"),
+                    project_root: self.built_in.validator.project_root().display().to_string(),
+                };
+                let invocation = {
+                    let dynamic = dynamic.lock().await;
+                    dynamic.invocation(tool_name)
+                };
+                match invocation {
+                    Some((runtime, tool_dir, manifest)) => {
+                        runtime.invoke(tool_dir, manifest, ctx, input).await
+                    }
+                    None => ToolResult::fail(format!("generated tool not found: {tool_name}")),
+                }
+            }
+            _ => ToolResult::fail(format!("Tool not found: {name}")),
+        }
+    }
 }
 
 #[async_trait]
@@ -364,7 +556,8 @@ impl ToolRegistry for ProjectToolRegistry {
     }
 
     async fn execute(&self, _ctx: ToolContext, call: ToolCall) -> ToolResult {
-        self.execute_named(&call.name, call.arguments).await
+        self.execute_with_context(_ctx, &call.name, call.arguments)
+            .await
     }
 }
 
@@ -2502,6 +2695,63 @@ fn core_tool_definitions() -> Vec<ToolDefinition> {
     ]
 }
 
+fn dynamic_factory_tool_definitions() -> Vec<ToolDefinition> {
+    vec![
+        tool_definition(
+            "tool_discovery_analysis",
+            "Analyze existing built-in, generated, and MCP tools before creating any dynamic tool.",
+            PermissionLevel::Read,
+            json!({
+                "type": "object",
+                "properties": {
+                    "task_description": {"type": "string"}
+                },
+                "required": ["task_description"]
+            }),
+        ),
+        tool_definition(
+            "tool_factory_install",
+            "Install a generated tool only after reuse and capability-gap analysis, manifest generation, validation, and registry registration.",
+            PermissionLevel::Execute,
+            json!({
+                "type": "object",
+                "properties": {
+                    "task_description": {"type": "string"},
+                    "tool_name": {"type": "string"},
+                    "version": {"type": "string"},
+                    "tool_kind": {"type": "string", "enum": ["temporary", "persistent"]},
+                    "session_id": {"type": "string"},
+                    "entrypoint": {"type": "string"},
+                    "source_code": {"type": "string"},
+                    "proposal": {"type": "object"},
+                    "input_schema": {"type": "object"},
+                    "output_schema": {"type": "object"}
+                },
+                "required": ["task_description", "tool_name", "version", "tool_kind", "entrypoint", "source_code", "proposal"]
+            }),
+        ),
+        tool_definition(
+            "tool_registry_list",
+            "List registered generated tools from the dynamic tool registry.",
+            PermissionLevel::Read,
+            json!({"type": "object", "properties": {}}),
+        ),
+        tool_definition(
+            "tool_registry_invoke",
+            "Invoke a registered generated tool through the dynamic tool registry.",
+            PermissionLevel::Execute,
+            json!({
+                "type": "object",
+                "properties": {
+                    "tool_name": {"type": "string"},
+                    "input": {"type": "object"}
+                },
+                "required": ["tool_name"]
+            }),
+        ),
+    ]
+}
+
 fn built_in_tool_enabled(config: &ToolRuntimeConfig, name: &str) -> bool {
     config.built_in_tools.get(name).copied().unwrap_or(true)
 }
@@ -2510,6 +2760,101 @@ fn is_core_tool_name(name: &str) -> bool {
     core_tool_definitions()
         .iter()
         .any(|definition| definition.name == name)
+}
+
+fn is_dynamic_factory_tool_name(name: &str) -> bool {
+    matches!(
+        name,
+        "tool_discovery_analysis"
+            | "tool_factory_install"
+            | "tool_registry_list"
+            | "tool_registry_invoke"
+    )
+}
+
+fn parse_tool_factory_install_request(
+    arguments: &Value,
+) -> Result<ToolFactoryInstallRequest, String> {
+    let task_description = required_string(arguments, "task_description")?;
+    let tool_name = required_string(arguments, "tool_name")?;
+    let version = required_string(arguments, "version")?;
+    let entrypoint = required_string(arguments, "entrypoint")?;
+    let source_code = required_string(arguments, "source_code")?;
+    let tool_kind = match required_string(arguments, "tool_kind")?.as_str() {
+        "temporary" => GeneratedToolKind::Temporary,
+        "persistent" => GeneratedToolKind::Persistent,
+        other => return Err(format!("unsupported tool_kind: {other}")),
+    };
+    let proposal_value = arguments
+        .get("proposal")
+        .cloned()
+        .ok_or_else(|| "proposal is required".to_owned())?;
+    let proposal = parse_tool_proposal(proposal_value)?;
+    Ok(ToolFactoryInstallRequest {
+        task_description,
+        proposal,
+        tool_kind,
+        session_id: arguments
+            .get("session_id")
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned),
+        tool_name,
+        version,
+        source_code,
+        entrypoint,
+        input_schema: arguments
+            .get("input_schema")
+            .cloned()
+            .unwrap_or_else(|| json!({"type": "object"})),
+        output_schema: arguments
+            .get("output_schema")
+            .cloned()
+            .unwrap_or_else(|| json!({"type": "object"})),
+    })
+}
+
+fn parse_tool_proposal(value: Value) -> Result<ToolProposal, String> {
+    let risk = value
+        .get("estimated_risk")
+        .and_then(Value::as_str)
+        .unwrap_or("low");
+    let estimated_risk = match risk {
+        "low" => GeneratedToolRiskLevel::Low,
+        "medium" => GeneratedToolRiskLevel::Medium,
+        "high" => GeneratedToolRiskLevel::High,
+        "critical" => GeneratedToolRiskLevel::Critical,
+        other => return Err(format!("unsupported estimated_risk: {other}")),
+    };
+    Ok(ToolProposal {
+        reason: value_string(&value, "reason", "Generated tool"),
+        expected_benefit: value_string(&value, "expected_benefit", ""),
+        why_existing_tools_are_insufficient: value_string(
+            &value,
+            "why_existing_tools_are_insufficient",
+            "",
+        ),
+        expected_reusability: value_string(&value, "expected_reusability", ""),
+        estimated_risk,
+        proposed_category: value_string(&value, "proposed_category", "general"),
+    })
+}
+
+fn value_string(value: &Value, key: &str, default: &str) -> String {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .unwrap_or(default)
+        .to_owned()
+}
+
+fn required_string(arguments: &Value, key: &str) -> Result<String, String> {
+    arguments
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(ToOwned::to_owned)
+        .ok_or_else(|| format!("{key} is required"))
 }
 
 fn tool_definition(

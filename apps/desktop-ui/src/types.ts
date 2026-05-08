@@ -2,6 +2,7 @@ export type PermissionMode = "ask" | "plan" | "auto";
 export type AuthorizationLevel = "auto" | "strict" | "full";
 export type ModelSettingsScope = "global" | "project";
 export type ToolPermissionLevel = "read" | "write" | "execute";
+export type GeneratedToolsLoadMode = "manual" | "validated_only" | "auto_low_risk";
 export type ModelProviderKind =
   | "openai-compatible"
   | "custom-http"
@@ -290,6 +291,25 @@ export interface BuiltInToolSettingsSnapshot {
   tools: BuiltInToolDraft[];
 }
 
+export interface DynamicToolSettingsSnapshot {
+  scope: ModelSettingsScope;
+  config_path: string;
+  global_config_path: string;
+  project_config_path?: string;
+  settings: DynamicToolSettingsDraft;
+}
+
+export interface DynamicToolSettingsDraft {
+  enableDynamicToolCreation: boolean;
+  generatedToolsRootPath: string;
+  generatedToolsLoadMode: GeneratedToolsLoadMode;
+  allowTemporaryTools: boolean;
+  allowPersistentTools: boolean;
+  temporaryToolTTLHours: number;
+  cleanupTemporaryToolsOnExit: boolean;
+  requireValidationBeforeLoad: boolean;
+}
+
 export interface BuiltInToolDraft {
   name: string;
   description: string;
@@ -333,6 +353,12 @@ export interface BuiltInToolSettingsInput {
   scope: ModelSettingsScope;
   session_id?: string;
   tools: BuiltInToolInput[];
+}
+
+export interface DynamicToolSettingsInput {
+  scope: ModelSettingsScope;
+  session_id?: string;
+  settings: DynamicToolSettingsDraft;
 }
 
 export interface BuiltInToolInput {
