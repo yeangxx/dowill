@@ -1704,6 +1704,10 @@ fn classify_tool_call(call: &ToolCall, tools: &[ToolDefinition]) -> PermissionCl
             }
             Action::Read { target }
         }
+        name if name.starts_with("web_") => {
+            let target = web_target_argument(&call.arguments).unwrap_or_else(|| name.to_owned());
+            Action::Read { target }
+        }
         "write_file" | "edit_file" => {
             let path = path_argument(&call.arguments).unwrap_or_default();
             if let Some(risk_reason) = path_risk_reason("write", &path) {
@@ -1803,6 +1807,16 @@ fn path_argument(arguments: &Value) -> Option<String> {
         .get("path")
         .and_then(Value::as_str)
         .or_else(|| arguments.get("cwd").and_then(Value::as_str))
+        .map(ToOwned::to_owned)
+}
+
+fn web_target_argument(arguments: &Value) -> Option<String> {
+    arguments
+        .get("url")
+        .and_then(Value::as_str)
+        .or_else(|| arguments.get("start_url").and_then(Value::as_str))
+        .or_else(|| arguments.get("query").and_then(Value::as_str))
+        .or_else(|| arguments.get("task").and_then(Value::as_str))
         .map(ToOwned::to_owned)
 }
 
@@ -3660,6 +3674,35 @@ mod tests {
         assert!(matches!(mcp.action, Action::Plugin { .. }));
         assert_eq!(mcp.risk, opend_protocol::PermissionRisk::Execute);
         assert!(mcp.reason.unwrap().contains("MCP"));
+    }
+
+    #[test]
+    fn classify_web_tool_calls_as_read() {
+        let tools = vec![ToolDefinition {
+            name: "web_explore".to_owned(),
+            description: "Explore web".to_owned(),
+            parameters_schema: json!({}),
+            permission_level: opend_protocol::PermissionLevel::Read,
+        }];
+
+        let classification = classify_tool_call(
+            &ToolCall {
+                id: ToolCallId::from("call-web"),
+                name: "web_explore".to_owned(),
+                arguments: json!({
+                    "task": "find webhook signature docs",
+                    "start_url": "https://docs.example.com"
+                }),
+            },
+            &tools,
+        );
+
+        assert!(matches!(
+            classification.action,
+            Action::Read { ref target } if target == "https://docs.example.com"
+        ));
+        assert_eq!(classification.risk, opend_protocol::PermissionRisk::Read);
+        assert!(classification.reason.is_none());
     }
 
     #[test]

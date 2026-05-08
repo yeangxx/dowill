@@ -1,5 +1,7 @@
 //! Built-in local tools for OpenD.
 
+mod web;
+
 use async_trait::async_trait;
 use opend_core::ToolRegistry;
 use opend_credentials::redact_text;
@@ -240,6 +242,7 @@ pub struct ToolRuntimeConfig {
     pub default_command_timeout: Duration,
     pub denied_command_patterns: Vec<String>,
     pub built_in_tools: BTreeMap<String, bool>,
+    pub web: web::WebRuntimeConfig,
 }
 
 impl ToolRuntimeConfig {
@@ -260,6 +263,7 @@ impl ToolRuntimeConfig {
                 "format ".to_owned(),
             ],
             built_in_tools: BTreeMap::new(),
+            web: web::WebRuntimeConfig::default(),
         }
     }
 }
@@ -401,6 +405,15 @@ impl BuiltInToolRegistry {
             "edit_file" => self.edit_file(&arguments),
             "apply_patch" => self.apply_patch(&arguments),
             "run_command" => self.run_command(&arguments).await,
+            "web_search" => web::execute_web_search(&self.config.web, &arguments).await,
+            "web_open_page" => web::execute_web_open_page(&self.config.web, &arguments).await,
+            "web_extract_links" => {
+                web::execute_web_extract_links(&self.config.web, &arguments).await
+            }
+            "web_explore" => web::execute_web_explore(&self.config.web, &arguments).await,
+            "web_extract_api_spec" => {
+                web::execute_web_extract_api_spec(&self.config.web, &arguments).await
+            }
             _ => ToolResult::fail(format!("Tool not found: {name}")),
         }
     }
@@ -2366,6 +2379,85 @@ fn core_tool_definitions() -> Vec<ToolDefinition> {
                     "before_hash": {"type": "string"}
                 },
                 "required": ["path", "patch"]
+            }),
+        ),
+        tool_definition(
+            "web_search",
+            "Search the web for candidate pages. Results are candidates only; open pages before citing them.",
+            PermissionLevel::Read,
+            json!({
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Search query."},
+                    "site": {"type": "string", "description": "Optional site/domain restriction."},
+                    "top_k": {"type": "integer", "description": "Maximum number of candidates to return."}
+                },
+                "required": ["query"]
+            }),
+        ),
+        tool_definition(
+            "web_open_page",
+            "Open a web page with static HTTP fetching, parse text, headings, code blocks, tables, links, and documentation signals.",
+            PermissionLevel::Read,
+            json!({
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string", "description": "HTTP or HTTPS URL to open."},
+                    "render_js": {"type": "boolean", "description": "Reserved for browser-backed rendering; true is unsupported in the MVP."},
+                    "timeout_ms": {"type": "integer", "description": "Request timeout in milliseconds."},
+                    "allowed_domains": {"type": "array", "items": {"type": "string"}, "description": "Allowed hostnames or parent domains."},
+                    "max_bytes": {"type": "integer", "description": "Maximum response body size in bytes."}
+                },
+                "required": ["url"]
+            }),
+        ),
+        tool_definition(
+            "web_extract_links",
+            "Open a page and return links, optionally ranked against a task.",
+            PermissionLevel::Read,
+            json!({
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string", "description": "HTTP or HTTPS URL to inspect."},
+                    "task": {"type": "string", "description": "Optional task used for relevance ranking."},
+                    "allowed_domains": {"type": "array", "items": {"type": "string"}, "description": "Allowed hostnames or parent domains."},
+                    "top_k": {"type": "integer", "description": "Maximum number of links to return."}
+                },
+                "required": ["url"]
+            }),
+        ),
+        tool_definition(
+            "web_explore",
+            "Run a controlled web exploration from a URL or search query, with budgets, dedupe, relevance ranking, trace, and source evidence.",
+            PermissionLevel::Read,
+            json!({
+                "type": "object",
+                "properties": {
+                    "task": {"type": "string", "description": "Information goal for the exploration."},
+                    "start_url": {"type": "string", "description": "Optional starting URL."},
+                    "query": {"type": "string", "description": "Optional web search query used when start_url is absent."},
+                    "allowed_domains": {"type": "array", "items": {"type": "string"}, "description": "Allowed hostnames or parent domains."},
+                    "max_depth": {"type": "integer", "description": "Maximum link depth to explore."},
+                    "max_pages": {"type": "integer", "description": "Maximum pages to open."},
+                    "top_k_sources": {"type": "integer", "description": "Maximum source pages to return."},
+                    "timeout_ms": {"type": "integer", "description": "Request timeout in milliseconds."},
+                    "render_js": {"type": "boolean", "description": "Reserved for browser-backed rendering; true is unsupported in the MVP."}
+                },
+                "required": ["task"]
+            }),
+        ),
+        tool_definition(
+            "web_extract_api_spec",
+            "Extract API documentation details from an OpenAPI/Swagger document or an API reference HTML page.",
+            PermissionLevel::Read,
+            json!({
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string", "description": "HTTP or HTTPS URL to an API document or spec."},
+                    "allowed_domains": {"type": "array", "items": {"type": "string"}, "description": "Allowed hostnames or parent domains."},
+                    "timeout_ms": {"type": "integer", "description": "Request timeout in milliseconds."}
+                },
+                "required": ["url"]
             }),
         ),
         tool_definition(
