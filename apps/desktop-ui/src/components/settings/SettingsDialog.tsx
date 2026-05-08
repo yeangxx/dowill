@@ -6,12 +6,16 @@ import {
   useRef,
   useState,
 } from "react";
-import { X, Bot, Settings, Shield, Plug, Info } from "lucide-react";
+import { X, Bot, Settings, Shield, Plug, Info, FolderCog } from "lucide-react";
+import { dynamicToolSettingsSchema } from "../../dynamicToolsSchema";
 import { t } from "../../i18n";
 import type {
   AuthorizationLevel,
   BuiltInToolSettingsInput,
   BuiltInToolSettingsSnapshot,
+  DynamicToolSettingsInput,
+  DynamicToolSettingsSnapshot,
+  DynamicToolSettingsDraft,
   ModelProviderKind,
   ModelSettingsScope,
   ModelVariantDraft,
@@ -26,6 +30,7 @@ import type {
 } from "../../types";
 import {
   Button,
+  Checkbox,
   Dialog,
   IconButton,
   Input,
@@ -138,14 +143,22 @@ interface BuiltInToolsPanelHandle {
   buildInput: () => BuiltInToolSettingsInput;
 }
 
+interface DynamicToolsPanelHandle {
+  buildInput: () => DynamicToolSettingsInput;
+  isValid: () => boolean;
+  getValidationError: () => string;
+}
+
 export interface SettingsSaveInput {
   provider: ProviderSettingsInput;
   builtinTools?: BuiltInToolSettingsInput;
+  dynamicTools?: DynamicToolSettingsInput;
 }
 
 export function SettingsDialog({
   settings,
   builtinTools,
+  dynamicTools,
   scope,
   result,
   testResult,
@@ -157,6 +170,7 @@ export function SettingsDialog({
   locale,
   onScope,
   onSave,
+  onValidateDynamicTools,
   onTest,
   onClose,
   onPermissionModeChange,
@@ -166,6 +180,7 @@ export function SettingsDialog({
 }: {
   settings?: ProviderSettingsSnapshot;
   builtinTools?: BuiltInToolSettingsSnapshot;
+  dynamicTools?: DynamicToolSettingsSnapshot;
   scope: ModelSettingsScope;
   result: string;
   testResult?: ProviderSettingsTestResult;
@@ -177,6 +192,7 @@ export function SettingsDialog({
   locale: LocaleMode;
   onScope: (scope: ModelSettingsScope) => void;
   onSave: (input: SettingsSaveInput) => void;
+  onValidateDynamicTools: (input: DynamicToolSettingsInput) => Promise<void>;
   onTest: (input: ProviderSettingsInput) => void;
   onClose: () => void;
   onPermissionModeChange: (mode: PermissionMode) => void;
@@ -189,11 +205,12 @@ export function SettingsDialog({
   const [maxFileSize, setMaxFileSize] = useState("");
   const modelSettingsRef = useRef<ModelSettingsPanelHandle>(null);
   const builtinToolsRef = useRef<BuiltInToolsPanelHandle>(null);
+  const dynamicToolsRef = useRef<DynamicToolsPanelHandle>(null);
+  const [localSettingsError, setLocalSettingsError] = useState("");
   const parsedMaxFileSize = Number(maxFileSize);
-  const canSaveSettings =
-    Boolean(settings) &&
-    Number.isSafeInteger(parsedMaxFileSize) &&
-    parsedMaxFileSize > 0;
+  const maxFileSizeValid =
+    Number.isSafeInteger(parsedMaxFileSize) && parsedMaxFileSize > 0;
+  const canSaveSettings = Boolean(settings);
 
   useEffect(() => {
     if (testResult) {
@@ -210,7 +227,24 @@ export function SettingsDialog({
   }, [settings?.context?.max_file_size]);
 
   function handleSaveSettings() {
-    if (!settings || !canSaveSettings) return;
+    if (!maxFileSizeValid) {
+      setLocalSettingsError(t("attachmentMaxFileSizeInvalid"));
+      setActiveCategory("general");
+      return;
+    }
+    const currentDynamicToolsValid = dynamicToolsRef.current?.isValid() ?? true;
+    if (!currentDynamicToolsValid) {
+      setLocalSettingsError(
+        dynamicToolsRef.current?.getValidationError() || t("dynamicToolsInvalid"),
+      );
+      setActiveCategory("tools");
+    }
+    const canSaveCurrent =
+      Boolean(settings) &&
+      maxFileSizeValid &&
+      currentDynamicToolsValid;
+    if (!settings || !canSaveCurrent) return;
+    setLocalSettingsError("");
     const input = applyTestResultToInput(
       modelSettingsRef.current?.buildInput() ??
         buildInputFromSnapshot(settings, scope),
@@ -228,6 +262,12 @@ export function SettingsDialog({
               name: tool.name,
               enabled: tool.enabled,
             })),
+          }
+        : undefined,
+      dynamicTools: dynamicTools
+        ? dynamicToolsRef.current?.buildInput() ?? {
+            scope,
+            settings: dynamicTools.settings,
           }
         : undefined,
     });
@@ -264,6 +304,7 @@ export function SettingsDialog({
             variant="primary"
             onClick={handleSaveSettings}
             disabled={!canSaveSettings}
+            loading={busy}
           >
             {t("save")}
           </Button>
@@ -273,9 +314,9 @@ export function SettingsDialog({
         </div>
       </div>
 
-      {(error || result) && (
-        <div className={`settings-banner ${error ? "error" : ""}`}>
-          {error || result}
+      {(error || localSettingsError || result) && (
+        <div className={`settings-banner ${error || localSettingsError ? "error" : ""}`}>
+          {error || localSettingsError || result}
         </div>
       )}
 
@@ -346,6 +387,12 @@ export function SettingsDialog({
               ref={builtinToolsRef}
               settings={builtinTools}
               scope={scope}
+            />
+            <DynamicToolsSettingsPanel
+              ref={dynamicToolsRef}
+              settings={dynamicTools}
+              scope={scope}
+              onValidate={onValidateDynamicTools}
             />
           </div>
           <div
@@ -877,8 +924,7 @@ const BuiltInToolsSettingsPanel = forwardRef<
         <div className="builtin-tool-list">
           {tools.map((tool) => (
             <label key={tool.name} className="builtin-tool-row">
-              <input
-                type="checkbox"
+              <Checkbox
                 checked={tool.enabled}
                 onChange={() => toggleTool(tool.name)}
               />
@@ -898,6 +944,365 @@ const BuiltInToolsSettingsPanel = forwardRef<
     </div>
   );
 });
+
+function formatDynamicToolValidationError(
+  validation: ReturnType<typeof dynamicToolSettingsSchema.safeParse>,
+) {
+  return validation.success
+    ? ""
+    : validation.error.issues
+        .map((issue: { message: string }) =>
+          translateDynamicToolValidationMessage(issue.message),
+        )
+        .join(" ");
+}
+
+function translateDynamicToolValidationMessage(message: string) {
+  if (message === "Generated tools directory is required.") {
+    return t("generatedToolsRootRequired");
+  }
+  if (message === "Enable temporary or persistent tools.") {
+    return t("dynamicToolsKindRequired");
+  }
+  if (message === "Temporary tool TTL must be a positive integer.") {
+    return t("temporaryToolTTLHoursInvalid");
+  }
+  return message;
+}
+
+const DynamicToolsSettingsPanel = forwardRef<
+  DynamicToolsPanelHandle,
+  {
+    settings?: DynamicToolSettingsSnapshot;
+    scope: ModelSettingsScope;
+    onValidate: (input: DynamicToolSettingsInput) => Promise<void>;
+  }
+>(function DynamicToolsSettingsPanel(
+  { settings, scope, onValidate },
+  ref,
+) {
+  const [draft, setDraft] = useState<DynamicToolSettingsDraft>(
+    normalizeDynamicToolSettingsDraft(settings?.settings),
+  );
+  const [ttlHoursDraft, setTtlHoursDraft] = useState(
+    String(normalizeDynamicToolSettingsDraft(settings?.settings).temporaryToolTTLHours),
+  );
+  const [validationResult, setValidationResult] = useState("");
+  const [validationError, setValidationError] = useState("");
+  const [validating, setValidating] = useState(false);
+
+  useEffect(() => {
+    const nextSettings = normalizeDynamicToolSettingsDraft(settings?.settings);
+    setDraft(nextSettings);
+    setTtlHoursDraft(String(nextSettings.temporaryToolTTLHours));
+    setValidationResult("");
+    setValidationError("");
+  }, [settings]);
+
+  const draftForValidation = normalizeDynamicToolDraft(draft, ttlHoursDraft);
+  const validation = dynamicToolSettingsSchema.safeParse(draftForValidation);
+  const error = formatDynamicToolValidationError(validation);
+  const rootConfigured = draft.generatedToolsRootPath.trim().length > 0;
+  const creationStatus = draft.enableDynamicToolCreation
+    ? t("enabled")
+    : t("disabled");
+  const workspaceStatus = rootConfigured ? t("configured") : t("notConfigured");
+
+  function patch(update: Partial<DynamicToolSettingsDraft>) {
+    setDraft((prev) => ({ ...prev, ...update }));
+    setValidationResult("");
+    setValidationError("");
+  }
+
+  function patchTtl(value: string) {
+    setTtlHoursDraft(value);
+    setValidationResult("");
+    setValidationError("");
+  }
+
+  const buildInput = useCallback(
+    (): DynamicToolSettingsInput => ({
+      scope,
+      settings: normalizeDynamicToolDraft(draft, ttlHoursDraft),
+    }),
+    [draft, scope, ttlHoursDraft],
+  );
+
+  const isValid = useCallback(
+    () =>
+      dynamicToolSettingsSchema.safeParse(
+        normalizeDynamicToolDraft(draft, ttlHoursDraft),
+      ).success,
+    [draft, ttlHoursDraft],
+  );
+
+  const getValidationError = useCallback(
+    () =>
+      formatDynamicToolValidationError(
+        dynamicToolSettingsSchema.safeParse(
+          normalizeDynamicToolDraft(draft, ttlHoursDraft),
+        ),
+      ),
+    [draft, ttlHoursDraft],
+  );
+
+  useImperativeHandle(
+    ref,
+    () => ({ buildInput, isValid, getValidationError }),
+    [buildInput, isValid, getValidationError],
+  );
+
+  async function validateWorkspaceRoot() {
+    const nextValidation = dynamicToolSettingsSchema.safeParse(
+      normalizeDynamicToolDraft(draft, ttlHoursDraft),
+    );
+    if (!nextValidation.success) {
+      setValidationResult("");
+      setValidationError(formatDynamicToolValidationError(nextValidation));
+      return;
+    }
+    setValidating(true);
+    setValidationResult("");
+    setValidationError("");
+    try {
+      await onValidate({
+        scope,
+        settings: nextValidation.data,
+      });
+      setValidationResult(t("generatedToolsRootValid"));
+    } catch (error) {
+      setValidationError(
+        error instanceof Error ? error.message : String(error),
+      );
+    } finally {
+      setValidating(false);
+    }
+  }
+
+  return (
+    <div className="settings-panel dynamic-tools-panel">
+      <div className="settings-section-title dynamic-tools-heading">
+        <div>
+          <h2>{t("dynamicTools")}</h2>
+          <span>{t("dynamicToolsSummary")}</span>
+        </div>
+        <span className={`tool-status-pill ${draft.enableDynamicToolCreation ? "enabled" : ""}`}>
+          {creationStatus}
+        </span>
+      </div>
+      {settings ? (
+        <div className="dynamic-tools-layout">
+          <div className="dynamic-tools-status">
+            <div className="dynamic-tools-status-icon">
+              <FolderCog size={18} />
+            </div>
+            <div className="dynamic-tools-status-main">
+              <strong>{workspaceStatus}</strong>
+              <span className="dynamic-tools-path-preview">
+                {rootConfigured
+                  ? draft.generatedToolsRootPath
+                  : t("generatedToolsRootEmpty")}
+              </span>
+              <div className="dynamic-tools-status-meta">
+                <span>{draft.generatedToolsLoadMode}</span>
+                <span>
+                  {draft.requireValidationBeforeLoad
+                    ? t("validationBeforeLoadEnabled")
+                    : t("validationBeforeLoadDisabled")}
+                </span>
+              </div>
+            </div>
+          </div>
+
+          <section className="settings-maintenance-group">
+            <div className="settings-maintenance-group-title">
+              <h3>{t("workspace")}</h3>
+              <span>{settings.config_path}</span>
+            </div>
+            <label className="field settings-wide-field">
+              <span className="field-label">{t("generatedToolsRootPath")}</span>
+              <Input
+                value={draft.generatedToolsRootPath}
+                onChange={(e) => patch({ generatedToolsRootPath: e.target.value })}
+                placeholder="C:\\Users\\you\\.opend\\generated-tools"
+              />
+            </label>
+            <div className="dynamic-tools-action-row">
+              <Button
+                type="button"
+                variant="secondary"
+                size="sm"
+                onClick={() => void validateWorkspaceRoot()}
+                loading={validating}
+              >
+                {t("validateGeneratedToolsRoot")}
+              </Button>
+              <p>{t("validateGeneratedToolsRootHelp")}</p>
+            </div>
+            {(validationError || validationResult) && (
+              <div className={`settings-banner ${validationError ? "error" : ""}`}>
+                {validationError || validationResult}
+              </div>
+            )}
+            <ToggleRow
+              title={t("enableDynamicToolCreation")}
+              description={t("enableDynamicToolCreationHelp")}
+              checked={draft.enableDynamicToolCreation}
+              onChange={(checked) => patch({ enableDynamicToolCreation: checked })}
+            />
+          </section>
+
+          <section className="settings-maintenance-group">
+            <div className="settings-maintenance-group-title">
+              <h3>{t("loadingPolicy")}</h3>
+              <span>{t("loadingPolicyHelp")}</span>
+            </div>
+            <label className="field settings-wide-field">
+              <span className="field-label">{t("generatedToolsLoadMode")}</span>
+              <Select
+                value={draft.generatedToolsLoadMode}
+                onChange={(e) =>
+                  patch({
+                    generatedToolsLoadMode:
+                      e.target.value as DynamicToolSettingsDraft["generatedToolsLoadMode"],
+                  })
+                }
+              >
+                <option value="manual">{t("loadModeManual")}</option>
+                <option value="validated_only">{t("loadModeValidatedOnly")}</option>
+                <option value="auto_low_risk">{t("loadModeAutoLowRisk")}</option>
+              </Select>
+            </label>
+            <ToggleRow
+              title={t("requireValidationBeforeLoad")}
+              description={t("requireValidationBeforeLoadHelp")}
+              checked={draft.requireValidationBeforeLoad}
+              onChange={(checked) => patch({ requireValidationBeforeLoad: checked })}
+            />
+          </section>
+
+          <section className="settings-maintenance-group">
+            <div className="settings-maintenance-group-title">
+              <h3>{t("lifecycle")}</h3>
+              <span>{t("lifecycleHelp")}</span>
+            </div>
+            <div className="dynamic-tools-two-column">
+              <ToggleRow
+                title={t("allowTemporaryTools")}
+                description={t("allowTemporaryToolsHelp")}
+                checked={draft.allowTemporaryTools}
+                onChange={(checked) => patch({ allowTemporaryTools: checked })}
+              />
+              <ToggleRow
+                title={t("allowPersistentTools")}
+                description={t("allowPersistentToolsHelp")}
+                checked={draft.allowPersistentTools}
+                onChange={(checked) => patch({ allowPersistentTools: checked })}
+              />
+            </div>
+            <div className="dynamic-tools-two-column">
+              <label className="field">
+                <span className="field-label">{t("temporaryToolTTLHours")}</span>
+                <Input
+                  type="number"
+                  min={1}
+                  step={1}
+                  value={ttlHoursDraft}
+                  onChange={(e) => patchTtl(e.target.value)}
+                />
+              </label>
+              <ToggleRow
+                title={t("cleanupTemporaryToolsOnExit")}
+                description={t("cleanupTemporaryToolsOnExitHelp")}
+                checked={draft.cleanupTemporaryToolsOnExit}
+                onChange={(checked) =>
+                  patch({ cleanupTemporaryToolsOnExit: checked })
+                }
+              />
+            </div>
+          </section>
+          {error && <div className="settings-banner error">{error}</div>}
+        </div>
+      ) : (
+        <div className="muted">{t("loading")}</div>
+      )}
+    </div>
+  );
+});
+
+function normalizeDynamicToolDraft(
+  draft: DynamicToolSettingsDraft,
+  ttlHoursDraft: string,
+): DynamicToolSettingsDraft {
+  const parsedTtl = Number(ttlHoursDraft);
+  return {
+    ...draft,
+    temporaryToolTTLHours: Number.isSafeInteger(parsedTtl) ? parsedTtl : NaN,
+  };
+}
+
+function normalizeDynamicToolSettingsDraft(
+  settings?: DynamicToolSettingsDraft,
+): DynamicToolSettingsDraft {
+  const defaults = defaultDynamicToolSettings();
+  if (!settings) {
+    return defaults;
+  }
+  const legacySettings = settings as DynamicToolSettingsDraft & {
+    temporaryToolTtlHours?: number;
+  };
+  const ttlHours =
+    Number.isSafeInteger(settings.temporaryToolTTLHours) &&
+    settings.temporaryToolTTLHours > 0
+      ? settings.temporaryToolTTLHours
+      : legacySettings.temporaryToolTtlHours;
+  return {
+    ...defaults,
+    ...settings,
+    temporaryToolTTLHours:
+      Number.isSafeInteger(ttlHours) && Number(ttlHours) > 0
+        ? Number(ttlHours)
+        : defaults.temporaryToolTTLHours,
+  };
+}
+
+function ToggleRow({
+  title,
+  description,
+  checked,
+  onChange,
+}: {
+  title: string;
+  description: string;
+  checked: boolean;
+  onChange: (checked: boolean) => void;
+}) {
+  return (
+    <label className="settings-toggle-row">
+      <span className="settings-toggle-copy">
+        <span className="settings-toggle-title">{title}</span>
+        <span className="settings-toggle-description">{description}</span>
+      </span>
+      <Checkbox
+        checked={checked}
+        onChange={(e) => onChange(e.target.checked)}
+      />
+    </label>
+  );
+}
+
+function defaultDynamicToolSettings(): DynamicToolSettingsDraft {
+  return {
+    enableDynamicToolCreation: false,
+    generatedToolsRootPath: "",
+    generatedToolsLoadMode: "manual",
+    allowTemporaryTools: true,
+    allowPersistentTools: false,
+    temporaryToolTTLHours: 24,
+    cleanupTemporaryToolsOnExit: true,
+    requireValidationBeforeLoad: true,
+  };
+}
 
 function AboutSettingsPanel({
   settings,

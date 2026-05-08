@@ -2,8 +2,8 @@
 
 use chrono::{DateTime, Utc};
 use opend_protocol::{
-    Action, AuthorizationLevel, PermissionDecision, PermissionMode, PermissionRequest,
-    PermissionRisk, PermissionRule, PermissionRuleAction, PermissionRuleEffect,
+    Action, AuthorizationLevel, GeneratedToolsLoadMode, PermissionDecision, PermissionMode,
+    PermissionRequest, PermissionRisk, PermissionRule, PermissionRuleAction, PermissionRuleEffect,
     PermissionRuleScope, ToolDefinition,
 };
 use serde::{Deserialize, Serialize};
@@ -74,6 +74,8 @@ pub struct ToolConfig {
     pub builtins: BTreeMap<String, BuiltInToolConfig>,
     #[serde(default)]
     pub web: WebToolConfig,
+    #[serde(default)]
+    pub dynamic: DynamicToolSettings,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -88,6 +90,57 @@ impl Default for BuiltInToolConfig {
             enabled: default_tool_enabled(),
         }
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DynamicToolSettings {
+    #[serde(default)]
+    pub enable_dynamic_tool_creation: bool,
+    #[serde(default)]
+    pub generated_tools_root_path: String,
+    #[serde(default)]
+    pub generated_tools_load_mode: GeneratedToolsLoadMode,
+    #[serde(default = "default_allow_temporary_tools")]
+    pub allow_temporary_tools: bool,
+    #[serde(default)]
+    pub allow_persistent_tools: bool,
+    #[serde(default = "default_temporary_tool_ttl_hours")]
+    pub temporary_tool_ttl_hours: u64,
+    #[serde(default = "default_cleanup_temporary_tools_on_exit")]
+    pub cleanup_temporary_tools_on_exit: bool,
+    #[serde(default = "default_require_validation_before_load")]
+    pub require_validation_before_load: bool,
+}
+
+impl Default for DynamicToolSettings {
+    fn default() -> Self {
+        Self {
+            enable_dynamic_tool_creation: false,
+            generated_tools_root_path: String::new(),
+            generated_tools_load_mode: GeneratedToolsLoadMode::Manual,
+            allow_temporary_tools: default_allow_temporary_tools(),
+            allow_persistent_tools: false,
+            temporary_tool_ttl_hours: default_temporary_tool_ttl_hours(),
+            cleanup_temporary_tools_on_exit: default_cleanup_temporary_tools_on_exit(),
+            require_validation_before_load: default_require_validation_before_load(),
+        }
+    }
+}
+
+fn default_allow_temporary_tools() -> bool {
+    true
+}
+
+fn default_temporary_tool_ttl_hours() -> u64 {
+    24
+}
+
+fn default_cleanup_temporary_tools_on_exit() -> bool {
+    true
+}
+
+fn default_require_validation_before_load() -> bool {
+    true
 }
 
 fn default_tool_enabled() -> bool {
@@ -1896,6 +1949,43 @@ tools:
         )
         .unwrap();
         assert_eq!(old_config.tools.web.timeout_ms, 15_000);
+    }
+
+    #[test]
+    fn parses_dynamic_tool_settings_with_safe_defaults() {
+        let path = Path::new("config.yaml");
+        let default_config = AppConfig::default();
+        assert!(!default_config.tools.dynamic.enable_dynamic_tool_creation);
+        assert_eq!(
+            default_config.tools.dynamic.generated_tools_load_mode,
+            GeneratedToolsLoadMode::Manual
+        );
+        assert_eq!(default_config.tools.dynamic.temporary_tool_ttl_hours, 24);
+
+        let config = parse_config_text(
+            path,
+            r#"
+tools:
+  dynamic:
+    enable_dynamic_tool_creation: true
+    generated_tools_root_path: C:\tools\generated
+    generated_tools_load_mode: auto_low_risk
+    allow_temporary_tools: true
+    allow_persistent_tools: true
+    temporary_tool_ttl_hours: 12
+    cleanup_temporary_tools_on_exit: true
+    require_validation_before_load: true
+"#,
+        )
+        .unwrap();
+
+        assert!(config.tools.dynamic.enable_dynamic_tool_creation);
+        assert_eq!(
+            config.tools.dynamic.generated_tools_load_mode,
+            GeneratedToolsLoadMode::AutoLowRisk
+        );
+        assert!(config.tools.dynamic.allow_persistent_tools);
+        assert_eq!(config.tools.dynamic.temporary_tool_ttl_hours, 12);
     }
 
     #[test]

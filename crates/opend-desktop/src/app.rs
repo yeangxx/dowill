@@ -11,8 +11,9 @@ use opend_app::{
 };
 use opend_config::{
     diagnose_model_config, evaluate_permission_rules, explain_error_text, load_project_config,
-    AppConfig, ConfigLoader, ErrorDiagnostic, HttpModelTemplate, ModelDiagnosticReport,
-    ModelProviderKind, ModelVariant, ProviderCompatibilityConfig, ToolSchemaCompatibility,
+    AppConfig, ConfigLoader, DynamicToolSettings, ErrorDiagnostic, HttpModelTemplate,
+    ModelDiagnosticReport, ModelProviderKind, ModelVariant, ProviderCompatibilityConfig,
+    ToolSchemaCompatibility,
 };
 use opend_core::{
     permission_decision_record, AgentRuntime, CoreError, CoreResult, EventTransport,
@@ -22,9 +23,10 @@ use opend_credentials::{redact_json, redact_text};
 use opend_model::{ModelEvent, ModelProbeReport, ModelProvider, ModelRequest, ToolSchemaMode};
 use opend_protocol::{
     path_risk_reason, Action, AuthorizationLevel, CheckpointCreatedPayload, CheckpointId,
-    CreateSession, ErrorCode, ErrorEnvelope, ErrorPayload, EventPayload, FileChangePayload,
-    MessageAttachment, MessageRole, MutationApplyRequest, MutationApplyResult, MutationOperation,
-    MutationPreview, PermissionDecision, PermissionLevel, PermissionMode, PermissionRequest,
+    CleanupReport, CreateSession, ErrorCode, ErrorEnvelope, ErrorPayload, EventPayload,
+    FileChangePayload, GeneratedToolsLoadMode, MessageAttachment, MessageRole,
+    MutationApplyRequest, MutationApplyResult, MutationOperation, MutationPreview,
+    PermissionDecision, PermissionLevel, PermissionMode, PermissionRequest,
     PermissionResolvedPayload, PermissionRisk, PermissionRule, PermissionRuleScope, RequestId,
     RunId, RuntimeEvent, RuntimeEventType, SessionId, SessionQuery, TaskPlan, TaskPlanStatus,
     TaskPlanStep,
@@ -33,7 +35,10 @@ use opend_session::{
     CheckpointTrigger, ConfiguredSessionStore, SessionEventDiagnostic, SessionEventLogRepair,
     SessionEventQuery, StageAttachmentInput,
 };
-use opend_tools::{BuiltInToolRegistry, GitService, ProjectToolRegistry};
+use opend_tools::{
+    cleanup_expired_temporary_tools, BuiltInToolRegistry, GeneratedToolsPathValidator, GitService,
+    ProjectToolRegistry,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -332,6 +337,10 @@ pub fn run() {
             update_settings,
             get_provider_settings,
             get_builtin_tool_settings,
+            get_dynamic_tool_settings,
+            save_dynamic_tool_settings,
+            validate_generated_tools_root,
+            cleanup_generated_tools,
             save_provider_settings,
             save_builtin_tool_settings,
             test_provider_settings,
@@ -543,6 +552,60 @@ pub struct BuiltInToolSettingsSnapshot {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DynamicToolSettingsSnapshot {
+    pub scope: ModelSettingsScope,
+    pub config_path: String,
+    pub global_config_path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_config_path: Option<String>,
+    pub settings: DynamicToolSettingsDraft,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DynamicToolSettingsDraft {
+    pub enable_dynamic_tool_creation: bool,
+    pub generated_tools_root_path: String,
+    pub generated_tools_load_mode: GeneratedToolsLoadMode,
+    pub allow_temporary_tools: bool,
+    pub allow_persistent_tools: bool,
+    #[serde(rename = "temporaryToolTTLHours", alias = "temporaryToolTtlHours")]
+    pub temporary_tool_ttl_hours: u64,
+    pub cleanup_temporary_tools_on_exit: bool,
+    pub require_validation_before_load: bool,
+}
+
+impl From<&DynamicToolSettings> for DynamicToolSettingsDraft {
+    fn from(settings: &DynamicToolSettings) -> Self {
+        Self {
+            enable_dynamic_tool_creation: settings.enable_dynamic_tool_creation,
+            generated_tools_root_path: settings.generated_tools_root_path.clone(),
+            generated_tools_load_mode: settings.generated_tools_load_mode,
+            allow_temporary_tools: settings.allow_temporary_tools,
+            allow_persistent_tools: settings.allow_persistent_tools,
+            temporary_tool_ttl_hours: settings.temporary_tool_ttl_hours,
+            cleanup_temporary_tools_on_exit: settings.cleanup_temporary_tools_on_exit,
+            require_validation_before_load: settings.require_validation_before_load,
+        }
+    }
+}
+
+impl From<&DynamicToolSettingsDraft> for DynamicToolSettings {
+    fn from(settings: &DynamicToolSettingsDraft) -> Self {
+        Self {
+            enable_dynamic_tool_creation: settings.enable_dynamic_tool_creation,
+            generated_tools_root_path: settings.generated_tools_root_path.clone(),
+            generated_tools_load_mode: settings.generated_tools_load_mode,
+            allow_temporary_tools: settings.allow_temporary_tools,
+            allow_persistent_tools: settings.allow_persistent_tools,
+            temporary_tool_ttl_hours: settings.temporary_tool_ttl_hours,
+            cleanup_temporary_tools_on_exit: settings.cleanup_temporary_tools_on_exit,
+            require_validation_before_load: settings.require_validation_before_load,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BuiltInToolDraft {
     pub name: String,
     pub description: String,
@@ -612,6 +675,21 @@ pub struct BuiltInToolSettingsInput {
     pub session_id: Option<String>,
     #[serde(default)]
     pub tools: Vec<BuiltInToolInput>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct DynamicToolSettingsInput {
+    pub scope: ModelSettingsScope,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    pub settings: DynamicToolSettingsDraft,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct ValidateGeneratedToolsRootInput {
+    #[serde(default)]
+    pub session_id: Option<String>,
+    pub settings: DynamicToolSettingsDraft,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -1071,6 +1149,46 @@ async fn get_builtin_tool_settings(
 ) -> Result<BuiltInToolSettingsSnapshot, String> {
     state
         .builtin_tool_settings(scope, session_id.as_deref())
+        .map_err(to_error)
+}
+
+#[tauri::command]
+async fn get_dynamic_tool_settings(
+    scope: ModelSettingsScope,
+    session_id: Option<String>,
+    state: State<'_, DesktopState>,
+) -> Result<DynamicToolSettingsSnapshot, String> {
+    state
+        .dynamic_tool_settings(scope, session_id.as_deref())
+        .map_err(to_error)
+}
+
+#[tauri::command]
+async fn save_dynamic_tool_settings(
+    input: DynamicToolSettingsInput,
+    state: State<'_, DesktopState>,
+) -> Result<DesktopAppState, String> {
+    state
+        .save_dynamic_tool_settings(input)
+        .await
+        .map_err(to_error)
+}
+
+#[tauri::command]
+async fn validate_generated_tools_root(
+    input: ValidateGeneratedToolsRootInput,
+    state: State<'_, DesktopState>,
+) -> Result<(), String> {
+    state.validate_generated_tools_root(input).map_err(to_error)
+}
+
+#[tauri::command]
+async fn cleanup_generated_tools(
+    session_id: Option<String>,
+    state: State<'_, DesktopState>,
+) -> Result<CleanupReport, String> {
+    state
+        .cleanup_generated_tools(session_id.as_deref())
         .map_err(to_error)
 }
 
@@ -2165,6 +2283,20 @@ impl DesktopState {
         ))
     }
 
+    fn dynamic_tool_settings(
+        &self,
+        scope: ModelSettingsScope,
+        session_query: Option<&str>,
+    ) -> Result<DynamicToolSettingsSnapshot> {
+        let (_, binding) = self.binding_for_scope(session_query)?;
+        let paths = ConfigLoader::paths(Some(&binding.project_path))?;
+        let path = model_settings_path(&paths, scope)?;
+        let config = load_scoped_config(&path)?;
+        Ok(build_dynamic_tool_settings_snapshot(
+            scope, &paths, &path, &config,
+        ))
+    }
+
     async fn save_provider_settings(
         &self,
         input: ProviderSettingsInput,
@@ -2185,6 +2317,39 @@ impl DesktopState {
         persist_builtin_tool_settings(&binding.project_path, &input)?;
         self.refresh_binding_after_config_write(target_session_id.as_ref(), &binding.project_path)?;
         self.snapshot_for_session(session_query)
+    }
+
+    async fn save_dynamic_tool_settings(
+        &self,
+        input: DynamicToolSettingsInput,
+    ) -> Result<DesktopAppState> {
+        let session_query = input.session_id.as_deref();
+        let (target_session_id, binding) = self.binding_for_scope(session_query)?;
+        let settings = DynamicToolSettings::from(&input.settings);
+        validate_dynamic_tool_settings_for_project(&binding.project_path, &settings)?;
+        persist_dynamic_tool_settings(&binding.project_path, &input)?;
+        self.refresh_binding_after_config_write(target_session_id.as_ref(), &binding.project_path)?;
+        self.snapshot_for_session(session_query)
+    }
+
+    fn validate_generated_tools_root(&self, input: ValidateGeneratedToolsRootInput) -> Result<()> {
+        let (_, binding) = self.binding_for_scope(input.session_id.as_deref())?;
+        let settings = DynamicToolSettings::from(&input.settings);
+        validate_dynamic_tool_settings_for_project(&binding.project_path, &settings)
+    }
+
+    fn cleanup_generated_tools(&self, session_query: Option<&str>) -> Result<CleanupReport> {
+        let (_, binding) = self.binding_for_scope(session_query)?;
+        let settings = binding.config.tools.dynamic;
+        let validator = GeneratedToolsPathValidator::new(
+            &binding.project_path,
+            &settings.generated_tools_root_path,
+            false,
+        )?;
+        Ok(cleanup_expired_temporary_tools(
+            &validator,
+            settings.temporary_tool_ttl_hours,
+        )?)
     }
 
     async fn test_provider_settings(
@@ -3367,6 +3532,24 @@ fn build_builtin_tool_settings_snapshot(
     }
 }
 
+fn build_dynamic_tool_settings_snapshot(
+    scope: ModelSettingsScope,
+    paths: &opend_config::ConfigPaths,
+    config_path: &Path,
+    config: &AppConfig,
+) -> DynamicToolSettingsSnapshot {
+    DynamicToolSettingsSnapshot {
+        scope,
+        config_path: config_path.display().to_string(),
+        global_config_path: paths.global.display().to_string(),
+        project_config_path: paths
+            .project
+            .as_ref()
+            .map(|path| path.display().to_string()),
+        settings: DynamicToolSettingsDraft::from(&config.tools.dynamic),
+    }
+}
+
 fn apply_provider_settings(config: &mut AppConfig, input: &ProviderSettingsInput) {
     if let Some(max_file_size) = input
         .context
@@ -3415,6 +3598,28 @@ fn apply_provider_settings(config: &mut AppConfig, input: &ProviderSettingsInput
     if let Some(tools) = &input.built_in_tools {
         apply_builtin_tool_settings(config, tools);
     }
+}
+
+fn validate_dynamic_tool_settings_for_project(
+    project_path: &Path,
+    settings: &DynamicToolSettings,
+) -> Result<()> {
+    if settings.temporary_tool_ttl_hours == 0 {
+        anyhow::bail!("temporaryToolTTLHours must be greater than zero");
+    }
+    if settings.enable_dynamic_tool_creation
+        && !settings.allow_temporary_tools
+        && !settings.allow_persistent_tools
+    {
+        anyhow::bail!("at least one dynamic tool kind must be enabled");
+    }
+    let requires_root = settings.enable_dynamic_tool_creation
+        || settings.allow_persistent_tools
+        || !settings.generated_tools_root_path.trim().is_empty();
+    if requires_root {
+        GeneratedToolsPathValidator::new(project_path, &settings.generated_tools_root_path, true)?;
+    }
+    Ok(())
 }
 
 fn apply_builtin_tool_settings(config: &mut AppConfig, tools: &[BuiltInToolInput]) {
@@ -3592,6 +3797,21 @@ fn persist_builtin_tool_settings(
         &mut value,
         "tools.builtins",
         builtin_tools_to_json_value(&input.tools),
+    );
+    write_config_value(&path, &value)
+}
+
+fn persist_dynamic_tool_settings(
+    project_path: &Path,
+    input: &DynamicToolSettingsInput,
+) -> Result<()> {
+    let paths = ConfigLoader::paths(Some(project_path))?;
+    let path = model_settings_path(&paths, input.scope)?;
+    let mut value = read_config_value(&path)?;
+    set_nested_value(
+        &mut value,
+        "tools.dynamic",
+        serde_json::to_value(DynamicToolSettings::from(&input.settings))?,
     );
     write_config_value(&path, &value)
 }

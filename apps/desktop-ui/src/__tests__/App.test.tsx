@@ -11,6 +11,7 @@ import { App } from "../App";
 import type { ApiClient } from "../ipc";
 import type {
   BuiltInToolSettingsSnapshot,
+  DynamicToolSettingsSnapshot,
   ProviderSettingsSnapshot,
   RuntimeEvent,
 } from "../types";
@@ -73,6 +74,25 @@ function builtinToolSettingsSnapshot(): BuiltInToolSettingsSnapshot {
   };
 }
 
+function dynamicToolSettingsSnapshot(): DynamicToolSettingsSnapshot {
+  return {
+    scope: "global",
+    config_path: "C:/Users/imyyy/.opend/config.yaml",
+    global_config_path: "C:/Users/imyyy/.opend/config.yaml",
+    project_config_path: "F:/workspace/home/doWill/.opend/config.yaml",
+    settings: {
+      enableDynamicToolCreation: false,
+      generatedToolsRootPath: "",
+      generatedToolsLoadMode: "manual",
+      allowTemporaryTools: true,
+      allowPersistentTools: false,
+      temporaryToolTTLHours: 24,
+      cleanupTemporaryToolsOnExit: true,
+      requireValidationBeforeLoad: true,
+    },
+  };
+}
+
 function createApi(overrides: Partial<ApiClient> = {}): ApiClient {
   return {
     getAppState: vi.fn().mockResolvedValue(appState),
@@ -105,8 +125,13 @@ function createApi(overrides: Partial<ApiClient> = {}): ApiClient {
     getBuiltinToolSettings: vi.fn().mockResolvedValue(
       builtinToolSettingsSnapshot(),
     ),
+    getDynamicToolSettings: vi.fn().mockResolvedValue(
+      dynamicToolSettingsSnapshot(),
+    ),
     saveProviderSettings: vi.fn().mockResolvedValue(appState),
     saveBuiltinToolSettings: vi.fn().mockResolvedValue(appState),
+    validateGeneratedToolsRoot: vi.fn().mockResolvedValue(undefined),
+    saveDynamicToolSettings: vi.fn().mockResolvedValue(appState),
     testProviderSettings: vi.fn().mockResolvedValue("ok"),
     getModelDiagnostics: vi.fn().mockResolvedValue({
       resolved_model: "gpt-test",
@@ -2306,6 +2331,230 @@ describe("App", () => {
     resolveProviders(modelSettingsSnapshot());
     resolveBuiltins(builtinToolSettingsSnapshot());
     await waitFor(() => expect(api.getProviderSettings).toHaveBeenCalled());
+  });
+
+  it("saves dynamic tool settings from the tools panel", async () => {
+    const saveProviderSettings = vi.fn().mockResolvedValue(appState);
+    const validateGeneratedToolsRoot = vi.fn().mockResolvedValue(undefined);
+    const saveDynamicToolSettings = vi.fn().mockResolvedValue(appState);
+    const getDynamicToolSettings = vi
+      .fn()
+      .mockResolvedValue(dynamicToolSettingsSnapshot());
+    const api = createApi({
+      getDynamicToolSettings,
+      saveProviderSettings,
+      validateGeneratedToolsRoot,
+      saveDynamicToolSettings,
+    });
+    render(<App api={api} listenRuntimeEvent={async () => () => undefined} />);
+
+    fireEvent.click(
+      await screen.findByRole("button", { name: /Settings|设置/ }),
+    );
+    const dialog = await screen.findByRole("dialog", { name: /Settings|设置/ });
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: /Built-in Tools|内置工具/ }),
+    );
+
+    const rootInput = await within(dialog).findByLabelText(
+      /Generated tools directory|生成工具目录/,
+    );
+    fireEvent.change(rootInput, {
+      target: { value: "C:\\Users\\imyyy\\.opend\\generated-tools" },
+    });
+    fireEvent.click(
+      within(dialog).getByRole("checkbox", {
+        name: /Enable dynamic tool creation|启用动态工具创建/,
+      }),
+    );
+    fireEvent.click(within(dialog).getByRole("button", { name: /Save|保存/ }));
+
+    await waitFor(() => expect(validateGeneratedToolsRoot).toHaveBeenCalled());
+    await waitFor(() => expect(saveDynamicToolSettings).toHaveBeenCalled());
+    expect(saveDynamicToolSettings).toHaveBeenCalledWith(
+      expect.objectContaining({
+        scope: "global",
+        session_id: "session-1",
+        settings: expect.objectContaining({
+          enableDynamicToolCreation: true,
+          generatedToolsRootPath: "C:\\Users\\imyyy\\.opend\\generated-tools",
+        }),
+      }),
+    );
+  });
+
+  it("validates the generated tools directory from the tools panel", async () => {
+    const validateGeneratedToolsRoot = vi.fn().mockResolvedValue(undefined);
+    const api = createApi({ validateGeneratedToolsRoot });
+    render(<App api={api} listenRuntimeEvent={async () => () => undefined} />);
+
+    fireEvent.click(
+      await screen.findByRole("button", { name: /Settings|设置/ }),
+    );
+    const dialog = await screen.findByRole("dialog", { name: /Settings|设置/ });
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: /Built-in Tools|内置工具/ }),
+    );
+    fireEvent.change(
+      await within(dialog).findByLabelText(
+        /Generated tools directory|生成工具目录/,
+      ),
+      { target: { value: "C:\\Users\\imyyy\\.opend\\generated-tools" } },
+    );
+    fireEvent.click(
+      within(dialog).getByRole("button", {
+        name: /Validate directory|验证目录/,
+      }),
+    );
+
+    await waitFor(() => expect(validateGeneratedToolsRoot).toHaveBeenCalled());
+    expect(validateGeneratedToolsRoot).toHaveBeenCalledWith(
+      expect.objectContaining({
+        generatedToolsRootPath: "C:\\Users\\imyyy\\.opend\\generated-tools",
+      }),
+      "session-1",
+    );
+    expect(
+      await within(dialog).findByText(
+        /Generated tools directory validated|生成工具目录验证通过/,
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it("shows dynamic tool settings save errors in the settings dialog", async () => {
+    const saveProviderSettings = vi.fn().mockResolvedValue(appState);
+    const validateGeneratedToolsRoot = vi
+      .fn()
+      .mockRejectedValue(new Error("generated tools root is not writable"));
+    const saveDynamicToolSettings = vi.fn().mockResolvedValue(appState);
+    const api = createApi({
+      saveProviderSettings,
+      validateGeneratedToolsRoot,
+      saveDynamicToolSettings,
+    });
+    render(<App api={api} listenRuntimeEvent={async () => () => undefined} />);
+
+    fireEvent.click(
+      await screen.findByRole("button", { name: /Settings|设置/ }),
+    );
+    const dialog = await screen.findByRole("dialog", { name: /Settings|设置/ });
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: /Built-in Tools|内置工具/ }),
+    );
+    fireEvent.change(
+      await within(dialog).findByLabelText(
+        /Generated tools directory|生成工具目录/,
+      ),
+      { target: { value: "C:\\Users\\imyyy\\.opend\\generated-tools" } },
+    );
+    fireEvent.click(
+      within(dialog).getByRole("checkbox", {
+        name: /Enable dynamic tool creation|启用动态工具创建/,
+      }),
+    );
+    fireEvent.click(within(dialog).getByRole("button", { name: /Save|保存/ }));
+
+    expect(
+      (await within(dialog).findAllByText(
+        /generated tools root is not writable/,
+      )).length,
+    ).toBeGreaterThan(0);
+    expect(saveProviderSettings).not.toHaveBeenCalled();
+    expect(saveDynamicToolSettings).not.toHaveBeenCalled();
+  });
+
+  it("shows a readable error for invalid dynamic tool TTL", async () => {
+    const saveProviderSettings = vi.fn().mockResolvedValue(appState);
+    const validateGeneratedToolsRoot = vi.fn().mockResolvedValue(undefined);
+    const saveDynamicToolSettings = vi.fn().mockResolvedValue(appState);
+    const api = createApi({
+      saveProviderSettings,
+      validateGeneratedToolsRoot,
+      saveDynamicToolSettings,
+    });
+    render(<App api={api} listenRuntimeEvent={async () => () => undefined} />);
+
+    fireEvent.click(
+      await screen.findByRole("button", { name: /Settings|设置/ }),
+    );
+    const dialog = await screen.findByRole("dialog", { name: /Settings|设置/ });
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: /Built-in Tools|内置工具/ }),
+    );
+
+    const ttlInput = await within(dialog).findByLabelText(
+      /Temporary tool TTL|临时工具 TTL/,
+    );
+    fireEvent.change(ttlInput, { target: { value: "" } });
+    fireEvent.click(within(dialog).getByRole("button", { name: /Save|保存/ }));
+
+    expect(
+      (
+        await within(dialog).findAllByText(
+          /Temporary tool TTL must be an integer greater than 0|临时工具 TTL 必须是大于 0 的整数/,
+        )
+      ).length,
+    ).toBeGreaterThan(0);
+    expect(within(dialog).queryByText(/Expected number, received nan/i)).toBeNull();
+    expect(saveProviderSettings).not.toHaveBeenCalled();
+    expect(validateGeneratedToolsRoot).not.toHaveBeenCalled();
+    expect(saveDynamicToolSettings).not.toHaveBeenCalled();
+  });
+
+  it("normalizes legacy dynamic tool TTL casing from the backend", async () => {
+    const saveProviderSettings = vi.fn().mockResolvedValue(appState);
+    const validateGeneratedToolsRoot = vi.fn().mockResolvedValue(undefined);
+    const saveDynamicToolSettings = vi.fn().mockResolvedValue(appState);
+    const legacySnapshot = dynamicToolSettingsSnapshot();
+    const legacySettings = {
+      ...legacySnapshot.settings,
+      temporaryToolTTLHours: undefined,
+      temporaryToolTtlHours: 24,
+    } as unknown as DynamicToolSettingsSnapshot["settings"];
+    const getDynamicToolSettings = vi.fn().mockResolvedValue({
+      ...legacySnapshot,
+      settings: legacySettings,
+    });
+    const api = createApi({
+      getDynamicToolSettings,
+      saveProviderSettings,
+      validateGeneratedToolsRoot,
+      saveDynamicToolSettings,
+    });
+    render(<App api={api} listenRuntimeEvent={async () => () => undefined} />);
+
+    fireEvent.click(
+      await screen.findByRole("button", { name: /Settings|设置/ }),
+    );
+    const dialog = await screen.findByRole("dialog", { name: /Settings|设置/ });
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: /Built-in Tools|内置工具/ }),
+    );
+
+    expect(
+      await within(dialog).findByLabelText(/Temporary tool TTL|临时工具 TTL/),
+    ).toHaveValue(24);
+    fireEvent.change(
+      await within(dialog).findByLabelText(
+        /Generated tools directory|生成工具目录/,
+      ),
+      { target: { value: "C:\\Users\\imyyy\\.opend\\generated-tools" } },
+    );
+    fireEvent.click(
+      within(dialog).getByRole("checkbox", {
+        name: /Enable dynamic tool creation|启用动态工具创建/,
+      }),
+    );
+    fireEvent.click(within(dialog).getByRole("button", { name: /Save|保存/ }));
+
+    await waitFor(() => expect(saveDynamicToolSettings).toHaveBeenCalled());
+    expect(saveDynamicToolSettings).toHaveBeenCalledWith(
+      expect.objectContaining({
+        settings: expect.objectContaining({
+          temporaryToolTTLHours: 24,
+        }),
+      }),
+    );
   });
 
   it("saves the attachment size limit from settings", async () => {

@@ -25,12 +25,15 @@ import {
   deriveRunTimeline,
   mergeAssistantTurns,
 } from "./runView";
+import { formatError } from "./views";
 import type {
   AgentRunStatus,
   AuthorizationLevel,
   DesktopAppState,
   BuiltInToolSettingsInput,
   BuiltInToolSettingsSnapshot,
+  DynamicToolSettingsSnapshot,
+  DynamicToolSettingsInput,
   FileEntry,
   FileReviewState,
   InspectorTab,
@@ -141,6 +144,28 @@ function fallbackBuiltinToolSettings(
   };
 }
 
+function fallbackDynamicToolSettings(
+  scope: ModelSettingsScope,
+  providerSettings?: ProviderSettingsSnapshot,
+): DynamicToolSettingsSnapshot {
+  return {
+    scope,
+    config_path: providerSettings?.config_path ?? "",
+    global_config_path: providerSettings?.global_config_path ?? "",
+    project_config_path: providerSettings?.project_config_path,
+    settings: {
+      enableDynamicToolCreation: false,
+      generatedToolsRootPath: "",
+      generatedToolsLoadMode: "manual",
+      allowTemporaryTools: true,
+      allowPersistentTools: false,
+      temporaryToolTTLHours: 24,
+      cleanupTemporaryToolsOnExit: true,
+      requireValidationBeforeLoad: true,
+    },
+  };
+}
+
 function fallbackProviderSettings(
   scope: ModelSettingsScope,
   app?: DesktopAppState,
@@ -167,11 +192,13 @@ function primeSettingsDraft(
 ): {
   providers: ProviderSettingsSnapshot;
   builtins: BuiltInToolSettingsSnapshot;
+  dynamicTools: DynamicToolSettingsSnapshot;
 } {
   const providers = fallbackProviderSettings(scope, app, providerSettings);
   return {
     providers,
     builtins: fallbackBuiltinToolSettings(scope, providerSettings ?? providers),
+    dynamicTools: fallbackDynamicToolSettings(scope, providerSettings ?? providers),
   };
 }
 
@@ -352,9 +379,12 @@ export function useWorkbenchController({
     useState<ProviderSettingsSnapshot>();
   const [builtinToolSettings, setBuiltinToolSettings] =
     useState<BuiltInToolSettingsSnapshot>();
+  const [dynamicToolSettings, setDynamicToolSettings] =
+    useState<DynamicToolSettingsSnapshot>();
   const [workbenchModelSettings, setWorkbenchModelSettings] =
     useState<ProviderSettingsSnapshot>();
   const [modelSettingsResult, setModelSettingsResult] = useState("");
+  const [modelSettingsError, setModelSettingsError] = useState("");
   const [modelSettingsTestResult, setModelSettingsTestResult] =
     useState<ProviderSettingsTestResult>();
   const [submittingMessage, setSubmittingMessage] = useState(false);
@@ -1259,12 +1289,14 @@ export function useWorkbenchController({
     );
     setModelSettings(primed.providers);
     setBuiltinToolSettings(primed.builtins);
+    setDynamicToolSettings(primed.dynamicTools);
     void loadModelSettings(modelSettingsScope);
   }
 
   function closeSettingsDialog() {
     setSettingsPageOpen(false);
     setModelSettingsResult("");
+    setModelSettingsError("");
     setModelSettingsTestResult(undefined);
   }
 
@@ -1276,17 +1308,22 @@ export function useWorkbenchController({
     );
     setModelSettings(primed.providers);
     setBuiltinToolSettings(primed.builtins);
+    setDynamicToolSettings(primed.dynamicTools);
     setModelSettingsScope(scope);
     setModelSettingsResult("");
+    setModelSettingsError("");
     setModelSettingsTestResult(undefined);
     try {
       const providers = await api.getProviderSettings(scope, selectedSessionId);
       setModelSettings(providers);
       setBuiltinToolSettings(fallbackBuiltinToolSettings(scope, providers));
+      setDynamicToolSettings(fallbackDynamicToolSettings(scope, providers));
       setModelSettingsScope(scope);
       setModelSettingsResult("");
+      setModelSettingsError("");
       setModelSettingsTestResult(undefined);
       void loadBuiltinToolSettings(scope, providers);
+      void loadDynamicToolSettings(scope, providers);
     } catch (error) {
       dispatch({ type: "set_error", error });
       await explainError(error);
@@ -1310,8 +1347,23 @@ export function useWorkbenchController({
     }
   }
 
+  async function loadDynamicToolSettings(
+    scope: ModelSettingsScope,
+    providerSettings?: ProviderSettingsSnapshot,
+  ) {
+    const fallback = fallbackDynamicToolSettings(scope, providerSettings);
+    setDynamicToolSettings(fallback);
+    try {
+      const tools = await api.getDynamicToolSettings(scope, selectedSessionId);
+      setDynamicToolSettings(tools);
+    } catch {
+      setDynamicToolSettings(fallback);
+    }
+  }
+
   async function saveModelSettings(input: ProviderSettingsInput) {
     await runAction(async () => {
+      setModelSettingsError("");
       const scopedInput = { ...input, session_id: selectedSessionId };
       const app = await api.saveProviderSettings(scopedInput);
       dispatch({ type: "set_app", app });
@@ -1324,12 +1376,29 @@ export function useWorkbenchController({
   }
 
   async function saveSettingsDialog(input: SettingsSaveInput) {
-    await runAction(async () => {
-      const app = await api.saveProviderSettings({
+    dispatch({ type: "set_busy", busy: true });
+    dispatch({ type: "clear_error" });
+    setModelSettingsResult(t("savingState"));
+    setModelSettingsError("");
+    setModelSettingsTestResult(undefined);
+    try {
+      if (input.dynamicTools) {
+        await api.validateGeneratedToolsRoot(
+          input.dynamicTools.settings,
+          selectedSessionId,
+        );
+      }
+      let app = await api.saveProviderSettings({
         ...input.provider,
         built_in_tools: input.builtinTools?.tools,
         session_id: selectedSessionId,
       });
+      if (input.dynamicTools) {
+        app = await api.saveDynamicToolSettings({
+          ...input.dynamicTools,
+          session_id: selectedSessionId,
+        });
+      }
       dispatch({ type: "set_app", app });
       setModelDraft(app.model);
       const providers = await api.getProviderSettings(
@@ -1355,15 +1424,42 @@ export function useWorkbenchController({
             }
           : fallbackBuiltinToolSettings(input.provider.scope, providers),
       );
+      setDynamicToolSettings(
+        input.dynamicTools
+          ? await api.getDynamicToolSettings(
+              input.provider.scope,
+              selectedSessionId,
+            )
+          : fallbackDynamicToolSettings(input.provider.scope, providers),
+      );
       setModelSettingsResult(t("saveState"));
-      setModelSettingsTestResult(undefined);
       void loadBuiltinToolSettings(input.provider.scope, providers);
+      void loadDynamicToolSettings(input.provider.scope, providers);
       await hydrateWorkbenchModelProviders(selectedSessionId);
-    });
+    } catch (error) {
+      const message = formatError(error);
+      setModelSettingsResult("");
+      setModelSettingsError(message);
+      dispatch({ type: "set_error", error });
+      await explainError(error);
+      if (message.toLowerCase().includes("hash")) {
+        dispatch({
+          type: "set_error",
+          error: new Error(`${t("externalChange")} ${message}`),
+        });
+      }
+    } finally {
+      dispatch({ type: "set_busy", busy: false });
+    }
+  }
+
+  async function validateDynamicToolSettings(input: DynamicToolSettingsInput) {
+    await api.validateGeneratedToolsRoot(input.settings, selectedSessionId);
   }
 
   async function testModelSettings(input: ProviderSettingsInput) {
     await runAction(async () => {
+      setModelSettingsError("");
       const result = await api.testProviderSettings({
         ...input,
         session_id: selectedSessionId,
@@ -1903,9 +1999,11 @@ export function useWorkbenchController({
     settingsPageOpen,
     modelSettings,
     builtinToolSettings,
+    dynamicToolSettings,
     workbenchModelSettings,
     modelSettingsScope,
     modelSettingsResult,
+    modelSettingsError,
     modelSettingsTestResult,
     projectRegistry,
     selectedProjectPath,
@@ -1959,6 +2057,7 @@ export function useWorkbenchController({
     loadModelSettings,
     saveModelSettings,
     saveSettingsDialog,
+    validateDynamicToolSettings,
     testModelSettings,
     sendMessage,
     sendAgentAction,
