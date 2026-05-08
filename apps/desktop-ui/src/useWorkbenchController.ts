@@ -356,6 +356,9 @@ export function useWorkbenchController({
     ProjectRegistryEntry[]
   >(() => loadProjectRegistry());
   const [selectedProjectPath, setSelectedProjectPath] = useState("");
+  const [hiddenProjectKeys, setHiddenProjectKeys] = useState<Set<string>>(
+    () => new Set(),
+  );
   const [projectSessionsByPath, setProjectSessionsByPath] = useState<
     Record<string, SessionSummary[]>
   >({});
@@ -933,6 +936,12 @@ export function useWorkbenchController({
     const displayPath = cleanDisplayPath(path);
     const norm = normalizeProjectPath(path);
     const entry = { path: displayPath, updatedAt: new Date().toISOString() };
+    setHiddenProjectKeys((current) => {
+      if (!current.has(norm)) return current;
+      const next = new Set(current);
+      next.delete(norm);
+      return next;
+    });
     setProjectRegistry((current) => {
       const exists = current.some(
         (item) => normalizeProjectPath(item.path) === norm,
@@ -1114,6 +1123,12 @@ export function useWorkbenchController({
 
   function removeProject(path: string) {
     const norm = normalizeProjectPath(path);
+    setHiddenProjectKeys((current) => {
+      if (current.has(norm)) return current;
+      const next = new Set(current);
+      next.add(norm);
+      return next;
+    });
     setProjectRegistry((current) =>
       current.filter((item) => normalizeProjectPath(item.path) !== norm),
     );
@@ -1889,6 +1904,7 @@ export function useWorkbenchController({
     projectRegistry,
     selectedProjectPath,
     setSelectedProjectPath,
+    hiddenProjectKeys,
     projectSessionsByPath,
     sessionRunStatuses,
     globalPendingPermissions,
