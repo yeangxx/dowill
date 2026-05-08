@@ -24,7 +24,7 @@ use opend_protocol::{
     path_risk_reason, Action, AuthorizationLevel, CheckpointCreatedPayload, CheckpointId,
     CreateSession, ErrorCode, ErrorEnvelope, ErrorPayload, EventPayload, FileChangePayload,
     MessageAttachment, MessageRole, MutationApplyRequest, MutationApplyResult, MutationOperation,
-    MutationPreview, PermissionDecision, PermissionMode, PermissionRequest,
+    MutationPreview, PermissionDecision, PermissionLevel, PermissionMode, PermissionRequest,
     PermissionResolvedPayload, PermissionRisk, PermissionRule, PermissionRuleScope, RequestId,
     RunId, RuntimeEvent, RuntimeEventType, SessionId, SessionQuery, TaskPlan, TaskPlanStatus,
     TaskPlanStep,
@@ -331,7 +331,9 @@ pub fn run() {
             get_settings,
             update_settings,
             get_provider_settings,
+            get_builtin_tool_settings,
             save_provider_settings,
+            save_builtin_tool_settings,
             test_provider_settings,
             set_active_model,
             get_model_diagnostics,
@@ -531,6 +533,24 @@ pub struct ProviderSettingsSnapshot {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BuiltInToolSettingsSnapshot {
+    pub scope: ModelSettingsScope,
+    pub config_path: String,
+    pub global_config_path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project_config_path: Option<String>,
+    pub tools: Vec<BuiltInToolDraft>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BuiltInToolDraft {
+    pub name: String,
+    pub description: String,
+    pub permission_level: PermissionLevel,
+    pub enabled: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ContextSettingsDraft {
     pub max_file_size: u64,
 }
@@ -581,6 +601,23 @@ pub struct ProviderSettingsInput {
     pub context: Option<ContextSettingsInput>,
     #[serde(default)]
     pub providers: Vec<ProviderInput>,
+    #[serde(default)]
+    pub built_in_tools: Option<Vec<BuiltInToolInput>>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct BuiltInToolSettingsInput {
+    pub scope: ModelSettingsScope,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub tools: Vec<BuiltInToolInput>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct BuiltInToolInput {
+    pub name: String,
+    pub enabled: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -1027,11 +1064,33 @@ async fn get_provider_settings(
 }
 
 #[tauri::command]
+async fn get_builtin_tool_settings(
+    scope: ModelSettingsScope,
+    session_id: Option<String>,
+    state: State<'_, DesktopState>,
+) -> Result<BuiltInToolSettingsSnapshot, String> {
+    state
+        .builtin_tool_settings(scope, session_id.as_deref())
+        .map_err(to_error)
+}
+
+#[tauri::command]
 async fn save_provider_settings(
     input: ProviderSettingsInput,
     state: State<'_, DesktopState>,
 ) -> Result<DesktopAppState, String> {
     state.save_provider_settings(input).await.map_err(to_error)
+}
+
+#[tauri::command]
+async fn save_builtin_tool_settings(
+    input: BuiltInToolSettingsInput,
+    state: State<'_, DesktopState>,
+) -> Result<DesktopAppState, String> {
+    state
+        .save_builtin_tool_settings(input)
+        .await
+        .map_err(to_error)
 }
 
 #[tauri::command]
@@ -2092,6 +2151,20 @@ impl DesktopState {
         ))
     }
 
+    fn builtin_tool_settings(
+        &self,
+        scope: ModelSettingsScope,
+        session_query: Option<&str>,
+    ) -> Result<BuiltInToolSettingsSnapshot> {
+        let (_, binding) = self.binding_for_scope(session_query)?;
+        let paths = ConfigLoader::paths(Some(&binding.project_path))?;
+        let path = model_settings_path(&paths, scope)?;
+        let config = load_scoped_config(&path)?;
+        Ok(build_builtin_tool_settings_snapshot(
+            scope, &paths, &path, &config,
+        ))
+    }
+
     async fn save_provider_settings(
         &self,
         input: ProviderSettingsInput,
@@ -2099,6 +2172,17 @@ impl DesktopState {
         let session_query = input.session_id.as_deref();
         let (target_session_id, binding) = self.binding_for_scope(session_query)?;
         persist_provider_settings(&binding.project_path, &input)?;
+        self.refresh_binding_after_config_write(target_session_id.as_ref(), &binding.project_path)?;
+        self.snapshot_for_session(session_query)
+    }
+
+    async fn save_builtin_tool_settings(
+        &self,
+        input: BuiltInToolSettingsInput,
+    ) -> Result<DesktopAppState> {
+        let session_query = input.session_id.as_deref();
+        let (target_session_id, binding) = self.binding_for_scope(session_query)?;
+        persist_builtin_tool_settings(&binding.project_path, &input)?;
         self.refresh_binding_after_config_write(target_session_id.as_ref(), &binding.project_path)?;
         self.snapshot_for_session(session_query)
     }
@@ -3252,6 +3336,37 @@ fn build_provider_settings_snapshot(
     }
 }
 
+fn build_builtin_tool_settings_snapshot(
+    scope: ModelSettingsScope,
+    paths: &opend_config::ConfigPaths,
+    config_path: &Path,
+    config: &AppConfig,
+) -> BuiltInToolSettingsSnapshot {
+    BuiltInToolSettingsSnapshot {
+        scope,
+        config_path: config_path.display().to_string(),
+        global_config_path: paths.global.display().to_string(),
+        project_config_path: paths
+            .project
+            .as_ref()
+            .map(|path| path.display().to_string()),
+        tools: opend_tools::core_built_in_tool_definitions()
+            .into_iter()
+            .map(|definition| BuiltInToolDraft {
+                enabled: config
+                    .tools
+                    .builtins
+                    .get(&definition.name)
+                    .map(|tool| tool.enabled)
+                    .unwrap_or(true),
+                name: definition.name,
+                description: definition.description,
+                permission_level: definition.permission_level,
+            })
+            .collect(),
+    }
+}
+
 fn apply_provider_settings(config: &mut AppConfig, input: &ProviderSettingsInput) {
     if let Some(max_file_size) = input
         .context
@@ -3295,6 +3410,31 @@ fn apply_provider_settings(config: &mut AppConfig, input: &ProviderSettingsInput
                 })
                 .collect();
             (provider_input.name.clone(), next)
+        })
+        .collect();
+    if let Some(tools) = &input.built_in_tools {
+        apply_builtin_tool_settings(config, tools);
+    }
+}
+
+fn apply_builtin_tool_settings(config: &mut AppConfig, tools: &[BuiltInToolInput]) {
+    let valid_tools = opend_tools::core_built_in_tool_definitions()
+        .into_iter()
+        .map(|definition| definition.name)
+        .collect::<HashSet<_>>();
+    config.tools.builtins = tools
+        .iter()
+        .filter_map(|tool| {
+            let name = tool.name.trim();
+            if name.is_empty() || !valid_tools.contains(name) {
+                return None;
+            }
+            Some((
+                name.to_owned(),
+                opend_config::BuiltInToolConfig {
+                    enabled: tool.enabled,
+                },
+            ))
         })
         .collect();
 }
@@ -3414,6 +3554,13 @@ fn persist_provider_settings(project_path: &Path, input: &ProviderSettingsInput)
     {
         set_nested_value(&mut value, "context.max_file_size", json!(max_file_size));
     }
+    if let Some(tools) = &input.built_in_tools {
+        set_nested_value(
+            &mut value,
+            "tools.builtins",
+            builtin_tools_to_json_value(tools),
+        );
+    }
     // Remove old-format keys to prevent mixed state on next load
     if let Some(model) = value.get_mut("model").and_then(|m| m.as_object_mut()) {
         for key in [
@@ -3432,6 +3579,39 @@ fn persist_provider_settings(project_path: &Path, input: &ProviderSettingsInput)
         }
     }
     write_config_value(&path, &value)
+}
+
+fn persist_builtin_tool_settings(
+    project_path: &Path,
+    input: &BuiltInToolSettingsInput,
+) -> Result<()> {
+    let paths = ConfigLoader::paths(Some(project_path))?;
+    let path = model_settings_path(&paths, input.scope)?;
+    let mut value = read_config_value(&path)?;
+    set_nested_value(
+        &mut value,
+        "tools.builtins",
+        builtin_tools_to_json_value(&input.tools),
+    );
+    write_config_value(&path, &value)
+}
+
+fn builtin_tools_to_json_value(tools: &[BuiltInToolInput]) -> Value {
+    let valid_tools = opend_tools::core_built_in_tool_definitions()
+        .into_iter()
+        .map(|definition| definition.name)
+        .collect::<HashSet<_>>();
+    let mut tools_map = Map::new();
+    for tool in tools {
+        let name = tool.name.trim();
+        if name.is_empty() || !valid_tools.contains(name) {
+            continue;
+        }
+        let mut tool_value = Map::new();
+        tool_value.insert("enabled".to_owned(), json!(tool.enabled));
+        tools_map.insert(name.to_owned(), Value::Object(tool_value));
+    }
+    Value::Object(tools_map)
 }
 
 fn read_config_value(path: &Path) -> Result<Value> {
@@ -4358,6 +4538,7 @@ context:
                 context: Some(ContextSettingsInput {
                     max_file_size: Some(2_000_000),
                 }),
+                built_in_tools: None,
                 providers: vec![
                     ProviderInput {
                         name: "default".to_owned(),
@@ -4474,6 +4655,7 @@ model:
                 active_provider: Some("missing".to_owned()),
                 active_model: Some("gpt-updated".to_owned()),
                 context: None,
+                built_in_tools: None,
                 providers: vec![ProviderInput {
                     name: "relay".to_owned(),
                     kind: ModelProviderKind::OpenAiCompatible,
@@ -4511,6 +4693,61 @@ model:
         assert!(persisted["model"]["providers"]["relay"]
             .get("compatibility")
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn save_builtin_tool_settings_persists_project_scope() {
+        let project = tempdir().unwrap();
+        let sessions = tempdir().unwrap();
+        let runtime = tempdir().unwrap();
+        let mut config = AppConfig::default();
+        config.session.save_dir = sessions.path().display().to_string();
+        let state = test_state(
+            config,
+            project.path().canonicalize().unwrap(),
+            ConfiguredSessionStore::json(sessions.path()).unwrap(),
+            None,
+            runtime.path(),
+        );
+
+        state
+            .save_builtin_tool_settings(BuiltInToolSettingsInput {
+                scope: ModelSettingsScope::Project,
+                session_id: None,
+                tools: vec![
+                    BuiltInToolInput {
+                        name: "read_file".to_owned(),
+                        enabled: false,
+                    },
+                    BuiltInToolInput {
+                        name: "missing".to_owned(),
+                        enabled: false,
+                    },
+                ],
+            })
+            .await
+            .unwrap();
+        let persisted = serde_yaml::from_str::<Value>(
+            &fs::read_to_string(project.path().join(".opend").join("config.yaml")).unwrap(),
+        )
+        .unwrap();
+        let settings = state
+            .builtin_tool_settings(ModelSettingsScope::Project, None)
+            .unwrap();
+
+        assert_eq!(
+            persisted["tools"]["builtins"]["read_file"]["enabled"],
+            false
+        );
+        assert!(persisted["tools"]["builtins"].get("missing").is_none());
+        assert!(settings
+            .tools
+            .iter()
+            .any(|tool| tool.name == "read_file" && !tool.enabled));
+        assert!(settings
+            .tools
+            .iter()
+            .any(|tool| tool.name == "run_command" && tool.enabled));
     }
 
     #[tokio::test]

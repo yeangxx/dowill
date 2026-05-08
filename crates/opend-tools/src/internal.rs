@@ -239,6 +239,7 @@ pub struct ToolRuntimeConfig {
     pub max_command_output_bytes: usize,
     pub default_command_timeout: Duration,
     pub denied_command_patterns: Vec<String>,
+    pub built_in_tools: BTreeMap<String, bool>,
 }
 
 impl ToolRuntimeConfig {
@@ -258,6 +259,7 @@ impl ToolRuntimeConfig {
                 "del /f /s /q".to_owned(),
                 "format ".to_owned(),
             ],
+            built_in_tools: BTreeMap::new(),
         }
     }
 }
@@ -372,6 +374,7 @@ impl BuiltInToolRegistry {
         let validator = PathValidator::new(&config.project_root, ignore)?;
         let definitions = core_tool_definitions()
             .into_iter()
+            .filter(|definition| built_in_tool_enabled(&config, &definition.name))
             .map(|definition| (definition.name.clone(), definition))
             .collect();
 
@@ -383,6 +386,9 @@ impl BuiltInToolRegistry {
     }
 
     pub async fn execute_named(&self, name: &str, arguments: Value) -> ToolResult {
+        if !built_in_tool_enabled(&self.config, name) && is_core_tool_name(name) {
+            return ToolResult::fail(format!("built-in tool is disabled: {name}"));
+        }
         match name {
             "read_file" => self.read_file(&arguments),
             "list_directory" => self.list_directory(&arguments),
@@ -1196,6 +1202,10 @@ impl BuiltInToolRegistry {
         }
         Ok(path)
     }
+}
+
+pub fn core_built_in_tool_definitions() -> Vec<ToolDefinition> {
+    core_tool_definitions()
 }
 
 #[async_trait]
@@ -2382,6 +2392,16 @@ fn core_tool_definitions() -> Vec<ToolDefinition> {
     ]
 }
 
+fn built_in_tool_enabled(config: &ToolRuntimeConfig, name: &str) -> bool {
+    config.built_in_tools.get(name).copied().unwrap_or(true)
+}
+
+fn is_core_tool_name(name: &str) -> bool {
+    core_tool_definitions()
+        .iter()
+        .any(|definition| definition.name == name)
+}
+
 fn tool_definition(
     name: &str,
     description: &str,
@@ -2431,6 +2451,25 @@ mod tests {
         assert_eq!(variants[0]["type"], "string");
         assert_eq!(variants[1]["type"], "array");
         assert_eq!(variants[1]["items"]["type"], "string");
+    }
+
+    #[tokio::test]
+    async fn disabled_built_in_tools_are_hidden_and_rejected() {
+        let dir = tempdir().unwrap();
+        let mut config = ToolRuntimeConfig::new(dir.path());
+        config.built_in_tools.insert("read_file".to_owned(), false);
+        let registry = BuiltInToolRegistry::new(config).unwrap();
+
+        assert!(!registry
+            .list_tools()
+            .iter()
+            .any(|tool| tool.name == "read_file"));
+        let result = registry
+            .execute_named("read_file", json!({"path": "README.md"}))
+            .await;
+
+        assert!(!result.success);
+        assert!(result.error.unwrap().contains("built-in tool is disabled"));
     }
 
     #[cfg(windows)]

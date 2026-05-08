@@ -110,6 +110,7 @@ export function App({ api = defaultApi, listenRuntimeEvent }: AppProps) {
     closeProjectSwitcher,
     settingsPageOpen,
     modelSettings,
+    builtinToolSettings,
     workbenchModelSettings,
     modelSettingsScope,
     modelSettingsResult,
@@ -163,7 +164,7 @@ export function App({ api = defaultApi, listenRuntimeEvent }: AppProps) {
     openSettingsPage,
     closeSettingsDialog,
     loadModelSettings,
-    saveModelSettings,
+    saveSettingsDialog,
     testModelSettings,
     sendMessage,
     sendAgentAction,
@@ -354,6 +355,7 @@ export function App({ api = defaultApi, listenRuntimeEvent }: AppProps) {
       {settingsPageOpen && (
         <SettingsDialog
           settings={modelSettings}
+          builtinTools={builtinToolSettings}
           scope={modelSettingsScope}
           result={modelSettingsResult}
           testResult={modelSettingsTestResult}
@@ -364,7 +366,7 @@ export function App({ api = defaultApi, listenRuntimeEvent }: AppProps) {
           theme={state.theme}
           locale={locale}
           onScope={(scope) => void loadModelSettings(scope)}
-          onSave={(input) => void saveModelSettings(input)}
+          onSave={(input) => void saveSettingsDialog(input)}
           onTest={(input) => void testModelSettings(input)}
           onClose={closeSettingsDialog}
           onPermissionModeChange={(mode) => void savePermissionMode(mode)}

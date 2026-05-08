@@ -312,6 +312,12 @@ pub fn tool_runtime_config(project_path: &Path, config: &AppConfig) -> ToolRunti
     runtime_config.max_file_size = config.context.max_file_size;
     runtime_config.max_output_lines = config.context.max_output_lines as usize;
     runtime_config.denied_command_patterns = config.permissions.denied_commands.clone();
+    runtime_config.built_in_tools = config
+        .tools
+        .builtins
+        .iter()
+        .map(|(name, tool)| (name.clone(), tool.enabled))
+        .collect();
     runtime_config
 }
 

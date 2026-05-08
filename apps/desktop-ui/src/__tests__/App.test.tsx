@@ -9,7 +9,11 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "../App";
 import type { ApiClient } from "../ipc";
-import type { ProviderSettingsSnapshot, RuntimeEvent } from "../types";
+import type {
+  BuiltInToolSettingsSnapshot,
+  ProviderSettingsSnapshot,
+  RuntimeEvent,
+} from "../types";
 
 const appState = {
   app_name: "OpenD",
@@ -52,6 +56,23 @@ function modelSettingsSnapshot(): ProviderSettingsSnapshot {
   };
 }
 
+function builtinToolSettingsSnapshot(): BuiltInToolSettingsSnapshot {
+  return {
+    scope: "global",
+    config_path: "C:/Users/imyyy/.opend/config.yaml",
+    global_config_path: "C:/Users/imyyy/.opend/config.yaml",
+    project_config_path: "F:/workspace/home/doWill/.opend/config.yaml",
+    tools: [
+      {
+        name: "read_file",
+        description: "Read a UTF-8 file, optionally by line range.",
+        permission_level: "read",
+        enabled: true,
+      },
+    ],
+  };
+}
+
 function createApi(overrides: Partial<ApiClient> = {}): ApiClient {
   return {
     getAppState: vi.fn().mockResolvedValue(appState),
@@ -81,7 +102,11 @@ function createApi(overrides: Partial<ApiClient> = {}): ApiClient {
       .mockResolvedValue({ path: "", content: "", hash: "" }),
     updateSettings: vi.fn().mockResolvedValue(appState),
     getProviderSettings: vi.fn().mockResolvedValue(modelSettingsSnapshot()),
+    getBuiltinToolSettings: vi.fn().mockResolvedValue(
+      builtinToolSettingsSnapshot(),
+    ),
     saveProviderSettings: vi.fn().mockResolvedValue(appState),
+    saveBuiltinToolSettings: vi.fn().mockResolvedValue(appState),
     testProviderSettings: vi.fn().mockResolvedValue("ok"),
     getModelDiagnostics: vi.fn().mockResolvedValue({
       resolved_model: "gpt-test",
@@ -2154,10 +2179,14 @@ describe("App", () => {
     const getProviderSettings = vi
       .fn()
       .mockResolvedValue(modelSettingsSnapshot());
+    const getBuiltinToolSettings = vi
+      .fn()
+      .mockResolvedValue(builtinToolSettingsSnapshot());
     const saveProviderSettings = vi.fn().mockResolvedValue(appState);
     const testProviderSettings = vi.fn().mockResolvedValue("connection ok");
     const api = createApi({
       getProviderSettings,
+      getBuiltinToolSettings,
       saveProviderSettings,
       testProviderSettings,
     });
@@ -2189,6 +2218,41 @@ describe("App", () => {
         scope: "global",
       }),
     );
+  });
+
+  it("keeps the settings dialog usable while builtin tools are still loading", async () => {
+    let resolveProviders!: (value: ProviderSettingsSnapshot) => void;
+    let resolveBuiltins!: (value: BuiltInToolSettingsSnapshot) => void;
+    const providerPromise = new Promise<ProviderSettingsSnapshot>((resolve) => {
+      resolveProviders = resolve;
+    });
+    const builtinPromise = new Promise<BuiltInToolSettingsSnapshot>((resolve) => {
+      resolveBuiltins = resolve;
+    });
+    const api = createApi({
+      getProviderSettings: vi.fn().mockReturnValue(providerPromise),
+      getBuiltinToolSettings: vi.fn().mockReturnValue(builtinPromise),
+    });
+    render(<App api={api} listenRuntimeEvent={async () => () => undefined} />);
+
+    fireEvent.click(
+      await screen.findByRole("button", { name: /Settings|设置/ }),
+    );
+    const dialog = await screen.findByRole("dialog", { name: /Settings|设置/ });
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: /Built-in Tools|内置工具/ }),
+    );
+
+    expect(
+      await within(dialog).findByRole("checkbox", { name: /read_file/ }),
+    ).toBeEnabled();
+    expect(
+      within(dialog).getByRole("button", { name: /Save|保存/ }),
+    ).toBeEnabled();
+
+    resolveProviders(modelSettingsSnapshot());
+    resolveBuiltins(builtinToolSettingsSnapshot());
+    await waitFor(() => expect(api.getProviderSettings).toHaveBeenCalled());
   });
 
   it("saves the attachment size limit from settings", async () => {

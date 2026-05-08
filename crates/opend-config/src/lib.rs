@@ -55,6 +55,8 @@ pub struct AppConfig {
     #[serde(default)]
     pub model: ModelConfig,
     #[serde(default)]
+    pub tools: ToolConfig,
+    #[serde(default)]
     pub permissions: PermissionConfig,
     #[serde(default)]
     pub context: ContextConfig,
@@ -64,6 +66,30 @@ pub struct AppConfig {
     pub hooks: HookConfig,
     #[serde(default)]
     pub agent: AgentConfig,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolConfig {
+    #[serde(default)]
+    pub builtins: BTreeMap<String, BuiltInToolConfig>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BuiltInToolConfig {
+    #[serde(default = "default_tool_enabled")]
+    pub enabled: bool,
+}
+
+impl Default for BuiltInToolConfig {
+    fn default() -> Self {
+        Self {
+            enabled: default_tool_enabled(),
+        }
+    }
+}
+
+fn default_tool_enabled() -> bool {
+    true
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1767,6 +1793,30 @@ context:
         assert_eq!(config.model.active_model.as_deref(), Some("gpt-test"));
         assert_eq!(config.permissions.mode, PermissionMode::Auto);
         assert_eq!(config.context.max_output_lines, 50);
+    }
+
+    #[test]
+    fn parses_builtin_tool_settings() {
+        let path = Path::new("config.yaml");
+        let config = parse_config_text(
+            path,
+            r#"
+tools:
+  builtins:
+    read_file:
+      enabled: false
+"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            config
+                .tools
+                .builtins
+                .get("read_file")
+                .map(|tool| tool.enabled),
+            Some(false)
+        );
     }
 
     #[test]
