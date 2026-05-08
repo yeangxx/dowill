@@ -317,6 +317,7 @@ pub fn tool_runtime_config(project_path: &Path, config: &AppConfig) -> ToolRunti
     runtime_config.web.max_pages = config.tools.web.max_pages;
     runtime_config.web.cache_ttl = Duration::from_secs(config.tools.web.cache_ttl_seconds);
     runtime_config.web.rate_limit = Duration::from_millis(config.tools.web.rate_limit_ms);
+    runtime_config.document.session_root = Some(PathBuf::from(&config.session.save_dir));
     runtime_config.built_in_tools = config
         .tools
         .builtins
@@ -520,6 +521,21 @@ mod tests {
                 .unwrap();
 
         assert_eq!(resolved, override_dir.path().canonicalize().unwrap());
+    }
+
+    #[test]
+    fn tool_runtime_config_exposes_session_root_for_document_attachments() {
+        let project = tempdir().unwrap();
+        let sessions = tempdir().unwrap();
+        let mut config = AppConfig::default();
+        config.session.save_dir = sessions.path().display().to_string();
+
+        let runtime_config = tool_runtime_config(project.path(), &config);
+
+        assert_eq!(
+            runtime_config.document.session_root.as_deref(),
+            Some(sessions.path())
+        );
     }
 
     #[test]
