@@ -11,7 +11,9 @@ import { App } from "../App";
 import type { ApiClient } from "../ipc";
 import type {
   BuiltInToolSettingsSnapshot,
+  CapabilityLibrary,
   DynamicToolSettingsSnapshot,
+  RunCapabilitySummary,
   ProviderSettingsSnapshot,
   RuntimeEvent,
 } from "../types";
@@ -93,6 +95,57 @@ function dynamicToolSettingsSnapshot(): DynamicToolSettingsSnapshot {
   };
 }
 
+function capabilityLibrarySnapshot(): CapabilityLibrary {
+  return {
+    root: "F:/workspace/home/doWill/.opend/capabilities",
+    enabled: false,
+    runtime_mode: "observe",
+    capabilities: [
+      {
+        id: "cap-a",
+        name: "Cap A",
+        capability_type: "skill",
+        status: "draft",
+        trust_level: "untrusted",
+        risk_level: "low",
+        description: "Reads a project-specific format.",
+        tags: [],
+        tools: ["read_file"],
+        active_candidate: true,
+        diagnostics: [],
+      },
+    ],
+    diagnostics: [],
+    evaluation: {
+      total: 1,
+      active_candidates: 1,
+      drafts: 1,
+      verified: 0,
+      trusted: 0,
+      blocked: 0,
+      deprecated: 0,
+      warning_count: 0,
+      error_count: 0,
+    },
+  };
+}
+
+function runCapabilitySummarySnapshot(): RunCapabilitySummary {
+  return {
+    capabilities_enabled: false,
+    runtime_mode: "observe",
+    configured_root: "F:/workspace/home/doWill/.opend/capabilities",
+    loaded_capability_count: 1,
+    active_candidate_count: 1,
+    approval_required: true,
+    sandboxed: true,
+    synthesizer_guard_enabled: true,
+    raw_logs_visible: false,
+    raw_tool_arguments_visible: false,
+    diagnostics: [],
+  };
+}
+
 function createApi(overrides: Partial<ApiClient> = {}): ApiClient {
   return {
     getAppState: vi.fn().mockResolvedValue(appState),
@@ -128,6 +181,69 @@ function createApi(overrides: Partial<ApiClient> = {}): ApiClient {
     getDynamicToolSettings: vi.fn().mockResolvedValue(
       dynamicToolSettingsSnapshot(),
     ),
+    listCapabilities: vi.fn().mockResolvedValue(capabilityLibrarySnapshot()),
+    inspectCapability: vi.fn(),
+    validateCapabilities: vi.fn().mockResolvedValue({
+      root: capabilityLibrarySnapshot().root,
+      valid: true,
+      diagnostics: [],
+      evaluation: capabilityLibrarySnapshot().evaluation,
+    }),
+    promoteCapability: vi.fn().mockResolvedValue({
+      id: "cap-a",
+      status: "verified",
+      trust_level: "verified",
+      library: {
+        ...capabilityLibrarySnapshot(),
+        capabilities: [
+          {
+            ...capabilityLibrarySnapshot().capabilities[0],
+            status: "verified",
+            trust_level: "verified",
+          },
+        ],
+        evaluation: {
+          ...capabilityLibrarySnapshot().evaluation,
+          drafts: 0,
+          verified: 1,
+        },
+      },
+    }),
+    blockCapability: vi.fn().mockResolvedValue({
+      id: "cap-a",
+      status: "blocked",
+      trust_level: "untrusted",
+      library: {
+        ...capabilityLibrarySnapshot(),
+        capabilities: [
+          {
+            ...capabilityLibrarySnapshot().capabilities[0],
+            status: "blocked",
+            trust_level: "untrusted",
+            active_candidate: false,
+          },
+        ],
+        evaluation: {
+          ...capabilityLibrarySnapshot().evaluation,
+          drafts: 0,
+          blocked: 1,
+          active_candidates: 0,
+        },
+      },
+    }),
+    deleteCapabilityDraft: vi.fn().mockResolvedValue({
+      ...capabilityLibrarySnapshot(),
+      capabilities: [],
+      evaluation: {
+        ...capabilityLibrarySnapshot().evaluation,
+        total: 0,
+        active_candidates: 0,
+        drafts: 0,
+      },
+    }),
+    getRunCapabilitySummary: vi
+      .fn()
+      .mockResolvedValue(runCapabilitySummarySnapshot()),
     saveProviderSettings: vi.fn().mockResolvedValue(appState),
     saveBuiltinToolSettings: vi.fn().mockResolvedValue(appState),
     validateGeneratedToolsRoot: vi.fn().mockResolvedValue(undefined),
@@ -3234,6 +3350,69 @@ describe("App", () => {
         /Generated tools directory validated|生成工具目录验证通过/,
       ),
     ).toBeInTheDocument();
+  });
+
+  it("manages capabilities from the settings capability library", async () => {
+    const listCapabilities = vi.fn().mockResolvedValue(capabilityLibrarySnapshot());
+    const validateCapabilities = vi.fn().mockResolvedValue({
+      root: capabilityLibrarySnapshot().root,
+      valid: true,
+      diagnostics: [],
+      evaluation: capabilityLibrarySnapshot().evaluation,
+    });
+    const promoteCapability = vi.fn().mockResolvedValue({
+      id: "cap-a",
+      status: "verified",
+      trust_level: "verified",
+      library: {
+        ...capabilityLibrarySnapshot(),
+        capabilities: [
+          {
+            ...capabilityLibrarySnapshot().capabilities[0],
+            status: "verified",
+            trust_level: "verified",
+          },
+        ],
+      },
+    });
+    const api = createApi({
+      listCapabilities,
+      validateCapabilities,
+      promoteCapability,
+    });
+    render(<App api={api} listenRuntimeEvent={async () => () => undefined} />);
+
+    fireEvent.click(
+      await screen.findByRole("button", { name: /Settings|设置/ }),
+    );
+    const dialog = await screen.findByRole("dialog", { name: /Settings|设置/ });
+    fireEvent.click(
+      within(dialog).getByRole("button", {
+        name: /Capability Library|能力库/,
+      }),
+    );
+
+    expect((await within(dialog).findAllByText("Cap A")).length).toBeGreaterThan(0);
+    fireEvent.click(
+      within(dialog).getByRole("button", {
+        name: /Validate capabilities|验证能力/,
+      }),
+    );
+    await waitFor(() => expect(validateCapabilities).toHaveBeenCalledWith("session-1"));
+    fireEvent.click(
+      within(dialog).getByRole("button", {
+        name: /Promote to verified|晋级为已验证/,
+      }),
+    );
+
+    await waitFor(() =>
+      expect(promoteCapability).toHaveBeenCalledWith(
+        "cap-a",
+        true,
+        false,
+        "session-1",
+      ),
+    );
   });
 
   it("shows dynamic tool settings save errors in the settings dialog", async () => {

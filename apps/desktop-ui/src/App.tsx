@@ -50,6 +50,24 @@ function bindSessionApi(
       api.getSessionHistory(requestedSessionId ?? sessionId, eventTail),
     sendMessage: (message: string, attachments = [], requestedSessionId?: string) =>
       api.sendMessage(message, attachments, requestedSessionId ?? sessionId),
+    listCapabilities: (requestedSessionId?: string) =>
+      api.listCapabilities(requestedSessionId ?? sessionId),
+    inspectCapability: (id: string, requestedSessionId?: string) =>
+      api.inspectCapability(id, requestedSessionId ?? sessionId),
+    validateCapabilities: (requestedSessionId?: string) =>
+      api.validateCapabilities(requestedSessionId ?? sessionId),
+    promoteCapability: (
+      id: string,
+      confirm: boolean,
+      trusted = false,
+      requestedSessionId?: string,
+    ) => api.promoteCapability(id, confirm, trusted, requestedSessionId ?? sessionId),
+    blockCapability: (id: string, requestedSessionId?: string) =>
+      api.blockCapability(id, requestedSessionId ?? sessionId),
+    deleteCapabilityDraft: (id: string, requestedSessionId?: string) =>
+      api.deleteCapabilityDraft(id, requestedSessionId ?? sessionId),
+    getRunCapabilitySummary: (requestedSessionId?: string) =>
+      api.getRunCapabilitySummary(requestedSessionId ?? sessionId),
     readFile: (path: string) => api.readFile(path, sessionId),
     previewMutation: (request) => api.previewMutation(request, sessionId),
     applyMutation: (request) => api.applyMutation(request, sessionId),
@@ -112,6 +130,8 @@ export function App({ api = defaultApi, listenRuntimeEvent }: AppProps) {
     modelSettings,
     builtinToolSettings,
     dynamicToolSettings,
+    capabilityLibrary,
+    runCapabilitySummary,
     workbenchModelSettings,
     modelSettingsScope,
     modelSettingsResult,
@@ -172,6 +192,11 @@ export function App({ api = defaultApi, listenRuntimeEvent }: AppProps) {
     loadModelSettings,
     saveSettingsDialog,
     validateDynamicToolSettings,
+    refreshCapabilityLibrary,
+    validateCapabilities,
+    promoteCapability,
+    blockCapability,
+    deleteCapabilityDraft,
     testModelSettings,
     sendMessage,
     sendAgentAction,
@@ -368,6 +393,8 @@ export function App({ api = defaultApi, listenRuntimeEvent }: AppProps) {
           settings={modelSettings}
           builtinTools={builtinToolSettings}
           dynamicTools={dynamicToolSettings}
+          capabilityLibrary={capabilityLibrary}
+          runCapabilitySummary={runCapabilitySummary}
           scope={modelSettingsScope}
           result={modelSettingsResult}
           testResult={modelSettingsTestResult}
@@ -380,6 +407,11 @@ export function App({ api = defaultApi, listenRuntimeEvent }: AppProps) {
           onScope={(scope) => void loadModelSettings(scope)}
           onSave={(input) => void saveSettingsDialog(input)}
           onValidateDynamicTools={validateDynamicToolSettings}
+          onRefreshCapabilities={refreshCapabilityLibrary}
+          onValidateCapabilities={validateCapabilities}
+          onPromoteCapability={promoteCapability}
+          onBlockCapability={blockCapability}
+          onDeleteCapabilityDraft={deleteCapabilityDraft}
           onTest={(input) => void testModelSettings(input)}
           onClose={closeSettingsDialog}
           onPermissionModeChange={(mode) => void savePermissionMode(mode)}

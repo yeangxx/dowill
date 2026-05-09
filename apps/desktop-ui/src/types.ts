@@ -76,6 +76,51 @@ export type RunActivityStatus =
   | "cancelled";
 export type RunActivityVisibility = "user" | "summary" | "debug";
 export type VerificationStatus = "passed" | "failed" | "unknown";
+export type RequestControlPrimaryGoal =
+  | "modify"
+  | "understand"
+  | "answer"
+  | "extend";
+
+export interface RequestControlPreview {
+  primary_goal: RequestControlPrimaryGoal;
+  target_kind: string;
+  target: string;
+  constraints: string[];
+  missing_context: string[];
+  next_action: string;
+  allow_dynamic_tool: boolean;
+  done_when: string;
+  confidence: number;
+  dynamic_tool_registered: boolean;
+  dynamic_tool_enabled: boolean;
+  dynamic_tool_eligible: boolean;
+  capability_gap?: boolean;
+  needs_web_research?: boolean;
+  needs_skill_draft?: boolean;
+  needs_tool_draft?: boolean;
+  dynamic_tool_config_disabled?: boolean;
+  execution_graph_triggered?: boolean;
+  execution_graph_reasons?: string[];
+  execution_graph_status?: string;
+  execution_graph_current_node?: string;
+  execution_graph_nodes?: string[];
+  execution_graph_evidence_count?: number;
+  execution_graph_draft_count?: number;
+  execution_graph_blocker_count?: number;
+  code_step_runner_triggered?: boolean;
+  code_step_runner_reasons?: string[];
+  code_step_runner_status?: string;
+  code_step_runner_current_stage?: string;
+  code_step_runner_completed_steps?: number;
+  code_step_runner_evidence_count?: number;
+  code_step_runner_file_change_count?: number;
+  code_step_runner_test_result_count?: number;
+  code_step_runner_continuations_left?: number;
+  exposed_tools: string[];
+  hidden_dynamic_tools: string[];
+  unknowns: string[];
+}
 
 export interface DesktopAppState {
   app_name: string;
@@ -344,6 +389,89 @@ export interface DynamicToolSettingsSnapshot {
   global_config_path: string;
   project_config_path?: string;
   settings: DynamicToolSettingsDraft;
+}
+
+export type CapabilityStatus =
+  | "draft"
+  | "verified"
+  | "trusted"
+  | "blocked"
+  | "deprecated";
+
+export interface CapabilityLibrary {
+  root?: string;
+  enabled: boolean;
+  runtime_mode: string;
+  capabilities: CapabilitySummary[];
+  diagnostics: CapabilityDiagnostic[];
+  evaluation: CapabilityEvaluation;
+}
+
+export interface CapabilitySummary {
+  id: string;
+  name: string;
+  capability_type: string;
+  status: CapabilityStatus;
+  trust_level: string;
+  risk_level: string;
+  version?: string;
+  description?: string;
+  tags: string[];
+  tools: string[];
+  active_candidate: boolean;
+  diagnostics: CapabilityDiagnostic[];
+}
+
+export interface CapabilityDiagnostic {
+  severity: "warning" | "error";
+  capability_id?: string;
+  source?: string;
+  message: string;
+}
+
+export interface CapabilityEvaluation {
+  total: number;
+  active_candidates: number;
+  drafts: number;
+  verified: number;
+  trusted: number;
+  blocked: number;
+  deprecated: number;
+  warning_count: number;
+  error_count: number;
+}
+
+export interface CapabilityInspection {
+  capability: CapabilitySummary;
+  manifest: unknown;
+}
+
+export interface CapabilityValidation {
+  root?: string;
+  valid: boolean;
+  diagnostics: CapabilityDiagnostic[];
+  evaluation: CapabilityEvaluation;
+}
+
+export interface CapabilityMutationResult {
+  id: string;
+  status: CapabilityStatus;
+  trust_level: string;
+  library: CapabilityLibrary;
+}
+
+export interface RunCapabilitySummary {
+  capabilities_enabled: boolean;
+  runtime_mode: string;
+  configured_root?: string;
+  loaded_capability_count: number;
+  active_candidate_count: number;
+  approval_required: boolean;
+  sandboxed: boolean;
+  synthesizer_guard_enabled: boolean;
+  raw_logs_visible: boolean;
+  raw_tool_arguments_visible: boolean;
+  diagnostics: CapabilityDiagnostic[];
 }
 
 export interface DynamicToolSettingsDraft {

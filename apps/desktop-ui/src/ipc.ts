@@ -2,6 +2,10 @@ import { invoke } from "@tauri-apps/api/core";
 import type {
   AuthorizationLevel,
   AttachmentInput,
+  CapabilityInspection,
+  CapabilityLibrary,
+  CapabilityMutationResult,
+  CapabilityValidation,
   DesktopAppState,
   DiffPreview,
   FileContent,
@@ -28,6 +32,8 @@ import type {
   MutationApplyResult,
   MutationPreview,
   PermissionMode,
+  RequestControlPreview,
+  RunCapabilitySummary,
   SessionSnapshot,
   SessionSummary,
   TaskPlan,
@@ -82,6 +88,38 @@ export const api = {
   ) =>
     invokeTauri<void>("send_message", {
       input: { message, attachments, session_id: sessionId },
+    }),
+  previewRequestControl: (message: string, sessionId?: string) =>
+    invokeTauri<RequestControlPreview>("preview_request_control", {
+      input: { message, session_id: sessionId },
+    }),
+  listCapabilities: (sessionId?: string) =>
+    invokeTauri<CapabilityLibrary>("list_capabilities", {
+      input: { session_id: sessionId },
+    }),
+  inspectCapability: (id: string, sessionId?: string) =>
+    invokeTauri<CapabilityInspection>("inspect_capability", {
+      input: { id, session_id: sessionId },
+    }),
+  validateCapabilities: (sessionId?: string) =>
+    invokeTauri<CapabilityValidation>("validate_capabilities", {
+      input: { session_id: sessionId },
+    }),
+  promoteCapability: (id: string, confirm: boolean, trusted = false, sessionId?: string) =>
+    invokeTauri<CapabilityMutationResult>("promote_capability", {
+      input: { id, confirm, trusted, session_id: sessionId },
+    }),
+  blockCapability: (id: string, sessionId?: string) =>
+    invokeTauri<CapabilityMutationResult>("block_capability", {
+      input: { id, session_id: sessionId },
+    }),
+  deleteCapabilityDraft: (id: string, sessionId?: string) =>
+    invokeTauri<CapabilityLibrary>("delete_capability_draft", {
+      input: { id, session_id: sessionId },
+    }),
+  getRunCapabilitySummary: (sessionId?: string) =>
+    invokeTauri<RunCapabilitySummary>("get_run_capability_summary", {
+      input: { session_id: sessionId },
     }),
   newSession: () => invokeTauri<string>("new_session"),
   resumeSession: (id: string) => invokeTauri<string>("resume_session", { id }),

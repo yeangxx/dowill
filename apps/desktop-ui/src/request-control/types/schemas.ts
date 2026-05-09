@@ -151,6 +151,47 @@ export const capabilityDescriptorSchema = z.object({
 
 export type CapabilityDescriptor = z.infer<typeof capabilityDescriptorSchema>;
 
+export const backendTaskPreviewSchema = z.object({
+  primaryGoal: z.enum(["modify", "understand", "answer", "extend"]),
+  target: z.string().optional(),
+  targetKind: z.string().optional(),
+  constraints: z.array(z.string()).default([]),
+  missingContext: z.array(z.string()).default([]),
+  nextAction: z.string().optional(),
+  allowDynamicTool: z.boolean().default(false),
+  doneWhen: z.string().optional(),
+  dynamicToolRegistered: z.boolean().default(false),
+  dynamicToolEnabled: z.boolean().default(false),
+  dynamicToolEligible: z.boolean().default(false),
+  capabilityGap: z.boolean().default(false),
+  needsWebResearch: z.boolean().default(false),
+  needsSkillDraft: z.boolean().default(false),
+  needsToolDraft: z.boolean().default(false),
+  dynamicToolConfigDisabled: z.boolean().default(false),
+  executionGraphTriggered: z.boolean().default(false),
+  executionGraphReasons: z.array(z.string()).default([]),
+  executionGraphStatus: z.string().optional(),
+  executionGraphCurrentNode: z.string().optional(),
+  executionGraphNodes: z.array(z.string()).default([]),
+  executionGraphEvidenceCount: z.number().int().nonnegative().default(0),
+  executionGraphDraftCount: z.number().int().nonnegative().default(0),
+  executionGraphBlockerCount: z.number().int().nonnegative().default(0),
+  codeStepRunnerTriggered: z.boolean().default(false),
+  codeStepRunnerReasons: z.array(z.string()).default([]),
+  codeStepRunnerStatus: z.string().optional(),
+  codeStepRunnerCurrentStage: z.string().optional(),
+  codeStepRunnerCompletedSteps: z.number().int().nonnegative().default(0),
+  codeStepRunnerEvidenceCount: z.number().int().nonnegative().default(0),
+  codeStepRunnerFileChangeCount: z.number().int().nonnegative().default(0),
+  codeStepRunnerTestResultCount: z.number().int().nonnegative().default(0),
+  codeStepRunnerContinuationsLeft: z.number().int().nonnegative().default(0),
+  exposedTools: z.array(z.string()).default([]),
+  hiddenDynamicTools: z.array(z.string()).default([]),
+  unknowns: z.array(z.string()).default([]),
+});
+
+export type BackendTaskPreview = z.infer<typeof backendTaskPreviewSchema>;
+
 export const requestContextSchema = z.object({
   projectOpen: z.boolean().default(false),
   projectPath: z.string().optional(),
@@ -172,6 +213,7 @@ export const requestContextSchema = z.object({
       maxCreationRisk: z.enum(["low", "medium", "high"]).default("medium"),
     })
     .default({}),
+  backendPreview: backendTaskPreviewSchema.optional(),
 });
 
 export type RequestContext = z.infer<typeof requestContextSchema>;
@@ -365,4 +407,3 @@ export const routedTaskSchema = z.object({
 });
 
 export type RoutedTask = z.infer<typeof routedTaskSchema>;
-

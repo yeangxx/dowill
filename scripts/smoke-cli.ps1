@@ -82,7 +82,7 @@ try {
         Invoke-Step "Doctor without credentials" {
             $Output = Invoke-Opend --project $Project doctor
             Assert-Contains $Output "session_store=ok" "doctor"
-            Assert-Contains $Output "credential.openai-compatible=" "doctor"
+            Assert-Contains $Output "credential.openai-responses=" "doctor"
 
             $JsonOutput = Invoke-Opend --json --project $Project doctor
             $Doctor = $JsonOutput | ConvertFrom-Json
@@ -95,8 +95,8 @@ try {
         }
 
         Invoke-Step "Config get" {
-            $Output = Invoke-Opend --project $Project config get model.default
-            Assert-Contains $Output "model.default=" "config get"
+            $Output = Invoke-Opend --project $Project config get model.active_model
+            Assert-Contains $Output "model.active_model=" "config get"
         }
 
         Invoke-Step "Credential status" {

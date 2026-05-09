@@ -12,7 +12,7 @@ impl DynamicToolPolicy {
     }
 
     pub fn enabled(&self) -> bool {
-        self.settings.enable_dynamic_tool_creation || self.settings.allow_persistent_tools
+        self.settings.enable_dynamic_tool_creation
     }
 
     pub fn can_create_kind(&self, kind: GeneratedToolKind) -> bool {
@@ -26,6 +26,9 @@ impl DynamicToolPolicy {
     }
 
     pub fn can_load_kind(&self, kind: GeneratedToolKind) -> bool {
+        if !self.settings.enable_dynamic_tool_creation {
+            return false;
+        }
         match kind {
             GeneratedToolKind::Temporary => self.settings.allow_temporary_tools,
             GeneratedToolKind::Persistent => self.settings.allow_persistent_tools,
@@ -33,6 +36,9 @@ impl DynamicToolPolicy {
     }
 
     pub fn can_auto_load(&self, risk: GeneratedToolRiskLevel, validation_passed: bool) -> bool {
+        if !self.settings.enable_dynamic_tool_creation {
+            return false;
+        }
         if self.settings.require_validation_before_load && !validation_passed {
             return false;
         }
@@ -49,6 +55,9 @@ impl DynamicToolPolicy {
 
     pub fn can_register(&self, risk: GeneratedToolRiskLevel, validation_passed: bool) -> bool {
         if risk == GeneratedToolRiskLevel::Critical {
+            return false;
+        }
+        if !self.settings.enable_dynamic_tool_creation {
             return false;
         }
         if self.settings.require_validation_before_load && !validation_passed {

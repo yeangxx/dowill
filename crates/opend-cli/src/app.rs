@@ -1,8 +1,9 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use opend_app::{
-    action_summary, build_model_provider as build_shared_model_provider, cli_error_envelope,
-    context_assembler_options, cost_ledger, credential_source as shared_credential_source,
+    action_summary, build_model_provider as build_shared_model_provider, capability_runtime_config,
+    cli_error_envelope, context_assembler_options, cost_ledger,
+    credential_source as shared_credential_source, dynamic_tool_policy_input,
     parse_config_cli_value, session_store as build_session_store, set_nested_value,
     tool_runtime_config, CredentialScopeMode,
 };
@@ -11,8 +12,10 @@ use opend_config::{
     ErrorDiagnostic, ModelDiagnosticReport,
 };
 use opend_core::{
-    compact_session_summary, AgentRuntime, CoreResult, EventTransport, PermissionEngine,
-    PermissionResolution, RunAgentRequest, RuntimeConfig, ToolRegistry,
+    compact_session_summary, promotion_allowed, validate_capability_report, AgentRuntime,
+    CapabilityLoadReport, CapabilityPromotionDecision, CapabilityStatus, CapabilityTrustLevel,
+    CoreResult, EventTransport, FileCapabilityRegistry, PermissionEngine, PermissionResolution,
+    RunAgentRequest, RuntimeConfig, ToolRegistry,
 };
 use opend_credentials::{
     redact_text, resolve_credential, Credential, CredentialScope, CredentialStore,
@@ -161,6 +164,10 @@ enum Command {
         #[command(subcommand)]
         action: PlanCommand,
     },
+    Capabilities {
+        #[command(subcommand)]
+        action: CapabilitiesCommand,
+    },
     Doctor {
         #[arg(long)]
         last_error: bool,
@@ -243,6 +250,29 @@ enum PlanCommand {
         #[arg(long)]
         session: Option<String>,
     },
+}
+
+#[derive(Debug, Subcommand)]
+enum CapabilitiesCommand {
+    List,
+    Validate,
+    Inspect {
+        id: String,
+    },
+    Drafts,
+    Promote {
+        id: String,
+        #[arg(long)]
+        trusted: bool,
+        #[arg(long)]
+        confirm: bool,
+    },
+    Block {
+        id: String,
+        #[arg(long, default_value = "blocked by user")]
+        reason: String,
+    },
+    Evals,
 }
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
@@ -422,6 +452,9 @@ async fn run_cli(cli: Cli) -> Result<()> {
         Some(Command::Plan { action }) => {
             handle_plan_command(&project_path, &config, action, json_output).await
         }
+        Some(Command::Capabilities { action }) => {
+            handle_capabilities_command(&project_path, &config, action, json_output).await
+        }
         Some(Command::Doctor { last_error }) => {
             handle_doctor_command(&project_path, &config, last_error, json_output).await
         }
@@ -493,6 +526,8 @@ async fn run_noninteractive(
             max_tokens: Some(resolved_model.max_tokens),
             cost_ledger: cost_ledger(&config),
             context_options: context_assembler_options(&config),
+            dynamic_tool_policy: dynamic_tool_policy_input(&config),
+            capability_runtime: capability_runtime_config(&config),
         },
     );
 
@@ -527,6 +562,8 @@ async fn run_noninteractive(
                 project_root: project_path.display().to_string(),
                 input,
                 attachments: attachments.clone(),
+                run_id: None,
+                sequence_start: None,
             },
             cancellation,
         )
@@ -711,6 +748,8 @@ async fn run_interactive(
             max_tokens: Some(resolved_model.max_tokens),
             cost_ledger: cost_ledger(&config),
             context_options: context_assembler_options(&config),
+            dynamic_tool_policy: dynamic_tool_policy_input(&config),
+            capability_runtime: capability_runtime_config(&config),
         },
     );
 
@@ -772,6 +811,8 @@ async fn run_interactive(
                     project_root: project_path.display().to_string(),
                     input: text.to_owned(),
                     attachments,
+                    run_id: None,
+                    sequence_start: None,
                 },
                 CancellationToken::new(),
             )
@@ -1718,6 +1759,329 @@ fn print_task_plan(session_id: &SessionId, plan: &TaskPlan, json_output: bool) -
     Ok(())
 }
 
+async fn handle_capabilities_command(
+    project_path: &Path,
+    config: &AppConfig,
+    action: CapabilitiesCommand,
+    json_output: bool,
+) -> Result<()> {
+    let registry = load_capability_registry(project_path, config).await?;
+    match action {
+        CapabilitiesCommand::List => print_capability_list(registry.report(), json_output),
+        CapabilitiesCommand::Validate => {
+            let diagnostics = validate_capability_report(registry.report());
+            if json_output {
+                print_json_value(json!({
+                    "capabilities": registry.report().capabilities,
+                    "diagnostics": diagnostics,
+                    "valid": !diagnostics.iter().any(|diag| matches!(diag.severity, opend_core::CapabilityDiagnosticSeverity::Error)),
+                }))?;
+            } else if diagnostics.is_empty() {
+                println!("capabilities=valid");
+            } else {
+                for diagnostic in diagnostics {
+                    println!("{:?}: {}", diagnostic.severity, diagnostic.message);
+                }
+            }
+            Ok(())
+        }
+        CapabilitiesCommand::Inspect { id } => {
+            let Some(capability) = registry.inspect(&id) else {
+                anyhow::bail!("capability not found: {id}");
+            };
+            if json_output {
+                print_json_value(json!({"capability": capability}))?;
+            } else {
+                println!("id={}", capability.manifest.id);
+                println!("name={}", capability.manifest.name);
+                println!("type={:?}", capability.manifest.capability_type);
+                println!("status={:?}", capability.manifest.status);
+                println!("active_candidate={}", capability.active_candidate);
+                for diagnostic in &capability.diagnostics {
+                    println!("{:?}: {}", diagnostic.severity, diagnostic.message);
+                }
+            }
+            Ok(())
+        }
+        CapabilitiesCommand::Drafts => print_capability_drafts(registry.report(), json_output),
+        CapabilitiesCommand::Promote {
+            id,
+            trusted,
+            confirm,
+        } => promote_capability(
+            config,
+            registry.report(),
+            &id,
+            trusted,
+            confirm,
+            json_output,
+        ),
+        CapabilitiesCommand::Block { id, reason } => {
+            block_capability(config, registry.report(), &id, &reason, json_output)
+        }
+        CapabilitiesCommand::Evals => print_capability_evals(config, json_output),
+    }
+}
+
+async fn load_capability_registry(
+    project_path: &Path,
+    config: &AppConfig,
+) -> Result<FileCapabilityRegistry> {
+    let tools = ProjectToolRegistry::new(tool_runtime_config(project_path, config))
+        .await?
+        .list_tools();
+    Ok(FileCapabilityRegistry::load(
+        config.capabilities.directory.as_deref(),
+        &tools,
+    ))
+}
+
+fn print_capability_list(report: &CapabilityLoadReport, json_output: bool) -> Result<()> {
+    if json_output {
+        print_json_value(json!({
+            "root": report.root,
+            "capabilities": report.capabilities,
+            "diagnostics": report.diagnostics,
+        }))?;
+        return Ok(());
+    }
+    if report.capabilities.is_empty() {
+        println!("capabilities=none");
+    }
+    for capability in &report.capabilities {
+        println!(
+            "{} {:?} {:?} active={}",
+            capability.manifest.id,
+            capability.manifest.capability_type,
+            capability.manifest.status,
+            capability.active_candidate
+        );
+    }
+    for diagnostic in &report.diagnostics {
+        println!("{:?}: {}", diagnostic.severity, diagnostic.message);
+    }
+    Ok(())
+}
+
+fn print_capability_drafts(report: &CapabilityLoadReport, json_output: bool) -> Result<()> {
+    let drafts = report
+        .capabilities
+        .iter()
+        .filter(|capability| capability.manifest.status == CapabilityStatus::Draft)
+        .collect::<Vec<_>>();
+    if json_output {
+        print_json_value(json!({"drafts": drafts}))?;
+    } else if drafts.is_empty() {
+        println!("drafts=none");
+    } else {
+        for capability in drafts {
+            println!(
+                "{} {:?} {:?}",
+                capability.manifest.id,
+                capability.manifest.capability_type,
+                capability.manifest.risk_level
+            );
+        }
+    }
+    Ok(())
+}
+
+fn promote_capability(
+    config: &AppConfig,
+    report: &CapabilityLoadReport,
+    id: &str,
+    trusted: bool,
+    confirm: bool,
+    json_output: bool,
+) -> Result<()> {
+    let capability = report
+        .capabilities
+        .iter()
+        .find(|capability| capability.manifest.id == id)
+        .with_context(|| format!("capability not found: {id}"))?;
+    let to_status = if trusted {
+        CapabilityStatus::Trusted
+    } else {
+        CapabilityStatus::Verified
+    };
+    promotion_allowed(&CapabilityPromotionDecision {
+        capability_id: id.to_owned(),
+        from_status: capability.manifest.status,
+        to_status,
+        confirmed: confirm,
+        reason: "cli promotion".to_owned(),
+    })
+    .map_err(anyhow::Error::msg)?;
+    let root = capability_root_required(config)?;
+    let manifest_path = safe_capability_manifest_path(&root, &capability.manifest_path)?;
+    let trust_level = if trusted {
+        CapabilityTrustLevel::Trusted
+    } else {
+        CapabilityTrustLevel::Verified
+    };
+    write_capability_status(&manifest_path, to_status, trust_level)?;
+    if json_output {
+        print_json_value(json!({"id": id, "status": to_status, "trust_level": trust_level}))?;
+    } else {
+        println!("capability.{id}.status={to_status:?}");
+        println!("capability.{id}.trust_level={trust_level:?}");
+    }
+    Ok(())
+}
+
+fn block_capability(
+    config: &AppConfig,
+    report: &CapabilityLoadReport,
+    id: &str,
+    reason: &str,
+    json_output: bool,
+) -> Result<()> {
+    let capability = report
+        .capabilities
+        .iter()
+        .find(|capability| capability.manifest.id == id)
+        .with_context(|| format!("capability not found: {id}"))?;
+    promotion_allowed(&CapabilityPromotionDecision {
+        capability_id: id.to_owned(),
+        from_status: capability.manifest.status,
+        to_status: CapabilityStatus::Blocked,
+        confirmed: true,
+        reason: reason.to_owned(),
+    })
+    .map_err(anyhow::Error::msg)?;
+    let root = capability_root_required(config)?;
+    let manifest_path = safe_capability_manifest_path(&root, &capability.manifest_path)?;
+    write_capability_status(
+        &manifest_path,
+        CapabilityStatus::Blocked,
+        CapabilityTrustLevel::Untrusted,
+    )?;
+    if json_output {
+        print_json_value(json!({"id": id, "status": "blocked", "reason": reason}))?;
+    } else {
+        println!("capability.{id}.status=Blocked");
+    }
+    Ok(())
+}
+
+fn print_capability_evals(config: &AppConfig, json_output: bool) -> Result<()> {
+    let root = capability_root_required(config)?;
+    let eval_root = root.join("eval").join("results");
+    let mut evals = Vec::new();
+    if eval_root.is_dir() {
+        for entry in fs::read_dir(&eval_root)? {
+            let entry = entry?;
+            let path = entry.path();
+            if path.extension().and_then(|ext| ext.to_str()) == Some("json") {
+                let text = fs::read_to_string(&path)?;
+                match serde_json::from_str::<Value>(&text) {
+                    Ok(value) => evals.push(value),
+                    Err(error) => evals.push(json!({
+                        "path": path.file_name().and_then(|name| name.to_str()).unwrap_or("<unknown>"),
+                        "error": error.to_string()
+                    })),
+                }
+            }
+        }
+    }
+    if json_output {
+        print_json_value(json!({"evals": evals}))?;
+    } else if evals.is_empty() {
+        println!("evals=none");
+    } else {
+        for eval in evals {
+            println!(
+                "eval run={} completed={}",
+                eval.get("run_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("<unknown>"),
+                eval.get("completed")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+            );
+        }
+    }
+    Ok(())
+}
+
+fn capability_root_required(config: &AppConfig) -> Result<PathBuf> {
+    config
+        .capabilities
+        .directory
+        .clone()
+        .context("capability directory is not configured")
+}
+
+fn safe_capability_manifest_path(root: &Path, manifest_path: &Path) -> Result<PathBuf> {
+    let root = root.canonicalize()?;
+    let path = manifest_path.canonicalize()?;
+    if !path.starts_with(&root) {
+        anyhow::bail!("capability manifest escapes configured capability directory");
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("");
+    if file_name != "capability.yaml" && file_name != "capability.json" {
+        anyhow::bail!("capability manifest file name is not supported");
+    }
+    Ok(path)
+}
+
+fn write_capability_status(
+    manifest_path: &Path,
+    status: CapabilityStatus,
+    trust_level: CapabilityTrustLevel,
+) -> Result<()> {
+    let text = fs::read_to_string(manifest_path)?;
+    if manifest_path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+    {
+        let mut value: Value = serde_json::from_str(&text)?;
+        let object = value
+            .as_object_mut()
+            .context("capability manifest must be a JSON object")?;
+        object.insert("status".to_owned(), json!(capability_status_name(status)));
+        object.insert(
+            "trust_level".to_owned(),
+            json!(capability_trust_level_name(trust_level)),
+        );
+        fs::write(manifest_path, serde_json::to_string_pretty(&value)?)?;
+    } else {
+        let mut value: Value = serde_yaml::from_str(&text)?;
+        let object = value
+            .as_object_mut()
+            .context("capability manifest must be a mapping")?;
+        object.insert("status".to_owned(), json!(capability_status_name(status)));
+        object.insert(
+            "trust_level".to_owned(),
+            json!(capability_trust_level_name(trust_level)),
+        );
+        fs::write(manifest_path, serde_yaml::to_string(&value)?)?;
+    }
+    Ok(())
+}
+
+fn capability_status_name(status: CapabilityStatus) -> &'static str {
+    match status {
+        CapabilityStatus::Draft => "draft",
+        CapabilityStatus::Verified => "verified",
+        CapabilityStatus::Trusted => "trusted",
+        CapabilityStatus::Blocked => "blocked",
+        CapabilityStatus::Deprecated => "deprecated",
+    }
+}
+
+fn capability_trust_level_name(trust_level: CapabilityTrustLevel) -> &'static str {
+    match trust_level {
+        CapabilityTrustLevel::Untrusted => "untrusted",
+        CapabilityTrustLevel::Verified => "verified",
+        CapabilityTrustLevel::Trusted => "trusted",
+    }
+}
+
 fn print_error_diagnostic(diagnostic: &ErrorDiagnostic) {
     println!("category={}", diagnostic.category);
     println!("summary={}", diagnostic.summary);
@@ -2375,6 +2739,61 @@ mod tests {
                 }
             })
         ));
+
+        let capabilities =
+            Cli::try_parse_from(["opend", "capabilities", "inspect", "cap-a"]).unwrap();
+        assert!(matches!(
+            capabilities.command,
+            Some(Command::Capabilities {
+                action: CapabilitiesCommand::Inspect { id }
+            }) if id == "cap-a"
+        ));
+
+        let drafts = Cli::try_parse_from(["opend", "capabilities", "drafts"]).unwrap();
+        assert!(matches!(
+            drafts.command,
+            Some(Command::Capabilities {
+                action: CapabilitiesCommand::Drafts
+            })
+        ));
+
+        let promote =
+            Cli::try_parse_from(["opend", "capabilities", "promote", "cap-a", "--confirm"])
+                .unwrap();
+        assert!(matches!(
+            promote.command,
+            Some(Command::Capabilities {
+                action: CapabilitiesCommand::Promote {
+                    id,
+                    confirm: true,
+                    ..
+                }
+            }) if id == "cap-a"
+        ));
+
+        let block = Cli::try_parse_from([
+            "opend",
+            "capabilities",
+            "block",
+            "cap-a",
+            "--reason",
+            "unsafe",
+        ])
+        .unwrap();
+        assert!(matches!(
+            block.command,
+            Some(Command::Capabilities {
+                action: CapabilitiesCommand::Block { id, reason }
+            }) if id == "cap-a" && reason == "unsafe"
+        ));
+
+        let evals = Cli::try_parse_from(["opend", "capabilities", "evals"]).unwrap();
+        assert!(matches!(
+            evals.command,
+            Some(Command::Capabilities {
+                action: CapabilitiesCommand::Evals
+            })
+        ));
     }
 
     #[test]
@@ -2394,6 +2813,26 @@ mod tests {
         assert_eq!(cli_error_envelope(&invalid).code, ErrorCode::InvalidInput);
         assert_eq!(cli_error_envelope(&not_found).code, ErrorCode::NotFound);
         assert_eq!(cli_error_envelope(&timeout).code, ErrorCode::Runtime);
+    }
+
+    #[test]
+    fn capabilities_list_without_config_is_empty_and_warns() {
+        let report = CapabilityLoadReport {
+            root: None,
+            capabilities: Vec::new(),
+            diagnostics: vec![opend_core::CapabilityDiagnostic {
+                severity: opend_core::CapabilityDiagnosticSeverity::Warning,
+                path: None,
+                capability_id: None,
+                message: "capability directory is not configured".to_owned(),
+            }],
+        };
+
+        assert!(report.capabilities.is_empty());
+        assert!(report
+            .diagnostics
+            .iter()
+            .any(|diag| diag.message.contains("not configured")));
     }
 
     #[test]

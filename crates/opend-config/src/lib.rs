@@ -57,6 +57,8 @@ pub struct AppConfig {
     #[serde(default)]
     pub tools: ToolConfig,
     #[serde(default)]
+    pub capabilities: CapabilityConfig,
+    #[serde(default)]
     pub permissions: PermissionConfig,
     #[serde(default)]
     pub context: ContextConfig,
@@ -145,6 +147,52 @@ fn default_require_validation_before_load() -> bool {
 
 fn default_tool_enabled() -> bool {
     true
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapabilityConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub directory: Option<PathBuf>,
+    #[serde(default)]
+    pub runtime_mode: CapabilityRuntimeMode,
+    #[serde(default = "default_max_skill_depth")]
+    pub max_skill_depth: u32,
+    #[serde(default)]
+    pub max_generated_skills_per_run: u32,
+    #[serde(default)]
+    pub max_generated_agents_per_run: u32,
+    #[serde(default)]
+    pub max_tool_drafts_per_run: u32,
+}
+
+impl Default for CapabilityConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            directory: None,
+            runtime_mode: CapabilityRuntimeMode::Observe,
+            max_skill_depth: default_max_skill_depth(),
+            max_generated_skills_per_run: 0,
+            max_generated_agents_per_run: 0,
+            max_tool_drafts_per_run: 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CapabilityRuntimeMode {
+    Off,
+    #[default]
+    Observe,
+    Assist,
+    Orchestrate,
+}
+
+fn default_max_skill_depth() -> u32 {
+    2
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1986,6 +2034,56 @@ tools:
         );
         assert!(config.tools.dynamic.allow_persistent_tools);
         assert_eq!(config.tools.dynamic.temporary_tool_ttl_hours, 12);
+    }
+
+    #[test]
+    fn capabilities_config_defaults_to_disabled_observe() {
+        let path = Path::new("config.yaml");
+        let config = parse_config_text(path, "model:\n  default: gpt-test\n").unwrap();
+
+        assert!(!config.capabilities.enabled);
+        assert_eq!(config.capabilities.directory, None);
+        assert_eq!(
+            config.capabilities.runtime_mode,
+            CapabilityRuntimeMode::Observe
+        );
+        assert_eq!(config.capabilities.max_skill_depth, 2);
+        assert_eq!(config.capabilities.max_generated_skills_per_run, 0);
+        assert_eq!(config.capabilities.max_generated_agents_per_run, 0);
+        assert_eq!(config.capabilities.max_tool_drafts_per_run, 0);
+    }
+
+    #[test]
+    fn parses_optional_capabilities_config() {
+        let path = Path::new("config.yaml");
+        let config = parse_config_text(
+            path,
+            r#"
+capabilities:
+  enabled: true
+  directory: C:\opend\capabilities
+  runtime_mode: assist
+  max_skill_depth: 3
+  max_generated_skills_per_run: 1
+  max_generated_agents_per_run: 1
+  max_tool_drafts_per_run: 1
+"#,
+        )
+        .unwrap();
+
+        assert!(config.capabilities.enabled);
+        assert_eq!(
+            config.capabilities.directory,
+            Some(PathBuf::from(r"C:\opend\capabilities"))
+        );
+        assert_eq!(
+            config.capabilities.runtime_mode,
+            CapabilityRuntimeMode::Assist
+        );
+        assert_eq!(config.capabilities.max_skill_depth, 3);
+        assert_eq!(config.capabilities.max_generated_skills_per_run, 1);
+        assert_eq!(config.capabilities.max_generated_agents_per_run, 1);
+        assert_eq!(config.capabilities.max_tool_drafts_per_run, 1);
     }
 
     #[test]

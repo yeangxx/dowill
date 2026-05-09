@@ -543,7 +543,6 @@ impl OpenAICompatibleProvider {
     pub fn new(config: OpenAICompatibleConfig) -> ModelResult<Self> {
         let client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(DEFAULT_CONNECT_TIMEOUT_SECS))
-            .timeout(config.timeout)
             .build()?;
         Ok(Self { client, config })
     }
@@ -675,7 +674,12 @@ impl OpenAICompatibleProvider {
 
             let result = tokio::select! {
                 _ = cancellation.cancelled() => return Err(ModelError::Cancelled),
-                result = builder.send() => result,
+                result = tokio::time::timeout(self.config.timeout, builder.send()) => {
+                    match result {
+                        Ok(result) => result,
+                        Err(_) => return Err(ModelError::Timeout),
+                    }
+                }
             };
 
             match result {
@@ -1119,7 +1123,6 @@ impl OpenAIResponsesProvider {
     pub fn new(config: OpenAIResponsesConfig) -> ModelResult<Self> {
         let client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(DEFAULT_CONNECT_TIMEOUT_SECS))
-            .timeout(config.timeout)
             .build()?;
         Ok(Self { client, config })
     }
@@ -1246,7 +1249,12 @@ impl OpenAIResponsesProvider {
 
             let result = tokio::select! {
                 _ = cancellation.cancelled() => return Err(ModelError::Cancelled),
-                result = builder.send() => result,
+                result = tokio::time::timeout(self.config.timeout, builder.send()) => {
+                    match result {
+                        Ok(result) => result,
+                        Err(_) => return Err(ModelError::Timeout),
+                    }
+                }
             };
 
             match result {
@@ -3017,7 +3025,6 @@ impl AnthropicProvider {
     pub fn new(config: AnthropicConfig) -> ModelResult<Self> {
         let client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(DEFAULT_CONNECT_TIMEOUT_SECS))
-            .timeout(config.timeout)
             .build()?;
         Ok(Self { client, config })
     }
@@ -3151,7 +3158,12 @@ impl AnthropicProvider {
 
             let result = tokio::select! {
                 _ = cancellation.cancelled() => return Err(ModelError::Cancelled),
-                result = builder.send() => result,
+                result = tokio::time::timeout(self.config.timeout, builder.send()) => {
+                    match result {
+                        Ok(result) => result,
+                        Err(_) => return Err(ModelError::Timeout),
+                    }
+                }
             };
 
             match result {
@@ -3579,6 +3591,9 @@ impl AnthropicStreamState {
 mod tests {
     use super::*;
     use opend_protocol::{PermissionLevel, ToolCallId};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
 
     fn user_message(content: &str, attachments: Vec<MessageAttachment>) -> Message {
         Message {
@@ -3608,6 +3623,93 @@ mod tests {
             storage_path: format!("attachments/session/{id}/{name}"),
             local_path: local_path.map(|path| path.display().to_string()),
         }
+    }
+
+    fn streaming_chat_message(content: &str) -> ModelRequest {
+        ModelRequest::new(vec![Message {
+            role: MessageRole::User,
+            content: Some(content.to_owned()),
+            reasoning_content: None,
+            attachments: Vec::new(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        }])
+    }
+
+    fn serve_slow_chat_completion_stream(
+        delay_between_chunks: Duration,
+    ) -> (String, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0u8; 1024];
+            while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                match stream.read(&mut buffer) {
+                    Ok(0) => break,
+                    Ok(read) => request.extend_from_slice(&buffer[..read]),
+                    Err(_) => break,
+                }
+            }
+
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\n\
+                      content-type: text/event-stream\r\n\
+                      connection: close\r\n\r\n",
+                )
+                .unwrap();
+            stream
+                .write_all(br#"data: {"choices":[{"delta":{"content":"slow "}}]}"#)
+                .unwrap();
+            stream.write_all(b"\n\n").unwrap();
+            stream.flush().unwrap();
+
+            thread::sleep(delay_between_chunks);
+
+            stream
+                .write_all(
+                    br#"data: {"choices":[{"delta":{"content":"done"},"finish_reason":"stop"}]}"#,
+                )
+                .unwrap();
+            stream.write_all(b"\n\ndata: [DONE]\n\n").unwrap();
+            stream.flush().unwrap();
+        });
+        (format!("http://{addr}/v1"), handle)
+    }
+
+    #[tokio::test]
+    async fn streaming_chat_timeout_applies_to_response_start_not_total_body_duration() {
+        let (api_base, server) = serve_slow_chat_completion_stream(Duration::from_millis(250));
+        let mut config = OpenAICompatibleConfig::new("sk-test", "gpt-test");
+        config.api_base = api_base;
+        config.timeout = Duration::from_millis(100);
+        config.stream_chunk_timeout = Duration::from_secs(1);
+        config.max_retries = 0;
+        let provider = OpenAICompatibleProvider::new(config).unwrap();
+
+        let mut events = provider
+            .stream_chat(
+                streaming_chat_message("keep streaming"),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let mut text = String::new();
+        while let Some(event) = events.next().await {
+            match event.unwrap() {
+                ModelEvent::TextDelta(delta) => text.push_str(&delta),
+                ModelEvent::Done(_) => break,
+                _ => {}
+            }
+        }
+
+        server.join().unwrap();
+        assert_eq!(text, "slow done");
     }
 
     #[test]

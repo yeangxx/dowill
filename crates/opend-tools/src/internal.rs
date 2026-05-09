@@ -374,6 +374,14 @@ impl ProjectToolRegistry {
             return self.built_in.execute_named(name, arguments).await;
         }
         if is_dynamic_factory_tool_name(name) {
+            if !self
+                .built_in
+                .config
+                .dynamic_tools
+                .enable_dynamic_tool_creation
+            {
+                return ToolResult::fail("dynamic tool creation is disabled by settings");
+            }
             return self.execute_factory_tool(name, arguments).await;
         }
         if let Some(tool) = self.plugin_tools.get(name) {
@@ -426,6 +434,14 @@ impl ProjectToolRegistry {
             return self.built_in.execute_named(name, arguments).await;
         }
         if is_dynamic_factory_tool_name(name) {
+            if !self
+                .built_in
+                .config
+                .dynamic_tools
+                .enable_dynamic_tool_creation
+            {
+                return ToolResult::fail("dynamic tool creation is disabled by settings");
+            }
             return self.execute_factory_tool(name, arguments).await;
         }
         if let Some(tool) = self.plugin_tools.get(name) {
@@ -3092,6 +3108,34 @@ mod tests {
 
         assert!(!result.success);
         assert!(result.error.unwrap().contains("built-in tool is disabled"));
+    }
+
+    #[tokio::test]
+    async fn dynamic_factory_execution_requires_explicit_enable_flag() {
+        let project = tempdir().unwrap();
+        let generated = tempdir().unwrap();
+        let mut config = ToolRuntimeConfig::new(project.path());
+        config.dynamic_tools.generated_tools_root_path = generated.path().display().to_string();
+        config.dynamic_tools.allow_persistent_tools = true;
+        config.dynamic_tools.enable_dynamic_tool_creation = false;
+        let registry = ProjectToolRegistry::new(config).await.unwrap();
+
+        assert!(!registry
+            .list_tools()
+            .iter()
+            .any(|tool| tool.name == "tool_factory_install"));
+        let result = registry
+            .execute_named(
+                "tool_factory_install",
+                json!({"task_description": "external api"}),
+            )
+            .await;
+
+        assert!(!result.success);
+        assert!(result
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("disabled")));
     }
 
     #[cfg(windows)]

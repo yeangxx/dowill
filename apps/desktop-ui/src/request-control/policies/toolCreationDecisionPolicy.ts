@@ -23,6 +23,14 @@ export class ToolCreationDecisionPolicy {
       rejectionReasons.push("Dynamic tool creation is disabled by system or context policy.");
     }
 
+    if (context.backendPreview) {
+      if (!context.backendPreview.allowDynamicTool) {
+        rejectionReasons.push("Backend task contract disallows dynamic tool creation.");
+      } else if (!context.backendPreview.dynamicToolEligible) {
+        rejectionReasons.push("Backend runtime preview did not mark dynamic tools eligible.");
+      }
+    }
+
     if (!analysis.capabilityGap.exists) {
       rejectionReasons.push("No explicit capability gap is present.");
     } else {
@@ -119,4 +127,3 @@ function riskAllowed(
   const order = { low: 0, medium: 1, high: 2 };
   return order[current] <= order[max];
 }
-
