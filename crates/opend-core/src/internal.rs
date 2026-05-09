@@ -1,5 +1,19 @@
 //! Runtime boundary traits and the first Rust agent loop.
 
+use crate::{
+    build_capability_map, compile_task, completion_decision, deterministic_compiled_intent,
+    evidence_record, exposed_tools_for_task, final_guard_decision, final_guard_outcome_name,
+    graph_error_code_name, guard_final_answer, is_dynamic_factory_tool_name, node_result,
+    research_capability_gap, should_use_intent_compiler, tool_draft_spec,
+    tool_evidence_followup_message, trigger_execution_graph, validate_compiled_intent,
+    validate_execution_graph, BlockerRecord, CapabilityMap, CapabilityMapInput,
+    CapabilityResearchInput, CapabilityResearchResult, CapabilityRuntimeConfig, CompletionDecision,
+    CompletionEvidence, DraftRecord, DynamicToolPolicyInput, EvidenceKind, EvidenceValidity,
+    ExecutionGraphPlanInput, ExecutionGraphState, ExecutionGraphStatus, ExecutionGraphTriggerInput,
+    FinalGuardOutcome, GraphErrorCode, GraphNodeKind, GraphValidationInput, GraphValidationResult,
+    IntentCompilationOutcome, IntentCompilerInput, NodeResultStatus, PrimaryGoal,
+    StepRunnerTriggerInput, ToolExposureInput,
+};
 use async_trait::async_trait;
 use chrono::Utc;
 use futures_util::StreamExt;
@@ -261,6 +275,8 @@ pub struct RuntimeConfig {
     pub max_tokens: Option<u32>,
     pub cost_ledger: CostLedger,
     pub context_options: ContextAssemblerOptions,
+    pub dynamic_tool_policy: DynamicToolPolicyInput,
+    pub capability_runtime: CapabilityRuntimeConfig,
 }
 
 const SYSTEM_PROMPT: &str = concat!(
@@ -368,6 +384,8 @@ impl Default for RuntimeConfig {
             max_tokens: None,
             cost_ledger: CostLedger::default(),
             context_options: ContextAssemblerOptions::default(),
+            dynamic_tool_policy: DynamicToolPolicyInput::default(),
+            capability_runtime: CapabilityRuntimeConfig::default(),
         }
     }
 }
@@ -446,6 +464,36 @@ pub struct AgentRuntime {
     config: RuntimeConfig,
 }
 
+struct ExtendWebResearchInput<'a> {
+    run_id: &'a RunId,
+    session_id: &'a SessionId,
+    project_root: &'a str,
+    user_request: &'a str,
+    tools: &'a [ToolDefinition],
+    sequence: &'a mut u64,
+    cancellation: CancellationToken,
+}
+
+struct ExecutionGraphRunInput<'a> {
+    run_id: &'a RunId,
+    session_id: &'a SessionId,
+    project_root: &'a str,
+    user_request: &'a str,
+    task: &'a crate::TaskCompilation,
+    tools: &'a [ToolDefinition],
+    capability_map: &'a CapabilityMap,
+    intent: Option<&'a crate::CompiledIntent>,
+    sequence: &'a mut u64,
+    cancellation: CancellationToken,
+}
+
+struct ExecutionGraphRunOutput {
+    state: ExecutionGraphState,
+    research: Option<CapabilityResearchResult>,
+    web_research_result: Option<ToolResult>,
+    validation: GraphValidationResult,
+}
+
 impl AgentRuntime {
     pub fn new(
         model: Arc<dyn ModelProvider>,
@@ -470,7 +518,7 @@ impl AgentRuntime {
         request: RunAgentRequest,
         cancellation: CancellationToken,
     ) -> CoreResult<RunOutcome> {
-        let run_id = request.run_id.clone().unwrap_or_else(RunId::new);
+        let run_id = request.run_id.clone().unwrap_or_default();
         let mut sequence = request.sequence_start.unwrap_or(1);
         let session = self
             .sessions
@@ -498,6 +546,32 @@ impl AgentRuntime {
                 session_message(redacted_message(user_message)),
             )
             .await?;
+        let baseline_task_compilation = compile_task(&request.input);
+        let available_tools = self.tools.list_tools();
+        let intent_outcome = self
+            .compile_runtime_intent(
+                &request.input,
+                &baseline_task_compilation,
+                &available_tools,
+                cancellation.clone(),
+            )
+            .await;
+        let task_compilation = intent_outcome.task;
+        let capability_map = build_capability_map(CapabilityMapInput {
+            tools: &available_tools,
+            dynamic_policy: &self.config.dynamic_tool_policy,
+            project_root: Some(std::path::Path::new(&request.project_root)),
+            task: &task_compilation,
+        });
+        let tool_exposure = exposed_tools_for_task(ToolExposureInput {
+            tools: &available_tools,
+            task: &task_compilation,
+            capability_map: &capability_map,
+        });
+        let exposed_tools = tool_exposure.tools;
+        let mut completion_evidence = CompletionEvidence::default();
+        let mut tool_evidence_retries = 0usize;
+        let mut code_step_state: Option<crate::CodeRunState> = None;
 
         let run_started_event = self
             .emit(
@@ -534,6 +608,130 @@ impl AgentRuntime {
             request.session_id.as_str(),
             run_id.as_str()
         );
+
+        let graph_trigger = trigger_execution_graph(ExecutionGraphTriggerInput {
+            user_request: &request.input,
+            task: &task_compilation,
+            capability_map: &capability_map,
+            needs_draft_or_replan: intent_outcome.intent.as_ref().is_some_and(|intent| {
+                intent.needs_tool_draft || intent.needs_skill_draft || intent.capability_gap
+            }),
+        });
+        if graph_trigger.should_enter
+            && (task_compilation.primary_goal == PrimaryGoal::Extend
+                || intent_outcome.intent.as_ref().is_some_and(|intent| {
+                    intent.needs_tool_draft || intent.needs_skill_draft || intent.needs_web_research
+                }))
+            && !capability_map.dynamic_tool_policy.eligible_for_current_task
+        {
+            let graph_output = self
+                .run_execution_graph_mvp(ExecutionGraphRunInput {
+                    run_id: &run_id,
+                    session_id: &request.session_id,
+                    project_root: &request.project_root,
+                    user_request: &request.input,
+                    task: &task_compilation,
+                    tools: &available_tools,
+                    capability_map: &capability_map,
+                    intent: intent_outcome.intent.as_ref(),
+                    sequence: &mut sequence,
+                    cancellation: cancellation.clone(),
+                })
+                .await?;
+            let content = extend_cold_path_answer(
+                &task_compilation,
+                graph_output.research.as_ref(),
+                intent_outcome.intent.as_ref(),
+                graph_output.web_research_result.as_ref(),
+                Some(&graph_output.state),
+                Some(&graph_output.validation),
+            );
+            let final_message = Message {
+                role: MessageRole::Assistant,
+                content: Some(content.clone()),
+                reasoning_content: None,
+                attachments: Vec::new(),
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+            };
+            self.emit_buffered_text_delta(&run_id, &request.session_id, &mut sequence, &content)
+                .await?;
+            self.sessions
+                .append_message(
+                    request.session_id.clone(),
+                    session_message(redacted_message(final_message.clone())),
+                )
+                .await?;
+            let completion = ModelCompletion {
+                message: final_message.clone(),
+                finish_reason: Some("capability_gap".to_owned()),
+                usage: None,
+            };
+            self.emit_completion(&run_id, &request.session_id, &mut sequence, &completion)
+                .await?;
+            let done_event = self
+                .emit(
+                    &run_id,
+                    &request.session_id,
+                    &mut sequence,
+                    EventPayload::Done(DonePayload {
+                        message: Some(final_message.clone()),
+                        usage: None,
+                        finish_reason: Some("capability_gap".to_owned()),
+                    }),
+                )
+                .await?;
+            self.emit_run_activity(
+                &run_id,
+                &request.session_id,
+                &mut sequence,
+                RunActivityPayload {
+                    activity_id: run_activity_final_id(&run_id),
+                    kind: RunActivityKind::FinalResponse,
+                    status: RunActivityStatus::Succeeded,
+                    title: "Capability gap handled".to_owned(),
+                    detail: Some("research_and_draft_cold_path".to_owned()),
+                    target: None,
+                    visibility: RunActivityVisibility::Summary,
+                    evidence_event_ids: vec![done_event.id.clone()],
+                    tool_call_id: None,
+                    permission_request_id: None,
+                    duration_ms: None,
+                },
+            )
+            .await?;
+            return Ok(RunOutcome {
+                run_id,
+                session_id: request.session_id,
+                message: Some(final_message),
+                finish_reason: Some("capability_gap".to_owned()),
+                cancelled: false,
+                interrupted: false,
+            });
+        }
+
+        let step_trigger = crate::trigger_code_step_runner(StepRunnerTriggerInput {
+            user_request: &request.input,
+            task: &task_compilation,
+            tools: &available_tools,
+            execution_graph_triggered: graph_trigger.should_enter,
+        });
+        if step_trigger.should_enter {
+            let mut state = crate::CodeRunState::new(run_id.as_str(), request.input.as_str());
+            state.last_model_partial = Some(format!(
+                "trigger_reasons={}",
+                step_trigger.reasons.join(",")
+            ));
+            self.emit_code_step_activity(
+                &run_id,
+                &request.session_id,
+                &mut sequence,
+                &state,
+                &step_trigger.reasons,
+            )
+            .await?;
+            code_step_state = Some(state);
+        }
 
         if let Some(payload) = context.compacted {
             self.emit(
@@ -591,10 +789,10 @@ impl AgentRuntime {
 
             let model_request = ModelRequest {
                 messages: messages.clone(),
-                tools: self.tools.list_tools(),
+                tools: exposed_tools.clone(),
                 temperature: self.config.temperature,
                 max_tokens: self.config.max_tokens,
-                tool_choice: if progress_narration_retries > 0 {
+                tool_choice: if progress_narration_retries > 0 || tool_evidence_retries > 0 {
                     ToolChoice::Required
                 } else {
                     ToolChoice::Auto
@@ -619,6 +817,16 @@ impl AgentRuntime {
                         &error,
                     )
                     .await?;
+                    if let Some(state) = code_step_state.as_mut() {
+                        self.emit_code_step_timeout_activity(
+                            &run_id,
+                            &request.session_id,
+                            &mut sequence,
+                            state,
+                            "model_request_timeout",
+                        )
+                        .await?;
+                    }
                     return self
                         .interrupted(&run_id, &request.session_id, &mut sequence, error)
                         .await;
@@ -717,6 +925,21 @@ impl AgentRuntime {
                             &error,
                         )
                         .await?;
+                        if let Some(state) = code_step_state.as_mut() {
+                            state.last_model_partial = if round_text.trim().is_empty() {
+                                state.last_model_partial.clone()
+                            } else {
+                                Some(round_text.clone())
+                            };
+                            self.emit_code_step_timeout_activity(
+                                &run_id,
+                                &request.session_id,
+                                &mut sequence,
+                                state,
+                                "model_stream_timeout",
+                            )
+                            .await?;
+                        }
                         return self
                             .interrupted(&run_id, &request.session_id, &mut sequence, error)
                             .await;
@@ -761,6 +984,65 @@ impl AgentRuntime {
                 .map(|info| (info.id.clone(), info.call_id.clone()))
                 .collect();
             if tool_calls.is_empty() {
+                let guarded_content = completion
+                    .message
+                    .content
+                    .as_deref()
+                    .map(guard_final_answer);
+                let mut final_message = completion.message.clone();
+                if let Some(guarded) = guarded_content.as_ref() {
+                    final_message.content = Some(guarded.answer.clone());
+                }
+                match completion_decision(
+                    &task_compilation,
+                    &completion_evidence,
+                    final_message.content.as_deref(),
+                ) {
+                    CompletionDecision::Complete | CompletionDecision::ExplicitBlocker => {}
+                    CompletionDecision::NeedsToolEvidence if tool_evidence_retries == 0 => {
+                        tool_evidence_retries += 1;
+                        messages.push(Message {
+                            role: MessageRole::System,
+                            content: Some(tool_evidence_followup_message()),
+                            reasoning_content: None,
+                            attachments: Vec::new(),
+                            tool_calls: Vec::new(),
+                            tool_call_id: None,
+                        });
+                        continue 'run;
+                    }
+                    CompletionDecision::NeedsToolEvidence => {
+                        let message = "workspace modification task completed without structured tool evidence".to_owned();
+                        let error_event = self
+                            .emit(
+                                &run_id,
+                                &request.session_id,
+                                &mut sequence,
+                                EventPayload::Error(ErrorPayload {
+                                    error: message.clone(),
+                                    envelope: Some(ErrorEnvelope::new(
+                                        ErrorCode::Runtime,
+                                        message.clone(),
+                                    )),
+                                }),
+                            )
+                            .await?;
+                        self.emit_run_activity(
+                            &run_id,
+                            &request.session_id,
+                            &mut sequence,
+                            terminal_activity(
+                                &run_id,
+                                RunActivityStatus::Failed,
+                                "Run failed",
+                                &message,
+                                vec![error_event.id.clone()],
+                            ),
+                        )
+                        .await?;
+                        return Err(CoreError::Runtime(message));
+                    }
+                }
                 // Narration-retry only applies before any productive tool rounds.
                 // Once the agent has actually done work (tool_rounds > 0), a text-only
                 // response is the final answer, not narration of intent. Without this
@@ -833,26 +1115,33 @@ impl AgentRuntime {
                         &run_id,
                         &request.session_id,
                         &mut sequence,
-                        completion.message.content.as_deref().unwrap_or_default(),
+                        final_message.content.as_deref().unwrap_or_default(),
                     )
                     .await?;
                 }
-                messages.push(completion.message.clone());
+                messages.push(final_message.clone());
                 self.sessions
                     .append_message(
                         request.session_id.clone(),
-                        session_message(redacted_message(completion.message.clone())),
+                        session_message(redacted_message(final_message.clone())),
                     )
                     .await?;
-                self.emit_completion(&run_id, &request.session_id, &mut sequence, &completion)
-                    .await?;
+                let mut final_completion = completion.clone();
+                final_completion.message = final_message.clone();
+                self.emit_completion(
+                    &run_id,
+                    &request.session_id,
+                    &mut sequence,
+                    &final_completion,
+                )
+                .await?;
                 let done_event = self
                     .emit(
                         &run_id,
                         &request.session_id,
                         &mut sequence,
                         EventPayload::Done(DonePayload {
-                            message: Some(completion.message.clone()),
+                            message: Some(final_message.clone()),
                             usage: completion.usage.clone(),
                             finish_reason: completion.finish_reason.clone(),
                         }),
@@ -880,13 +1169,14 @@ impl AgentRuntime {
                 return Ok(RunOutcome {
                     run_id,
                     session_id: request.session_id,
-                    message: Some(completion.message),
+                    message: Some(final_message),
                     finish_reason: completion.finish_reason,
                     cancelled: false,
                     interrupted: false,
                 });
             }
             progress_narration_retries = 0;
+            tool_evidence_retries = 0;
             messages.push(completion.message.clone());
             self.sessions
                 .append_message(
@@ -900,12 +1190,8 @@ impl AgentRuntime {
             // --- Tool Call Validation Layer ---
             // Validate tool calls before execution. Invalid calls get an immediate
             // error result without entering the permission/execution pipeline.
-            let registered_tool_names: Vec<String> = self
-                .tools
-                .list_tools()
-                .iter()
-                .map(|t| t.name.clone())
-                .collect();
+            let registered_tool_names: Vec<String> =
+                exposed_tools.iter().map(|t| t.name.clone()).collect();
             let mut validated_calls: Vec<ToolCall> = Vec::new();
 
             for call in tool_calls {
@@ -1061,6 +1347,87 @@ impl AgentRuntime {
                     continue;
                 }
 
+                if is_dynamic_factory_tool_name(&call.name)
+                    && !dynamic_factory_execution_allowed(
+                        &call.name,
+                        &task_compilation,
+                        &self.config.dynamic_tool_policy,
+                    )
+                {
+                    let error_msg = format!(
+                        "dynamic tool call '{}' is not eligible for the current task contract",
+                        call.name
+                    );
+                    let start_event = self
+                        .emit(
+                            &run_id,
+                            &request.session_id,
+                            &mut sequence,
+                            EventPayload::ToolCallStart(ToolCallStartPayload {
+                                tool_call: call.clone(),
+                            }),
+                        )
+                        .await?;
+                    self.emit_run_activity(
+                        &run_id,
+                        &request.session_id,
+                        &mut sequence,
+                        tool_activity_payload(
+                            &call,
+                            RunActivityStatus::Running,
+                            None,
+                            vec![start_event.id.clone()],
+                        ),
+                    )
+                    .await?;
+                    let result = ToolResult::fail(&error_msg);
+                    let result_event = self
+                        .emit(
+                            &run_id,
+                            &request.session_id,
+                            &mut sequence,
+                            EventPayload::ToolResult(ToolResultPayload {
+                                tool_call_id: call.id.clone(),
+                                result: result.clone(),
+                            }),
+                        )
+                        .await?;
+                    self.emit_run_activity(
+                        &run_id,
+                        &request.session_id,
+                        &mut sequence,
+                        tool_activity_payload(
+                            &call,
+                            RunActivityStatus::Failed,
+                            Some(&result),
+                            vec![result_event.id.clone()],
+                        ),
+                    )
+                    .await?;
+                    tool_call_history.record(
+                        call.name.clone(),
+                        call.arguments.clone(),
+                        false,
+                        PermissionLevel::Execute,
+                    );
+                    let tool_message = Message {
+                        role: MessageRole::Tool,
+                        content: Some(error_msg),
+                        reasoning_content: None,
+                        attachments: Vec::new(),
+                        tool_calls: Vec::new(),
+                        tool_call_id: Some(call.id.clone()),
+                    };
+                    messages.push(tool_message.clone());
+                    self.sessions
+                        .append_message(
+                            request.session_id.clone(),
+                            session_message(redacted_message(tool_message)),
+                        )
+                        .await?;
+                    continue;
+                }
+
                 validated_calls.push(call);
             }
 
@@ -1096,7 +1463,7 @@ impl AgentRuntime {
                 )
                 .await?;
 
-                let permission_request = self.permission_request(&call);
+                let permission_request = self.permission_request(&call, &exposed_tools);
                 // Only surface the permission event to the UI when a human decision is
                 // actually required. Auto-resolved permissions (auto mode, plan mode,
                 // session-allowed, auto-allow list) resolve in nanoseconds; emitting
@@ -1252,6 +1619,20 @@ impl AgentRuntime {
                     ),
                 )
                 .await?;
+                if let Some(state) = code_step_state.as_mut() {
+                    let tool_definition = exposed_tools.iter().find(|tool| tool.name == call.name);
+                    let stage = code_stage_for_tool_call(&call);
+                    state.record_tool_result(stage, &call.name, tool_definition, &result);
+                    self.advance_code_step_state_after_tool(state, &result)?;
+                    self.emit_code_step_activity(
+                        &run_id,
+                        &request.session_id,
+                        &mut sequence,
+                        state,
+                        &["checkpoint_saved".to_owned()],
+                    )
+                    .await?;
+                }
                 for change in &result.file_changes {
                     self.emit(
                         &run_id,
@@ -1265,12 +1646,10 @@ impl AgentRuntime {
                 }
 
                 // Record tool call in history for pattern detection
-                let call_permission_level = self
-                    .tools
-                    .list_tools()
-                    .into_iter()
+                let call_permission_level = exposed_tools
+                    .iter()
                     .find(|t| t.name == call.name)
-                    .map(|t| t.permission_level)
+                    .map(|t| t.permission_level.clone())
                     .unwrap_or(PermissionLevel::Write);
                 tool_call_history.record(
                     call.name.clone(),
@@ -1278,6 +1657,7 @@ impl AgentRuntime {
                     result.success,
                     call_permission_level.clone(),
                 );
+                completion_evidence.record_tool_result(&call, &exposed_tools, &result);
 
                 // Check for identical repeated failed calls - hard stop after threshold
                 let identical_failures =
@@ -1401,8 +1781,535 @@ impl AgentRuntime {
         Ok(compact_session_summary(&session, SUMMARY_MAX_MESSAGES))
     }
 
-    fn permission_request(&self, call: &ToolCall) -> PermissionRequest {
-        let classification = classify_tool_call(call, &self.tools.list_tools());
+    async fn compile_runtime_intent(
+        &self,
+        user_request: &str,
+        baseline: &crate::TaskCompilation,
+        tools: &[ToolDefinition],
+        cancellation: CancellationToken,
+    ) -> IntentCompilationOutcome {
+        let input = IntentCompilerInput {
+            user_request,
+            baseline,
+            tools,
+            dynamic_policy: &self.config.dynamic_tool_policy,
+        };
+        if should_use_intent_compiler(&input) {
+            let model_outcome =
+                crate::compile_intent_with_model(self.model.clone(), input.clone(), cancellation)
+                    .await;
+            if model_outcome.intent.is_some() {
+                return model_outcome;
+            }
+            if let Some(intent) = deterministic_compiled_intent(input.clone()) {
+                let decision = validate_compiled_intent(input, &intent);
+                return IntentCompilationOutcome {
+                    task: decision.task,
+                    intent: Some(intent),
+                    used_model: model_outcome.used_model,
+                    fallback_reason: model_outcome
+                        .fallback_reason
+                        .or_else(|| decision.reasons.into_iter().next()),
+                };
+            }
+            return model_outcome;
+        }
+        if let Some(intent) = deterministic_compiled_intent(input.clone()) {
+            let decision = validate_compiled_intent(input, &intent);
+            return IntentCompilationOutcome {
+                task: decision.task,
+                intent: Some(intent),
+                used_model: false,
+                fallback_reason: decision.reasons.into_iter().next(),
+            };
+        }
+        crate::compile_intent_with_model(self.model.clone(), input, cancellation).await
+    }
+
+    async fn run_extend_web_research(
+        &self,
+        input: ExtendWebResearchInput<'_>,
+    ) -> CoreResult<Option<ToolResult>> {
+        let ExtendWebResearchInput {
+            run_id,
+            session_id,
+            project_root,
+            user_request,
+            tools,
+            sequence,
+            cancellation,
+        } = input;
+        let Some(tool) = tools.iter().find(|tool| tool.name == "web_search") else {
+            return Ok(Some(ToolResult::fail(
+                "needs_web_research=true but no web_search tool is registered",
+            )));
+        };
+        let call = ToolCall {
+            id: ToolCallId::new(),
+            name: tool.name.clone(),
+            arguments: json!({
+                "query": user_request,
+                "top_k": 5
+            }),
+        };
+        let start_event = self
+            .emit(
+                run_id,
+                session_id,
+                sequence,
+                EventPayload::ToolCallStart(ToolCallStartPayload {
+                    tool_call: call.clone(),
+                }),
+            )
+            .await?;
+        self.emit_run_activity(
+            run_id,
+            session_id,
+            sequence,
+            tool_activity_payload(
+                &call,
+                RunActivityStatus::Running,
+                None,
+                vec![start_event.id.clone()],
+            ),
+        )
+        .await?;
+
+        let result = self
+            .tools
+            .execute_cancellable(
+                ToolContext {
+                    session_id: session_id.clone(),
+                    project_root: project_root.to_owned(),
+                },
+                call.clone(),
+                cancellation.clone(),
+            )
+            .await;
+        if cancellation.is_cancelled() && !result.success {
+            return Ok(Some(result));
+        }
+        let result_event = self
+            .emit(
+                run_id,
+                session_id,
+                sequence,
+                EventPayload::ToolResult(ToolResultPayload {
+                    tool_call_id: call.id.clone(),
+                    result: result.clone(),
+                }),
+            )
+            .await?;
+        self.emit_run_activity(
+            run_id,
+            session_id,
+            sequence,
+            tool_activity_payload(
+                &call,
+                if result.success {
+                    RunActivityStatus::Succeeded
+                } else {
+                    RunActivityStatus::Failed
+                },
+                Some(&result),
+                vec![result_event.id.clone()],
+            ),
+        )
+        .await?;
+
+        let tool_message = Message {
+            role: MessageRole::Tool,
+            content: Some(tool_message_content(&result)),
+            reasoning_content: None,
+            attachments: Vec::new(),
+            tool_calls: Vec::new(),
+            tool_call_id: Some(call.id.clone()),
+        };
+        self.sessions
+            .append_message(
+                session_id.clone(),
+                session_message(redacted_message(tool_message)),
+            )
+            .await?;
+
+        Ok(Some(result))
+    }
+
+    async fn run_execution_graph_mvp(
+        &self,
+        input: ExecutionGraphRunInput<'_>,
+    ) -> CoreResult<ExecutionGraphRunOutput> {
+        let needs_web_research = input.intent.is_some_and(|intent| intent.needs_web_research);
+        let needs_tool_draft = input.intent.is_some_and(|intent| intent.needs_tool_draft);
+        let needs_skill_draft = input.intent.is_some_and(|intent| intent.needs_skill_draft);
+        let graph = crate::build_execution_graph(ExecutionGraphPlanInput {
+            user_request: input.user_request,
+            task: input.task,
+            capability_map: input.capability_map,
+            needs_web_research,
+            needs_tool_draft,
+            needs_skill_draft,
+            runtime_config: &self.config.capability_runtime,
+        });
+        let validation = validate_execution_graph(GraphValidationInput {
+            graph: &graph,
+            tools: input.tools,
+            capability_map: input.capability_map,
+            dynamic_policy: &self.config.dynamic_tool_policy,
+        });
+        let mut state = ExecutionGraphState::new(&graph, input.run_id.as_str().to_owned());
+        if validation.valid {
+            state
+                .transition(ExecutionGraphStatus::Validated)
+                .map_err(CoreError::Runtime)?;
+        } else {
+            for error in &validation.errors {
+                let blocker = BlockerRecord {
+                    code: error.code,
+                    message: error.message.clone(),
+                    source_node: error
+                        .node_id
+                        .clone()
+                        .unwrap_or_else(|| "validator".to_owned()),
+                };
+                state.add_evidence(evidence_record(
+                    format!("evidence-{}", state.evidence_pool.len() + 1),
+                    EvidenceKind::BlockerEvidence,
+                    blocker.source_node.clone(),
+                    json!({
+                        "code": graph_error_code_name(blocker.code),
+                        "message": blocker.message,
+                    }),
+                    EvidenceValidity::Valid,
+                ));
+                state.add_blocker(blocker);
+            }
+            state.status = ExecutionGraphStatus::Blocked;
+            return Ok(ExecutionGraphRunOutput {
+                state,
+                research: None,
+                web_research_result: None,
+                validation,
+            });
+        }
+
+        state
+            .transition(ExecutionGraphStatus::Running)
+            .map_err(CoreError::Runtime)?;
+        let mut research = None;
+        let mut web_research_result = None;
+        for node in &graph.nodes {
+            if state.budgets_left.nodes == 0 {
+                let blocker = BlockerRecord {
+                    code: GraphErrorCode::GraphBudgetExceeded,
+                    message: "execution graph node budget was exhausted".to_owned(),
+                    source_node: node.id.clone(),
+                };
+                state.add_evidence(evidence_record(
+                    format!("evidence-{}", state.evidence_pool.len() + 1),
+                    EvidenceKind::BlockerEvidence,
+                    node.id.clone(),
+                    json!({
+                        "code": graph_error_code_name(blocker.code),
+                        "message": blocker.message,
+                    }),
+                    EvidenceValidity::Valid,
+                ));
+                state.add_blocker(blocker);
+                state.record_node_result(node_result(
+                    node.id.clone(),
+                    NodeResultStatus::Blocked,
+                    json!({}),
+                    Vec::new(),
+                    Some(GraphErrorCode::GraphBudgetExceeded),
+                    Some("execution graph node budget was exhausted".to_owned()),
+                    false,
+                ));
+                break;
+            }
+            match node.kind {
+                GraphNodeKind::ContextCollect => {
+                    let evidence_id = format!("evidence-{}", state.evidence_pool.len() + 1);
+                    state.add_evidence(evidence_record(
+                        evidence_id.clone(),
+                        EvidenceKind::ToolEvidence,
+                        node.id.clone(),
+                        json!({
+                            "capability_groups": input.capability_map.groups.iter().map(|group| format!("{group:?}")).collect::<Vec<_>>(),
+                            "tools": input.tools.iter().map(|tool| tool.name.clone()).collect::<Vec<_>>(),
+                        }),
+                        EvidenceValidity::Valid,
+                    ));
+                    state.record_node_result(node_result(
+                        node.id.clone(),
+                        NodeResultStatus::Success,
+                        json!({"collected": ["capability_map", "tool_registry"]}),
+                        vec![evidence_id],
+                        None,
+                        None,
+                        false,
+                    ));
+                }
+                GraphNodeKind::CapabilityCheck => {
+                    let mut graph_task = input.task.clone();
+                    if input.intent.is_some_and(|intent| intent.capability_gap) {
+                        graph_task.primary_goal = PrimaryGoal::Extend;
+                    }
+                    let research_result = research_capability_gap(CapabilityResearchInput {
+                        task: &graph_task,
+                        tools: input.tools,
+                        registry: &crate::FileCapabilityRegistry::from_report(Default::default()),
+                        config: &self.config.capability_runtime,
+                    });
+                    let evidence_id = format!("evidence-{}", state.evidence_pool.len() + 1);
+                    state.add_evidence(evidence_record(
+                        evidence_id.clone(),
+                        EvidenceKind::ToolEvidence,
+                        node.id.clone(),
+                        json!({
+                            "required_capability": research_result.required_capability,
+                            "current_support": format!("{:?}", research_result.current_support),
+                        }),
+                        EvidenceValidity::Valid,
+                    ));
+                    state.record_node_result(node_result(
+                        node.id.clone(),
+                        NodeResultStatus::Success,
+                        json!({
+                            "required_capability": research_result.required_capability,
+                            "current_support": format!("{:?}", research_result.current_support),
+                        }),
+                        vec![evidence_id],
+                        None,
+                        None,
+                        false,
+                    ));
+                    research = Some(research_result);
+                }
+                GraphNodeKind::WebResearch => {
+                    let result = self
+                        .run_extend_web_research(ExtendWebResearchInput {
+                            run_id: input.run_id,
+                            session_id: input.session_id,
+                            project_root: input.project_root,
+                            user_request: input.user_request,
+                            tools: input.tools,
+                            sequence: input.sequence,
+                            cancellation: input.cancellation.clone(),
+                        })
+                        .await?
+                        .unwrap_or_else(|| ToolResult::fail("web research did not run"));
+                    let evidence_id = format!("evidence-{}", state.evidence_pool.len() + 1);
+                    let status = if result.success {
+                        NodeResultStatus::Success
+                    } else {
+                        NodeResultStatus::Blocked
+                    };
+                    let error = result.error.clone();
+                    state.add_evidence(evidence_record(
+                        evidence_id.clone(),
+                        if result.success {
+                            EvidenceKind::ToolEvidence
+                        } else {
+                            EvidenceKind::BlockerEvidence
+                        },
+                        node.id.clone(),
+                        json!({
+                            "success": result.success,
+                            "output": result.output,
+                            "error": result.error,
+                        }),
+                        EvidenceValidity::Valid,
+                    ));
+                    if !result.success {
+                        state.add_blocker(BlockerRecord {
+                            code: GraphErrorCode::ToolNotFound,
+                            message: error
+                                .clone()
+                                .unwrap_or_else(|| "web_search failed".to_owned()),
+                            source_node: node.id.clone(),
+                        });
+                    }
+                    state.record_node_result(node_result(
+                        node.id.clone(),
+                        status,
+                        json!({
+                            "success": result.success,
+                            "output": result.output,
+                            "error": result.error,
+                        }),
+                        vec![evidence_id],
+                        if result.success {
+                            None
+                        } else {
+                            Some(GraphErrorCode::ToolNotFound)
+                        },
+                        error,
+                        false,
+                    ));
+                    web_research_result = Some(result);
+                }
+                GraphNodeKind::DecisionGate => {
+                    state.record_node_result(node_result(
+                        node.id.clone(),
+                        NodeResultStatus::Success,
+                        json!({"decision": "emit_tool_draft"}),
+                        Vec::new(),
+                        None,
+                        None,
+                        false,
+                    ));
+                }
+                GraphNodeKind::ToolDraft => {
+                    let draft = tool_draft_spec(&graph.artifact_contract, &node.id);
+                    let evidence_id = format!("evidence-{}", state.evidence_pool.len() + 1);
+                    state.add_draft(DraftRecord::Tool(draft.clone()));
+                    state.add_evidence(evidence_record(
+                        evidence_id.clone(),
+                        EvidenceKind::DraftEvidence,
+                        node.id.clone(),
+                        json!(draft),
+                        EvidenceValidity::Valid,
+                    ));
+                    state.record_node_result(node_result(
+                        node.id.clone(),
+                        NodeResultStatus::Success,
+                        json!({"draft_type": "tool"}),
+                        vec![evidence_id],
+                        None,
+                        None,
+                        false,
+                    ));
+                }
+                GraphNodeKind::SkillDraft => {
+                    let draft = crate::skill_draft_spec(
+                        &graph.artifact_contract,
+                        input.user_request,
+                        &node.id,
+                    );
+                    let evidence_id = format!("evidence-{}", state.evidence_pool.len() + 1);
+                    state.add_draft(DraftRecord::Skill(draft.clone()));
+                    state.add_evidence(evidence_record(
+                        evidence_id.clone(),
+                        EvidenceKind::DraftEvidence,
+                        node.id.clone(),
+                        json!(draft),
+                        EvidenceValidity::Valid,
+                    ));
+                    state.record_node_result(node_result(
+                        node.id.clone(),
+                        NodeResultStatus::Success,
+                        json!({"draft_type": "skill"}),
+                        vec![evidence_id],
+                        None,
+                        None,
+                        false,
+                    ));
+                }
+                GraphNodeKind::Blocker => {
+                    let code = if input.capability_map.dynamic_tool_policy.enabled {
+                        GraphErrorCode::CapabilityMissing
+                    } else {
+                        GraphErrorCode::DynamicDisabled
+                    };
+                    let blocker = BlockerRecord {
+                        code,
+                        message:
+                            "Required artifact capability is not executable in the current runtime."
+                                .to_owned(),
+                        source_node: node.id.clone(),
+                    };
+                    let evidence_id = format!("evidence-{}", state.evidence_pool.len() + 1);
+                    state.add_evidence(evidence_record(
+                        evidence_id.clone(),
+                        EvidenceKind::BlockerEvidence,
+                        node.id.clone(),
+                        json!({
+                            "code": graph_error_code_name(blocker.code),
+                            "message": blocker.message,
+                        }),
+                        EvidenceValidity::Valid,
+                    ));
+                    state.add_blocker(blocker);
+                    state.record_node_result(node_result(
+                        node.id.clone(),
+                        NodeResultStatus::Blocked,
+                        json!({}),
+                        vec![evidence_id],
+                        Some(code),
+                        Some(
+                            "Required artifact capability is not executable in the current runtime."
+                                .to_owned(),
+                        ),
+                        false,
+                    ));
+                }
+                GraphNodeKind::ArtifactVerify => {
+                    let decision = final_guard_decision(&state);
+                    let evidence_id = format!("evidence-{}", state.evidence_pool.len() + 1);
+                    state.add_evidence(evidence_record(
+                        evidence_id.clone(),
+                        EvidenceKind::VerificationEvidence,
+                        node.id.clone(),
+                        json!({
+                            "outcome": final_guard_outcome_name(decision.outcome),
+                            "reasons": decision.reasons,
+                        }),
+                        EvidenceValidity::Valid,
+                    ));
+                    state.record_node_result(node_result(
+                        node.id.clone(),
+                        NodeResultStatus::Success,
+                        json!({"guard_outcome": final_guard_outcome_name(decision.outcome)}),
+                        vec![evidence_id],
+                        None,
+                        None,
+                        false,
+                    ));
+                }
+                GraphNodeKind::Finalize => {
+                    state.record_node_result(node_result(
+                        node.id.clone(),
+                        NodeResultStatus::Success,
+                        json!({"final_guard": final_guard_outcome_name(final_guard_decision(&state).outcome)}),
+                        Vec::new(),
+                        None,
+                        None,
+                        false,
+                    ));
+                }
+                GraphNodeKind::ToolCall | GraphNodeKind::Replan => {
+                    state.record_node_result(node_result(
+                        node.id.clone(),
+                        NodeResultStatus::Skipped,
+                        json!({"reason": "node kind is reserved for later MVP expansion"}),
+                        Vec::new(),
+                        None,
+                        None,
+                        false,
+                    ));
+                }
+            }
+        }
+
+        let decision = final_guard_decision(&state);
+        state.status = match decision.outcome {
+            FinalGuardOutcome::FinalSuccess => ExecutionGraphStatus::Completed,
+            FinalGuardOutcome::FinalDraft | FinalGuardOutcome::FinalBlocker => {
+                ExecutionGraphStatus::Blocked
+            }
+            FinalGuardOutcome::FinalIncomplete => ExecutionGraphStatus::Failed,
+        };
+        Ok(ExecutionGraphRunOutput {
+            state,
+            research,
+            web_research_result,
+            validation,
+        })
+    }
+
+    fn permission_request(&self, call: &ToolCall, tools: &[ToolDefinition]) -> PermissionRequest {
+        let classification = classify_tool_call(call, tools);
         PermissionRequest {
             id: RequestId::new(),
             action: classification.action,
@@ -1458,6 +2365,96 @@ impl AgentRuntime {
             }),
         )
         .await?;
+        Ok(())
+    }
+
+    async fn emit_code_step_activity(
+        &self,
+        run_id: &RunId,
+        session_id: &SessionId,
+        sequence: &mut u64,
+        state: &crate::CodeRunState,
+        reasons: &[String],
+    ) -> CoreResult<RuntimeEvent> {
+        self.emit_run_activity(
+            run_id,
+            session_id,
+            sequence,
+            code_step_activity_payload(run_id, state, RunActivityStatus::Running, reasons),
+        )
+        .await
+    }
+
+    async fn emit_code_step_timeout_activity(
+        &self,
+        run_id: &RunId,
+        session_id: &SessionId,
+        sequence: &mut u64,
+        state: &mut crate::CodeRunState,
+        why_timeout: &str,
+    ) -> CoreResult<RuntimeEvent> {
+        let checkpoint = state.checkpoint();
+        let detail = match crate::continuation_request(&checkpoint, why_timeout) {
+            Ok(request) => {
+                if state.remaining_budget.max_continuations_per_run > 0 {
+                    state.remaining_budget.max_continuations_per_run -= 1;
+                }
+                state.status = crate::CodeRunStatus::RecoverableInterrupted;
+                format!(
+                    "continuation_ready stage={} completed={} evidence={} file_changes={} tests={} reason={}",
+                    crate::code_stage_name(request.current_stage),
+                    request.completed_steps.len(),
+                    request.tool_evidence.len(),
+                    request.file_changes.len(),
+                    request.test_results.len(),
+                    request.why_timeout,
+                )
+            }
+            Err(blocker) => {
+                state.status = crate::CodeRunStatus::Blocked;
+                state.blockers.push(blocker.clone());
+                format!("continuation_blocked {}", blocker.message)
+            }
+        };
+        self.emit_run_activity(
+            run_id,
+            session_id,
+            sequence,
+            RunActivityPayload {
+                activity_id: code_step_activity_id(run_id),
+                kind: RunActivityKind::Checkpoint,
+                status: RunActivityStatus::Blocked,
+                title: "Code StepRunner checkpoint".to_owned(),
+                detail: Some(detail),
+                target: Some(crate::code_stage_name(state.current_stage).to_owned()),
+                visibility: RunActivityVisibility::Summary,
+                evidence_event_ids: Vec::new(),
+                tool_call_id: None,
+                permission_request_id: None,
+                duration_ms: None,
+            },
+        )
+        .await
+    }
+
+    fn advance_code_step_state_after_tool(
+        &self,
+        state: &mut crate::CodeRunState,
+        result: &ToolResult,
+    ) -> CoreResult<()> {
+        if !result.success {
+            return Ok(());
+        }
+        let next = if !result.file_changes.is_empty() {
+            crate::CodeRunStage::Verify
+        } else if result.command.is_some() {
+            crate::CodeRunStage::SummarizeOrContinue
+        } else {
+            crate::CodeRunStage::PlanNextStep
+        };
+        if crate::can_code_stage_transition(state.current_stage, next) {
+            state.complete_stage(next).map_err(CoreError::Runtime)?;
+        }
         Ok(())
     }
 
@@ -1613,6 +2610,10 @@ fn run_activity_final_id(run_id: &RunId) -> String {
     format!("run:{}:final", run_id.as_str())
 }
 
+fn code_step_activity_id(run_id: &RunId) -> String {
+    format!("run:{}:code_step_runner", run_id.as_str())
+}
+
 fn tool_activity_id(call: &ToolCall) -> String {
     format!("tool:{}", call.id.as_str())
 }
@@ -1643,6 +2644,39 @@ fn terminal_activity(
     }
 }
 
+fn code_step_activity_payload(
+    run_id: &RunId,
+    state: &crate::CodeRunState,
+    status: RunActivityStatus,
+    reasons: &[String],
+) -> RunActivityPayload {
+    let decision = crate::final_decision(state);
+    RunActivityPayload {
+        activity_id: code_step_activity_id(run_id),
+        kind: RunActivityKind::Checkpoint,
+        status,
+        title: "Code StepRunner".to_owned(),
+        detail: Some(trim_activity_detail(&format!(
+            "stage={} status={} completed={} evidence={} file_changes={} tests={} continuations_left={} final={:?} reasons={}",
+            crate::code_stage_name(state.current_stage),
+            crate::code_status_name(state.status),
+            state.completed_steps.len(),
+            state.tool_evidence.len(),
+            state.file_changes.len(),
+            state.test_results.len(),
+            state.remaining_budget.max_continuations_per_run,
+            decision.outcome,
+            reasons.join(",")
+        ))),
+        target: Some(crate::code_stage_name(state.current_stage).to_owned()),
+        visibility: RunActivityVisibility::Summary,
+        evidence_event_ids: Vec::new(),
+        tool_call_id: None,
+        permission_request_id: None,
+        duration_ms: None,
+    }
+}
+
 fn tool_activity_payload(
     call: &ToolCall,
     status: RunActivityStatus,
@@ -1666,6 +2700,22 @@ fn tool_activity_payload(
         permission_request_id: None,
         duration_ms: None,
     }
+}
+
+fn code_stage_for_tool_call(call: &ToolCall) -> crate::CodeRunStage {
+    let normalized = normalize_tool_name(&call.name);
+    let command = command_argument(&call.arguments);
+    if !command.is_empty() || normalized.contains("run") || normalized.contains("command") {
+        return crate::CodeRunStage::Verify;
+    }
+    if normalized.contains("write")
+        || normalized.contains("edit")
+        || normalized.contains("patch")
+        || normalized.contains("apply")
+    {
+        return crate::CodeRunStage::Edit;
+    }
+    crate::CodeRunStage::Inspect
 }
 
 fn permission_activity_payload(
@@ -2677,6 +3727,138 @@ fn is_dangerous_command(command: &str) -> bool {
     .any(|pattern| lowered.contains(pattern))
 }
 
+fn dynamic_factory_execution_allowed(
+    tool_name: &str,
+    task: &crate::TaskCompilation,
+    policy: &DynamicToolPolicyInput,
+) -> bool {
+    if task.primary_goal != PrimaryGoal::Extend
+        || !task.allow_dynamic_tool
+        || !policy.enable_dynamic_tool_creation
+    {
+        return false;
+    }
+    is_dynamic_factory_tool_name(tool_name)
+}
+
+fn extend_cold_path_answer(
+    task: &crate::TaskCompilation,
+    research: Option<&crate::CapabilityResearchResult>,
+    intent: Option<&crate::CompiledIntent>,
+    web_research_result: Option<&ToolResult>,
+    graph_state: Option<&ExecutionGraphState>,
+    validation: Option<&GraphValidationResult>,
+) -> String {
+    let fallback_capability = intent
+        .and_then(|intent| intent.requested_artifact.as_deref())
+        .map(|artifact| artifact.replace(' ', "_"))
+        .unwrap_or_else(|| {
+            graph_state
+                .map(|state| state.artifact_contract.artifact_type.clone())
+                .unwrap_or_else(|| "unknown".to_owned())
+        });
+    let required_capability = research
+        .map(|research| research.required_capability.as_str())
+        .unwrap_or(fallback_capability.as_str());
+    let support_status = research
+        .map(|research| format!("{:?}", research.current_support))
+        .unwrap_or_else(|| "Unknown".to_owned());
+    let mut lines = vec![
+        "我识别到这是能力缺口任务，不能把它当成普通方案回答。".to_owned(),
+        format!("目标: {}", task.target.description),
+        format!("缺失能力: {required_capability}"),
+        format!("当前支持状态: {support_status}"),
+    ];
+    if let Some(state) = graph_state {
+        lines.push(format!(
+            "ExecutionGraph: status={:?}, current_node={}, completed={}, failed={}, evidence={}, drafts={}, blockers={}",
+            state.status,
+            state.current_node.as_deref().unwrap_or("none"),
+            state.completed_nodes.len(),
+            state.failed_nodes.len(),
+            state.evidence_pool.len(),
+            state.drafts.len(),
+            state.blockers.len()
+        ));
+        lines.push(format!(
+            "FinalGuard: {}",
+            final_guard_outcome_name(final_guard_decision(state).outcome)
+        ));
+    }
+    if let Some(validation) = validation {
+        lines.push(format!(
+            "GraphPolicyValidator: valid={}, resolved_tools={}, errors={}",
+            validation.valid,
+            validation.resolved_tools.len(),
+            validation.errors.len()
+        ));
+    }
+    if intent.is_some_and(|intent| intent.needs_web_research) {
+        lines.push(
+            "需要网络/资料研究: 是。当前先进入受控研究与草案路径，不伪造已经生成结果。".to_owned(),
+        );
+        match web_research_result {
+            Some(result) if result.success => lines.push(
+                "网络研究工具: 已执行 web_search，结果只作为候选资料，仍需打开来源验证。"
+                    .to_owned(),
+            ),
+            Some(result) => {
+                let reason = result
+                    .error
+                    .as_deref()
+                    .filter(|value| !value.trim().is_empty())
+                    .unwrap_or("web_search failed");
+                lines.push(format!("网络研究 blocker: {reason}"));
+            }
+            None => lines.push("网络研究 blocker: 当前没有可用 web_search 工具。".to_owned()),
+        }
+    }
+    if intent.is_some_and(|intent| intent.needs_skill_draft) {
+        lines.push(
+            "建议生成 Skill 草案: 是。草案只能作为 run-scoped 研究结果，不能自动安装或启用。"
+                .to_owned(),
+        );
+    }
+    if intent.is_some_and(|intent| intent.needs_tool_draft) {
+        lines.push(
+            "建议生成 ToolDraft 草案: 是。草案必须经过用户确认、权限检查和验证后才能进入动态创建。"
+                .to_owned(),
+        );
+    }
+    if let Some(research) = research {
+        if let Some(artifact) = &research.fallback_artifact {
+            lines.push(format!("可先产出: {artifact}"));
+        }
+        if !research.available_options.is_empty() {
+            lines.push("候选处理方式:".to_owned());
+            for option in &research.available_options {
+                lines.push(format!(
+                    "- {} ({:?}): {}",
+                    option.name, option.option_type, option.description
+                ));
+            }
+        }
+        lines.push(format!("下一步: {}", research.recommended_next_step));
+        if !research.risks.is_empty() {
+            lines.push(format!("风险: {}", research.risks.join("; ")));
+        }
+    }
+    if let Some(state) = graph_state {
+        if !state.blockers.is_empty() {
+            lines.push("Blocker:".to_owned());
+            for blocker in &state.blockers {
+                lines.push(format!(
+                    "- {}: {}",
+                    graph_error_code_name(blocker.code),
+                    blocker.message
+                ));
+            }
+        }
+    }
+    lines.push("动态创建当前未执行: 需要配置允许、真实工具注册、权限确认和验证通过。".to_owned());
+    lines.join("\n")
+}
+
 impl From<ModelError> for CoreError {
     fn from(value: ModelError) -> Self {
         match value {
@@ -2716,6 +3898,37 @@ mod tests {
         }
     }
 
+    struct IntentAwareMockModel {
+        runs: Mutex<Vec<Vec<ModelEvent>>>,
+    }
+
+    #[async_trait]
+    impl ModelProvider for IntentAwareMockModel {
+        async fn stream_chat(
+            &self,
+            request: ModelRequest,
+            _cancellation: CancellationToken,
+        ) -> opend_model::ModelResult<ModelEventStream> {
+            if request.tools.is_empty()
+                && request
+                    .messages
+                    .first()
+                    .and_then(|message| message.content.as_deref())
+                    .is_some_and(|content| content.contains("Intent Compiler"))
+            {
+                return Ok(Box::pin(stream::iter(vec![Ok(ModelEvent::Done(
+                    completion(
+                        r#"{"primary_goal":"extend","requested_artifact":"video generation","capability_gap":true,"needs_web_research":true,"needs_skill_draft":true,"needs_tool_draft":true,"allow_dynamic_tool_requested":true,"confidence":0.86,"evidence":["video generation needs unavailable capability"],"next_action":"research_capability_gap"}"#,
+                        "stop",
+                        Vec::new(),
+                    ),
+                ))])));
+            }
+            let events = self.runs.lock().unwrap().remove(0);
+            Ok(Box::pin(stream::iter(events.into_iter().map(Ok))))
+        }
+    }
+
     struct CapturingModel {
         request: Arc<Mutex<Option<ModelRequest>>>,
     }
@@ -2749,6 +3962,19 @@ mod tests {
             self.requests.lock().unwrap().push(request);
             let events = self.runs.lock().unwrap().remove(0);
             Ok(Box::pin(stream::iter(events.into_iter().map(Ok))))
+        }
+    }
+
+    struct TimeoutModel;
+
+    #[async_trait]
+    impl ModelProvider for TimeoutModel {
+        async fn stream_chat(
+            &self,
+            _request: ModelRequest,
+            _cancellation: CancellationToken,
+        ) -> opend_model::ModelResult<ModelEventStream> {
+            Err(ModelError::Timeout)
         }
     }
 
@@ -2833,6 +4059,41 @@ mod tests {
         }
     }
 
+    struct WebSearchTools;
+
+    #[async_trait]
+    impl ToolRegistry for WebSearchTools {
+        fn list_tools(&self) -> Vec<ToolDefinition> {
+            vec![ToolDefinition {
+                name: "web_search".to_owned(),
+                description: "Search the web".to_owned(),
+                parameters_schema: json!({"type": "object"}),
+                permission_level: opend_protocol::PermissionLevel::Read,
+            }]
+        }
+
+        async fn execute(&self, _ctx: ToolContext, call: ToolCall) -> ToolResult {
+            assert_eq!(call.name, "web_search");
+            assert!(call.arguments.get("query").is_some());
+            ToolResult {
+                success: true,
+                output: "found 1 web search candidate(s); open pages before citing them".to_owned(),
+                error: None,
+                metadata: json!({
+                    "results": [
+                        {
+                            "title": "candidate",
+                            "url": "https://example.com",
+                            "snippet": "example"
+                        }
+                    ]
+                }),
+                command: None,
+                file_changes: Vec::new(),
+            }
+        }
+    }
+
     struct FailingTools;
 
     #[async_trait]
@@ -2908,6 +4169,44 @@ mod tests {
             assert_eq!(call.name, "run_command");
             self.calls.lock().unwrap().push(call);
             ToolResult::ok("10.0.0")
+        }
+    }
+
+    struct DynamicFactoryTools;
+
+    #[async_trait]
+    impl ToolRegistry for DynamicFactoryTools {
+        fn list_tools(&self) -> Vec<ToolDefinition> {
+            vec![
+                ToolDefinition {
+                    name: "read_file".to_owned(),
+                    description: "Read a file".to_owned(),
+                    parameters_schema: json!({"type": "object"}),
+                    permission_level: opend_protocol::PermissionLevel::Read,
+                },
+                ToolDefinition {
+                    name: "tool_discovery_analysis".to_owned(),
+                    description: "Analyze tools".to_owned(),
+                    parameters_schema: json!({"type": "object"}),
+                    permission_level: opend_protocol::PermissionLevel::Read,
+                },
+                ToolDefinition {
+                    name: "tool_factory_install".to_owned(),
+                    description: "Install a generated tool".to_owned(),
+                    parameters_schema: json!({"type": "object"}),
+                    permission_level: opend_protocol::PermissionLevel::Execute,
+                },
+                ToolDefinition {
+                    name: "tool_registry_invoke".to_owned(),
+                    description: "Invoke a generated tool".to_owned(),
+                    parameters_schema: json!({"type": "object"}),
+                    permission_level: opend_protocol::PermissionLevel::Execute,
+                },
+            ]
+        }
+
+        async fn execute(&self, _ctx: ToolContext, _call: ToolCall) -> ToolResult {
+            ToolResult::ok("ok")
         }
     }
 
@@ -3003,6 +4302,446 @@ mod tests {
         assert_eq!(request.temperature, Some(0.25));
         assert_eq!(request.max_tokens, Some(2048));
         assert_eq!(request.tool_choice, ToolChoice::Auto);
+    }
+
+    #[tokio::test]
+    async fn run_agent_hides_dynamic_factory_tools_for_modify_requests() {
+        let session_store = Arc::new(MockSessionStore::default());
+        let transport = Arc::new(CapturingTransport::default());
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let runtime = AgentRuntime::new(
+            Arc::new(RecordingModel {
+                runs: Mutex::new(vec![vec![ModelEvent::Done(completion(
+                    "Blocked: no target file was provided.",
+                    "stop",
+                    Vec::new(),
+                ))]]),
+                requests: requests.clone(),
+            }),
+            session_store,
+            Arc::new(DynamicFactoryTools),
+            Arc::new(AllowPermissions),
+            transport,
+            RuntimeConfig {
+                dynamic_tool_policy: DynamicToolPolicyInput {
+                    enable_dynamic_tool_creation: true,
+                    ..DynamicToolPolicyInput::default()
+                },
+                ..RuntimeConfig::default()
+            },
+        );
+
+        runtime
+            .run_agent(
+                RunAgentRequest {
+                    input: "implement a small code change".to_owned(),
+                    ..run_request()
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        let first_request = requests.lock().unwrap().first().cloned().unwrap();
+        let tool_names = first_request
+            .tools
+            .iter()
+            .map(|tool| tool.name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(tool_names, vec!["read_file"]);
+    }
+
+    #[tokio::test]
+    async fn run_agent_rejects_spoofed_dynamic_factory_call_for_modify_requests() {
+        let session_store = Arc::new(MockSessionStore::default());
+        let transport = Arc::new(CapturingTransport::default());
+        let runtime = AgentRuntime::new(
+            Arc::new(MockModel {
+                runs: Mutex::new(vec![
+                    vec![ModelEvent::Done(completion(
+                        "",
+                        "tool_calls",
+                        vec![ToolCallInfo {
+                            id: ToolCallId::from("call-1"),
+                            call_id: None,
+                            name: "tool_factory_install".to_owned(),
+                            arguments: r#"{"task_description":"fix a bug"}"#.to_owned(),
+                        }],
+                    ))],
+                    vec![ModelEvent::Done(completion(
+                        "Blocked: dynamic tools are not available for this modify task.",
+                        "stop",
+                        Vec::new(),
+                    ))],
+                ]),
+            }),
+            session_store,
+            Arc::new(DynamicFactoryTools),
+            Arc::new(AllowPermissions),
+            transport.clone(),
+            RuntimeConfig {
+                dynamic_tool_policy: DynamicToolPolicyInput {
+                    enable_dynamic_tool_creation: true,
+                    ..DynamicToolPolicyInput::default()
+                },
+                ..RuntimeConfig::default()
+            },
+        );
+
+        let outcome = runtime
+            .run_agent(
+                RunAgentRequest {
+                    input: "implement a small code change".to_owned(),
+                    ..run_request()
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(outcome.finish_reason.as_deref(), Some("stop"));
+        let events = transport.events.lock().unwrap();
+        let failed_tool_result = events.iter().find_map(|event| match &event.payload {
+            EventPayload::ToolResult(payload) => Some(&payload.result),
+            _ => None,
+        });
+        assert!(failed_tool_result.is_some_and(|result| {
+            !result.success
+                && result
+                    .error
+                    .as_deref()
+                    .is_some_and(|error| error.contains("does not exist"))
+        }));
+    }
+
+    #[tokio::test]
+    async fn run_agent_exposes_and_executes_dynamic_install_only_for_extend() {
+        let session_store = Arc::new(MockSessionStore::default());
+        let transport = Arc::new(CapturingTransport::default());
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let runtime = AgentRuntime::new(
+            Arc::new(RecordingModel {
+                runs: Mutex::new(vec![
+                    vec![ModelEvent::Done(completion(
+                        "",
+                        "tool_calls",
+                        vec![ToolCallInfo {
+                            id: ToolCallId::from("call-1"),
+                            call_id: None,
+                            name: "tool_factory_install".to_owned(),
+                            arguments: r#"{"task_description":"create a tool for a not integrated external api"}"#.to_owned(),
+                        }],
+                    ))],
+                    vec![ModelEvent::Done(completion(
+                        "Dynamic tool draft was handled by the controlled path.",
+                        "stop",
+                        Vec::new(),
+                    ))],
+                ]),
+                requests: requests.clone(),
+            }),
+            session_store,
+            Arc::new(DynamicFactoryTools),
+            Arc::new(AllowPermissions),
+            transport.clone(),
+            RuntimeConfig {
+                dynamic_tool_policy: DynamicToolPolicyInput {
+                    enable_dynamic_tool_creation: true,
+                    ..DynamicToolPolicyInput::default()
+                },
+                ..RuntimeConfig::default()
+            },
+        );
+
+        let outcome = runtime
+            .run_agent(
+                RunAgentRequest {
+                    input: "create a tool for a not integrated external api".to_owned(),
+                    ..run_request()
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(outcome.finish_reason.as_deref(), Some("stop"));
+        let first_request = requests.lock().unwrap().first().cloned().unwrap();
+        let tool_names = first_request
+            .tools
+            .iter()
+            .map(|tool| tool.name.as_str())
+            .collect::<Vec<_>>();
+        assert!(tool_names.contains(&"tool_factory_install"));
+        let tool_result =
+            transport
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .find_map(|event| match &event.payload {
+                    EventPayload::ToolResult(payload) => Some(payload.result.clone()),
+                    _ => None,
+                });
+        assert!(tool_result.is_some_and(|result| result.success));
+    }
+
+    #[tokio::test]
+    async fn run_agent_handles_video_generation_as_cold_path_when_dynamic_disabled() {
+        let session_store = Arc::new(MockSessionStore::default());
+        let transport = Arc::new(CapturingTransport::default());
+        let runtime = AgentRuntime::new(
+            Arc::new(IntentAwareMockModel {
+                runs: Mutex::new(vec![vec![ModelEvent::Done(completion(
+                    "This should not be used.",
+                    "stop",
+                    Vec::new(),
+                ))]]),
+            }),
+            session_store.clone(),
+            Arc::new(MockTools),
+            Arc::new(AllowPermissions),
+            transport,
+            RuntimeConfig::default(),
+        );
+
+        let outcome = runtime
+            .run_agent(
+                RunAgentRequest {
+                    input: "我需要一个科比扣篮的视频，尽可能在像素级控制保证生成内容尽可能真实"
+                        .to_owned(),
+                    ..run_request()
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(outcome.finish_reason.as_deref(), Some("capability_gap"));
+        let content = outcome
+            .message
+            .as_ref()
+            .and_then(|message| message.content.as_deref())
+            .unwrap_or_default();
+        assert!(content.contains("能力缺口"));
+        assert!(content.contains("video_generation"));
+        assert!(content.contains("动态创建当前未执行"));
+        let persisted = session_store
+            .load_session(SessionId::from("session-1"))
+            .await
+            .unwrap();
+        assert_eq!(persisted.messages.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn run_agent_performs_web_research_for_extend_cold_path_when_available() {
+        let session_store = Arc::new(MockSessionStore::default());
+        let transport = Arc::new(CapturingTransport::default());
+        let runtime = AgentRuntime::new(
+            Arc::new(IntentAwareMockModel {
+                runs: Mutex::new(vec![vec![ModelEvent::Done(completion(
+                    "This should not be used.",
+                    "stop",
+                    Vec::new(),
+                ))]]),
+            }),
+            session_store.clone(),
+            Arc::new(WebSearchTools),
+            Arc::new(AllowPermissions),
+            transport.clone(),
+            RuntimeConfig::default(),
+        );
+
+        let outcome = runtime
+            .run_agent(
+                RunAgentRequest {
+                    input: "我需要一个科比扣篮的视频，尽可能真实".to_owned(),
+                    ..run_request()
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        let content = outcome
+            .message
+            .as_ref()
+            .and_then(|message| message.content.as_deref())
+            .unwrap_or_default();
+        assert!(content.contains("网络研究工具: 已执行 web_search"));
+        let saw_web_result = {
+            let events = transport.events.lock().unwrap();
+            events.iter().any(|event| {
+                matches!(
+                    &event.payload,
+                    EventPayload::ToolResult(payload)
+                        if payload.result.success
+                            && payload.result.output.contains("web search candidate")
+                )
+            })
+        };
+        assert!(saw_web_result);
+        let persisted = session_store
+            .load_session(SessionId::from("session-1"))
+            .await
+            .unwrap();
+        assert_eq!(persisted.messages.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn run_agent_rejects_modify_completion_without_tool_evidence() {
+        let session_store = Arc::new(MockSessionStore::default());
+        let transport = Arc::new(CapturingTransport::default());
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let runtime = AgentRuntime::new(
+            Arc::new(RecordingModel {
+                runs: Mutex::new(vec![
+                    vec![ModelEvent::Done(completion(
+                        "I updated the file.",
+                        "stop",
+                        Vec::new(),
+                    ))],
+                    vec![ModelEvent::Done(completion(
+                        "I updated the file.",
+                        "stop",
+                        Vec::new(),
+                    ))],
+                ]),
+                requests: requests.clone(),
+            }),
+            session_store,
+            Arc::new(MockTools),
+            Arc::new(AllowPermissions),
+            transport.clone(),
+            RuntimeConfig::default(),
+        );
+
+        let error = runtime
+            .run_agent(
+                RunAgentRequest {
+                    input: "implement a small code change".to_owned(),
+                    ..run_request()
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+
+        assert!(matches!(
+            error,
+            CoreError::Runtime(message)
+                if message.contains("without structured tool evidence")
+        ));
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].tool_choice, ToolChoice::Auto);
+        assert_eq!(requests[1].tool_choice, ToolChoice::Required);
+        let events = transport.events.lock().unwrap();
+        assert_eq!(
+            non_activity_event_types(&events).last(),
+            Some(&RuntimeEventType::Error)
+        );
+    }
+
+    #[tokio::test]
+    async fn run_agent_accepts_modify_completion_after_write_evidence() {
+        let session_store = Arc::new(MockSessionStore::default());
+        let transport = Arc::new(CapturingTransport::default());
+        let runtime = runtime_with_tools(
+            vec![
+                vec![ModelEvent::Done(completion(
+                    "",
+                    "tool_calls",
+                    vec![ToolCallInfo {
+                        id: ToolCallId::from("call-1"),
+                        call_id: None,
+                        name: "write_file".to_owned(),
+                        arguments: r#"{"path":"src/main.rs","content":"fn main() {}"}"#.to_owned(),
+                    }],
+                ))],
+                vec![ModelEvent::Done(completion(
+                    "Updated src/main.rs.",
+                    "stop",
+                    Vec::new(),
+                ))],
+            ],
+            session_store,
+            transport.clone(),
+            RuntimeConfig::default(),
+            Arc::new(WritingTools),
+        );
+
+        let outcome = runtime
+            .run_agent(
+                RunAgentRequest {
+                    input: "implement a small code change".to_owned(),
+                    ..run_request()
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(outcome.finish_reason.as_deref(), Some("stop"));
+        let events = transport.events.lock().unwrap();
+        let event_types = non_activity_event_types(&events);
+        assert!(event_types.contains(&RuntimeEventType::FileChange));
+        assert_eq!(event_types.last(), Some(&RuntimeEventType::Done));
+        let activities = events
+            .iter()
+            .filter_map(|event| match &event.payload {
+                EventPayload::RunActivity(payload) => Some(payload),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert!(activities.iter().any(|activity| {
+            activity.title == "Code StepRunner"
+                && activity
+                    .detail
+                    .as_deref()
+                    .is_some_and(|detail| detail.contains("file_changes=1"))
+        }));
+    }
+
+    #[tokio::test]
+    async fn run_agent_emits_code_step_continuation_checkpoint_on_model_timeout() {
+        let session_store = Arc::new(MockSessionStore::default());
+        let transport = Arc::new(CapturingTransport::default());
+        let runtime = AgentRuntime::new(
+            Arc::new(TimeoutModel),
+            session_store,
+            Arc::new(WritingTools),
+            Arc::new(AllowPermissions),
+            transport.clone(),
+            RuntimeConfig::default(),
+        );
+
+        let outcome = runtime
+            .run_agent(
+                RunAgentRequest {
+                    input: "修复 apps/desktop-ui/src/App.tsx 的 bug 并跑测试".to_owned(),
+                    ..run_request()
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        assert!(outcome.interrupted);
+        let events = transport.events.lock().unwrap();
+        let activities = events
+            .iter()
+            .filter_map(|event| match &event.payload {
+                EventPayload::RunActivity(payload) => Some(payload),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert!(activities.iter().any(|activity| {
+            activity.title == "Code StepRunner checkpoint"
+                && activity
+                    .detail
+                    .as_deref()
+                    .is_some_and(|detail| detail.contains("continuation_ready"))
+        }));
     }
 
     #[tokio::test]
@@ -3135,6 +4874,40 @@ mod tests {
         assert_eq!(persisted.messages[0].message.role, MessageRole::User);
         assert_eq!(persisted.messages[1].message.role, MessageRole::Assistant);
         assert_eq!(persisted.usage.total_tokens, 7);
+    }
+
+    #[tokio::test]
+    async fn run_agent_final_answer_guard_filters_internal_lines() {
+        let session_store = Arc::new(MockSessionStore::default());
+        let transport = Arc::new(CapturingTransport::default());
+        let runtime = runtime_with_model(
+            vec![vec![ModelEvent::Done(completion(
+                "Done\nEvidence checked\nVerification passed",
+                "stop",
+                Vec::new(),
+            ))]],
+            session_store.clone(),
+            transport,
+            RuntimeConfig::default(),
+        );
+
+        let outcome = runtime
+            .run_agent(run_request(), CancellationToken::new())
+            .await
+            .unwrap();
+
+        assert_eq!(
+            outcome.message.and_then(|message| message.content),
+            Some("Done".to_owned())
+        );
+        let persisted = session_store
+            .load_session(SessionId::from("session-1"))
+            .await
+            .unwrap();
+        assert_eq!(
+            persisted.messages[1].message.content.as_deref(),
+            Some("Done")
+        );
     }
 
     #[tokio::test]
@@ -3286,11 +5059,15 @@ mod tests {
             .unwrap();
 
         assert_eq!(outcome.finish_reason.as_deref(), Some("stop"));
-        let calls = calls.lock().unwrap();
-        assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].arguments["command"], "npm --version");
-        let events = transport.events.lock().unwrap();
-        let event_types = non_activity_event_types(&events);
+        {
+            let calls = calls.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].arguments["command"], "npm --version");
+        }
+        let event_types = {
+            let events = transport.events.lock().unwrap();
+            non_activity_event_types(&events)
+        };
         assert!(event_types.contains(&RuntimeEventType::AgentStatus));
         assert!(event_types.contains(&RuntimeEventType::ToolCallStart));
         assert_eq!(event_types.last(), Some(&RuntimeEventType::Done));

@@ -35,6 +35,8 @@ import type {
   DesktopAppState,
   BuiltInToolSettingsInput,
   BuiltInToolSettingsSnapshot,
+  CapabilityInspection,
+  CapabilityLibrary,
   DynamicToolSettingsSnapshot,
   DynamicToolSettingsInput,
   FileEntry,
@@ -545,6 +547,10 @@ export function useWorkbenchController({
     useState<BuiltInToolSettingsSnapshot>();
   const [dynamicToolSettings, setDynamicToolSettings] =
     useState<DynamicToolSettingsSnapshot>();
+  const [capabilityLibrary, setCapabilityLibrary] =
+    useState<CapabilityLibrary>();
+  const [runCapabilitySummary, setRunCapabilitySummary] =
+    useState<Awaited<ReturnType<ApiClient["getRunCapabilitySummary"]>>>();
   const [workbenchModelSettings, setWorkbenchModelSettings] =
     useState<ProviderSettingsSnapshot>();
   const [modelSettingsResult, setModelSettingsResult] = useState("");
@@ -1554,6 +1560,7 @@ export function useWorkbenchController({
     setBuiltinToolSettings(primed.builtins);
     setDynamicToolSettings(primed.dynamicTools);
     void loadModelSettings(modelSettingsScope);
+    void loadCapabilityLibrary(selectedSessionId);
   }
 
   function clearRunConfirmationTimer(sessionId: string | undefined) {
@@ -1631,6 +1638,7 @@ export function useWorkbenchController({
       setModelSettingsTestResult(undefined);
       void loadBuiltinToolSettings(scope, providers);
       void loadDynamicToolSettings(scope, providers);
+      void loadCapabilityLibrary(selectedSessionId);
     } catch (error) {
       dispatch({ type: "set_error", error });
       await explainError(error);
@@ -1666,6 +1674,102 @@ export function useWorkbenchController({
     } catch {
       setDynamicToolSettings(fallback);
     }
+  }
+
+  async function loadCapabilityLibrary(sessionId = selectedSessionId) {
+    try {
+      const [library, summary] = await Promise.all([
+        api.listCapabilities(sessionId),
+        api.getRunCapabilitySummary(sessionId),
+      ]);
+      setCapabilityLibrary(library);
+      setRunCapabilitySummary(summary);
+      return library;
+    } catch (error) {
+      setCapabilityLibrary({
+        enabled: false,
+        runtime_mode: "observe",
+        capabilities: [],
+        diagnostics: [
+          {
+            severity: "warning",
+            message: formatError(error),
+          },
+        ],
+        evaluation: {
+          total: 0,
+          active_candidates: 0,
+          drafts: 0,
+          verified: 0,
+          trusted: 0,
+          blocked: 0,
+          deprecated: 0,
+          warning_count: 1,
+          error_count: 0,
+        },
+      });
+      return undefined;
+    }
+  }
+
+  async function refreshCapabilityLibrary() {
+    await loadCapabilityLibrary(selectedSessionId);
+  }
+
+  async function validateCapabilities() {
+    const validation = await api.validateCapabilities(selectedSessionId);
+    setCapabilityLibrary((current) =>
+      current
+        ? {
+            ...current,
+            diagnostics: validation.diagnostics,
+            evaluation: validation.evaluation,
+          }
+        : {
+            enabled: false,
+            runtime_mode: "observe",
+            capabilities: [],
+            diagnostics: validation.diagnostics,
+            evaluation: validation.evaluation,
+            root: validation.root,
+          },
+    );
+    return validation;
+  }
+
+  async function promoteCapability(id: string, trusted = false) {
+    const result = await api.promoteCapability(
+      id,
+      true,
+      trusted,
+      selectedSessionId,
+    );
+    setCapabilityLibrary(result.library);
+    void api
+      .getRunCapabilitySummary(selectedSessionId)
+      .then(setRunCapabilitySummary)
+      .catch(() => {});
+    return result;
+  }
+
+  async function blockCapability(id: string) {
+    const result = await api.blockCapability(id, selectedSessionId);
+    setCapabilityLibrary(result.library);
+    void api
+      .getRunCapabilitySummary(selectedSessionId)
+      .then(setRunCapabilitySummary)
+      .catch(() => {});
+    return result;
+  }
+
+  async function deleteCapabilityDraft(id: string) {
+    const library = await api.deleteCapabilityDraft(id, selectedSessionId);
+    setCapabilityLibrary(library);
+    void api
+      .getRunCapabilitySummary(selectedSessionId)
+      .then(setRunCapabilitySummary)
+      .catch(() => {});
+    return library;
   }
 
   async function saveModelSettings(input: ProviderSettingsInput) {
@@ -1742,6 +1846,7 @@ export function useWorkbenchController({
       setModelSettingsResult(t("saveState"));
       void loadBuiltinToolSettings(input.provider.scope, providers);
       void loadDynamicToolSettings(input.provider.scope, providers);
+      void loadCapabilityLibrary(selectedSessionId);
       await hydrateWorkbenchModelProviders(selectedSessionId);
     } catch (error) {
       const message = formatError(error);
@@ -2307,6 +2412,8 @@ export function useWorkbenchController({
     modelSettings,
     builtinToolSettings,
     dynamicToolSettings,
+    capabilityLibrary,
+    runCapabilitySummary,
     workbenchModelSettings,
     modelSettingsScope,
     modelSettingsResult,
@@ -2368,6 +2475,11 @@ export function useWorkbenchController({
     saveModelSettings,
     saveSettingsDialog,
     validateDynamicToolSettings,
+    refreshCapabilityLibrary,
+    validateCapabilities,
+    promoteCapability,
+    blockCapability,
+    deleteCapabilityDraft,
     testModelSettings,
     sendMessage,
     sendAgentAction,

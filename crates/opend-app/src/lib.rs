@@ -8,14 +8,17 @@ use opend_config::{
 use opend_context::{
     ContextAssemblerOptions, ContextAssemblyOptions, ContextBudget, ContextTrimStrategy,
 };
-use opend_core::{CostLedger, ModelPricing};
+use opend_core::{
+    CapabilityRuntimeConfig, CapabilityRuntimeMode as CoreCapabilityRuntimeMode, CostLedger,
+    DynamicToolPolicyInput, ModelPricing,
+};
 use opend_credentials::{resolve_credential, CredentialScope};
 use opend_model::{
     AnthropicConfig, AnthropicProvider, HttpRequestTemplate, HttpResponseTemplate,
     HttpTemplateConfig, HttpTemplateProvider, ModelProvider, OpenAICompatibleConfig,
     OpenAICompatibleProvider, OpenAIResponsesConfig, OpenAIResponsesProvider, ToolSchemaMode,
 };
-use opend_protocol::{Action, ErrorCode, ErrorEnvelope};
+use opend_protocol::{Action, ErrorCode, ErrorEnvelope, GeneratedToolsLoadMode};
 use opend_session::{ConfiguredSessionStore, SessionStorageBackend};
 use opend_tools::ToolRuntimeConfig;
 use serde_json::Value;
@@ -328,6 +331,47 @@ pub fn tool_runtime_config(project_path: &Path, config: &AppConfig) -> ToolRunti
     runtime_config
 }
 
+pub fn dynamic_tool_policy_input(config: &AppConfig) -> DynamicToolPolicyInput {
+    let dynamic = &config.tools.dynamic;
+    DynamicToolPolicyInput {
+        enable_dynamic_tool_creation: dynamic.enable_dynamic_tool_creation,
+        generated_tools_load_mode: generated_tools_load_mode_name(
+            dynamic.generated_tools_load_mode,
+        )
+        .to_owned(),
+        allow_temporary_tools: dynamic.allow_temporary_tools,
+        allow_persistent_tools: dynamic.allow_persistent_tools,
+        require_validation_before_load: dynamic.require_validation_before_load,
+    }
+}
+
+pub fn capability_runtime_config(config: &AppConfig) -> CapabilityRuntimeConfig {
+    CapabilityRuntimeConfig {
+        enabled: config.capabilities.enabled,
+        directory: config.capabilities.directory.clone(),
+        runtime_mode: match config.capabilities.runtime_mode {
+            opend_config::CapabilityRuntimeMode::Off => CoreCapabilityRuntimeMode::Off,
+            opend_config::CapabilityRuntimeMode::Observe => CoreCapabilityRuntimeMode::Observe,
+            opend_config::CapabilityRuntimeMode::Assist => CoreCapabilityRuntimeMode::Assist,
+            opend_config::CapabilityRuntimeMode::Orchestrate => {
+                CoreCapabilityRuntimeMode::Orchestrate
+            }
+        },
+        max_skill_depth: config.capabilities.max_skill_depth,
+        max_generated_skills_per_run: config.capabilities.max_generated_skills_per_run,
+        max_generated_agents_per_run: config.capabilities.max_generated_agents_per_run,
+        max_tool_drafts_per_run: config.capabilities.max_tool_drafts_per_run,
+    }
+}
+
+fn generated_tools_load_mode_name(mode: GeneratedToolsLoadMode) -> &'static str {
+    match mode {
+        GeneratedToolsLoadMode::Manual => "manual",
+        GeneratedToolsLoadMode::ValidatedOnly => "validated_only",
+        GeneratedToolsLoadMode::AutoLowRisk => "auto_low_risk",
+    }
+}
+
 pub fn context_assembler_options(config: &AppConfig) -> ContextAssemblerOptions {
     ContextAssemblerOptions {
         project: ContextAssemblyOptions {
@@ -537,6 +581,35 @@ mod tests {
             runtime_config.document.session_root.as_deref(),
             Some(sessions.path())
         );
+    }
+
+    #[test]
+    fn capability_dynamic_policy_input_defaults_to_disabled_manual() {
+        let config = AppConfig::default();
+
+        let policy = dynamic_tool_policy_input(&config);
+
+        assert!(!policy.enable_dynamic_tool_creation);
+        assert_eq!(policy.generated_tools_load_mode, "manual");
+        assert!(policy.allow_temporary_tools);
+        assert!(!policy.allow_persistent_tools);
+        assert!(policy.require_validation_before_load);
+    }
+
+    #[test]
+    fn capability_dynamic_policy_input_preserves_enabled_settings() {
+        let mut config = AppConfig::default();
+        config.tools.dynamic.enable_dynamic_tool_creation = true;
+        config.tools.dynamic.generated_tools_load_mode = GeneratedToolsLoadMode::AutoLowRisk;
+        config.tools.dynamic.allow_persistent_tools = true;
+        config.tools.dynamic.require_validation_before_load = false;
+
+        let policy = dynamic_tool_policy_input(&config);
+
+        assert!(policy.enable_dynamic_tool_creation);
+        assert_eq!(policy.generated_tools_load_mode, "auto_low_risk");
+        assert!(policy.allow_persistent_tools);
+        assert!(!policy.require_validation_before_load);
     }
 
     #[test]

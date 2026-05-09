@@ -1,5 +1,6 @@
 mod cleanup;
 mod discovery;
+mod draft;
 mod gap;
 mod install;
 mod manifest;
@@ -13,6 +14,7 @@ mod workspace;
 
 pub use cleanup::*;
 pub use discovery::*;
+pub use draft::*;
 pub use gap::*;
 pub use install::*;
 pub use manifest::*;
@@ -33,7 +35,8 @@ mod tests {
         GeneratedToolInstallStatus, GeneratedToolKind, GeneratedToolManifest,
         GeneratedToolMetadata, GeneratedToolRiskLevel, GeneratedToolSourceType,
         GeneratedToolStatus, GeneratedToolTests, GeneratedToolValidationStatus,
-        GeneratedToolsLoadMode, ToolAcquisitionStrategy, ToolContext,
+        GeneratedToolsLoadMode, ReuseDecisionReport, ReuseRecommendedAction,
+        ToolAcquisitionStrategy, ToolContext,
     };
     use serde_json::json;
     use std::fs;
@@ -210,5 +213,90 @@ mod tests {
             ToolDiscoveryEngine::new(tools, Vec::new(), Vec::new()).discover("read file workspace");
         let report = ReuseAnalyzer::new().analyze("read file workspace", candidates);
         assert!(!report.need_new_tool);
+    }
+
+    #[test]
+    fn dynamic_policy_enabled_requires_explicit_creation_flag() {
+        let root = tempdir().unwrap();
+        let mut settings = settings(root.path());
+        settings.enable_dynamic_tool_creation = false;
+        settings.allow_persistent_tools = true;
+
+        let policy = DynamicToolPolicy::new(settings);
+
+        assert!(!policy.enabled());
+        assert!(!policy.can_create_kind(GeneratedToolKind::Persistent));
+        assert!(!policy.can_load_kind(GeneratedToolKind::Persistent));
+        assert!(!policy.can_auto_load(GeneratedToolRiskLevel::Low, true));
+        assert!(!policy.can_register(GeneratedToolRiskLevel::Low, true));
+    }
+
+    #[test]
+    fn capability_gap_analyzer_reuses_existing_tools() {
+        let tools = vec![opend_protocol::ToolDefinition {
+            name: "web_fetch".to_owned(),
+            description: "Fetch a web page".to_owned(),
+            parameters_schema: json!({"type": "object"}),
+            permission_level: opend_protocol::PermissionLevel::Read,
+        }];
+        let candidates = ToolDiscoveryEngine::new(tools.clone(), Vec::new(), Vec::new())
+            .discover("fetch web page");
+        let reuse = ReuseAnalyzer::new().analyze("fetch web page", candidates.clone());
+        let gap = CapabilityGapAnalyzer.analyze("fetch web page", &tools, &candidates, &reuse);
+
+        assert!(gap.can_solve_with_existing_tools);
+        assert!(!gap.need_new_tool);
+        assert_eq!(
+            gap.recommended_strategy,
+            ReuseRecommendedAction::DirectReuse
+        );
+    }
+
+    #[test]
+    fn capability_gap_analyzer_does_not_treat_complexity_as_gap() {
+        let reuse = ReuseDecisionReport {
+            need_new_tool: true,
+            recommended_action: ReuseRecommendedAction::BuildFromScratch,
+            candidates: Vec::new(),
+            decision_reason: "no discovered capability has enough fit".to_owned(),
+            integration_cost: "unknown".to_owned(),
+            maintenance_tradeoff: "new generated tool requires validation".to_owned(),
+            risk_notes: Vec::new(),
+        };
+        let gap = CapabilityGapAnalyzer.analyze(
+            "this is complex and requires many files and multi-step search",
+            &[],
+            &[],
+            &reuse,
+        );
+
+        assert!(!gap.need_new_tool);
+        assert!(gap.gap_reason.contains("complexity"));
+    }
+
+    #[test]
+    fn capability_gap_analyzer_reports_external_api_gap() {
+        let reuse = ReuseDecisionReport {
+            need_new_tool: true,
+            recommended_action: ReuseRecommendedAction::BuildFromScratch,
+            candidates: Vec::new(),
+            decision_reason: "no discovered capability has enough fit".to_owned(),
+            integration_cost: "unknown".to_owned(),
+            maintenance_tradeoff: "new generated tool requires validation".to_owned(),
+            risk_notes: Vec::new(),
+        };
+        let gap = CapabilityGapAnalyzer.analyze(
+            "create a reusable helper for a not integrated external api",
+            &[],
+            &[],
+            &reuse,
+        );
+
+        assert!(gap.need_new_tool);
+        assert_eq!(
+            gap.recommended_strategy,
+            ReuseRecommendedAction::BuildFromScratch
+        );
+        assert!(gap.gap_reason.contains("no discovered capability"));
     }
 }

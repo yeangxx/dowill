@@ -23,7 +23,7 @@ export const DEFAULT_SYSTEM_POLICY: SystemPolicy = {
   bestEffortThreshold: 0.48,
   dynamicToolCreation: {
     enabled: true,
-    threshold: 0.68,
+    threshold: 0.82,
     requireExplicitGap: true,
     requireReuseCheck: true,
     maxRisk: "medium",
@@ -42,4 +42,3 @@ export function mergeSystemPolicy(
     },
   };
 }
-

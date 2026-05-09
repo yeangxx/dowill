@@ -24,8 +24,8 @@ export class DecisionEngine {
     const context = requestContextSchema.parse(contextInput);
     const policy = mergeSystemPolicy({ ...this.defaultPolicy, ...policyInput });
     const toolDecision = this.toolPolicy.evaluate(analysis, context, policy);
-    const scores = this.scoreFlows(analysis, policy, toolDecision.shouldCreateTool);
-    const vetoes = this.collectVetoes(analysis, toolDecision);
+    const scores = this.scoreFlows(analysis, context, policy, toolDecision.shouldCreateTool);
+    const vetoes = this.collectVetoes(analysis, context, toolDecision);
     const selectedFlow = this.selectFlow(scores, vetoes, analysis);
     const selectedReasons = this.selectedReasons(selectedFlow, analysis, toolDecision);
     const rejectedAlternatives = this.rejectedAlternatives(selectedFlow, scores, vetoes);
@@ -56,6 +56,7 @@ export class DecisionEngine {
 
   private scoreFlows(
     analysis: RequestAnalysisResult,
+    context: RequestContext,
     policy: SystemPolicy,
     canCreateTool: boolean,
   ): FlowScores {
@@ -113,6 +114,27 @@ export class DecisionEngine {
     if (analysis.capabilityGap.exists && canCreateTool) {
       scores.dynamic_tool_creation += 0.2;
     }
+    if (context.backendPreview) {
+      if (
+        context.backendPreview.primaryGoal === "extend" &&
+        context.backendPreview.capabilityGap
+      ) {
+        scores.existing_capability += context.backendPreview.needsWebResearch ? 0.32 : 0.22;
+        scores.discussion *= 0.35;
+      }
+      scores.dynamic_tool_creation = context.backendPreview.dynamicToolEligible
+        ? scores.dynamic_tool_creation
+        : 0;
+      if (context.backendPreview.primaryGoal === "modify") {
+        scores.code_edit += 0.18;
+      }
+      if (
+        context.backendPreview.primaryGoal === "understand" ||
+        context.backendPreview.primaryGoal === "answer"
+      ) {
+        scores.discussion += 0.1;
+      }
+    }
 
     return {
       code_edit: clamp01(scores.code_edit),
@@ -125,6 +147,7 @@ export class DecisionEngine {
 
   private collectVetoes(
     analysis: RequestAnalysisResult,
+    context: RequestContext,
     toolDecision: { shouldCreateTool: boolean; rejectionReasons: string[] },
   ): DecisionResult["audit"]["vetoes"] {
     const vetoes: DecisionResult["audit"]["vetoes"] = [];
@@ -146,6 +169,27 @@ export class DecisionEngine {
       vetoes.push({
         flow: "dynamic_tool_creation",
         reason: toolDecision.rejectionReasons[0] ?? "Tool creation threshold was not met.",
+      });
+    }
+
+    if (context.backendPreview && !context.backendPreview.dynamicToolEligible) {
+      vetoes.push({
+        flow: "dynamic_tool_creation",
+        reason: context.backendPreview.allowDynamicTool
+          ? "Backend runtime preview did not find an eligible dynamic tool path."
+          : "Backend task contract disallows dynamic tool creation for this request.",
+      });
+    }
+
+    if (
+      context.backendPreview?.primaryGoal === "extend" &&
+      context.backendPreview.capabilityGap
+    ) {
+      vetoes.push({
+        flow: "discussion",
+        reason: context.backendPreview.dynamicToolConfigDisabled
+          ? "Backend detected a capability gap, but dynamic creation is disabled; use research/draft cold path."
+          : "Backend detected a capability gap; do not replace execution with a generic proposal.",
       });
     }
 
@@ -256,4 +300,3 @@ function clamp01(value: number): number {
   }
   return Math.max(0, Math.min(1, value));
 }
-

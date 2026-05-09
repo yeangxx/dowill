@@ -819,7 +819,7 @@
     color: var(--muted);
     font-size: 11px;
     transform: translateY(-1px);
-    transition: transform 160ms ease;
+    transition: transform var(--duration-base) var(--ease-standard);
 }
 
 .run-live-main-summary[open] > summary::before {
@@ -836,7 +836,7 @@
 }
 
 .running-progress-inline.is-active .running-progress-title {
-    background-image: linear-gradient(105deg, var(--text) 0%, var(--text) 38%, color-mix(in srgb, #ffffff 72%, var(--accent) 28%) 50%, var(--text) 62%, var(--text) 100%);
+    background-image: linear-gradient(105deg, var(--text) 0%, var(--text) 38%, color-mix(in srgb, var(--color-text-inverse) 72%, var(--accent) 28%) 50%, var(--text) 62%, var(--text) 100%);
     background-position: 160% 0;
     background-size: 260% 100%;
     background-clip: text;

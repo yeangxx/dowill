@@ -14,7 +14,9 @@ opend-model = { path = "../opend-model" }
 opend-context = { path = "../opend-context" }
 opend-credentials = { path = "../opend-credentials" }
 opend-protocol = { path = "../opend-protocol" }
+serde.workspace = true
 serde_json.workspace = true
+serde_yaml.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true

@@ -3,21 +3,27 @@
 use anyhow::{Context, Result};
 use futures_util::{FutureExt, StreamExt};
 use opend_app::{
-    action_summary, build_model_provider as build_shared_model_provider, context_assembler_options,
-    cost_ledger, credential_source as shared_credential_source,
-    desktop_error_envelope as to_error_envelope, parse_config_cli_value,
+    action_summary, build_model_provider as build_shared_model_provider, capability_runtime_config,
+    context_assembler_options, cost_ledger, credential_source as shared_credential_source,
+    desktop_error_envelope as to_error_envelope, dynamic_tool_policy_input, parse_config_cli_value,
     resolve_project_root_with_env, session_store as build_session_store, set_nested_value,
     tool_runtime_config, CredentialScopeMode, PROJECT_ROOT_ENV,
 };
 use opend_config::{
     diagnose_model_config, evaluate_permission_rules, explain_error_text, load_project_config,
-    AppConfig, ConfigLoader, DynamicToolSettings, ErrorDiagnostic, HttpModelTemplate,
-    ModelDiagnosticReport, ModelProviderKind, ModelVariant, ProviderCompatibilityConfig,
-    ToolSchemaCompatibility,
+    AppConfig, CapabilityRuntimeMode as ConfigCapabilityRuntimeMode, ConfigLoader,
+    DynamicToolSettings, ErrorDiagnostic, HttpModelTemplate, ModelDiagnosticReport,
+    ModelProviderKind, ModelVariant, ProviderCompatibilityConfig, ToolSchemaCompatibility,
 };
 use opend_core::{
-    permission_decision_record, AgentRuntime, CoreError, CoreResult, EventTransport,
-    PermissionEngine, PermissionResolution, RunAgentRequest, RuntimeConfig, ToolRegistry,
+    build_capability_map, compile_task, deterministic_compiled_intent, evaluate_capabilities,
+    exposed_tools_for_task, permission_decision_record, promotion_allowed, trigger_execution_graph,
+    validate_compiled_intent, AgentRuntime, CapabilityDiagnostic, CapabilityLoadReport,
+    CapabilityManifest, CapabilityMapInput, CapabilityPromotionDecision, CapabilityStatus,
+    CapabilityTrustLevel, CoreError, CoreResult, EventTransport, ExecutionGraphPlanInput,
+    ExecutionGraphTriggerInput, FileCapabilityRegistry, IntentCompilerInput, NextActionKind,
+    PermissionEngine, PermissionResolution, PrimaryGoal, RunAgentRequest, RuntimeConfig,
+    StepRunnerTriggerInput, TaskConstraintKind, TaskTargetKind, ToolExposureInput, ToolRegistry,
 };
 use opend_credentials::{redact_json, redact_text};
 use opend_model::{ModelEvent, ModelProbeReport, ModelProvider, ModelRequest, ToolSchemaMode};
@@ -30,7 +36,7 @@ use opend_protocol::{
     PermissionDecision, PermissionLevel, PermissionMode, PermissionRequest,
     PermissionResolvedPayload, PermissionRisk, PermissionRule, PermissionRuleScope, RequestId,
     RunId, RuntimeEvent, RuntimeEventType, SessionId, SessionQuery, TaskPlan, TaskPlanStatus,
-    TaskPlanStep,
+    TaskPlanStep, ToolDefinition,
 };
 use opend_session::{
     CheckpointTrigger, ConfiguredSessionStore, SessionEventDiagnostic, SessionEventLogRepair,
@@ -97,6 +103,15 @@ struct ActiveRunSnapshot {
     session_id: SessionId,
     run_id: RunId,
     phase: AgentStatusPhase,
+}
+
+struct SendMessagePreflight {
+    session_id: SessionId,
+    binding: SessionBinding,
+    run_id: RunId,
+    cancel: CancellationToken,
+    run_lane_id: u64,
+    started_at: Instant,
 }
 
 #[cfg(test)]
@@ -344,6 +359,14 @@ pub fn run() {
             new_session,
             resume_session,
             delete_session,
+            preview_request_control,
+            list_capabilities,
+            inspect_capability,
+            validate_capabilities,
+            promote_capability,
+            block_capability,
+            delete_capability_draft,
+            get_run_capability_summary,
             send_message,
             stop_generation,
             respond_permission,
@@ -513,6 +536,168 @@ pub struct SendMessageInput {
     pub message: String,
     #[serde(default)]
     pub attachments: Vec<AttachmentInput>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct RequestControlPreviewInput {
+    #[serde(default)]
+    pub session_id: Option<String>,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct RequestControlPreviewDto {
+    pub primary_goal: String,
+    pub target_kind: String,
+    pub target: String,
+    pub constraints: Vec<String>,
+    pub missing_context: Vec<String>,
+    pub next_action: String,
+    pub allow_dynamic_tool: bool,
+    pub done_when: String,
+    pub confidence: f32,
+    pub dynamic_tool_registered: bool,
+    pub dynamic_tool_enabled: bool,
+    pub dynamic_tool_eligible: bool,
+    pub capability_gap: bool,
+    pub needs_web_research: bool,
+    pub needs_skill_draft: bool,
+    pub needs_tool_draft: bool,
+    pub dynamic_tool_config_disabled: bool,
+    pub execution_graph_triggered: bool,
+    pub execution_graph_reasons: Vec<String>,
+    pub execution_graph_status: Option<String>,
+    pub execution_graph_current_node: Option<String>,
+    pub execution_graph_nodes: Vec<String>,
+    pub execution_graph_evidence_count: usize,
+    pub execution_graph_draft_count: usize,
+    pub execution_graph_blocker_count: usize,
+    pub code_step_runner_triggered: bool,
+    pub code_step_runner_reasons: Vec<String>,
+    pub code_step_runner_status: Option<String>,
+    pub code_step_runner_current_stage: Option<String>,
+    pub code_step_runner_completed_steps: usize,
+    pub code_step_runner_evidence_count: usize,
+    pub code_step_runner_file_change_count: usize,
+    pub code_step_runner_test_result_count: usize,
+    pub code_step_runner_continuations_left: u32,
+    pub exposed_tools: Vec<String>,
+    pub hidden_dynamic_tools: Vec<String>,
+    pub unknowns: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct CapabilityScopedInput {
+    #[serde(default)]
+    pub session_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct CapabilityIdInput {
+    #[serde(default)]
+    pub session_id: Option<String>,
+    pub id: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct PromoteCapabilityInput {
+    #[serde(default)]
+    pub session_id: Option<String>,
+    pub id: String,
+    #[serde(default)]
+    pub confirm: bool,
+    #[serde(default)]
+    pub trusted: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct CapabilityLibraryDto {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub root: Option<String>,
+    pub enabled: bool,
+    pub runtime_mode: String,
+    pub capabilities: Vec<CapabilitySummaryDto>,
+    pub diagnostics: Vec<CapabilityDiagnosticDto>,
+    pub evaluation: CapabilityEvaluationDto,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct CapabilityInspectDto {
+    pub capability: CapabilitySummaryDto,
+    pub manifest: CapabilityManifest,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct CapabilityValidationDto {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub root: Option<String>,
+    pub valid: bool,
+    pub diagnostics: Vec<CapabilityDiagnosticDto>,
+    pub evaluation: CapabilityEvaluationDto,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct CapabilityMutationDto {
+    pub id: String,
+    pub status: String,
+    pub trust_level: String,
+    pub library: CapabilityLibraryDto,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct CapabilitySummaryDto {
+    pub id: String,
+    pub name: String,
+    pub capability_type: String,
+    pub status: String,
+    pub trust_level: String,
+    pub risk_level: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub tags: Vec<String>,
+    pub tools: Vec<String>,
+    pub active_candidate: bool,
+    pub diagnostics: Vec<CapabilityDiagnosticDto>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct CapabilityDiagnosticDto {
+    pub severity: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub capability_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct CapabilityEvaluationDto {
+    pub total: usize,
+    pub active_candidates: usize,
+    pub drafts: usize,
+    pub verified: usize,
+    pub trusted: usize,
+    pub blocked: usize,
+    pub deprecated: usize,
+    pub warning_count: usize,
+    pub error_count: usize,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct RunCapabilitySummaryDto {
+    pub capabilities_enabled: bool,
+    pub runtime_mode: String,
+    pub configured_root: Option<String>,
+    pub loaded_capability_count: usize,
+    pub active_candidate_count: usize,
+    pub approval_required: bool,
+    pub sandboxed: bool,
+    pub synthesizer_guard_enabled: bool,
+    pub raw_logs_visible: bool,
+    pub raw_tool_arguments_visible: bool,
+    pub diagnostics: Vec<CapabilityDiagnosticDto>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -964,6 +1149,79 @@ async fn resume_session(id: String, state: State<'_, DesktopState>) -> Result<St
 #[tauri::command]
 async fn delete_session(id: String, state: State<'_, DesktopState>) -> Result<(), String> {
     state.delete_session(&id).map_err(to_error)
+}
+
+#[tauri::command]
+async fn preview_request_control(
+    input: RequestControlPreviewInput,
+    state: State<'_, DesktopState>,
+) -> Result<RequestControlPreviewDto, String> {
+    state.preview_request_control(input).await.map_err(to_error)
+}
+
+#[tauri::command]
+async fn list_capabilities(
+    input: Option<CapabilityScopedInput>,
+    state: State<'_, DesktopState>,
+) -> Result<CapabilityLibraryDto, String> {
+    state
+        .list_capabilities(input.unwrap_or(CapabilityScopedInput { session_id: None }))
+        .await
+        .map_err(to_error)
+}
+
+#[tauri::command]
+async fn inspect_capability(
+    input: CapabilityIdInput,
+    state: State<'_, DesktopState>,
+) -> Result<CapabilityInspectDto, String> {
+    state.inspect_capability(input).await.map_err(to_error)
+}
+
+#[tauri::command]
+async fn validate_capabilities(
+    input: Option<CapabilityScopedInput>,
+    state: State<'_, DesktopState>,
+) -> Result<CapabilityValidationDto, String> {
+    state
+        .validate_capabilities(input.unwrap_or(CapabilityScopedInput { session_id: None }))
+        .await
+        .map_err(to_error)
+}
+
+#[tauri::command]
+async fn promote_capability(
+    input: PromoteCapabilityInput,
+    state: State<'_, DesktopState>,
+) -> Result<CapabilityMutationDto, String> {
+    state.promote_capability(input).await.map_err(to_error)
+}
+
+#[tauri::command]
+async fn block_capability(
+    input: CapabilityIdInput,
+    state: State<'_, DesktopState>,
+) -> Result<CapabilityMutationDto, String> {
+    state.block_capability(input).await.map_err(to_error)
+}
+
+#[tauri::command]
+async fn delete_capability_draft(
+    input: CapabilityIdInput,
+    state: State<'_, DesktopState>,
+) -> Result<CapabilityLibraryDto, String> {
+    state.delete_capability_draft(input).await.map_err(to_error)
+}
+
+#[tauri::command]
+async fn get_run_capability_summary(
+    input: Option<CapabilityScopedInput>,
+    state: State<'_, DesktopState>,
+) -> Result<RunCapabilitySummaryDto, String> {
+    state
+        .run_capability_summary(input.unwrap_or(CapabilityScopedInput { session_id: None }))
+        .await
+        .map_err(to_error)
 }
 
 #[tauri::command]
@@ -1911,13 +2169,15 @@ impl DesktopState {
         if let Err(error) = self
             .send_message_preflight(
                 input,
-                session_id.clone(),
-                binding,
-                run_id,
                 &mut sequence,
-                cancel.clone(),
-                run_lane_id,
-                started_at,
+                SendMessagePreflight {
+                    session_id: session_id.clone(),
+                    binding,
+                    run_id,
+                    cancel: cancel.clone(),
+                    run_lane_id,
+                    started_at,
+                },
             )
             .await
         {
@@ -1927,17 +2187,243 @@ impl DesktopState {
         Ok(())
     }
 
+    async fn preview_request_control(
+        &self,
+        input: RequestControlPreviewInput,
+    ) -> Result<RequestControlPreviewDto> {
+        let (_, binding) = self.binding_for_scope(input.session_id.as_deref())?;
+        let tools =
+            ProjectToolRegistry::new(tool_runtime_config(&binding.project_path, &binding.config))
+                .await?
+                .list_tools();
+        Ok(request_control_preview_for_tools(
+            &input.message,
+            &binding.project_path,
+            &binding.config,
+            &tools,
+        ))
+    }
+
+    async fn list_capabilities(
+        &self,
+        input: CapabilityScopedInput,
+    ) -> Result<CapabilityLibraryDto> {
+        let binding = self.capability_binding(input.session_id.as_deref())?;
+        let report = self.capability_report(&binding).await?;
+        Ok(capability_library_dto(&binding.config, &report))
+    }
+
+    async fn inspect_capability(&self, input: CapabilityIdInput) -> Result<CapabilityInspectDto> {
+        let binding = self.capability_binding(input.session_id.as_deref())?;
+        let tools =
+            ProjectToolRegistry::new(tool_runtime_config(&binding.project_path, &binding.config))
+                .await?
+                .list_tools();
+        let registry =
+            FileCapabilityRegistry::load(binding.config.capabilities.directory.as_deref(), &tools);
+        let capability = registry
+            .inspect(&input.id)
+            .with_context(|| format!("capability not found: {}", input.id))?;
+        Ok(CapabilityInspectDto {
+            capability: capability_summary_dto(capability),
+            manifest: capability.manifest.clone(),
+        })
+    }
+
+    async fn validate_capabilities(
+        &self,
+        input: CapabilityScopedInput,
+    ) -> Result<CapabilityValidationDto> {
+        let binding = self.capability_binding(input.session_id.as_deref())?;
+        let report = self.capability_report(&binding).await?;
+        let diagnostics = opend_core::validate_capability_report(&report);
+        Ok(CapabilityValidationDto {
+            root: report.root.as_ref().map(|path| path_string(path)),
+            valid: diagnostics.iter().all(|diagnostic| {
+                diagnostic.severity != opend_core::CapabilityDiagnosticSeverity::Error
+            }),
+            diagnostics: diagnostics.iter().map(capability_diagnostic_dto).collect(),
+            evaluation: capability_evaluation_dto(&report),
+        })
+    }
+
+    async fn promote_capability(
+        &self,
+        input: PromoteCapabilityInput,
+    ) -> Result<CapabilityMutationDto> {
+        if !input.confirm {
+            anyhow::bail!("capability promotion requires explicit confirmation");
+        }
+        let status = if input.trusted {
+            CapabilityStatus::Trusted
+        } else {
+            CapabilityStatus::Verified
+        };
+        let trust_level = if input.trusted {
+            CapabilityTrustLevel::Trusted
+        } else {
+            CapabilityTrustLevel::Verified
+        };
+        self.update_capability_manifest(
+            input.session_id.as_deref(),
+            &input.id,
+            status,
+            trust_level,
+            input.confirm,
+            "desktop promotion",
+        )
+        .await
+    }
+
+    async fn block_capability(&self, input: CapabilityIdInput) -> Result<CapabilityMutationDto> {
+        self.update_capability_manifest(
+            input.session_id.as_deref(),
+            &input.id,
+            CapabilityStatus::Blocked,
+            CapabilityTrustLevel::Untrusted,
+            true,
+            "desktop block",
+        )
+        .await
+    }
+
+    async fn delete_capability_draft(
+        &self,
+        input: CapabilityIdInput,
+    ) -> Result<CapabilityLibraryDto> {
+        let binding = self.capability_binding(input.session_id.as_deref())?;
+        let root = capability_root_required(&binding.config)?;
+        let tools =
+            ProjectToolRegistry::new(tool_runtime_config(&binding.project_path, &binding.config))
+                .await?
+                .list_tools();
+        let registry = FileCapabilityRegistry::load(Some(&root), &tools);
+        let capability = registry
+            .inspect(&input.id)
+            .with_context(|| format!("capability not found: {}", input.id))?;
+        if capability.manifest.status != CapabilityStatus::Draft {
+            anyhow::bail!("only draft capabilities can be deleted");
+        }
+        let root = root.canonicalize()?;
+        let capability_dir = capability
+            .manifest_path
+            .parent()
+            .context("capability manifest has no parent directory")?
+            .canonicalize()?;
+        if !capability_dir.starts_with(&root) {
+            anyhow::bail!("capability path escapes configured capability directory");
+        }
+        if capability_dir == root {
+            anyhow::bail!("refusing to delete the capability root directory");
+        }
+        fs::remove_dir_all(&capability_dir)?;
+        let report = self.capability_report(&binding).await?;
+        Ok(capability_library_dto(&binding.config, &report))
+    }
+
+    async fn run_capability_summary(
+        &self,
+        input: CapabilityScopedInput,
+    ) -> Result<RunCapabilitySummaryDto> {
+        let binding = self.capability_binding(input.session_id.as_deref())?;
+        let report = self.capability_report(&binding).await?;
+        let diagnostics = opend_core::validate_capability_report(&report);
+        Ok(RunCapabilitySummaryDto {
+            capabilities_enabled: binding.config.capabilities.enabled,
+            runtime_mode: config_capability_runtime_mode_name(
+                binding.config.capabilities.runtime_mode,
+            )
+            .to_owned(),
+            configured_root: binding
+                .config
+                .capabilities
+                .directory
+                .as_ref()
+                .map(|path| path_string(path)),
+            loaded_capability_count: report.capabilities.len(),
+            active_candidate_count: report
+                .capabilities
+                .iter()
+                .filter(|capability| capability.active_candidate)
+                .count(),
+            approval_required: true,
+            sandboxed: true,
+            synthesizer_guard_enabled: true,
+            raw_logs_visible: false,
+            raw_tool_arguments_visible: false,
+            diagnostics: diagnostics.iter().map(capability_diagnostic_dto).collect(),
+        })
+    }
+
+    fn capability_binding(&self, session_query: Option<&str>) -> Result<SessionBinding> {
+        let (_, binding) = self.binding_for_scope(session_query)?;
+        Ok(binding)
+    }
+
+    async fn capability_report(&self, binding: &SessionBinding) -> Result<CapabilityLoadReport> {
+        let tools =
+            ProjectToolRegistry::new(tool_runtime_config(&binding.project_path, &binding.config))
+                .await?
+                .list_tools();
+        Ok(
+            FileCapabilityRegistry::load(binding.config.capabilities.directory.as_deref(), &tools)
+                .report()
+                .clone(),
+        )
+    }
+
+    async fn update_capability_manifest(
+        &self,
+        session_query: Option<&str>,
+        id: &str,
+        status: CapabilityStatus,
+        trust_level: CapabilityTrustLevel,
+        confirmed: bool,
+        reason: &str,
+    ) -> Result<CapabilityMutationDto> {
+        let binding = self.capability_binding(session_query)?;
+        let root = capability_root_required(&binding.config)?;
+        let tools =
+            ProjectToolRegistry::new(tool_runtime_config(&binding.project_path, &binding.config))
+                .await?
+                .list_tools();
+        let registry = FileCapabilityRegistry::load(Some(&root), &tools);
+        let capability = registry
+            .inspect(id)
+            .with_context(|| format!("capability not found: {id}"))?;
+        promotion_allowed(&CapabilityPromotionDecision {
+            capability_id: id.to_owned(),
+            from_status: capability.manifest.status,
+            to_status: status,
+            confirmed,
+            reason: reason.to_owned(),
+        })
+        .map_err(anyhow::Error::msg)?;
+        let manifest_path = safe_capability_manifest_path(&root, &capability.manifest_path)?;
+        write_capability_status(&manifest_path, status, trust_level)?;
+        let report = self.capability_report(&binding).await?;
+        Ok(CapabilityMutationDto {
+            id: id.to_owned(),
+            status: capability_status_name(status).to_owned(),
+            trust_level: capability_trust_level_name(trust_level).to_owned(),
+            library: capability_library_dto(&binding.config, &report),
+        })
+    }
+
     async fn send_message_preflight(
         &self,
         input: SendMessageInput,
-        session_id: SessionId,
-        binding: SessionBinding,
-        run_id: RunId,
         sequence: &mut u64,
-        cancel: CancellationToken,
-        run_lane_id: u64,
-        started_at: Instant,
+        preflight: SendMessagePreflight,
     ) -> Result<()> {
+        let SendMessagePreflight {
+            session_id,
+            binding,
+            run_id,
+            cancel,
+            run_lane_id,
+            started_at,
+        } = preflight;
         let preflight = async {
             self.emit_agent_status(
                 &binding.session_store,
@@ -2059,6 +2545,8 @@ impl DesktopState {
                     max_tokens: Some(resolved_model.max_tokens),
                     cost_ledger: cost_ledger(&binding.config),
                     context_options: context_assembler_options(&binding.config),
+                    dynamic_tool_policy: dynamic_tool_policy_input(&binding.config),
+                    capability_runtime: capability_runtime_config(&binding.config),
                 },
             );
 
@@ -4479,6 +4967,431 @@ fn save_last_error_file(project_path: &Path, config: &AppConfig, error: &str) ->
     Ok(())
 }
 
+fn request_control_preview_for_tools(
+    message: &str,
+    project_path: &Path,
+    config: &AppConfig,
+    tools: &[ToolDefinition],
+) -> RequestControlPreviewDto {
+    let baseline = compile_task(message);
+    let dynamic_policy = dynamic_tool_policy_input(config);
+    let intent = deterministic_compiled_intent(IntentCompilerInput {
+        user_request: message,
+        baseline: &baseline,
+        tools,
+        dynamic_policy: &dynamic_policy,
+    });
+    let task = intent
+        .as_ref()
+        .map(|intent| {
+            validate_compiled_intent(
+                IntentCompilerInput {
+                    user_request: message,
+                    baseline: &baseline,
+                    tools,
+                    dynamic_policy: &dynamic_policy,
+                },
+                intent,
+            )
+            .task
+        })
+        .unwrap_or(baseline);
+    let capability_map = build_capability_map(CapabilityMapInput {
+        tools,
+        dynamic_policy: &dynamic_policy,
+        project_root: Some(project_path),
+        task: &task,
+    });
+    let exposure = exposed_tools_for_task(ToolExposureInput {
+        tools,
+        task: &task,
+        capability_map: &capability_map,
+    });
+    let mut unknowns = capability_map.unknowns.clone();
+    unknowns.extend(capability_map.project.unknowns.clone());
+    let graph_trigger = trigger_execution_graph(ExecutionGraphTriggerInput {
+        user_request: message,
+        task: &task,
+        capability_map: &capability_map,
+        needs_draft_or_replan: intent.as_ref().is_some_and(|intent| {
+            intent.capability_gap || intent.needs_tool_draft || intent.needs_skill_draft
+        }),
+    });
+    let graph_preview = if graph_trigger.should_enter {
+        let graph = opend_core::build_execution_graph(ExecutionGraphPlanInput {
+            user_request: message,
+            task: &task,
+            capability_map: &capability_map,
+            needs_web_research: intent
+                .as_ref()
+                .is_some_and(|intent| intent.needs_web_research),
+            needs_tool_draft: intent
+                .as_ref()
+                .is_some_and(|intent| intent.needs_tool_draft),
+            needs_skill_draft: intent
+                .as_ref()
+                .is_some_and(|intent| intent.needs_skill_draft),
+            runtime_config: &capability_runtime_config(config),
+        });
+        let state = opend_core::ExecutionGraphState::new(&graph, "preview");
+        Some((graph, state))
+    } else {
+        None
+    };
+    let step_trigger = opend_core::trigger_code_step_runner(StepRunnerTriggerInput {
+        user_request: message,
+        task: &task,
+        tools,
+        execution_graph_triggered: graph_trigger.should_enter,
+    });
+    let code_step_state = step_trigger
+        .should_enter
+        .then(|| opend_core::CodeRunState::new("preview", message));
+
+    RequestControlPreviewDto {
+        primary_goal: primary_goal_name(task.primary_goal).to_owned(),
+        target_kind: target_kind_name(task.target.kind).to_owned(),
+        target: task.target.description,
+        constraints: task
+            .constraints
+            .into_iter()
+            .map(|constraint| constraint_name(constraint.kind).to_owned())
+            .collect(),
+        missing_context: task
+            .missing_context
+            .into_iter()
+            .map(|missing| missing.description)
+            .collect(),
+        next_action: next_action_name(task.next_action.kind).to_owned(),
+        allow_dynamic_tool: task.allow_dynamic_tool,
+        done_when: task.done_when.description,
+        confidence: task.confidence,
+        dynamic_tool_registered: capability_map.dynamic_tool_policy.registered,
+        dynamic_tool_enabled: capability_map.dynamic_tool_policy.enabled,
+        dynamic_tool_eligible: capability_map.dynamic_tool_policy.eligible_for_current_task,
+        capability_gap: intent.as_ref().is_some_and(|intent| intent.capability_gap),
+        needs_web_research: intent
+            .as_ref()
+            .is_some_and(|intent| intent.needs_web_research),
+        needs_skill_draft: intent
+            .as_ref()
+            .is_some_and(|intent| intent.needs_skill_draft),
+        needs_tool_draft: intent
+            .as_ref()
+            .is_some_and(|intent| intent.needs_tool_draft),
+        dynamic_tool_config_disabled: task.primary_goal == PrimaryGoal::Extend
+            && !dynamic_policy.enable_dynamic_tool_creation,
+        execution_graph_triggered: graph_trigger.should_enter,
+        execution_graph_reasons: graph_trigger.reasons,
+        execution_graph_status: graph_preview
+            .as_ref()
+            .map(|(_, state)| format!("{:?}", state.status)),
+        execution_graph_current_node: graph_preview
+            .as_ref()
+            .and_then(|(_, state)| state.current_node.clone()),
+        execution_graph_nodes: graph_preview
+            .as_ref()
+            .map(|(graph, _)| {
+                graph
+                    .nodes
+                    .iter()
+                    .map(|node| format!("{:?}:{}", node.kind, node.id))
+                    .collect()
+            })
+            .unwrap_or_default(),
+        execution_graph_evidence_count: graph_preview
+            .as_ref()
+            .map(|(_, state)| state.evidence_pool.len())
+            .unwrap_or(0),
+        execution_graph_draft_count: graph_preview
+            .as_ref()
+            .map(|(_, state)| state.drafts.len())
+            .unwrap_or(0),
+        execution_graph_blocker_count: graph_preview
+            .as_ref()
+            .map(|(_, state)| state.blockers.len())
+            .unwrap_or(0),
+        code_step_runner_triggered: step_trigger.should_enter,
+        code_step_runner_reasons: step_trigger.reasons,
+        code_step_runner_status: code_step_state
+            .as_ref()
+            .map(|state| opend_core::code_status_name(state.status).to_owned()),
+        code_step_runner_current_stage: code_step_state
+            .as_ref()
+            .map(|state| opend_core::code_stage_name(state.current_stage).to_owned()),
+        code_step_runner_completed_steps: code_step_state
+            .as_ref()
+            .map(|state| state.completed_steps.len())
+            .unwrap_or(0),
+        code_step_runner_evidence_count: code_step_state
+            .as_ref()
+            .map(|state| state.tool_evidence.len())
+            .unwrap_or(0),
+        code_step_runner_file_change_count: code_step_state
+            .as_ref()
+            .map(|state| state.file_changes.len())
+            .unwrap_or(0),
+        code_step_runner_test_result_count: code_step_state
+            .as_ref()
+            .map(|state| state.test_results.len())
+            .unwrap_or(0),
+        code_step_runner_continuations_left: code_step_state
+            .as_ref()
+            .map(|state| state.remaining_budget.max_continuations_per_run)
+            .unwrap_or(0),
+        exposed_tools: exposure.tools.into_iter().map(|tool| tool.name).collect(),
+        hidden_dynamic_tools: exposure
+            .hidden_tools
+            .into_iter()
+            .map(|tool| tool.name)
+            .collect(),
+        unknowns,
+    }
+}
+
+fn capability_library_dto(
+    config: &AppConfig,
+    report: &CapabilityLoadReport,
+) -> CapabilityLibraryDto {
+    let diagnostics = opend_core::validate_capability_report(report);
+    CapabilityLibraryDto {
+        root: report.root.as_ref().map(|path| path_string(path)),
+        enabled: config.capabilities.enabled,
+        runtime_mode: config_capability_runtime_mode_name(config.capabilities.runtime_mode)
+            .to_owned(),
+        capabilities: report
+            .capabilities
+            .iter()
+            .map(capability_summary_dto)
+            .collect(),
+        diagnostics: diagnostics.iter().map(capability_diagnostic_dto).collect(),
+        evaluation: capability_evaluation_dto(report),
+    }
+}
+
+fn capability_summary_dto(capability: &opend_core::LoadedCapability) -> CapabilitySummaryDto {
+    CapabilitySummaryDto {
+        id: capability.manifest.id.clone(),
+        name: capability.manifest.name.clone(),
+        capability_type: capability_type_name(capability.manifest.capability_type).to_owned(),
+        status: capability_status_name(capability.manifest.status).to_owned(),
+        trust_level: capability_trust_level_name(capability.manifest.trust_level).to_owned(),
+        risk_level: capability_risk_level_name(capability.manifest.risk_level).to_owned(),
+        version: capability.manifest.version.clone(),
+        description: capability.manifest.description.clone(),
+        tags: capability.manifest.tags.clone(),
+        tools: capability.manifest.permissions.tools.clone(),
+        active_candidate: capability.active_candidate,
+        diagnostics: capability
+            .diagnostics
+            .iter()
+            .map(capability_diagnostic_dto)
+            .collect(),
+    }
+}
+
+fn capability_evaluation_dto(report: &CapabilityLoadReport) -> CapabilityEvaluationDto {
+    let evaluation = evaluate_capabilities(report);
+    CapabilityEvaluationDto {
+        total: evaluation.total,
+        active_candidates: evaluation.active_candidates,
+        drafts: evaluation.drafts,
+        verified: evaluation.verified,
+        trusted: evaluation.trusted,
+        blocked: evaluation.blocked,
+        deprecated: evaluation.deprecated,
+        warning_count: evaluation.warning_count,
+        error_count: evaluation.error_count,
+    }
+}
+
+fn capability_diagnostic_dto(diagnostic: &CapabilityDiagnostic) -> CapabilityDiagnosticDto {
+    CapabilityDiagnosticDto {
+        severity: match diagnostic.severity {
+            opend_core::CapabilityDiagnosticSeverity::Warning => "warning",
+            opend_core::CapabilityDiagnosticSeverity::Error => "error",
+        }
+        .to_owned(),
+        capability_id: diagnostic.capability_id.clone(),
+        source: diagnostic
+            .path
+            .as_ref()
+            .and_then(|path| path.file_name())
+            .and_then(|name| name.to_str())
+            .map(ToOwned::to_owned),
+        message: diagnostic.message.clone(),
+    }
+}
+
+fn capability_root_required(config: &AppConfig) -> Result<PathBuf> {
+    let root = config
+        .capabilities
+        .directory
+        .as_ref()
+        .context("capability directory is not configured")?;
+    if !root.exists() {
+        anyhow::bail!("capability directory does not exist: {}", root.display());
+    }
+    if !root.is_dir() {
+        anyhow::bail!(
+            "capability directory path is not a directory: {}",
+            root.display()
+        );
+    }
+    Ok(root.clone())
+}
+
+fn safe_capability_manifest_path(root: &Path, manifest_path: &Path) -> Result<PathBuf> {
+    let root = root.canonicalize()?;
+    let manifest_path = manifest_path.canonicalize()?;
+    if !manifest_path.starts_with(&root) {
+        anyhow::bail!("capability manifest escapes configured capability directory");
+    }
+    let file_name = manifest_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    if file_name != "capability.yaml" && file_name != "capability.json" {
+        anyhow::bail!("capability manifest file name is not supported");
+    }
+    Ok(manifest_path)
+}
+
+fn write_capability_status(
+    manifest_path: &Path,
+    status: CapabilityStatus,
+    trust_level: CapabilityTrustLevel,
+) -> Result<()> {
+    let text = fs::read_to_string(manifest_path)?;
+    let mut value: Value = if manifest_path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+    {
+        serde_json::from_str(&text)?
+    } else {
+        serde_yaml::from_str(&text)?
+    };
+    let object = value
+        .as_object_mut()
+        .context("capability manifest must be a mapping")?;
+    object.insert(
+        "status".to_owned(),
+        Value::String(capability_status_name(status).to_owned()),
+    );
+    object.insert(
+        "trust_level".to_owned(),
+        Value::String(capability_trust_level_name(trust_level).to_owned()),
+    );
+
+    let next_text = if manifest_path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+    {
+        serde_json::to_string_pretty(&value)?
+    } else {
+        serde_yaml::to_string(&value)?
+    };
+    fs::write(manifest_path, next_text)?;
+    Ok(())
+}
+
+fn capability_status_name(status: CapabilityStatus) -> &'static str {
+    match status {
+        CapabilityStatus::Draft => "draft",
+        CapabilityStatus::Verified => "verified",
+        CapabilityStatus::Trusted => "trusted",
+        CapabilityStatus::Blocked => "blocked",
+        CapabilityStatus::Deprecated => "deprecated",
+    }
+}
+
+fn capability_trust_level_name(trust_level: CapabilityTrustLevel) -> &'static str {
+    match trust_level {
+        CapabilityTrustLevel::Untrusted => "untrusted",
+        CapabilityTrustLevel::Verified => "verified",
+        CapabilityTrustLevel::Trusted => "trusted",
+    }
+}
+
+fn capability_type_name(kind: opend_core::CapabilityType) -> &'static str {
+    match kind {
+        opend_core::CapabilityType::Skill => "skill",
+        opend_core::CapabilityType::Agent => "agent",
+        opend_core::CapabilityType::Tool => "tool",
+        opend_core::CapabilityType::Connector => "connector",
+        opend_core::CapabilityType::McpServer => "mcp_server",
+        opend_core::CapabilityType::Template => "template",
+        opend_core::CapabilityType::Script => "script",
+        opend_core::CapabilityType::KnowledgePack => "knowledge_pack",
+        opend_core::CapabilityType::ExternalService => "external_service",
+    }
+}
+
+fn capability_risk_level_name(risk_level: opend_core::CapabilityRiskLevel) -> &'static str {
+    match risk_level {
+        opend_core::CapabilityRiskLevel::Low => "low",
+        opend_core::CapabilityRiskLevel::Medium => "medium",
+        opend_core::CapabilityRiskLevel::High => "high",
+        opend_core::CapabilityRiskLevel::Critical => "critical",
+    }
+}
+
+fn config_capability_runtime_mode_name(mode: ConfigCapabilityRuntimeMode) -> &'static str {
+    match mode {
+        ConfigCapabilityRuntimeMode::Off => "off",
+        ConfigCapabilityRuntimeMode::Observe => "observe",
+        ConfigCapabilityRuntimeMode::Assist => "assist",
+        ConfigCapabilityRuntimeMode::Orchestrate => "orchestrate",
+    }
+}
+
+fn path_string(path: &Path) -> String {
+    path.display().to_string()
+}
+
+fn primary_goal_name(goal: PrimaryGoal) -> &'static str {
+    match goal {
+        PrimaryGoal::Modify => "modify",
+        PrimaryGoal::Understand => "understand",
+        PrimaryGoal::Answer => "answer",
+        PrimaryGoal::Extend => "extend",
+    }
+}
+
+fn target_kind_name(kind: TaskTargetKind) -> &'static str {
+    match kind {
+        TaskTargetKind::Code => "code",
+        TaskTargetKind::File => "file",
+        TaskTargetKind::Document => "document",
+        TaskTargetKind::ExternalCapability => "external_capability",
+        TaskTargetKind::Concept => "concept",
+        TaskTargetKind::Project => "project",
+        TaskTargetKind::Unknown => "unknown",
+    }
+}
+
+fn constraint_name(kind: TaskConstraintKind) -> &'static str {
+    match kind {
+        TaskConstraintKind::NoModification => "no_modification",
+        TaskConstraintKind::ExistingCapabilitiesFirst => "existing_capabilities_first",
+        TaskConstraintKind::DynamicToolColdPath => "dynamic_tool_cold_path",
+        TaskConstraintKind::UserSpecified => "user_specified",
+    }
+}
+
+fn next_action_name(kind: NextActionKind) -> &'static str {
+    match kind {
+        NextActionKind::AnswerDirectly => "answer_directly",
+        NextActionKind::InspectWorkspace => "inspect_workspace",
+        NextActionKind::ModifyWorkspace => "modify_workspace",
+        NextActionKind::Diagnose => "diagnose",
+        NextActionKind::ResearchCapabilityGap => "research_capability_gap",
+        NextActionKind::AskClarification => "ask_clarification",
+    }
+}
+
 fn safe_project_path(root: &Path, path: &str) -> Result<PathBuf> {
     let candidate = if Path::new(path).is_absolute() {
         PathBuf::from(path)
@@ -4574,6 +5487,270 @@ mod tests {
         assert_eq!(envelope.code, ErrorCode::InvalidInput);
         assert!(envelope.message.contains("path escapes project root"));
         assert_eq!(timeout.code, ErrorCode::Runtime);
+    }
+
+    #[test]
+    fn request_control_preview_blocks_dynamic_for_modify_requests() {
+        let project = tempdir().unwrap();
+        fs::write(project.path().join("Cargo.toml"), "[package]\nname='x'\n").unwrap();
+        let mut config = AppConfig::default();
+        config.tools.dynamic.enable_dynamic_tool_creation = true;
+        let tools = vec![
+            ToolDefinition {
+                name: "read_file".to_owned(),
+                description: String::new(),
+                parameters_schema: json!({"type": "object"}),
+                permission_level: PermissionLevel::Read,
+            },
+            ToolDefinition {
+                name: "apply_patch".to_owned(),
+                description: String::new(),
+                parameters_schema: json!({"type": "object"}),
+                permission_level: PermissionLevel::Write,
+            },
+            ToolDefinition {
+                name: "tool_factory_install".to_owned(),
+                description: String::new(),
+                parameters_schema: json!({"type": "object"}),
+                permission_level: PermissionLevel::Execute,
+            },
+        ];
+
+        let preview = request_control_preview_for_tools(
+            "fix the parser bug across many files",
+            project.path(),
+            &config,
+            &tools,
+        );
+
+        assert_eq!(preview.primary_goal, "modify");
+        assert!(!preview.allow_dynamic_tool);
+        assert!(preview.dynamic_tool_registered);
+        assert!(!preview.dynamic_tool_eligible);
+        assert!(preview
+            .hidden_dynamic_tools
+            .contains(&"tool_factory_install".to_owned()));
+    }
+
+    #[test]
+    fn request_control_preview_allows_only_eligible_extend_preview() {
+        let project = tempdir().unwrap();
+        let mut config = AppConfig::default();
+        config.tools.dynamic.enable_dynamic_tool_creation = true;
+        let tools = vec![
+            ToolDefinition {
+                name: "read_file".to_owned(),
+                description: String::new(),
+                parameters_schema: json!({"type": "object"}),
+                permission_level: PermissionLevel::Read,
+            },
+            ToolDefinition {
+                name: "tool_discovery_analysis".to_owned(),
+                description: String::new(),
+                parameters_schema: json!({"type": "object"}),
+                permission_level: PermissionLevel::Read,
+            },
+            ToolDefinition {
+                name: "tool_factory_install".to_owned(),
+                description: String::new(),
+                parameters_schema: json!({"type": "object"}),
+                permission_level: PermissionLevel::Execute,
+            },
+        ];
+
+        let preview = request_control_preview_for_tools(
+            "create a tool for a not integrated external api",
+            project.path(),
+            &config,
+            &tools,
+        );
+
+        assert_eq!(preview.primary_goal, "extend");
+        assert!(preview.allow_dynamic_tool);
+        assert!(preview.dynamic_tool_eligible);
+        assert!(preview.capability_gap);
+        assert!(preview
+            .exposed_tools
+            .contains(&"tool_discovery_analysis".to_owned()));
+        assert!(preview
+            .hidden_dynamic_tools
+            .contains(&"tool_factory_install".to_owned()));
+    }
+
+    #[test]
+    fn request_control_preview_routes_video_generation_to_extend_cold_path() {
+        let project = tempdir().unwrap();
+        let config = AppConfig::default();
+        let tools = vec![ToolDefinition {
+            name: "web_search".to_owned(),
+            description: String::new(),
+            parameters_schema: json!({"type": "object"}),
+            permission_level: PermissionLevel::Read,
+        }];
+
+        let preview = request_control_preview_for_tools(
+            "我需要一个科比扣篮的视频，尽可能真实",
+            project.path(),
+            &config,
+            &tools,
+        );
+
+        assert_eq!(preview.primary_goal, "extend");
+        assert!(preview.capability_gap);
+        assert!(preview.needs_web_research);
+        assert!(preview.needs_tool_draft);
+        assert!(preview.dynamic_tool_config_disabled);
+        assert!(!preview.allow_dynamic_tool);
+        assert!(!preview.code_step_runner_triggered);
+    }
+
+    #[test]
+    fn request_control_preview_triggers_code_step_runner_for_multistage_code_work() {
+        let project = tempdir().unwrap();
+        let config = AppConfig::default();
+        let tools = vec![
+            ToolDefinition {
+                name: "read_file".to_owned(),
+                description: String::new(),
+                parameters_schema: json!({"type": "object"}),
+                permission_level: PermissionLevel::Read,
+            },
+            ToolDefinition {
+                name: "apply_patch".to_owned(),
+                description: String::new(),
+                parameters_schema: json!({"type": "object"}),
+                permission_level: PermissionLevel::Write,
+            },
+            ToolDefinition {
+                name: "run_command".to_owned(),
+                description: String::new(),
+                parameters_schema: json!({"type": "object"}),
+                permission_level: PermissionLevel::Execute,
+            },
+        ];
+
+        let preview = request_control_preview_for_tools(
+            "修复 apps/desktop-ui/src/App.tsx 的 bug 并跑测试",
+            project.path(),
+            &config,
+            &tools,
+        );
+
+        assert_eq!(preview.primary_goal, "modify");
+        assert!(preview.code_step_runner_triggered);
+        assert_eq!(
+            preview.code_step_runner_current_stage.as_deref(),
+            Some("inspect")
+        );
+        assert_eq!(preview.code_step_runner_status.as_deref(), Some("running"));
+        assert!(preview
+            .code_step_runner_reasons
+            .contains(&"real_file_evidence_needed".to_owned()));
+        assert_eq!(preview.code_step_runner_continuations_left, 2);
+    }
+
+    #[test]
+    fn capability_library_dto_redacts_absolute_diagnostic_paths() {
+        let root = tempdir().unwrap();
+        let cap = root.path().join("cap-a");
+        fs::create_dir_all(&cap).unwrap();
+        fs::write(
+            cap.join("capability.yaml"),
+            "id: cap-a\ntype: skill\nname: Cap A\nstatus: draft\npermissions:\n  tools:\n    - missing_tool\n",
+        )
+        .unwrap();
+        let mut config = AppConfig::default();
+        config.capabilities.directory = Some(root.path().to_path_buf());
+        let report = opend_core::load_capabilities(Some(root.path()), &[]);
+
+        let dto = capability_library_dto(&config, &report);
+
+        assert_eq!(dto.capabilities.len(), 1);
+        assert_eq!(dto.capabilities[0].status, "draft");
+        assert_eq!(dto.evaluation.drafts, 1);
+        assert_eq!(dto.evaluation.error_count, 1);
+        assert!(dto
+            .diagnostics
+            .iter()
+            .all(|diagnostic| diagnostic.source.as_deref() == Some("capability.yaml")));
+    }
+
+    #[test]
+    fn capability_manifest_status_write_updates_status_and_trust_level() {
+        let root = tempdir().unwrap();
+        let cap = root.path().join("cap-a");
+        fs::create_dir_all(&cap).unwrap();
+        let manifest = cap.join("capability.yaml");
+        fs::write(
+            &manifest,
+            "id: cap-a\ntype: skill\nname: Cap A\nstatus: draft\ntrust_level: untrusted\n",
+        )
+        .unwrap();
+
+        let path = safe_capability_manifest_path(root.path(), &manifest).unwrap();
+        write_capability_status(
+            &path,
+            CapabilityStatus::Verified,
+            CapabilityTrustLevel::Verified,
+        )
+        .unwrap();
+        let text = fs::read_to_string(&manifest).unwrap();
+
+        assert!(text.contains("status: verified"));
+        assert!(text.contains("trust_level: verified"));
+    }
+
+    #[tokio::test]
+    async fn capability_promote_blocks_direct_draft_to_trusted() {
+        let project = tempdir().unwrap();
+        let sessions = tempdir().unwrap();
+        let runtime = tempdir().unwrap();
+        let root = tempdir().unwrap();
+        let cap = root.path().join("cap-a");
+        fs::create_dir_all(&cap).unwrap();
+        let manifest = cap.join("capability.yaml");
+        fs::write(
+            &manifest,
+            "id: cap-a\ntype: skill\nname: Cap A\nstatus: draft\ntrust_level: untrusted\n",
+        )
+        .unwrap();
+        let mut config = AppConfig::default();
+        config.capabilities.directory = Some(root.path().to_path_buf());
+        config.session.save_dir = sessions.path().display().to_string();
+        let session_store = ConfiguredSessionStore::json(&config.session.save_dir).unwrap();
+        let state = test_state(
+            config,
+            project.path().canonicalize().unwrap(),
+            session_store,
+            None,
+            runtime.path(),
+        );
+
+        let blocked = state
+            .promote_capability(PromoteCapabilityInput {
+                session_id: None,
+                id: "cap-a".to_owned(),
+                confirm: true,
+                trusted: true,
+            })
+            .await;
+
+        assert!(blocked.is_err());
+        let text = fs::read_to_string(&manifest).unwrap();
+        assert!(text.contains("status: draft"));
+        assert!(text.contains("trust_level: untrusted"));
+    }
+
+    #[test]
+    fn capability_manifest_path_must_stay_under_root() {
+        let root = tempdir().unwrap();
+        let outside = tempdir().unwrap();
+        let manifest = outside.path().join("capability.yaml");
+        fs::write(&manifest, "id: outside\ntype: skill\nname: Outside\n").unwrap();
+
+        let blocked = safe_capability_manifest_path(root.path(), &manifest);
+
+        assert!(blocked.is_err());
     }
 
     #[tokio::test]

@@ -6,13 +6,16 @@ import {
   useRef,
   useState,
 } from "react";
-import { X, Bot, Settings, Shield, Plug, Info, FolderCog } from "lucide-react";
+import { X, Bot, Settings, Shield, Plug, Info, FolderCog, Library } from "lucide-react";
 import { dynamicToolSettingsSchema } from "../../dynamicToolsSchema";
 import { t } from "../../i18n";
 import type {
   AuthorizationLevel,
   BuiltInToolSettingsInput,
   BuiltInToolSettingsSnapshot,
+  CapabilityLibrary,
+  CapabilitySummary,
+  CapabilityValidation,
   DynamicToolSettingsInput,
   DynamicToolSettingsSnapshot,
   DynamicToolSettingsDraft,
@@ -25,6 +28,7 @@ import type {
   ProviderSettingsTestResult,
   ProviderSettingsSnapshot,
   PermissionMode,
+  RunCapabilitySummary,
   ThemeMode,
   LocaleMode,
 } from "../../types";
@@ -49,6 +53,7 @@ export type SettingsCategory =
   | "model"
   | "security"
   | "tools"
+  | "capabilities"
   | "about";
 
 interface CategoryItem {
@@ -63,6 +68,7 @@ function categories(): CategoryItem[] {
     { id: "model", label: t("model"), icon: <Bot size={16} /> },
     { id: "security", label: t("security"), icon: <Shield size={16} /> },
     { id: "tools", label: t("builtinTools"), icon: <Plug size={16} /> },
+    { id: "capabilities", label: t("capabilityLibrary"), icon: <Library size={16} /> },
     { id: "about", label: t("about"), icon: <Info size={16} /> },
   ];
 }
@@ -159,6 +165,8 @@ export function SettingsDialog({
   settings,
   builtinTools,
   dynamicTools,
+  capabilityLibrary,
+  runCapabilitySummary,
   scope,
   result,
   testResult,
@@ -171,6 +179,11 @@ export function SettingsDialog({
   onScope,
   onSave,
   onValidateDynamicTools,
+  onRefreshCapabilities,
+  onValidateCapabilities,
+  onPromoteCapability,
+  onBlockCapability,
+  onDeleteCapabilityDraft,
   onTest,
   onClose,
   onPermissionModeChange,
@@ -181,6 +194,8 @@ export function SettingsDialog({
   settings?: ProviderSettingsSnapshot;
   builtinTools?: BuiltInToolSettingsSnapshot;
   dynamicTools?: DynamicToolSettingsSnapshot;
+  capabilityLibrary?: CapabilityLibrary;
+  runCapabilitySummary?: RunCapabilitySummary;
   scope: ModelSettingsScope;
   result: string;
   testResult?: ProviderSettingsTestResult;
@@ -193,6 +208,11 @@ export function SettingsDialog({
   onScope: (scope: ModelSettingsScope) => void;
   onSave: (input: SettingsSaveInput) => void;
   onValidateDynamicTools: (input: DynamicToolSettingsInput) => Promise<void>;
+  onRefreshCapabilities: () => Promise<void>;
+  onValidateCapabilities: () => Promise<CapabilityValidation>;
+  onPromoteCapability: (id: string, trusted?: boolean) => Promise<unknown>;
+  onBlockCapability: (id: string) => Promise<unknown>;
+  onDeleteCapabilityDraft: (id: string) => Promise<unknown>;
   onTest: (input: ProviderSettingsInput) => void;
   onClose: () => void;
   onPermissionModeChange: (mode: PermissionMode) => void;
@@ -393,6 +413,20 @@ export function SettingsDialog({
               settings={dynamicTools}
               scope={scope}
               onValidate={onValidateDynamicTools}
+            />
+          </div>
+          <div
+            className="settings-tab-panel"
+            hidden={activeCategory !== "capabilities"}
+          >
+            <CapabilityLibraryPanel
+              library={capabilityLibrary}
+              runSummary={runCapabilitySummary}
+              onRefresh={onRefreshCapabilities}
+              onValidate={onValidateCapabilities}
+              onPromote={onPromoteCapability}
+              onBlock={onBlockCapability}
+              onDeleteDraft={onDeleteCapabilityDraft}
             />
           </div>
           <div
@@ -1127,7 +1161,7 @@ const DynamicToolsSettingsPanel = forwardRef<
                 placeholder="C:\\Users\\you\\.opend\\generated-tools"
               />
             </label>
-            <div className="dynamic-tools-action-row">
+      <div className="capability-action-row">
               <Button
                 type="button"
                 variant="secondary"
@@ -1302,6 +1336,282 @@ function defaultDynamicToolSettings(): DynamicToolSettingsDraft {
     cleanupTemporaryToolsOnExit: true,
     requireValidationBeforeLoad: true,
   };
+}
+
+function CapabilityLibraryPanel({
+  library,
+  runSummary,
+  onRefresh,
+  onValidate,
+  onPromote,
+  onBlock,
+  onDeleteDraft,
+}: {
+  library?: CapabilityLibrary;
+  runSummary?: RunCapabilitySummary;
+  onRefresh: () => Promise<void>;
+  onValidate: () => Promise<CapabilityValidation>;
+  onPromote: (id: string, trusted?: boolean) => Promise<unknown>;
+  onBlock: (id: string) => Promise<unknown>;
+  onDeleteDraft: (id: string) => Promise<unknown>;
+}) {
+  const [selectedId, setSelectedId] = useState("");
+  const [busyAction, setBusyAction] = useState("");
+  const [message, setMessage] = useState("");
+  const selected =
+    library?.capabilities.find((capability) => capability.id === selectedId) ??
+    library?.capabilities[0];
+
+  useEffect(() => {
+    if (!library?.capabilities.length) {
+      setSelectedId("");
+      return;
+    }
+    setSelectedId((current) =>
+      library.capabilities.some((capability) => capability.id === current)
+        ? current
+        : library.capabilities[0].id,
+    );
+  }, [library?.capabilities]);
+
+  async function runCapabilityAction(
+    label: string,
+    action: () => Promise<unknown>,
+  ) {
+    setBusyAction(label);
+    setMessage("");
+    try {
+      await action();
+      setMessage(t("capabilityActionComplete"));
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : String(error));
+    } finally {
+      setBusyAction("");
+    }
+  }
+
+  const diagnostics = [
+    ...(library?.diagnostics ?? []),
+    ...(selected?.diagnostics ?? []),
+  ];
+
+  return (
+    <div className="settings-panel capability-library-panel">
+      <div className="settings-section-title dynamic-tools-heading">
+        <div>
+          <h2>{t("capabilityLibrary")}</h2>
+          <span>{t("capabilityLibrarySummary")}</span>
+        </div>
+        <span className={`tool-status-pill ${library?.enabled ? "enabled" : ""}`}>
+          {library?.enabled ? t("enabled") : t("observeMode")}
+        </span>
+      </div>
+
+      <section className="settings-maintenance-group">
+        <div className="settings-maintenance-group-title">
+          <h3>{t("runCapabilitySummary")}</h3>
+          <span>{runSummary?.runtime_mode ?? library?.runtime_mode ?? "observe"}</span>
+        </div>
+        <div className="capability-summary-grid">
+          <CapabilityMetric label={t("capabilities")} value={library?.evaluation.total ?? 0} />
+          <CapabilityMetric
+            label={t("activeCandidates")}
+            value={library?.evaluation.active_candidates ?? 0}
+          />
+          <CapabilityMetric label={t("draft")} value={library?.evaluation.drafts ?? 0} />
+          <CapabilityMetric label={t("blocked")} value={library?.evaluation.blocked ?? 0} />
+        </div>
+        <div className="capability-run-flags">
+          <span>{runSummary?.approval_required ? t("approvalRequired") : t("approvalOptional")}</span>
+          <span>{runSummary?.sandboxed ? t("sandboxed") : t("notSandboxed")}</span>
+          <span>{runSummary?.synthesizer_guard_enabled ? t("synthesizerGuarded") : t("synthesizerGuardMissing")}</span>
+        </div>
+        <div className="dynamic-tools-action-row">
+          <Button
+            type="button"
+            variant="secondary"
+            size="sm"
+            loading={busyAction === "refresh"}
+            onClick={() =>
+              void runCapabilityAction("refresh", () => onRefresh())
+            }
+          >
+            {t("refresh")}
+          </Button>
+          <Button
+            type="button"
+            variant="secondary"
+            size="sm"
+            loading={busyAction === "validate"}
+            onClick={() =>
+              void runCapabilityAction("validate", () => onValidate())
+            }
+          >
+            {t("validateCapabilities")}
+          </Button>
+        </div>
+      </section>
+
+      <div className="capability-library-layout">
+        <div className="capability-list">
+          {library?.capabilities.length ? (
+            library.capabilities.map((capability) => (
+              <Button
+                key={capability.id}
+                type="button"
+                variant="ghost"
+                align="start"
+                fullWidth
+                className={
+                  selected?.id === capability.id
+                    ? "capability-list-item active"
+                    : "capability-list-item"
+                }
+                onClick={() => setSelectedId(capability.id)}
+              >
+                <span className="item-title">{capability.name}</span>
+                <span className="item-meta">{capability.id}</span>
+                <span className={`capability-status ${capability.status}`}>
+                  {capability.status}
+                </span>
+              </Button>
+            ))
+          ) : (
+            <div className="settings-placeholder">{t("noCapabilities")}</div>
+          )}
+        </div>
+
+        <div className="capability-detail">
+          {selected ? (
+            <CapabilityDetail
+              capability={selected}
+              busyAction={busyAction}
+              onPromote={(trusted) =>
+                runCapabilityAction("promote", () =>
+                  onPromote(selected.id, trusted),
+                )
+              }
+              onBlock={() =>
+                runCapabilityAction("block", () => onBlock(selected.id))
+              }
+              onDeleteDraft={() =>
+                runCapabilityAction("delete", () =>
+                  onDeleteDraft(selected.id),
+                )
+              }
+            />
+          ) : (
+            <div className="settings-placeholder">{t("selectCapability")}</div>
+          )}
+        </div>
+      </div>
+
+      {diagnostics.length > 0 && (
+        <div className="capability-diagnostics">
+          {diagnostics.slice(0, 8).map((diagnostic, index) => (
+            <div
+              key={`${diagnostic.capability_id ?? "global"}-${index}`}
+              className={`settings-banner ${diagnostic.severity === "error" ? "error" : ""}`}
+            >
+              {diagnostic.message}
+            </div>
+          ))}
+        </div>
+      )}
+      {message && (
+        <div className={`settings-banner ${message.toLowerCase().includes("error") ? "error" : ""}`}>
+          {message}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function CapabilityMetric({ label, value }: { label: string; value: number }) {
+  return (
+    <div className="capability-metric">
+      <strong>{value}</strong>
+      <span>{label}</span>
+    </div>
+  );
+}
+
+function CapabilityDetail({
+  capability,
+  busyAction,
+  onPromote,
+  onBlock,
+  onDeleteDraft,
+}: {
+  capability: CapabilitySummary;
+  busyAction: string;
+  onPromote: (trusted: boolean) => Promise<void>;
+  onBlock: () => Promise<void>;
+  onDeleteDraft: () => Promise<void>;
+}) {
+  const canDelete = capability.status === "draft";
+  return (
+    <section className="settings-maintenance-group capability-detail-card">
+      <div className="settings-maintenance-group-title">
+        <h3>{capability.name}</h3>
+        <span>{capability.id}</span>
+      </div>
+      <p>{capability.description || t("noCapabilityDescription")}</p>
+      <div className="capability-meta-grid">
+        <span>{t("status")}</span>
+        <strong>{capability.status}</strong>
+        <span>{t("risk")}</span>
+        <strong>{capability.risk_level}</strong>
+        <span>{t("trustLevel")}</span>
+        <strong>{capability.trust_level}</strong>
+        <span>{t("tools")}</span>
+        <strong>{capability.tools.length ? capability.tools.join(", ") : t("none")}</strong>
+      </div>
+      <div className="capability-action-row capability-actions">
+        <Button
+          type="button"
+          variant="secondary"
+          size="sm"
+          loading={busyAction === "promote"}
+          onClick={() => void onPromote(false)}
+        >
+          {t("promoteCapability")}
+        </Button>
+        <Button
+          type="button"
+          variant="secondary"
+          size="sm"
+          loading={busyAction === "promote"}
+          onClick={() => void onPromote(true)}
+        >
+          {t("trustCapability")}
+        </Button>
+        <Button
+          type="button"
+          variant="secondary"
+          size="sm"
+          loading={busyAction === "block"}
+          onClick={() => void onBlock()}
+        >
+          {t("blockCapability")}
+        </Button>
+        <Button
+          type="button"
+          variant="secondary"
+          size="sm"
+          disabled={!canDelete}
+          loading={busyAction === "delete"}
+          onClick={() => {
+            if (window.confirm(t("confirmDeleteCapabilityDraft"))) {
+              void onDeleteDraft();
+            }
+          }}
+        >
+          {t("deleteDraft")}
+        </Button>
+      </div>
+    </section>
+  );
 }
 
 function AboutSettingsPanel({
