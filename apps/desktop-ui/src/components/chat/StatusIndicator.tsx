@@ -1,29 +1,29 @@
 import { useMemo, useState } from "react";
 import { ChevronDown, ChevronUp, ListChecks } from "lucide-react";
 import { t } from "../../i18n";
-import type { RunTimelineItem } from "../../types";
+import type { UserActivityItem, UserActivityView } from "../../types";
 import { Button } from "../ui";
 
 export function StatusIndicator({
-  timelineItems,
+  activityView,
   className = "",
   pending = false,
 }: {
-  timelineItems: RunTimelineItem[];
+  activityView: UserActivityView;
   className?: string;
   pending?: boolean;
 }) {
   const [expanded, setExpanded] = useState(false);
-  const executionItems = useMemo(
-    () => timelineItems.filter(isExecutionRecordItem),
-    [timelineItems],
-  );
   const summary = useMemo(
-    () => summarizeExecutionItems(executionItems, pending),
-    [executionItems, pending],
+    () => summarizeActivityView(activityView, pending),
+    [activityView, pending],
   );
+  const activityItems = activityView.milestones;
+  const operationItems = activityView.operations.length > 0
+    ? activityView.operations
+    : activityItems;
 
-  if (executionItems.length === 0 && !pending) return null;
+  if (operationItems.length === 0 && activityItems.length === 0 && !pending) return null;
 
   return (
     <div
@@ -49,7 +49,7 @@ export function StatusIndicator({
             <span className="status-record-detail">{summary.detail}</span>
           </span>
           <span className="status-meta">
-            {executionItems.length || 1} {t("events")}
+            {activityView.metrics.operationCount || operationItems.length || 1} {t("actions")}
           </span>
           {expanded ? (
             <ChevronUp size={14} aria-hidden="true" />
@@ -59,16 +59,16 @@ export function StatusIndicator({
         </Button>
         {expanded && (
           <div className="status-details">
-            {executionItems.length === 0 ? (
+            {operationItems.length === 0 ? (
               <div className="status-empty">{t("agentWorking")}</div>
             ) : (
               <div className="status-timeline">
-                {executionItems
+                {operationItems
                   .slice()
                   .reverse()
-                  .map((item) => (
+                  .map((item, index) => (
                     <div
-                      key={item.id}
+                      key={`${item.id}-${index}`}
                       className={`status-timeline-row ${item.status ?? ""}`}
                     >
                       <span
@@ -90,7 +90,7 @@ export function StatusIndicator({
                         <span
                           className={`status-timeline-badge ${item.status}`}
                         >
-                          {item.status}
+                          {statusLabel(item.status)}
                         </span>
                       )}
                     </div>
@@ -104,34 +104,23 @@ export function StatusIndicator({
   );
 }
 
-function isExecutionRecordItem(item: RunTimelineItem) {
-  if (item.type === "tool_call_start") return false;
-  if (item.type === "run_started") return true;
-  if (item.kind === "model") return true;
-  if (item.kind === "runtime" && !item.status) return false;
-  return ["tool", "file", "permission", "verification", "runtime"].includes(
-    item.kind,
-  );
+function statusLabel(status: UserActivityItem["status"]) {
+  if (status === "running") return t("running");
+  if (status === "passed") return t("passedVerification");
+  if (status === "failed") return t("failed");
+  if (status === "blocked") return t("blocked");
+  if (status === "done") return t("done");
+  if (status === "cancelled") return t("agentStopped");
+  return "";
 }
 
-function summarizeExecutionItems(items: RunTimelineItem[], pending: boolean) {
-  const files = items.filter((item) => item.kind === "file").length;
-  const tools = items.filter((item) => item.kind === "tool").length;
-  const verification = items.filter(
-    (item) => item.kind === "verification",
-  ).length;
-  const permission = items.filter((item) => item.kind === "permission").length;
-  const parts = [
-    tools > 0 ? `${tools} ${t("actions")}` : "",
-    files > 0 ? `${files} ${t("files")}` : "",
-    verification > 0 ? `${verification} ${t("verification")}` : "",
-    permission > 0 ? `${permission} ${t("permission")}` : "",
-  ].filter(Boolean);
-  const latest = items.at(-1);
+function summarizeActivityView(view: UserActivityView, pending: boolean) {
+  const detail = [
+    [view.current.title, view.current.detail].filter(Boolean).join(" - "),
+    view.operationSummary,
+  ].filter(Boolean).join(" · ");
   return {
-    title: t("activityTimeline"),
-    detail: latest
-      ? [latest.title, latest.detail].filter(Boolean).join(" - ")
-      : parts.join(" - ") || (pending ? t("agentWorking") : t("empty")),
+    title: t("taskProgress"),
+    detail: detail || (pending ? t("agentWorking") : t("empty")),
   };
 }

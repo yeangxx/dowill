@@ -2241,6 +2241,12 @@ fn mime_type_for_path(path: &Path) -> &'static str {
         Some("webp") => "image/webp",
         Some("svg") => "image/svg+xml",
         Some("pdf") => "application/pdf",
+        Some("doc") => "application/msword",
+        Some("docx") => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        Some("ppt") => "application/vnd.ms-powerpoint",
+        Some("pptx") => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        Some("xls") => "application/vnd.ms-excel",
+        Some("xlsx") => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         Some("zip") => "application/zip",
         Some("gz") => "application/gzip",
         Some("tar") => "application/x-tar",
@@ -3138,6 +3144,53 @@ mod tests {
             imported.messages[0].message.attachments[0].name,
             "notes.txt"
         );
+    }
+
+    #[test]
+    fn stage_attachments_classifies_office_documents() {
+        let root = tempdir().unwrap();
+        let project = root.path().join("project");
+        fs::create_dir_all(&project).unwrap();
+        fs::write(project.join("template.pptx"), b"pptx").unwrap();
+        fs::write(project.join("brief.docx"), b"docx").unwrap();
+        fs::write(project.join("sheet.xlsx"), b"xlsx").unwrap();
+        let store = LocalSessionStore::new(root.path().join("sessions")).unwrap();
+        let session_id = SessionId::from("session-1");
+
+        let attachments = store
+            .stage_attachments(
+                &session_id,
+                &project,
+                &[
+                    StageAttachmentInput {
+                        path: PathBuf::from("template.pptx"),
+                    },
+                    StageAttachmentInput {
+                        path: PathBuf::from("brief.docx"),
+                    },
+                    StageAttachmentInput {
+                        path: PathBuf::from("sheet.xlsx"),
+                    },
+                ],
+                1024,
+            )
+            .unwrap();
+
+        assert_eq!(
+            attachments[0].mime_type,
+            "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+        );
+        assert_eq!(
+            attachments[1].mime_type,
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        );
+        assert_eq!(
+            attachments[2].mime_type,
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        );
+        assert!(attachments
+            .iter()
+            .all(|attachment| attachment.kind == MessageAttachmentKind::Binary));
     }
 
     #[test]

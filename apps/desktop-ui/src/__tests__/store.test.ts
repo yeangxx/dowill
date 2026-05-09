@@ -7,6 +7,7 @@ import {
   persistTheme,
   workbenchReducer,
 } from "../store";
+import { persistLocale, t } from "../i18n";
 import type { DesktopAppState, RuntimeEvent } from "../types";
 
 describe("workbench state", () => {
@@ -31,6 +32,135 @@ describe("workbench state", () => {
     const cleared = applyRuntimeEvent(blocked, resolved);
     expect(cleared.pendingPermission).toBeUndefined();
     expect(cleared.timeline).toHaveLength(2);
+  });
+
+  it("keeps the run active for recoverable progress narration but stops on recoverable interruption", () => {
+    const base = applyRuntimeEvent(createEmptyWorkspace(), {
+      type: "run_started",
+      session_id: "session-1",
+      payload: { input: "inspect project" },
+    });
+    const narrated = applyRuntimeEvent(base, {
+      type: "agent_status",
+      session_id: "session-1",
+      payload: {
+        phase: "progress_narration",
+        summary: "I will inspect files before editing.",
+        recoverable: true,
+        source: "runtime",
+      },
+    });
+    const interrupted = applyRuntimeEvent(narrated, {
+      type: "agent_status",
+      session_id: "session-1",
+      payload: {
+        phase: "recoverable_interrupted",
+        summary: "Model timeout, progress can be resumed.",
+        recoverable: true,
+        source: "model_timeout",
+      },
+    });
+
+    expect(base.runActive).toBe(true);
+    expect(narrated.runActive).toBe(true);
+    expect(interrupted.runActive).toBe(false);
+  });
+
+  it("marks realtime tool activity as an active run even when run_started is delayed", () => {
+    const active = applyRuntimeEvent(createEmptyWorkspace(), {
+      type: "tool_call_start",
+      session_id: "session-1",
+      payload: {
+        tool_call: {
+          id: "read-1",
+          name: "read_file",
+          arguments: { path: "src/App.tsx" },
+        },
+      },
+    });
+
+    expect(active.runActive).toBe(true);
+  });
+
+  it("does not reactivate a completed run when the terminal run activity arrives after done", () => {
+    const started = applyRuntimeEvent(createEmptyWorkspace(), {
+      type: "run_started",
+      run_id: "run-1",
+      session_id: "session-1",
+      payload: { input: "hello" },
+    });
+    const done = applyRuntimeEvent(started, {
+      type: "done",
+      run_id: "run-1",
+      session_id: "session-1",
+      payload: { message: { content: "final answer" } },
+    });
+    const activity = applyRuntimeEvent(done, {
+      type: "run_activity",
+      run_id: "run-1",
+      session_id: "session-1",
+      payload: {
+        activity_id: "run:run-1:final",
+        kind: "final_response",
+        status: "succeeded",
+        title: "Final response ready",
+        visibility: "summary",
+      },
+    });
+
+    expect(done.runActive).toBe(false);
+    expect(activity.runActive).toBe(false);
+    expect(activity.liveRuns["run-1"]?.active).toBe(false);
+    expect(activity.liveRuns["run-1"]?.terminalStatus).toBe("succeeded");
+  });
+
+  it("keeps the run active when a non-terminal tool activity succeeds", () => {
+    const started = applyRuntimeEvent(createEmptyWorkspace(), {
+      type: "run_started",
+      run_id: "run-1",
+      session_id: "session-1",
+      payload: { input: "inspect files" },
+    });
+    const readSucceeded = applyRuntimeEvent(started, {
+      type: "run_activity",
+      run_id: "run-1",
+      session_id: "session-1",
+      payload: {
+        activity_id: "tool:read-1",
+        kind: "file_read",
+        status: "succeeded",
+        title: "Read file",
+        target: "src/main.ts",
+        visibility: "user",
+      },
+    });
+
+    expect(readSucceeded.runActive).toBe(true);
+    expect(readSucceeded.liveRuns["run-1"]?.active).toBe(true);
+    expect(readSucceeded.liveRuns["run-1"]?.terminalStatus).toBeUndefined();
+  });
+
+  it("localizes backend run activity text before storing user-visible progress", () => {
+    persistLocale("zh-CN");
+    const state = applyRuntimeEvent(createEmptyWorkspace(), {
+      type: "run_activity",
+      run_id: "run-1",
+      session_id: "session-1",
+      payload: {
+        activity_id: "run:run-1:request",
+        kind: "request",
+        status: "running",
+        title: "Request submitted",
+        detail: "Runtime accepted the task",
+        visibility: "user",
+      },
+    });
+
+    const activity = state.liveRuns["run-1"]?.activities[0];
+    expect(activity?.title).toBe(t("activityRequestAccepted"));
+    expect(activity?.detail).toBe(t("activityRequestAccepted"));
+    expect(activity?.title).not.toBe("Request submitted");
+    expect(state.liveRuns["run-1"]?.summary).toBe(t("activityRequestAccepted"));
   });
 
   it("drops stale permission prompts after a terminal event", () => {
@@ -120,6 +250,38 @@ describe("workbench state", () => {
     expect(interrupted.sessionWorkspaces["session-1"]?.error).toBe(
       "model: stream failed",
     );
+  });
+
+  it("clears streamed narration when the run enters tool execution", () => {
+    const initial = workbenchReducer(createInitialState("light"), {
+      type: "set_selected_session",
+      sessionId: "session-1",
+    });
+    const streaming = workbenchReducer(initial, {
+      type: "append_streaming_text",
+      sessionId: "session-1",
+      text: "I will inspect the project first.",
+    });
+    const toolStarted = workbenchReducer(streaming, {
+      type: "runtime_event",
+      event: {
+        type: "tool_call_start",
+        session_id: "session-1",
+        payload: {
+          tool_call: {
+            id: "read-1",
+            name: "read_file",
+            arguments: { path: "src/App.tsx" },
+          },
+        },
+      },
+    });
+
+    expect(streaming.sessionWorkspaces["session-1"]?.streamingText).toContain(
+      "inspect the project",
+    );
+    expect(toolStarted.sessionWorkspaces["session-1"]?.streamingText).toBe("");
+    expect(toolStarted.sessionWorkspaces["session-1"]?.runActive).toBe(true);
   });
 
   it("does not restore stale permission prompts when authorization_level is full", () => {
@@ -338,6 +500,98 @@ describe("workbench state", () => {
     expect(realRun.sessionWorkspaces["session-1"]?.timeline[1].type).toBe(
       "run_started",
     );
+  });
+
+  it("keeps optimistic submitted status after stale terminal snapshot events", () => {
+    const initial = workbenchReducer(createInitialState("light"), {
+      type: "set_selected_session",
+      sessionId: "session-1",
+    });
+    const submitted = workbenchReducer(initial, {
+      type: "local_run_submitted",
+      sessionId: "session-1",
+      message: "read the latest URL",
+    });
+    const refreshed = workbenchReducer(submitted, {
+      type: "set_snapshot",
+      snapshot: {
+        session_id: "session-1",
+        messages: [
+          {
+            role: "user",
+            content: "hello",
+            timestamp: "2026-05-01T00:00:00Z",
+            tool_calls: 0,
+          },
+          {
+            role: "assistant",
+            content: "Hello",
+            timestamp: "2026-05-01T00:00:01Z",
+            tool_calls: 0,
+          },
+        ],
+        checkpoints: [],
+        events: [
+          {
+            type: "run_started",
+            session_id: "session-1",
+            sequence: 1,
+            timestamp: "2026-05-01T00:00:00Z",
+            payload: { input: "hello" },
+          },
+          {
+            type: "done",
+            session_id: "session-1",
+            sequence: 2,
+            timestamp: "2026-05-01T00:00:01Z",
+            payload: { message: { content: "Hello" } },
+          },
+        ],
+      },
+    });
+
+    const timeline = refreshed.sessionWorkspaces["session-1"]?.timeline ?? [];
+    expect(refreshed.sessionWorkspaces["session-1"]?.runActive).toBe(true);
+    expect(timeline.at(-1)?.type).toBe("agent_status");
+    expect(timeline.at(-1)?.payload).toMatchObject({
+      phase: "submitted",
+      source: "frontend",
+    });
+  });
+
+  it("drops optimistic submitted status after a newer terminal snapshot event", () => {
+    const initial = workbenchReducer(createInitialState("light"), {
+      type: "set_selected_session",
+      sessionId: "session-1",
+    });
+    const submitted = workbenchReducer(initial, {
+      type: "local_run_submitted",
+      sessionId: "session-1",
+      message: "finish current task",
+    });
+    const completed = workbenchReducer(submitted, {
+      type: "set_snapshot",
+      snapshot: {
+        session_id: "session-1",
+        messages: [],
+        checkpoints: [],
+        events: [
+          {
+            type: "done",
+            session_id: "session-1",
+            sequence: 99,
+            timestamp: "2999-01-01T00:00:00Z",
+            payload: { message: { content: "done" } },
+          },
+        ],
+      },
+    });
+
+    const timeline = completed.sessionWorkspaces["session-1"]?.timeline ?? [];
+    expect(timeline.some((event) =>
+      event.type === "agent_status" &&
+      (event.payload as { source?: string }).source === "frontend"
+    )).toBe(false);
   });
 
   it("uses localStorage theme overrides and persists toggles", () => {

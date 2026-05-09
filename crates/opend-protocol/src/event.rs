@@ -14,6 +14,7 @@ pub enum RuntimeEventType {
     AgentStatus,
     TextDelta,
     AssistantMessageCompleted,
+    RunActivity,
     ToolCallStart,
     ToolCallDelta,
     ToolCallCompleted,
@@ -86,6 +87,7 @@ pub enum EventPayload {
     AgentStatus(AgentStatusPayload),
     TextDelta(TextDeltaPayload),
     AssistantMessageCompleted(AssistantMessageCompletedPayload),
+    RunActivity(RunActivityPayload),
     ToolCallStart(ToolCallStartPayload),
     ToolCallDelta(ToolCallDeltaPayload),
     ToolCallCompleted(ToolCallCompletedPayload),
@@ -111,6 +113,7 @@ impl EventPayload {
             EventPayload::AssistantMessageCompleted(_) => {
                 RuntimeEventType::AssistantMessageCompleted
             }
+            EventPayload::RunActivity(_) => RuntimeEventType::RunActivity,
             EventPayload::ToolCallStart(_) => RuntimeEventType::ToolCallStart,
             EventPayload::ToolCallDelta(_) => RuntimeEventType::ToolCallDelta,
             EventPayload::ToolCallCompleted(_) => RuntimeEventType::ToolCallCompleted,
@@ -134,6 +137,7 @@ impl EventPayload {
             EventPayload::AgentStatus(_) => "AgentStatusPayload",
             EventPayload::TextDelta(_) => "TextDeltaPayload",
             EventPayload::AssistantMessageCompleted(_) => "AssistantMessageCompletedPayload",
+            EventPayload::RunActivity(_) => "RunActivityPayload",
             EventPayload::ToolCallStart(_) => "ToolCallStartPayload",
             EventPayload::ToolCallDelta(_) => "ToolCallDeltaPayload",
             EventPayload::ToolCallCompleted(_) => "ToolCallCompletedPayload",
@@ -212,6 +216,66 @@ pub struct AssistantMessageCompletedPayload {
     pub message: Message,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finish_reason: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunActivityKind {
+    Request,
+    Thinking,
+    ProjectScan,
+    FileRead,
+    CodeSearch,
+    WebSearch,
+    WebRead,
+    FileEdit,
+    Command,
+    Verification,
+    Permission,
+    Checkpoint,
+    FinalResponse,
+    Error,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunActivityStatus {
+    Queued,
+    Running,
+    Succeeded,
+    Failed,
+    Blocked,
+    Cancelled,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunActivityVisibility {
+    User,
+    Summary,
+    Debug,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunActivityPayload {
+    pub activity_id: String,
+    pub kind: RunActivityKind,
+    pub status: RunActivityStatus,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    pub visibility: RunActivityVisibility,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evidence_event_ids: Vec<EventId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<ToolCallId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission_request_id: Option<RequestId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

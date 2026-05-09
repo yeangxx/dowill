@@ -134,6 +134,9 @@ export function App({ api = defaultApi, listenRuntimeEvent }: AppProps) {
     visibleRunView,
     visiblePlan,
     visibleTimelineItems,
+    visibleUserActivityView,
+    visibleLiveRunView,
+    currentRunInProgress,
     visiblePendingPermission,
     activeProjectPath,
     fileReview,
@@ -319,6 +322,9 @@ export function App({ api = defaultApi, listenRuntimeEvent }: AppProps) {
               plan={visiblePlan}
               verification={visibleRunView.verification}
               timelineItems={visibleTimelineItems}
+              userActivityView={visibleUserActivityView}
+              liveRunView={visibleLiveRunView}
+              runInProgress={currentRunInProgress}
               composerValue={composerValue}
               busy={interactionBusy}
               error={currentError}

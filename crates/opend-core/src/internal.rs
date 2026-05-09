@@ -13,12 +13,13 @@ use opend_model::{
 use opend_protocol::{
     path_risk_reason, Action, AgentStatusPayload, AgentStatusPhase, AgentStatusSource,
     AssistantMessageCompletedPayload, CancelledPayload, ContextCompactedPayload, CreateSession,
-    DonePayload, ErrorCode, ErrorEnvelope, ErrorPayload, EventPayload, FileChangePayload,
+    DonePayload, ErrorCode, ErrorEnvelope, ErrorPayload, EventId, EventPayload, FileChangePayload,
     InterruptedPayload, Message, MessageAttachment, MessageRole, PermissionContext,
     PermissionDecision, PermissionDecisionRecord, PermissionLevel, PermissionMode,
     PermissionRequest, PermissionResolvedPayload, PermissionRisk, PermissionRuleScope,
-    RemoteEndpoint, RemoteEventTransportKind, RequestId, RunId, RunStartedPayload, RuntimeEvent,
-    Session, SessionId, SessionMessage, SessionQuery, SessionSummary, TextDeltaPayload, ToolCall,
+    RemoteEndpoint, RemoteEventTransportKind, RequestId, RunActivityKind, RunActivityPayload,
+    RunActivityStatus, RunActivityVisibility, RunId, RunStartedPayload, RuntimeEvent, Session,
+    SessionId, SessionMessage, SessionQuery, SessionSummary, TextDeltaPayload, ToolCall,
     ToolCallCompletedPayload, ToolCallDeltaPayload, ToolCallId, ToolCallStartPayload, ToolContext,
     ToolDefinition, ToolProviderKind, ToolResult, ToolResultPayload, UsageUpdatedPayload,
 };
@@ -116,7 +117,7 @@ pub trait PermissionEngine: Send + Sync {
     /// agent loop can decide whether to surface the `PermissionRequest` event to
     /// the UI before calling `check_action()`.
     ///
-    /// The default is conservative (`false`) — no event will be emitted.
+    /// The default is conservative (`false`) - no event will be emitted.
     /// Override this in engines that can determine upfront whether user interaction
     /// is needed (e.g., `DesktopPermissionEngine`).
     fn needs_user_prompt(&self, _request: &PermissionRequest) -> bool {
@@ -356,7 +357,7 @@ impl ToolCallHistory {
 const PROGRESS_NARRATION_FOLLOWUP: &str = "The previous assistant message was progress narration only. Continue by calling the appropriate tool(s) now. Only finish with plain text when the task is complete, blocked, or needs user confirmation.";
 const SUMMARY_MAX_MESSAGES: usize = 40;
 const SUMMARY_CONTENT_LIMIT: usize = 400;
-const TEXT_DELTA_FLUSH_CHARS: usize = 160;
+const TEXT_STREAM_STATUS_CHARS: usize = 160;
 
 impl Default for RuntimeConfig {
     fn default() -> Self {
@@ -498,14 +499,34 @@ impl AgentRuntime {
             )
             .await?;
 
-        self.emit(
+        let run_started_event = self
+            .emit(
+                &run_id,
+                &request.session_id,
+                &mut sequence,
+                EventPayload::RunStarted(RunStartedPayload {
+                    input: Some(request.input.clone()),
+                    attachments: request.attachments.clone(),
+                }),
+            )
+            .await?;
+        self.emit_run_activity(
             &run_id,
             &request.session_id,
             &mut sequence,
-            EventPayload::RunStarted(RunStartedPayload {
-                input: Some(request.input.clone()),
-                attachments: request.attachments.clone(),
-            }),
+            RunActivityPayload {
+                activity_id: run_activity_request_id(&run_id),
+                kind: RunActivityKind::Request,
+                status: RunActivityStatus::Running,
+                title: "Request submitted".to_owned(),
+                detail: Some("Runtime accepted the task".to_owned()),
+                target: None,
+                visibility: RunActivityVisibility::Summary,
+                evidence_event_ids: vec![run_started_event.id.clone()],
+                tool_call_id: None,
+                permission_request_id: None,
+                duration_ms: None,
+            },
         )
         .await?;
         eprintln!(
@@ -526,7 +547,7 @@ impl AgentRuntime {
 
         let mut tool_call_history = ToolCallHistory::new();
         let mut progress_narration_retries = 0usize;
-        // Counts only productive rounds — those that executed at least one tool call.
+        // Counts only productive rounds - those that executed at least one tool call.
         // Narration retries and invalid-tool-only rounds are overhead; they do not
         // consume this budget so that the configured limit reflects real agent progress.
         let mut tool_rounds = 0usize;
@@ -535,13 +556,27 @@ impl AgentRuntime {
                 break 'run;
             }
             if cancellation.is_cancelled() {
-                self.emit(
+                let event = self
+                    .emit(
+                        &run_id,
+                        &request.session_id,
+                        &mut sequence,
+                        EventPayload::Cancelled(CancelledPayload {
+                            message: Some("cancelled before model request".to_owned()),
+                        }),
+                    )
+                    .await?;
+                self.emit_run_activity(
                     &run_id,
                     &request.session_id,
                     &mut sequence,
-                    EventPayload::Cancelled(CancelledPayload {
-                        message: Some("cancelled before model request".to_owned()),
-                    }),
+                    terminal_activity(
+                        &run_id,
+                        RunActivityStatus::Cancelled,
+                        "Run cancelled",
+                        "cancelled before model request",
+                        vec![event.id.clone()],
+                    ),
                 )
                 .await?;
                 return Ok(RunOutcome {
@@ -593,13 +628,23 @@ impl AgentRuntime {
             let mut completion = None;
             let mut round_usage = None;
             let mut round_text = String::new();
-            let mut pending_text_delta = String::new();
+            let mut text_since_status = 0usize;
             while let Some(event) = stream.next().await {
                 match event {
                     Ok(ModelEvent::TextDelta(text)) => {
+                        if text.is_empty() {
+                            continue;
+                        }
                         round_text.push_str(&text);
-                        pending_text_delta.push_str(&text);
-                        if pending_text_delta.chars().count() >= TEXT_DELTA_FLUSH_CHARS {
+                        text_since_status += text.chars().count();
+                        self.emit(
+                            &run_id,
+                            &request.session_id,
+                            &mut sequence,
+                            EventPayload::TextDelta(TextDeltaPayload { text }),
+                        )
+                        .await?;
+                        if text_since_status >= TEXT_STREAM_STATUS_CHARS {
                             self.emit(
                                 &run_id,
                                 &request.session_id,
@@ -617,7 +662,7 @@ impl AgentRuntime {
                                 }),
                             )
                             .await?;
-                            pending_text_delta.clear();
+                            text_since_status = 0;
                         }
                     }
                     Ok(ModelEvent::Usage(usage)) => {
@@ -748,31 +793,50 @@ impl AgentRuntime {
                     if progress_narration_retries < PROGRESS_NARRATION_RETRY_LIMIT {
                         progress_narration_retries += 1;
                         messages.push(progress_narration_followup_message());
-                        continue 'run; // narration overhead — does not count against the productive budget
+                        continue 'run; // narration overhead - does not count against the productive budget
                     }
 
                     let message = format!(
                         "model returned progress narration without a tool call after {PROGRESS_NARRATION_RETRY_LIMIT} retries"
                     );
-                    self.emit(
+                    let error_event = self
+                        .emit(
+                            &run_id,
+                            &request.session_id,
+                            &mut sequence,
+                            EventPayload::Error(ErrorPayload {
+                                error: message.clone(),
+                                envelope: Some(ErrorEnvelope::new(
+                                    ErrorCode::Runtime,
+                                    message.clone(),
+                                )),
+                            }),
+                        )
+                        .await?;
+                    self.emit_run_activity(
                         &run_id,
                         &request.session_id,
                         &mut sequence,
-                        EventPayload::Error(ErrorPayload {
-                            error: message.clone(),
-                            envelope: Some(ErrorEnvelope::new(ErrorCode::Runtime, message.clone())),
-                        }),
+                        terminal_activity(
+                            &run_id,
+                            RunActivityStatus::Failed,
+                            "Run failed",
+                            &message,
+                            vec![error_event.id.clone()],
+                        ),
                     )
                     .await?;
                     return Err(CoreError::Runtime(message));
                 }
-                self.emit_buffered_text_delta(
-                    &run_id,
-                    &request.session_id,
-                    &mut sequence,
-                    &round_text,
-                )
-                .await?;
+                if round_text.is_empty() {
+                    self.emit_buffered_text_delta(
+                        &run_id,
+                        &request.session_id,
+                        &mut sequence,
+                        completion.message.content.as_deref().unwrap_or_default(),
+                    )
+                    .await?;
+                }
                 messages.push(completion.message.clone());
                 self.sessions
                     .append_message(
@@ -782,15 +846,35 @@ impl AgentRuntime {
                     .await?;
                 self.emit_completion(&run_id, &request.session_id, &mut sequence, &completion)
                     .await?;
-                self.emit(
+                let done_event = self
+                    .emit(
+                        &run_id,
+                        &request.session_id,
+                        &mut sequence,
+                        EventPayload::Done(DonePayload {
+                            message: Some(completion.message.clone()),
+                            usage: completion.usage.clone(),
+                            finish_reason: completion.finish_reason.clone(),
+                        }),
+                    )
+                    .await?;
+                self.emit_run_activity(
                     &run_id,
                     &request.session_id,
                     &mut sequence,
-                    EventPayload::Done(DonePayload {
-                        message: Some(completion.message.clone()),
-                        usage: completion.usage.clone(),
-                        finish_reason: completion.finish_reason.clone(),
-                    }),
+                    RunActivityPayload {
+                        activity_id: run_activity_final_id(&run_id),
+                        kind: RunActivityKind::FinalResponse,
+                        status: RunActivityStatus::Succeeded,
+                        title: "Final response ready".to_owned(),
+                        detail: completion.finish_reason.clone(),
+                        target: None,
+                        visibility: RunActivityVisibility::Summary,
+                        evidence_event_ids: vec![done_event.id.clone()],
+                        tool_call_id: None,
+                        permission_request_id: None,
+                        duration_ms: None,
+                    },
                 )
                 .await?;
                 return Ok(RunOutcome {
@@ -827,28 +911,54 @@ impl AgentRuntime {
             for call in tool_calls {
                 if call.name.is_empty() {
                     let error_msg = format!(
-                        "tool call has an empty name — the model response was malformed. \
+                        "tool call has an empty name - the model response was malformed. \
                          Available tools: {}",
                         registered_tool_names.join(", ")
                     );
-                    self.emit(
+                    let start_event = self
+                        .emit(
+                            &run_id,
+                            &request.session_id,
+                            &mut sequence,
+                            EventPayload::ToolCallStart(ToolCallStartPayload {
+                                tool_call: call.clone(),
+                            }),
+                        )
+                        .await?;
+                    self.emit_run_activity(
                         &run_id,
                         &request.session_id,
                         &mut sequence,
-                        EventPayload::ToolCallStart(ToolCallStartPayload {
-                            tool_call: call.clone(),
-                        }),
+                        tool_activity_payload(
+                            &call,
+                            RunActivityStatus::Running,
+                            None,
+                            vec![start_event.id.clone()],
+                        ),
                     )
                     .await?;
                     let result = ToolResult::fail(&error_msg);
-                    self.emit(
+                    let result_event = self
+                        .emit(
+                            &run_id,
+                            &request.session_id,
+                            &mut sequence,
+                            EventPayload::ToolResult(ToolResultPayload {
+                                tool_call_id: call.id.clone(),
+                                result: result.clone(),
+                            }),
+                        )
+                        .await?;
+                    self.emit_run_activity(
                         &run_id,
                         &request.session_id,
                         &mut sequence,
-                        EventPayload::ToolResult(ToolResultPayload {
-                            tool_call_id: call.id.clone(),
-                            result: result.clone(),
-                        }),
+                        tool_activity_payload(
+                            &call,
+                            RunActivityStatus::Failed,
+                            Some(&result),
+                            vec![result_event.id.clone()],
+                        ),
                     )
                     .await?;
                     tool_call_history.record(
@@ -881,24 +991,50 @@ impl AgentRuntime {
                         call.name,
                         registered_tool_names.join(", ")
                     );
-                    self.emit(
+                    let start_event = self
+                        .emit(
+                            &run_id,
+                            &request.session_id,
+                            &mut sequence,
+                            EventPayload::ToolCallStart(ToolCallStartPayload {
+                                tool_call: call.clone(),
+                            }),
+                        )
+                        .await?;
+                    self.emit_run_activity(
                         &run_id,
                         &request.session_id,
                         &mut sequence,
-                        EventPayload::ToolCallStart(ToolCallStartPayload {
-                            tool_call: call.clone(),
-                        }),
+                        tool_activity_payload(
+                            &call,
+                            RunActivityStatus::Running,
+                            None,
+                            vec![start_event.id.clone()],
+                        ),
                     )
                     .await?;
                     let result = ToolResult::fail(&error_msg);
-                    self.emit(
+                    let result_event = self
+                        .emit(
+                            &run_id,
+                            &request.session_id,
+                            &mut sequence,
+                            EventPayload::ToolResult(ToolResultPayload {
+                                tool_call_id: call.id.clone(),
+                                result: result.clone(),
+                            }),
+                        )
+                        .await?;
+                    self.emit_run_activity(
                         &run_id,
                         &request.session_id,
                         &mut sequence,
-                        EventPayload::ToolResult(ToolResultPayload {
-                            tool_call_id: call.id.clone(),
-                            result: result.clone(),
-                        }),
+                        tool_activity_payload(
+                            &call,
+                            RunActivityStatus::Failed,
+                            Some(&result),
+                            vec![result_event.id.clone()],
+                        ),
                     )
                     .await?;
                     tool_call_history.record(
@@ -930,20 +1066,33 @@ impl AgentRuntime {
 
             // If ALL tool calls were invalid, continue to next iteration
             // (the model will see the error results and hopefully correct itself).
-            // This is also overhead — not counted against the productive budget.
+            // This is also overhead - not counted against the productive budget.
             if validated_calls.is_empty() {
                 continue 'run;
             }
 
             // --- Execution Pipeline ---
             for call in validated_calls {
-                self.emit(
+                let start_event = self
+                    .emit(
+                        &run_id,
+                        &request.session_id,
+                        &mut sequence,
+                        EventPayload::ToolCallStart(ToolCallStartPayload {
+                            tool_call: call.clone(),
+                        }),
+                    )
+                    .await?;
+                self.emit_run_activity(
                     &run_id,
                     &request.session_id,
                     &mut sequence,
-                    EventPayload::ToolCallStart(ToolCallStartPayload {
-                        tool_call: call.clone(),
-                    }),
+                    tool_activity_payload(
+                        &call,
+                        RunActivityStatus::Running,
+                        None,
+                        vec![start_event.id.clone()],
+                    ),
                 )
                 .await?;
 
@@ -952,12 +1101,25 @@ impl AgentRuntime {
                 // actually required. Auto-resolved permissions (auto mode, plan mode,
                 // session-allowed, auto-allow list) resolve in nanoseconds; emitting
                 // the event for them causes a one-frame dialog flicker with no user value.
-                if self.permissions.needs_user_prompt(&permission_request) {
-                    self.emit(
+                let prompt_needed = self.permissions.needs_user_prompt(&permission_request);
+                if prompt_needed {
+                    let permission_event = self
+                        .emit(
+                            &run_id,
+                            &request.session_id,
+                            &mut sequence,
+                            EventPayload::PermissionRequest(permission_request.clone()),
+                        )
+                        .await?;
+                    self.emit_run_activity(
                         &run_id,
                         &request.session_id,
                         &mut sequence,
-                        EventPayload::PermissionRequest(permission_request.clone()),
+                        permission_activity_payload(
+                            &permission_request,
+                            RunActivityStatus::Blocked,
+                            vec![permission_event.id.clone()],
+                        ),
                     )
                     .await?;
                 }
@@ -975,17 +1137,35 @@ impl AgentRuntime {
                     &run_id,
                     &request.session_id,
                 );
-                self.emit(
-                    &run_id,
-                    &request.session_id,
-                    &mut sequence,
-                    EventPayload::PermissionResolved(PermissionResolvedPayload {
-                        request_id: permission_request.id.clone(),
-                        decision,
-                        record: Some(record),
-                    }),
-                )
-                .await?;
+                let permission_resolved_event = self
+                    .emit(
+                        &run_id,
+                        &request.session_id,
+                        &mut sequence,
+                        EventPayload::PermissionResolved(PermissionResolvedPayload {
+                            request_id: permission_request.id.clone(),
+                            decision,
+                            record: Some(record),
+                        }),
+                    )
+                    .await?;
+                if prompt_needed {
+                    self.emit_run_activity(
+                        &run_id,
+                        &request.session_id,
+                        &mut sequence,
+                        permission_activity_payload(
+                            &permission_request,
+                            if decision == PermissionDecision::Deny {
+                                RunActivityStatus::Failed
+                            } else {
+                                RunActivityStatus::Succeeded
+                            },
+                            vec![permission_resolved_event.id.clone()],
+                        ),
+                    )
+                    .await?;
+                }
 
                 if cancellation.is_cancelled() {
                     return self
@@ -999,17 +1179,31 @@ impl AgentRuntime {
                         "permission denied for tool call {}: {}",
                         call.name, reason_text
                     );
-                    self.emit(
+                    let error_event = self
+                        .emit(
+                            &run_id,
+                            &request.session_id,
+                            &mut sequence,
+                            EventPayload::Error(ErrorPayload {
+                                error: error_msg.clone(),
+                                envelope: Some(ErrorEnvelope::new(
+                                    ErrorCode::PermissionDenied,
+                                    error_msg.clone(),
+                                )),
+                            }),
+                        )
+                        .await?;
+                    self.emit_run_activity(
                         &run_id,
                         &request.session_id,
                         &mut sequence,
-                        EventPayload::Error(ErrorPayload {
-                            error: error_msg.clone(),
-                            envelope: Some(ErrorEnvelope::new(
-                                ErrorCode::PermissionDenied,
-                                error_msg,
-                            )),
-                        }),
+                        terminal_activity(
+                            &run_id,
+                            RunActivityStatus::Failed,
+                            "Run failed",
+                            &error_msg,
+                            vec![error_event.id.clone()],
+                        ),
                     )
                     .await?;
                     return Err(CoreError::PermissionDenied(call.name));
@@ -1031,14 +1225,31 @@ impl AgentRuntime {
                         .cancelled(&run_id, &request.session_id, &mut sequence)
                         .await;
                 }
-                self.emit(
+                let result_event = self
+                    .emit(
+                        &run_id,
+                        &request.session_id,
+                        &mut sequence,
+                        EventPayload::ToolResult(ToolResultPayload {
+                            tool_call_id: call.id.clone(),
+                            result: result.clone(),
+                        }),
+                    )
+                    .await?;
+                self.emit_run_activity(
                     &run_id,
                     &request.session_id,
                     &mut sequence,
-                    EventPayload::ToolResult(ToolResultPayload {
-                        tool_call_id: call.id.clone(),
-                        result: result.clone(),
-                    }),
+                    tool_activity_payload(
+                        &call,
+                        if result.success {
+                            RunActivityStatus::Succeeded
+                        } else {
+                            RunActivityStatus::Failed
+                        },
+                        Some(&result),
+                        vec![result_event.id.clone()],
+                    ),
                 )
                 .await?;
                 for change in &result.file_changes {
@@ -1068,7 +1279,7 @@ impl AgentRuntime {
                     call_permission_level.clone(),
                 );
 
-                // Check for identical repeated failed calls — hard stop after threshold
+                // Check for identical repeated failed calls - hard stop after threshold
                 let identical_failures =
                     tool_call_history.count_identical_failures(&call.name, &call.arguments);
                 if identical_failures >= IDENTICAL_TOOL_CALL_THRESHOLD {
@@ -1089,7 +1300,7 @@ impl AgentRuntime {
                     return Err(CoreError::ToolFailure(message));
                 }
 
-                // Check for repeated Write/Execute calls with identical args — Read tools
+                // Check for repeated Write/Execute calls with identical args - Read tools
                 // (list_directory, read_file, etc.) are exempt because re-reading after
                 // a mutation is normal verification behaviour, not a loop.
                 let consecutive_identical = tool_call_history
@@ -1140,28 +1351,43 @@ impl AgentRuntime {
                     )
                     .await?;
             }
-            // All tools in this round completed — this counts as one productive iteration.
+            // All tools in this round completed - this counts as one productive iteration.
             tool_rounds += 1;
         } // end 'run loop
 
-        self.emit(
+        let error_message = format!(
+            "Agent reached the {max}-round limit ({tool_rounds} productive rounds completed). \
+             To continue, increase `agent.max_iterations` in `.opend/config.yaml` \
+             (e.g. `agent: {{max_iterations: {suggested}}}`), then send a follow-up message \
+             to resume where the agent left off.",
+            max = self.config.max_iterations,
+            suggested = self.config.max_iterations * 2,
+        );
+        let error_event = self
+            .emit(
+                &run_id,
+                &request.session_id,
+                &mut sequence,
+                EventPayload::Error(ErrorPayload {
+                    error: error_message.clone(),
+                    envelope: Some(ErrorEnvelope::new(
+                        ErrorCode::Runtime,
+                        format!("max iterations exceeded: {}", self.config.max_iterations),
+                    )),
+                }),
+            )
+            .await?;
+        self.emit_run_activity(
             &run_id,
             &request.session_id,
             &mut sequence,
-            EventPayload::Error(ErrorPayload {
-                error: format!(
-                    "Agent reached the {max}-round limit ({tool_rounds} productive rounds completed). \
-                     To continue, increase `agent.max_iterations` in `.opend/config.yaml` \
-                     (e.g. `agent: {{max_iterations: {suggested}}}`), then send a follow-up message \
-                     to resume where the agent left off.",
-                    max = self.config.max_iterations,
-                    suggested = self.config.max_iterations * 2,
-                ),
-                envelope: Some(ErrorEnvelope::new(
-                    ErrorCode::Runtime,
-                    format!("max iterations exceeded: {}", self.config.max_iterations),
-                )),
-            }),
+            terminal_activity(
+                &run_id,
+                RunActivityStatus::Failed,
+                "Run failed",
+                &error_message,
+                vec![error_event.id.clone()],
+            ),
         )
         .await?;
         Err(CoreError::MaxIterationsExceeded(self.config.max_iterations))
@@ -1209,7 +1435,8 @@ impl AgentRuntime {
                 finish_reason: completion.finish_reason.clone(),
             }),
         )
-        .await
+        .await?;
+        Ok(())
     }
 
     async fn emit_buffered_text_delta(
@@ -1230,7 +1457,8 @@ impl AgentRuntime {
                 text: text.to_owned(),
             }),
         )
-        .await
+        .await?;
+        Ok(())
     }
 
     async fn emit_recoverable_status_for_model_error(
@@ -1259,7 +1487,8 @@ impl AgentRuntime {
                 details: None,
             }),
         )
-        .await
+        .await?;
+        Ok(())
     }
 
     async fn cancelled(
@@ -1268,13 +1497,27 @@ impl AgentRuntime {
         session_id: &SessionId,
         sequence: &mut u64,
     ) -> CoreResult<RunOutcome> {
-        self.emit(
+        let event = self
+            .emit(
+                run_id,
+                session_id,
+                sequence,
+                EventPayload::Cancelled(CancelledPayload {
+                    message: Some("model request cancelled".to_owned()),
+                }),
+            )
+            .await?;
+        self.emit_run_activity(
             run_id,
             session_id,
             sequence,
-            EventPayload::Cancelled(CancelledPayload {
-                message: Some("model request cancelled".to_owned()),
-            }),
+            terminal_activity(
+                run_id,
+                RunActivityStatus::Cancelled,
+                "Run cancelled",
+                "model request cancelled",
+                vec![event.id.clone()],
+            ),
         )
         .await?;
         Ok(RunOutcome {
@@ -1295,15 +1538,29 @@ impl AgentRuntime {
         error: impl std::fmt::Display,
     ) -> CoreResult<RunOutcome> {
         let message = error.to_string();
-        self.emit(
+        let event = self
+            .emit(
+                run_id,
+                session_id,
+                sequence,
+                EventPayload::Interrupted(InterruptedPayload {
+                    message: Some("model stream interrupted".to_owned()),
+                    error: Some(message.clone()),
+                    envelope: Some(ErrorEnvelope::new(ErrorCode::Model, message.clone())),
+                }),
+            )
+            .await?;
+        self.emit_run_activity(
             run_id,
             session_id,
             sequence,
-            EventPayload::Interrupted(InterruptedPayload {
-                message: Some("model stream interrupted".to_owned()),
-                error: Some(message.clone()),
-                envelope: Some(ErrorEnvelope::new(ErrorCode::Model, message)),
-            }),
+            terminal_activity(
+                run_id,
+                RunActivityStatus::Failed,
+                "Run interrupted",
+                &message,
+                vec![event.id.clone()],
+            ),
         )
         .await?;
         Ok(RunOutcome {
@@ -1316,19 +1573,395 @@ impl AgentRuntime {
         })
     }
 
+    async fn emit_run_activity(
+        &self,
+        run_id: &RunId,
+        session_id: &SessionId,
+        sequence: &mut u64,
+        payload: RunActivityPayload,
+    ) -> CoreResult<RuntimeEvent> {
+        self.emit(
+            run_id,
+            session_id,
+            sequence,
+            EventPayload::RunActivity(payload),
+        )
+        .await
+    }
+
     async fn emit(
         &self,
         run_id: &RunId,
         session_id: &SessionId,
         sequence: &mut u64,
         payload: EventPayload,
-    ) -> CoreResult<()> {
+    ) -> CoreResult<RuntimeEvent> {
         let event = RuntimeEvent::new(run_id.clone(), session_id.clone(), *sequence, payload);
         *sequence += 1;
         let event = redacted_event(event);
         self.sessions.append_event(event.clone()).await?;
-        self.events.publish(event).await
+        self.events.publish(event.clone()).await?;
+        Ok(event)
     }
+}
+
+fn run_activity_request_id(run_id: &RunId) -> String {
+    format!("run:{}:request", run_id.as_str())
+}
+
+fn run_activity_final_id(run_id: &RunId) -> String {
+    format!("run:{}:final", run_id.as_str())
+}
+
+fn tool_activity_id(call: &ToolCall) -> String {
+    format!("tool:{}", call.id.as_str())
+}
+
+fn permission_activity_id(request: &PermissionRequest) -> String {
+    format!("permission:{}", request.id.as_str())
+}
+
+fn terminal_activity(
+    run_id: &RunId,
+    status: RunActivityStatus,
+    title: &str,
+    detail: &str,
+    evidence_event_ids: Vec<EventId>,
+) -> RunActivityPayload {
+    RunActivityPayload {
+        activity_id: format!("run:{}:terminal", run_id.as_str()),
+        kind: RunActivityKind::Error,
+        status,
+        title: title.to_owned(),
+        detail: Some(trim_activity_detail(detail)),
+        target: None,
+        visibility: RunActivityVisibility::Summary,
+        evidence_event_ids,
+        tool_call_id: None,
+        permission_request_id: None,
+        duration_ms: None,
+    }
+}
+
+fn tool_activity_payload(
+    call: &ToolCall,
+    status: RunActivityStatus,
+    result: Option<&ToolResult>,
+    evidence_event_ids: Vec<EventId>,
+) -> RunActivityPayload {
+    let kind = tool_activity_kind(call);
+    let target = tool_activity_target(call, result);
+    let title = tool_activity_title(kind, status);
+    let detail = tool_activity_detail(call, result, status);
+    RunActivityPayload {
+        activity_id: tool_activity_id(call),
+        kind,
+        status,
+        title,
+        detail,
+        target,
+        visibility: RunActivityVisibility::User,
+        evidence_event_ids,
+        tool_call_id: Some(call.id.clone()),
+        permission_request_id: None,
+        duration_ms: None,
+    }
+}
+
+fn permission_activity_payload(
+    request: &PermissionRequest,
+    status: RunActivityStatus,
+    evidence_event_ids: Vec<EventId>,
+) -> RunActivityPayload {
+    RunActivityPayload {
+        activity_id: permission_activity_id(request),
+        kind: RunActivityKind::Permission,
+        status,
+        title: match status {
+            RunActivityStatus::Blocked => "Waiting for approval",
+            RunActivityStatus::Failed => "Approval denied",
+            _ => "Approval granted",
+        }
+        .to_owned(),
+        detail: request
+            .reason
+            .clone()
+            .or_else(|| Some(action_summary(&request.action))),
+        target: Some(action_summary(&request.action)),
+        visibility: RunActivityVisibility::User,
+        evidence_event_ids,
+        tool_call_id: None,
+        permission_request_id: Some(request.id.clone()),
+        duration_ms: None,
+    }
+}
+
+fn tool_activity_kind(call: &ToolCall) -> RunActivityKind {
+    let normalized = normalize_tool_name(&call.name);
+    let command = command_argument(&call.arguments);
+    if !command.is_empty() && is_verification_command(&command) {
+        return RunActivityKind::Verification;
+    }
+    if matches!(
+        normalized.as_str(),
+        "web_search"
+            | "search_web"
+            | "search_internet"
+            | "brave_search"
+            | "search_query"
+            | "web_search_query"
+            | "browser_search"
+            | "openai_search"
+    ) {
+        return RunActivityKind::WebSearch;
+    }
+    if matches!(
+        normalized.as_str(),
+        "web_open_page"
+            | "web_extract_links"
+            | "web_explore"
+            | "web_extract_api_spec"
+            | "fetch_url"
+            | "fetch_webpage"
+            | "read_url"
+            | "read_webpage"
+            | "get_url"
+            | "open_url"
+            | "open_page"
+            | "browser_open"
+    ) {
+        return RunActivityKind::WebRead;
+    }
+    if matches!(
+        normalized.as_str(),
+        "search_files"
+            | "grep_search"
+            | "file_search"
+            | "search_in_file"
+            | "search_file"
+            | "semantic_search"
+            | "ripgrep"
+            | "rg"
+    ) {
+        return RunActivityKind::CodeSearch;
+    }
+    if matches!(
+        normalized.as_str(),
+        "read_file"
+            | "read_files"
+            | "get_file"
+            | "view_file"
+            | "cat"
+            | "show_diff"
+            | "read_document"
+    ) {
+        return RunActivityKind::FileRead;
+    }
+    if matches!(
+        normalized.as_str(),
+        "list_dir"
+            | "list_directory"
+            | "list_files"
+            | "read_directory"
+            | "read_directory_tree"
+            | "find_files"
+            | "project_tree"
+            | "scan_project"
+            | "quick_scan_project_map"
+    ) {
+        return RunActivityKind::ProjectScan;
+    }
+    if matches!(
+        normalized.as_str(),
+        "write_file"
+            | "create_file"
+            | "save_file"
+            | "write_to_file"
+            | "overwrite_file"
+            | "str_replace_in_file"
+            | "str_replace"
+            | "replace_in_file"
+            | "patch_file"
+            | "edit_file"
+            | "apply_diff"
+            | "apply_patch"
+            | "insert_content"
+            | "multi_replace"
+            | "multi_replace_string_in_file"
+            | "apply_mutation"
+            | "preview_mutation"
+    ) {
+        return RunActivityKind::FileEdit;
+    }
+    if matches!(
+        normalized.as_str(),
+        "run_command"
+            | "run_terminal_command"
+            | "execute_command"
+            | "bash"
+            | "shell"
+            | "run_in_terminal"
+    ) {
+        return RunActivityKind::Command;
+    }
+    RunActivityKind::Thinking
+}
+
+fn normalize_tool_name(name: &str) -> String {
+    name.trim()
+        .to_ascii_lowercase()
+        .replace([' ', '.', '-'], "_")
+}
+
+fn is_verification_command(command: &str) -> bool {
+    let lowered = command.to_ascii_lowercase();
+    lowered.contains("cargo test")
+        || lowered.contains("cargo check")
+        || lowered.contains("npm run test")
+        || lowered.contains("npm run build")
+        || lowered.contains("pnpm test")
+        || lowered.contains("pnpm build")
+        || lowered.contains("yarn test")
+        || lowered.contains("yarn build")
+        || lowered.contains("tauri build")
+}
+
+fn tool_activity_target(call: &ToolCall, result: Option<&ToolResult>) -> Option<String> {
+    result
+        .and_then(|next| next.file_changes.first().map(|change| change.path.clone()))
+        .or_else(|| path_argument(&call.arguments))
+        .or_else(|| web_target_argument(&call.arguments))
+        .or_else(|| {
+            let command = command_argument(&call.arguments);
+            if command.is_empty() {
+                None
+            } else {
+                Some(command)
+            }
+        })
+        .or_else(|| Some(call.name.clone()))
+        .map(|text| trim_activity_detail(&text))
+}
+
+fn tool_activity_detail(
+    call: &ToolCall,
+    result: Option<&ToolResult>,
+    status: RunActivityStatus,
+) -> Option<String> {
+    if status == RunActivityStatus::Running {
+        return tool_activity_target(call, None);
+    }
+    if let Some(result) = result {
+        if !result.success {
+            if let Some(error) = &result.error {
+                return Some(trim_activity_detail(error));
+            }
+            if !result.output.is_empty() {
+                return Some("Tool failed; see execution details".to_owned());
+            }
+            return Some("Tool failed".to_owned());
+        }
+        if let Some(command) = &result.command {
+            return Some(match command.exit_code {
+                Some(code) => format!("exit code {code}"),
+                None if command.timed_out => "timed out".to_owned(),
+                _ => "completed".to_owned(),
+            });
+        }
+        if !result.file_changes.is_empty() {
+            return Some(format!("{} file(s) changed", result.file_changes.len()));
+        }
+    }
+    tool_activity_target(call, result)
+}
+
+fn tool_activity_title(kind: RunActivityKind, status: RunActivityStatus) -> String {
+    let running = status == RunActivityStatus::Running;
+    let failed = status == RunActivityStatus::Failed;
+    match kind {
+        RunActivityKind::ProjectScan => {
+            if running {
+                "Inspecting project"
+            } else {
+                "Inspected project"
+            }
+        }
+        RunActivityKind::FileRead => {
+            if running {
+                "Reading file"
+            } else {
+                "Read file"
+            }
+        }
+        RunActivityKind::CodeSearch => {
+            if running {
+                "Searching code"
+            } else {
+                "Searched code"
+            }
+        }
+        RunActivityKind::WebSearch => {
+            if running {
+                "Searching web"
+            } else {
+                "Searched web"
+            }
+        }
+        RunActivityKind::WebRead => {
+            if running {
+                "Reading web page"
+            } else {
+                "Read web page"
+            }
+        }
+        RunActivityKind::FileEdit => {
+            if running {
+                "Editing file"
+            } else if failed {
+                "File edit failed"
+            } else {
+                "Edited file"
+            }
+        }
+        RunActivityKind::Verification => {
+            if running {
+                "Verifying result"
+            } else if failed {
+                "Verification failed"
+            } else {
+                "Verification passed"
+            }
+        }
+        RunActivityKind::Command => {
+            if running {
+                "Running command"
+            } else if failed {
+                "Command failed"
+            } else {
+                "Command completed"
+            }
+        }
+        _ => {
+            if running {
+                "Working"
+            } else if failed {
+                "Step failed"
+            } else {
+                "Step completed"
+            }
+        }
+    }
+    .to_owned()
+}
+
+fn trim_activity_detail(detail: &str) -> String {
+    const MAX_CHARS: usize = 120;
+    if detail.chars().count() <= MAX_CHARS {
+        return detail.to_owned();
+    }
+    let mut output = detail.chars().take(MAX_CHARS).collect::<String>();
+    output.push_str("...");
+    output
 }
 
 fn redacted_message(mut message: Message) -> Message {
@@ -2328,6 +2961,14 @@ mod tests {
         }
     }
 
+    fn non_activity_event_types(events: &[RuntimeEvent]) -> Vec<RuntimeEventType> {
+        events
+            .iter()
+            .filter(|event| event.event_type != RuntimeEventType::RunActivity)
+            .map(|event| event.event_type)
+            .collect()
+    }
+
     #[test]
     fn runtime_config_default_allows_longer_task_runs() {
         assert_eq!(RuntimeConfig::default().max_iterations, 100);
@@ -2464,10 +3105,7 @@ mod tests {
 
         {
             let events = transport.events.lock().unwrap();
-            let event_types = events
-                .iter()
-                .map(|event| event.event_type)
-                .collect::<Vec<_>>();
+            let event_types = non_activity_event_types(&events);
             assert_eq!(
                 event_types,
                 vec![
@@ -2477,9 +3115,15 @@ mod tests {
                     RuntimeEventType::Done,
                 ]
             );
+            assert!(events
+                .iter()
+                .any(|event| event.event_type == RuntimeEventType::RunActivity));
             assert!(matches!(
-                &events[1].payload,
-                EventPayload::TextDelta(TextDeltaPayload { text }) if text == "hello"
+                events
+                    .iter()
+                    .find(|event| event.event_type == RuntimeEventType::TextDelta)
+                    .map(|event| &event.payload),
+                Some(EventPayload::TextDelta(TextDeltaPayload { text })) if text == "hello"
             ));
         }
 
@@ -2491,6 +3135,52 @@ mod tests {
         assert_eq!(persisted.messages[0].message.role, MessageRole::User);
         assert_eq!(persisted.messages[1].message.role, MessageRole::Assistant);
         assert_eq!(persisted.usage.total_tokens, 7);
+    }
+
+    #[tokio::test]
+    async fn run_agent_publishes_text_deltas_before_completion() {
+        let session_store = Arc::new(MockSessionStore::default());
+        let transport = Arc::new(CapturingTransport::default());
+        let runtime = runtime_with_model(
+            vec![vec![
+                ModelEvent::TextDelta("hello".to_owned()),
+                ModelEvent::TextDelta(" world".to_owned()),
+                ModelEvent::Done(completion("hello world", "stop", Vec::new())),
+            ]],
+            session_store,
+            transport.clone(),
+            RuntimeConfig::default(),
+        );
+
+        runtime
+            .run_agent(run_request(), CancellationToken::new())
+            .await
+            .unwrap();
+
+        let events = transport.events.lock().unwrap();
+        let event_types = non_activity_event_types(&events);
+        assert_eq!(
+            event_types,
+            vec![
+                RuntimeEventType::RunStarted,
+                RuntimeEventType::TextDelta,
+                RuntimeEventType::TextDelta,
+                RuntimeEventType::AssistantMessageCompleted,
+                RuntimeEventType::Done,
+            ]
+        );
+        let text_deltas = events
+            .iter()
+            .filter_map(|event| match &event.payload {
+                EventPayload::TextDelta(TextDeltaPayload { text })
+                    if text == "hello" || text == " world" =>
+                {
+                    Some(text.as_str())
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(text_deltas, vec!["hello", " world"]);
     }
 
     #[tokio::test]
@@ -2599,13 +3289,8 @@ mod tests {
         let calls = calls.lock().unwrap();
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].arguments["command"], "npm --version");
-        let event_types = transport
-            .events
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|event| event.event_type)
-            .collect::<Vec<_>>();
+        let events = transport.events.lock().unwrap();
+        let event_types = non_activity_event_types(&events);
         assert!(event_types.contains(&RuntimeEventType::AgentStatus));
         assert!(event_types.contains(&RuntimeEventType::ToolCallStart));
         assert_eq!(event_types.last(), Some(&RuntimeEventType::Done));
@@ -2701,17 +3386,13 @@ mod tests {
             .unwrap();
 
         assert_eq!(outcome.finish_reason.as_deref(), Some("stop"));
-        let event_types = transport
-            .events
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|event| event.event_type)
-            .collect::<Vec<_>>();
+        let events = transport.events.lock().unwrap();
+        let event_types = non_activity_event_types(&events);
         assert_eq!(
             event_types,
             vec![
                 RuntimeEventType::RunStarted,
+                RuntimeEventType::TextDelta,
                 RuntimeEventType::AssistantMessageCompleted,
                 RuntimeEventType::Done,
             ]
@@ -2764,13 +3445,8 @@ mod tests {
             error,
             CoreError::Runtime(message) if message.contains("progress narration without a tool call")
         ));
-        let event_types = transport
-            .events
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|event| event.event_type)
-            .collect::<Vec<_>>();
+        let events = transport.events.lock().unwrap();
+        let event_types = non_activity_event_types(&events);
         assert_eq!(event_types.last(), Some(&RuntimeEventType::Error));
         assert!(!event_types.contains(&RuntimeEventType::Done));
     }
@@ -2852,12 +3528,9 @@ mod tests {
         assert_eq!(outcome.finish_reason.as_deref(), Some("stop"));
         {
             let events = transport.events.lock().unwrap();
-            let event_types = events
-                .iter()
-                .map(|event| event.event_type)
-                .collect::<Vec<_>>();
+            let event_types = non_activity_event_types(&events);
             // AllowPermissions never needs a user prompt, so no PermissionRequest
-            // event is emitted — only the resolved record is written.
+            // event is emitted - only the resolved record is written.
             assert!(event_types.contains(&RuntimeEventType::ToolCallStart));
             assert!(!event_types.contains(&RuntimeEventType::PermissionRequest));
             assert!(event_types.contains(&RuntimeEventType::PermissionResolved));
@@ -3411,7 +4084,7 @@ mod tests {
             tool_call_id: None,
             attachments: Vec::new(),
         }));
-        // Only one tool result — the second was truncated away.
+        // Only one tool result - the second was truncated away.
         session.messages.push(session_message(Message {
             role: MessageRole::Tool,
             content: Some("readme content".to_owned()),
@@ -3702,7 +4375,10 @@ mod tests {
 
         assert!(matches!(error, CoreError::MaxIterationsExceeded(1)));
         let events = transport.events.lock().unwrap();
-        assert_eq!(events.last().unwrap().event_type, RuntimeEventType::Error);
+        assert_eq!(
+            non_activity_event_types(&events).last(),
+            Some(&RuntimeEventType::Error)
+        );
     }
 
     #[tokio::test]

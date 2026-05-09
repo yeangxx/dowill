@@ -2512,11 +2512,23 @@ fn attachment_metadata_text(attachment: &MessageAttachment, note: Option<&str>) 
 }
 
 fn binary_attachment_note(attachment: &MessageAttachment) -> Option<&'static str> {
-    if attachment.local_path.is_some() && is_document_mime(&attachment.mime_type) {
-        Some("document content not inlined; use read_document with local_path to inspect it")
+    if attachment.local_path.is_some() && is_document_attachment(attachment) {
+        Some(
+            "document content not inlined; use read_document with local_path exactly; \
+             other file tools cannot access staged attachments",
+        )
     } else {
         Some("binary content omitted")
     }
+}
+
+fn is_document_attachment(attachment: &MessageAttachment) -> bool {
+    is_document_mime(&attachment.mime_type)
+        || attachment
+            .name
+            .rsplit_once('.')
+            .and_then(|(_, extension)| document_mime_from_extension(extension))
+            .is_some()
 }
 
 fn is_document_mime(mime_type: &str) -> bool {
@@ -2535,6 +2547,22 @@ fn is_document_mime(mime_type: &str) -> bool {
                 | "application/vnd.ms-excel"
                 | "application/vnd.ms-powerpoint"
         )
+}
+
+fn document_mime_from_extension(extension: &str) -> Option<&'static str> {
+    match extension.to_ascii_lowercase().as_str() {
+        "txt" | "md" | "markdown" | "csv" | "json" | "xml" | "html" | "htm" => Some("text/plain"),
+        "pdf" => Some("application/pdf"),
+        "doc" => Some("application/msword"),
+        "docx" => Some("application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
+        "ppt" => Some("application/vnd.ms-powerpoint"),
+        "pptx" => Some("application/vnd.openxmlformats-officedocument.presentationml.presentation"),
+        "xls" => Some("application/vnd.ms-excel"),
+        "xlsx" => Some("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+        "rtf" => Some("application/rtf"),
+        "epub" => Some("application/epub+zip"),
+        _ => None,
+    }
 }
 
 fn is_supported_image_mime(mime_type: &str) -> bool {
@@ -3853,6 +3881,34 @@ mod tests {
 
         assert!(text.contains("local_path="));
         assert!(text.contains("use read_document with local_path"));
+    }
+
+    #[test]
+    fn office_attachment_metadata_points_agent_to_read_document_even_with_legacy_mime() {
+        let dir = tempfile::tempdir().unwrap();
+        let pptx_path = dir.path().join("template.pptx");
+        fs::write(&pptx_path, b"pptx").unwrap();
+        let provider =
+            OpenAICompatibleProvider::new(OpenAICompatibleConfig::new("sk-test", "gpt-test"))
+                .unwrap();
+        let request = ModelRequest::new(vec![user_message(
+            "use the uploaded template",
+            vec![test_attachment(
+                "binary-1",
+                "template.pptx",
+                "application/octet-stream",
+                MessageAttachmentKind::Binary,
+                Some(&pptx_path),
+            )],
+        )]);
+
+        let body = provider.request_body(&request);
+        let content = body["messages"][0]["content"].as_array().unwrap();
+        let text = content[1]["text"].as_str().unwrap();
+
+        assert!(text.contains("local_path="));
+        assert!(text.contains("use read_document with local_path"));
+        assert!(text.contains("other file tools cannot access staged attachments"));
     }
 
     #[test]

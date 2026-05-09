@@ -181,6 +181,19 @@ function createApi(overrides: Partial<ApiClient> = {}): ApiClient {
   } as ApiClient;
 }
 
+function sequencedRuntimeEvent(
+  sequence: number,
+  type: string,
+  payload: Record<string, unknown>,
+): RuntimeEvent {
+  return {
+    type,
+    sequence,
+    timestamp: "2026-05-01T00:00:00Z",
+    payload,
+  };
+}
+
 describe("App", () => {
   beforeEach(() => {
     localStorage.clear();
@@ -445,6 +458,35 @@ describe("App", () => {
     expect(api.sendMessage).not.toHaveBeenCalled();
   });
 
+  it("does not block the current composer for another session's active run", async () => {
+    const api = createApi({
+      getAppState: vi.fn().mockResolvedValue({
+        ...appState,
+        current_session_id: "session-1",
+        active_run: true,
+        active_run_session_id: "session-2",
+      }),
+      getSessionSnapshot: vi.fn().mockResolvedValue({
+        session_id: "session-1",
+        messages: [],
+        checkpoints: [],
+        events: [],
+      }),
+    });
+    render(<App api={api} listenRuntimeEvent={async () => () => undefined} />);
+
+    const composer = await screen.findByRole("textbox", { name: /Ask DoWill/ });
+    fireEvent.change(composer, { target: { value: "new current task" } });
+    const send = screen.getByRole("button", { name: /Send/ });
+
+    expect(send).not.toBeDisabled();
+    expect(document.querySelector(".content-card-running")).toBeNull();
+    fireEvent.click(send);
+    await waitFor(() =>
+      expect(api.sendMessage).toHaveBeenCalledWith("new current task", [], "session-1"),
+    );
+  });
+
   it("does not keep the composer disabled from stale run history when backend reports no active run", async () => {
     const api = createApi({
       getSessionSnapshot: vi.fn().mockResolvedValue({
@@ -461,6 +503,7 @@ describe("App", () => {
     const send = screen.getByRole("button", { name: /Send/ });
 
     expect(send).not.toBeDisabled();
+    expect(document.querySelector(".content-card-running")).toBeNull();
     fireEvent.click(send);
     await waitFor(() =>
       expect(api.sendMessage).toHaveBeenCalledWith("new task", [], "session-1"),
@@ -613,7 +656,7 @@ describe("App", () => {
         "session-2",
       ),
     );
-    expect(await screen.findByText(/请求已提交|Request submitted/)).toBeInTheDocument();
+    expect((await screen.findAllByText(/请求已提交|Request submitted/)).length).toBeGreaterThan(0);
     expect(screen.getAllByText(/implement workflow change/).length).toBeGreaterThan(0);
   });
 
@@ -1508,6 +1551,728 @@ describe("App", () => {
     await waitFor(() =>
       expect(api.respondPermission).toHaveBeenCalledWith("perm-1", true, false),
     );
+  });
+
+  it("updates task progress from runtime events without repeating tool logs", async () => {
+    const api = createApi({
+      getSessionSnapshot: vi.fn().mockResolvedValue({
+        session_id: "session-1",
+        messages: [
+          {
+            role: "user",
+            content: "analyze project",
+            timestamp: "2026-05-01T00:00:00Z",
+          },
+        ],
+        checkpoints: [],
+        events: [],
+      }),
+    });
+    let listener: ((event: { payload: RuntimeEvent }) => void) | undefined;
+    render(
+      <App
+        api={api}
+        listenRuntimeEvent={async (handler) => {
+          listener = handler as (event: { payload: RuntimeEvent }) => void;
+          return () => undefined;
+        }}
+      />,
+    );
+
+    expect((await screen.findAllByText("analyze project")).length).toBeGreaterThan(0);
+    await act(async () => {
+      listener?.({
+        payload: {
+          type: "tool_call_start",
+          session_id: "session-1",
+          sequence: 1,
+          payload: {
+            tool_call: {
+              id: "read-open",
+              name: "read_file",
+              arguments: { path: "src/App.tsx" },
+            },
+          },
+        },
+      });
+    });
+
+    await waitFor(() =>
+      expect(screen.getAllByText(/Reading files/).length).toBeGreaterThan(0),
+    );
+
+    await act(async () => {
+      for (let index = 0; index < 8; index += 1) {
+        listener?.({
+          payload: {
+            type: "tool_call_start",
+            session_id: "session-1",
+            sequence: index * 2 + 2,
+            payload: {
+              tool_call: {
+                id: `read-${index}`,
+                name: "read_file",
+                arguments: { path: `src/${index}.ts` },
+              },
+            },
+          },
+        });
+        listener?.({
+          payload: {
+            type: "tool_result",
+            session_id: "session-1",
+            sequence: index * 2 + 3,
+            payload: {
+              tool_call_id: `read-${index}`,
+              result: { output: `file ${index}` },
+            },
+          },
+        });
+      }
+    });
+
+    const runningCard = document.querySelector(".content-card-running");
+    expect(runningCard).toBeTruthy();
+    const runningText = runningCard?.textContent ?? "";
+    expect(document.querySelector(".msg-thread-content .thread-status-indicator")).toBeNull();
+    expect(runningText).toMatch(/8 actions|8 操作/i);
+    expect(document.querySelectorAll(".running-operation-row").length).toBeGreaterThanOrEqual(8);
+    expect(runningText).toContain("src/7.ts");
+    expect(runningText).not.toMatch(/Inspecting project/);
+    expect(runningText).not.toMatch(/file 7|tool_call_id|stdout|stderr/i);
+
+    await act(async () => {
+      listener?.({
+        payload: {
+          type: "done",
+          session_id: "session-1",
+          sequence: 99,
+          payload: {},
+        },
+      });
+    });
+
+    await waitFor(() =>
+      expect(document.querySelector(".content-card-running")).toBeNull(),
+    );
+  });
+
+  it("shows web search as web activity in the running chat progress", async () => {
+    const api = createApi({
+      getSessionSnapshot: vi.fn().mockResolvedValue({
+        session_id: "session-1",
+        messages: [
+          {
+            role: "user",
+            content: "search the web",
+            timestamp: "2026-05-01T00:00:00Z",
+          },
+        ],
+        checkpoints: [],
+        events: [],
+      }),
+    });
+    let listener: ((event: { payload: RuntimeEvent }) => void) | undefined;
+    render(
+      <App
+        api={api}
+        listenRuntimeEvent={async (handler) => {
+          listener = handler as (event: { payload: RuntimeEvent }) => void;
+          return () => undefined;
+        }}
+      />,
+    );
+
+    expect((await screen.findAllByText("search the web")).length).toBeGreaterThan(0);
+    await act(async () => {
+      listener?.({
+        payload: {
+          type: "tool_call_start",
+          session_id: "session-1",
+          sequence: 1,
+          payload: {
+            tool_call: {
+              id: "web-search-1",
+              name: "web_search",
+              arguments: {
+                query: "OpenAI official coding programming Codex API code generation",
+              },
+            },
+          },
+        },
+      });
+    });
+
+    await waitFor(() =>
+      expect(document.querySelector(".content-card-running")).toBeTruthy(),
+    );
+    await act(async () => {
+      await new Promise((resolve) => window.setTimeout(resolve, 520));
+    });
+    const runningText =
+      document.querySelector(".content-card-running")?.textContent ?? "";
+
+    expect(runningText).toMatch(/Searching web/);
+    expect(runningText).toContain("OpenAI official coding programming");
+    expect(runningText).not.toMatch(/Inspecting project|raw|stdout|stderr/i);
+  });
+
+  it("switches from streamed tool-call narration to progress instead of duplicating assistant cards", async () => {
+    const api = createApi({
+      getAppState: vi.fn().mockResolvedValue({ ...appState, active_run: true }),
+      getSessionSnapshot: vi.fn().mockResolvedValue({
+        session_id: "session-1",
+        messages: [
+          {
+            role: "user",
+            content: "update the calendar page",
+            timestamp: "2026-05-01T00:00:00Z",
+            tool_calls: 0,
+          },
+          {
+            role: "assistant",
+            content: "I will find the existing calendar page first.",
+            timestamp: "2026-05-01T00:00:01Z",
+            tool_calls: 1,
+          },
+        ],
+        checkpoints: [],
+        events: [],
+      }),
+    });
+    let listener: ((event: { payload: RuntimeEvent }) => void) | undefined;
+    render(
+      <App
+        api={api}
+        listenRuntimeEvent={async (handler) => {
+          listener = handler as (event: { payload: RuntimeEvent }) => void;
+          return () => undefined;
+        }}
+      />,
+    );
+
+    expect((await screen.findAllByText("update the calendar page")).length).toBeGreaterThan(0);
+    expect(screen.queryByText("I will find the existing calendar page first.")).not.toBeInTheDocument();
+
+    await act(async () => {
+      listener?.({
+        payload: {
+          type: "text_delta",
+          session_id: "session-1",
+          payload: { text: "I will find the existing calendar page first." },
+        },
+      });
+    });
+    expect(await screen.findByText("I will find the existing calendar page first.")).toBeInTheDocument();
+
+    await act(async () => {
+      listener?.({
+        payload: {
+          type: "tool_call_start",
+          session_id: "session-1",
+          payload: {
+            tool_call: {
+              id: "read-calendar",
+              name: "read_file",
+              arguments: { path: "src/pages/calendar.tsx" },
+            },
+          },
+        },
+      });
+    });
+
+    await waitFor(() =>
+      expect(screen.queryByText("I will find the existing calendar page first.")).not.toBeInTheDocument(),
+    );
+    await act(async () => {
+      await new Promise((resolve) => window.setTimeout(resolve, 520));
+    });
+    const runningCard = document.querySelector(".content-card-running");
+    expect(runningCard).toBeTruthy();
+    expect(runningCard?.textContent).toMatch(/Reading files|读取文件/);
+    expect(document.querySelectorAll(".content-card-assistant")).toHaveLength(1);
+  });
+
+  it("shows running assistant narration in the chat before the final result", async () => {
+    const api = createApi({
+      getAppState: vi.fn().mockResolvedValue({ ...appState, active_run: true }),
+      getSessionSnapshot: vi.fn().mockResolvedValue({
+        session_id: "session-1",
+        messages: [
+          {
+            role: "user",
+            content: "analyze project",
+            timestamp: "2026-05-01T00:00:00Z",
+            tool_calls: 0,
+          },
+        ],
+        checkpoints: [],
+        events: [],
+      }),
+    });
+    let listener: ((event: { payload: RuntimeEvent }) => void) | undefined;
+    render(
+      <App
+        api={api}
+        listenRuntimeEvent={async (handler) => {
+          listener = handler as (event: { payload: RuntimeEvent }) => void;
+          return () => undefined;
+        }}
+      />,
+    );
+
+    expect((await screen.findAllByText("analyze project")).length).toBeGreaterThan(0);
+    await act(async () => {
+      listener?.({
+        payload: {
+          type: "agent_status",
+          session_id: "session-1",
+          sequence: 1,
+          payload: {
+            phase: "progress_narration",
+            summary: "I will first inspect the project structure.",
+            recoverable: true,
+            source: "runtime",
+          },
+        },
+      });
+    });
+
+    await waitFor(() =>
+      expect(
+        [...document.querySelectorAll(".content-card-running")].some((node) =>
+          node.textContent?.includes("I will first inspect the project structure."),
+        ),
+      ).toBe(true),
+    );
+    const runningCard = [...document.querySelectorAll(".content-card-running")]
+      .find((node) =>
+        node.textContent?.includes("I will first inspect the project structure."),
+      );
+    expect(runningCard).toBeTruthy();
+    expect(runningCard?.textContent).not.toMatch(/stdout|stderr|tool_call_id/i);
+  });
+
+  it("shows fast completed read operations as user-level result rows", async () => {
+    const api = createApi({
+      getAppState: vi.fn().mockResolvedValue({ ...appState, active_run: true }),
+      getSessionSnapshot: vi.fn().mockResolvedValue({
+        session_id: "session-1",
+        messages: [
+          {
+            role: "user",
+            content: "analyze project",
+            timestamp: "2026-05-01T00:00:00Z",
+            tool_calls: 0,
+          },
+        ],
+        checkpoints: [],
+        events: [],
+      }),
+    });
+    let listener: ((event: { payload: RuntimeEvent }) => void) | undefined;
+    render(
+      <App
+        api={api}
+        listenRuntimeEvent={async (handler) => {
+          listener = handler as (event: { payload: RuntimeEvent }) => void;
+          return () => undefined;
+        }}
+      />,
+    );
+
+    expect((await screen.findAllByText("analyze project")).length).toBeGreaterThan(0);
+    await act(async () => {
+      listener?.({
+        payload: {
+          type: "run_started",
+          session_id: "session-1",
+          sequence: 1,
+          payload: { input: "analyze project" },
+        },
+      });
+      listener?.({
+        payload: {
+          type: "tool_call_start",
+          session_id: "session-1",
+          sequence: 2,
+          payload: {
+            tool_call: {
+              id: "read-fast",
+              name: "read_file",
+              arguments: { path: "src/App.tsx" },
+            },
+          },
+        },
+      });
+      listener?.({
+        payload: {
+          type: "tool_result",
+          session_id: "session-1",
+          sequence: 3,
+          payload: {
+            tool_call_id: "read-fast",
+            result: { output: "raw file output" },
+          },
+        },
+      });
+    });
+
+    await waitFor(() =>
+      expect(document.querySelector(".content-card-running")).toBeTruthy(),
+    );
+    await new Promise((resolve) => window.setTimeout(resolve, 520));
+    const runningText =
+      document.querySelector(".content-card-running")?.textContent ?? "";
+
+    expect(runningText).toMatch(/1 action|1 操作/i);
+    expect(runningText).toMatch(/Read files|已读取文件/);
+    expect(runningText).toContain("src/App.tsx");
+    expect(runningText).not.toMatch(/Inspecting project|raw file output/i);
+    expect(document.querySelector(".running-operation-row.done")).toBeTruthy();
+  });
+
+  it("keeps completed assistant messages visible while a run is still active", async () => {
+    const api = createApi({
+      getAppState: vi.fn().mockResolvedValue({ ...appState, active_run: true }),
+      getSessionSnapshot: vi.fn().mockResolvedValue({
+        session_id: "session-1",
+        messages: [
+          {
+            role: "user",
+            content: "analyze project",
+            timestamp: "2026-05-01T00:00:00Z",
+            tool_calls: 0,
+          },
+          {
+            role: "assistant",
+            content: "I have checked the manifest and source layout.",
+            timestamp: "2026-05-01T00:00:01Z",
+            tool_calls: 0,
+          },
+        ],
+        checkpoints: [],
+        events: [
+          { type: "run_started", sequence: 1, payload: { input: "analyze project" } },
+          {
+            type: "tool_call_start",
+            sequence: 2,
+            payload: {
+              tool_call: {
+                id: "read-active",
+                name: "read_file",
+                arguments: { path: "src/App.tsx" },
+              },
+            },
+          },
+          {
+            type: "tool_result",
+            sequence: 3,
+            payload: {
+              tool_call_id: "read-active",
+              result: { output: "file content" },
+            },
+          },
+        ],
+      }),
+    });
+
+    render(<App api={api} listenRuntimeEvent={async () => () => undefined} />);
+
+    const assistantText = await screen.findByText(
+      "I have checked the manifest and source layout.",
+    );
+    expect(assistantText).toBeInTheDocument();
+    expect(document.querySelector(".content-card-running")).toBeNull();
+    expect(document.querySelectorAll(".msg-thread-content .content-card-assistant")).toHaveLength(1);
+    expect(
+      document.querySelector(".msg-thread-content .content-card-assistant")?.textContent,
+    ).toMatch(/1 action|1 操作/i);
+  });
+
+  it("keeps an active run visible after returning to a session before messages refresh", async () => {
+    const api = createApi({
+      getAppState: vi.fn().mockResolvedValue({
+        ...appState,
+        active_run: true,
+        active_run_session_id: "session-1",
+      }),
+      getSessionSnapshot: vi.fn().mockResolvedValue({
+        session_id: "session-1",
+        messages: [],
+        checkpoints: [],
+        events: [
+          {
+            type: "run_started",
+            sequence: 1,
+            payload: { input: "continue active session work" },
+          },
+        ],
+      }),
+    });
+
+    render(<App api={api} listenRuntimeEvent={async () => () => undefined} />);
+
+    expect(
+      (await screen.findAllByText("continue active session work")).length,
+    ).toBeGreaterThan(0);
+    expect(document.querySelector(".content-card-running")).toBeTruthy();
+  });
+
+  it("shows a DoWill running card when the user message exists before runtime events arrive", async () => {
+    const api = createApi({
+      getAppState: vi.fn().mockResolvedValue({
+        ...appState,
+        active_run: true,
+        active_run_session_id: "session-1",
+      }),
+      getSessionSnapshot: vi.fn().mockResolvedValue({
+        session_id: "session-1",
+        messages: [
+          {
+            role: "user",
+            content: "does this website have programming tutorials",
+            timestamp: "2026-05-01T00:00:00Z",
+            tool_calls: 0,
+          },
+        ],
+        checkpoints: [],
+        events: [],
+      }),
+    });
+
+    render(<App api={api} listenRuntimeEvent={async () => () => undefined} />);
+
+    expect(
+      (await screen.findAllByText("does this website have programming tutorials")).length,
+    ).toBeGreaterThan(0);
+    const runningCard = document.querySelector(".content-card-running");
+    expect(runningCard).toBeTruthy();
+    expect(runningCard?.textContent).toMatch(/DoWill/);
+    expect(runningCard?.textContent).toMatch(/DoWill is working|正在处理|Request submitted|请求已提交/);
+    expect(runningCard?.textContent).not.toMatch(/Backend confirmed|后端/);
+  });
+
+  it("shows a DoWill running card in an empty conversation while the backend run is active", async () => {
+    const api = createApi({
+      getAppState: vi.fn().mockResolvedValue({
+        ...appState,
+        active_run: true,
+        active_run_session_id: "session-1",
+        active_run_id: "run-current",
+      }),
+      getSessionSnapshot: vi.fn().mockResolvedValue({
+        session_id: "session-1",
+        messages: [],
+        checkpoints: [],
+        events: [],
+      }),
+    });
+
+    render(<App api={api} listenRuntimeEvent={async () => () => undefined} />);
+
+    await waitFor(() =>
+      expect(document.querySelector(".content-card-running")).toBeTruthy(),
+    );
+    expect(document.querySelector(".content-card-running")?.textContent).toMatch(
+      /DoWill/,
+    );
+    expect(document.querySelector(".content-card-running")?.textContent).toMatch(
+      /DoWill is working|正在处理|Request submitted|请求已提交/,
+    );
+  });
+
+  it("does not attach the current run progress to a previous assistant reply", async () => {
+    const api = createApi({
+      getAppState: vi.fn().mockResolvedValue({
+        ...appState,
+        active_run: true,
+        active_run_session_id: "session-1",
+      }),
+      getSessionSnapshot: vi.fn().mockResolvedValue({
+        session_id: "session-1",
+        messages: [
+          {
+            role: "user",
+            content: "hello",
+            timestamp: "2026-05-01T00:00:00Z",
+            tool_calls: 0,
+          },
+          {
+            role: "assistant",
+            content: "Hello, how can I help?",
+            timestamp: "2026-05-01T00:00:01Z",
+            tool_calls: 0,
+          },
+          {
+            role: "user",
+            content: "https://example.com/docs 有什么内容",
+            timestamp: "2026-05-01T00:01:00Z",
+            tool_calls: 0,
+          },
+        ],
+        checkpoints: [],
+        events: [
+          sequencedRuntimeEvent(1, "run_started", { input: "hello" }),
+          sequencedRuntimeEvent(2, "done", { message: { content: "Hello, how can I help?" } }),
+          sequencedRuntimeEvent(3, "agent_status", {
+            phase: "submitted",
+            summary: "https://example.com/docs 有什么内容",
+            source: "frontend",
+          }),
+          sequencedRuntimeEvent(4, "tool_call_start", {
+            tool_call: {
+              id: "web-current",
+              name: "web_open_page",
+              arguments: { url: "https://example.com/docs" },
+            },
+          }),
+        ],
+      }),
+    });
+
+    render(<App api={api} listenRuntimeEvent={async () => () => undefined} />);
+
+    expect(await screen.findByText("Hello, how can I help?")).toBeInTheDocument();
+    const assistantCards = [...document.querySelectorAll(".content-card-assistant")];
+    const previousReply = assistantCards.find(
+      (node) => !node.classList.contains("content-card-running"),
+    );
+    const runningCard = document.querySelector(".content-card-running");
+
+    expect(previousReply?.textContent).toContain("Hello, how can I help?");
+    expect(previousReply?.textContent).not.toMatch(/Reading web page|读取网页|运行已完成/);
+    expect(runningCard).toBeTruthy();
+    await waitFor(() =>
+      expect(document.querySelector(".content-card-running")?.textContent).toMatch(
+        /Reading web page|读取网页/,
+      ),
+    );
+    expect(document.querySelector(".content-card-running")?.textContent).not.toMatch(
+      /运行已完成|Run complete|complete/i,
+    );
+  });
+
+  it("does not keep topbar or sidebar running state after terminal run activity", async () => {
+    const api = createApi({
+      getAppState: vi.fn().mockResolvedValue({
+        ...appState,
+        active_run: false,
+        active_run_session_id: undefined,
+        active_run_id: undefined,
+      }),
+      listSessions: vi.fn().mockResolvedValue([
+        {
+          id: "session-1",
+          updated_at: "2026-05-01T00:00:03Z",
+          project_path: "F:/workspace/home/doWill",
+          message_count: 2,
+          model_name: "gpt-test",
+          total_tokens: 42,
+          cost_usd: 0,
+          first_message: "hello",
+        },
+      ]),
+      getSessionSnapshot: vi.fn().mockResolvedValue({
+        session_id: "session-1",
+        messages: [
+          {
+            role: "user",
+            content: "hello",
+            timestamp: "2026-05-01T00:00:00Z",
+            tool_calls: 0,
+          },
+          {
+            role: "assistant",
+            content: "final answer",
+            timestamp: "2026-05-01T00:00:02Z",
+            tool_calls: 0,
+          },
+        ],
+        checkpoints: [],
+        events: [
+          sequencedRuntimeEvent(1, "run_started", { input: "hello" }),
+          sequencedRuntimeEvent(2, "done", {
+            message: { content: "final answer" },
+          }),
+          sequencedRuntimeEvent(3, "run_activity", {
+            activity_id: "run:run-1:final",
+            kind: "final_response",
+            status: "succeeded",
+            title: "Final response ready",
+            visibility: "summary",
+          }),
+        ],
+      }),
+    });
+
+    render(<App api={api} listenRuntimeEvent={async () => () => undefined} />);
+
+    expect(await screen.findByText("final answer")).toBeInTheDocument();
+    await waitFor(() =>
+      expect(document.querySelector(".content-card-running")).toBeNull(),
+    );
+    expect(document.querySelectorAll(".session-activity-dot")).toHaveLength(0);
+    expect(document.querySelector(".run-badge")?.textContent).toBe("complete");
+  });
+
+  it("anchors current run progress to the current run input when snapshot messages lag behind", async () => {
+    const api = createApi({
+      getAppState: vi.fn().mockResolvedValue({
+        ...appState,
+        active_run: true,
+        active_run_session_id: "session-1",
+        active_run_id: "run-current",
+      }),
+      getSessionSnapshot: vi.fn().mockResolvedValue({
+        session_id: "session-1",
+        messages: [
+          {
+            role: "user",
+            content: "previous question",
+            timestamp: "2026-05-01T00:00:00Z",
+            tool_calls: 0,
+          },
+          {
+            role: "assistant",
+            content: "previous answer",
+            timestamp: "2026-05-01T00:00:01Z",
+            tool_calls: 0,
+          },
+        ],
+        checkpoints: [],
+        events: [
+          {
+            ...sequencedRuntimeEvent(1, "run_started", { input: "previous question" }),
+            run_id: "run-old",
+            timestamp: "2026-05-01T00:00:00Z",
+          },
+          {
+            ...sequencedRuntimeEvent(2, "done", { message: { content: "previous answer" } }),
+            run_id: "run-old",
+            timestamp: "2026-05-01T00:00:01Z",
+          },
+          {
+            ...sequencedRuntimeEvent(3, "run_started", {
+              input: "current website question",
+            }),
+            run_id: "run-current",
+            timestamp: "2026-05-01T00:01:00Z",
+          },
+        ],
+      }),
+    });
+
+    render(<App api={api} listenRuntimeEvent={async () => () => undefined} />);
+
+    expect(await screen.findByText("previous answer")).toBeInTheDocument();
+    expect(
+      (await screen.findAllByText("current website question")).length,
+    ).toBeGreaterThan(0);
+    const previousReply = [...document.querySelectorAll(".content-card-assistant")]
+      .find((node) => node.textContent?.includes("previous answer"));
+    expect(previousReply?.textContent).not.toMatch(/DoWill is working|正在处理|Request submitted|请求已提交/);
+    expect(document.querySelector(".content-card-running")).toBeTruthy();
   });
 
   it("filters runtime events to the current session while preserving legacy events", async () => {
