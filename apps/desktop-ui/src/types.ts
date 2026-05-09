@@ -32,6 +32,49 @@ export type RunTimelineKind =
   | "file"
   | "verification"
   | "runtime";
+export type UserActivityKind =
+  | "progress"
+  | "inspect"
+  | "read"
+  | "search"
+  | "web"
+  | "tool"
+  | "command"
+  | "file"
+  | "verification"
+  | "permission"
+  | "complete"
+  | "failed";
+export type UserActivityStatus =
+  | "running"
+  | "passed"
+  | "failed"
+  | "blocked"
+  | "done"
+  | "cancelled";
+export type RunActivityKind =
+  | "request"
+  | "thinking"
+  | "project_scan"
+  | "file_read"
+  | "code_search"
+  | "web_search"
+  | "web_read"
+  | "file_edit"
+  | "command"
+  | "verification"
+  | "permission"
+  | "checkpoint"
+  | "final_response"
+  | "error";
+export type RunActivityStatus =
+  | "queued"
+  | "running"
+  | "succeeded"
+  | "failed"
+  | "blocked"
+  | "cancelled";
+export type RunActivityVisibility = "user" | "summary" | "debug";
 export type VerificationStatus = "passed" | "failed" | "unknown";
 
 export interface DesktopAppState {
@@ -118,6 +161,7 @@ export interface Checkpoint {
 
 export interface RuntimeEvent {
   id?: string;
+  run_id?: string;
   type: string;
   /** Events from the desktop bridge include the owning session. */
   session_id?: string;
@@ -469,6 +513,93 @@ export interface RunTimelineItem {
   exit_code?: number;
   duration_ms?: number;
   payload: Record<string, unknown>;
+}
+
+export interface UserActivityItem {
+  id: string;
+  type: string;
+  kind: UserActivityKind;
+  title: string;
+  detail: string;
+  timestamp?: string;
+  status?: UserActivityStatus;
+  count?: number;
+}
+
+export interface UserActivityCurrent {
+  title: string;
+  detail: string;
+  status: UserActivityStatus;
+  evidenceType?: string;
+  evidenceSequence?: number;
+}
+
+export interface UserActivityMetrics {
+  inspectedCount: number;
+  projectInspectCount: number;
+  fileReadCount: number;
+  codeSearchCount: number;
+  webSearchCount: number;
+  webPageCount: number;
+  toolCount: number;
+  commandCount: number;
+  operationCount: number;
+  changedFileCount: number;
+  verificationCount: number;
+  permissionCount: number;
+}
+
+export interface UserActivityView {
+  current: UserActivityCurrent;
+  milestones: UserActivityItem[];
+  operations: UserActivityItem[];
+  operationSummary: string;
+  metrics: UserActivityMetrics;
+  status: UserActivityStatus;
+  terminal?: UserActivityItem;
+  debugCount: number;
+}
+
+export interface RunActivityPayload {
+  activity_id: string;
+  kind: RunActivityKind;
+  status: RunActivityStatus;
+  title: string;
+  detail?: string;
+  target?: string;
+  visibility: RunActivityVisibility;
+  evidence_event_ids?: string[];
+  tool_call_id?: string;
+  permission_request_id?: string;
+  duration_ms?: number;
+}
+
+export interface LiveRunActivity {
+  id: string;
+  runId: string;
+  kind: RunActivityKind;
+  status: RunActivityStatus;
+  title: string;
+  detail: string;
+  target: string;
+  visibility: RunActivityVisibility;
+  timestamp?: string;
+  toolCallId?: string;
+  permissionRequestId?: string;
+  durationMs?: number;
+}
+
+export interface LiveRunView {
+  runId?: string;
+  sessionId?: string;
+  active: boolean;
+  terminalStatus?: RunActivityStatus;
+  assistantDraft: string;
+  finalText: string;
+  summary: string;
+  activities: LiveRunActivity[];
+  debugEvents: RuntimeEvent[];
+  hasNativeActivity: boolean;
 }
 
 export interface VerificationSummary {

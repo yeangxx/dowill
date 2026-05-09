@@ -9,7 +9,11 @@ import type {
   FileEntry,
   GitStatus,
   InspectorTab,
+  LiveRunView,
   PendingAttachment,
+  RunActivityKind,
+  RunActivityPayload,
+  RunActivityStatus,
   RuntimeEvent,
   SessionMessage,
   SessionSnapshot,
@@ -36,7 +40,11 @@ export interface SessionWorkspaceState {
   composerDraft: string;
   pendingAttachments: PendingAttachment[];
   streamingText: string;
+  liveRuns: Record<string, LiveRunView>;
+  activeRunId?: string;
+  pendingAssistantDraft: string;
   runActive: boolean;
+  submittedMessage?: SessionMessage;
   currentDirectory: string;
   currentFile: string;
   fileContent: string;
@@ -114,7 +122,7 @@ export type WorkbenchAction =
       sessionId?: string;
       attachments: PendingAttachment[];
     }
-  | { type: "append_streaming_text"; sessionId?: string; text: string }
+  | { type: "append_streaming_text"; sessionId?: string; runId?: string; text: string }
   | { type: "set_run_active"; sessionId?: string; active: boolean }
   | { type: "clear_transient_run_state"; sessionId?: string }
   | { type: "local_run_submitted"; sessionId: string; message: string };
@@ -138,7 +146,11 @@ export function createEmptyWorkspace(): SessionWorkspaceState {
     composerDraft: "",
     pendingAttachments: [],
     streamingText: "",
+    liveRuns: {},
+    activeRunId: undefined,
+    pendingAssistantDraft: "",
     runActive: false,
+    submittedMessage: undefined,
     currentDirectory: ".",
     currentFile: "",
     fileContent: "",
@@ -261,7 +273,11 @@ function workspaceFromSnapshot(
   snapshot: SessionSnapshot,
   authorizationLevel?: AuthorizationLevel,
 ): SessionWorkspaceState {
-  const timeline = mergeLocalRunEvents(existing.timeline, snapshot.events);
+  const timeline = mergeLocalRunEvents(
+    existing.timeline,
+    snapshot.events,
+    existing.runActive,
+  );
   return {
     ...existing,
     messages: snapshot.messages,
@@ -272,6 +288,14 @@ function workspaceFromSnapshot(
       timeline,
       authorizationLevel,
     ),
+    submittedMessage: existing.submittedMessage &&
+      snapshot.messages.some(
+        (message) =>
+          message.role === "user" &&
+          message.content.trim() === existing.submittedMessage?.content.trim(),
+      )
+      ? undefined
+      : existing.submittedMessage,
     error: "",
     errorDiagnostic: undefined,
   };
@@ -280,15 +304,75 @@ function workspaceFromSnapshot(
 function mergeLocalRunEvents(
   existing: RuntimeEvent[],
   snapshotEvents: RuntimeEvent[],
+  runActive = false,
 ): RuntimeEvent[] {
-  const hasBackendRunEvent = snapshotEvents.some(isBackendRunLifecycleEvent);
   const localEvents = existing.filter(
-    (event) =>
-      event.type === "agent_status" &&
-      (event.payload as { source?: string }).source === "frontend" &&
-      !hasBackendRunEvent,
+    (event) => shouldKeepLocalRunEvent(event, snapshotEvents, runActive),
   );
-  return mergeTimelineEvents([...localEvents, ...snapshotEvents]).slice(-200);
+  return mergeTimelineEvents([...snapshotEvents, ...localEvents]).slice(-200);
+}
+
+function shouldKeepLocalRunEvent(
+  event: RuntimeEvent,
+  snapshotEvents: RuntimeEvent[],
+  runActive: boolean,
+) {
+  if (
+    snapshotEvents.some(
+      (snapshotEvent) => eventIdentity(snapshotEvent) === eventIdentity(event),
+    )
+  ) {
+    return false;
+  }
+  const isFrontendSubmitted =
+    event.type === "agent_status" &&
+    (event.payload as { source?: string }).source === "frontend";
+  if (isFrontendSubmitted) {
+    return runActive && !snapshotHasBackendRunEventAfter(event, snapshotEvents);
+  }
+  return !snapshotHasTerminalEventAfter(event, snapshotEvents);
+}
+
+function snapshotHasBackendRunEventAfter(
+  event: RuntimeEvent,
+  snapshotEvents: RuntimeEvent[],
+) {
+  return snapshotEvents.some(
+    (snapshotEvent) =>
+      isBackendRunLifecycleEvent(snapshotEvent) &&
+      eventHappenedAfter(snapshotEvent, event),
+  );
+}
+
+function snapshotHasTerminalEventAfter(
+  event: RuntimeEvent,
+  snapshotEvents: RuntimeEvent[],
+) {
+  return snapshotEvents.some(
+    (snapshotEvent) =>
+      isTerminalEvent(snapshotEvent) && eventHappenedAfter(snapshotEvent, event),
+  );
+}
+
+function eventHappenedAfter(candidate: RuntimeEvent, reference: RuntimeEvent) {
+  const candidateTime = eventTime(candidate);
+  const referenceTime = eventTime(reference);
+  if (candidateTime !== undefined && referenceTime !== undefined) {
+    return candidateTime >= referenceTime;
+  }
+  if (
+    typeof candidate.sequence === "number" &&
+    typeof reference.sequence === "number"
+  ) {
+    return candidate.sequence >= reference.sequence;
+  }
+  return true;
+}
+
+function eventTime(event: RuntimeEvent) {
+  if (!event.timestamp) return undefined;
+  const parsed = Date.parse(event.timestamp);
+  return Number.isFinite(parsed) ? parsed : undefined;
 }
 
 function isBackendRunLifecycleEvent(event: RuntimeEvent): boolean {
@@ -322,6 +406,7 @@ function mergeTimelineEvents(events: RuntimeEvent[]): RuntimeEvent[] {
 function eventIdentity(event: RuntimeEvent): string {
   if (event.id) return `id:${event.id}`;
   const runId =
+    event.run_id ??
     (event.payload as { run_id?: string }).run_id ??
     (event.payload as { runId?: string }).runId ??
     "no-run";
@@ -550,10 +635,19 @@ export function workbenchReducer(
     }
     case "append_streaming_text": {
       const sessionId = normalizeSessionId(state, action.sessionId);
+      const workspace = ensureWorkspace(state, sessionId);
+      const runId = action.runId ?? workspace.activeRunId ?? "__pending__";
       return assignWorkspace(state, sessionId, {
-        ...ensureWorkspace(state, sessionId),
+        ...workspace,
         streamingText:
-          ensureWorkspace(state, sessionId).streamingText + action.text,
+          workspace.streamingText + action.text,
+        liveRuns: appendLiveRunDraft(workspace.liveRuns, runId, action.text),
+        activeRunId: runId === "__pending__" ? workspace.activeRunId : runId,
+        pendingAssistantDraft:
+          runId === "__pending__"
+            ? workspace.pendingAssistantDraft + action.text
+            : workspace.pendingAssistantDraft,
+        runActive: true,
       });
     }
     case "set_run_active": {
@@ -568,13 +662,20 @@ export function workbenchReducer(
       return assignWorkspace(state, sessionId, {
         ...ensureWorkspace(state, sessionId),
         streamingText: "",
+        pendingAssistantDraft: "",
         runActive: false,
+        submittedMessage: undefined,
       });
     }
     case "local_run_submitted": {
       const submitted = localAgentStatusEvent(action.sessionId, action.message);
+      const submittedMessage = localSubmittedMessage(action.message);
       return assignWorkspace(state, action.sessionId, {
         ...ensureWorkspace(state, action.sessionId),
+        messages: upsertSubmittedUserMessage(
+          ensureWorkspace(state, action.sessionId).messages,
+          submittedMessage,
+        ),
         timeline: [
           ...ensureWorkspace(state, action.sessionId).timeline.filter(
             (event) =>
@@ -586,7 +687,9 @@ export function workbenchReducer(
           submitted,
         ].slice(-200),
         streamingText: "",
+        pendingAssistantDraft: "",
         runActive: true,
+        submittedMessage,
         error: "",
         errorDiagnostic: undefined,
       });
@@ -612,6 +715,344 @@ function localAgentStatusEvent(sessionId: string, message: string): RuntimeEvent
   };
 }
 
+function appendLiveRunDraft(
+  liveRuns: Record<string, LiveRunView>,
+  runId: string,
+  text: string,
+) {
+  const existing = liveRuns[runId] ?? emptyLiveRun(runId);
+  return {
+    ...liveRuns,
+    [runId]: {
+      ...existing,
+      active: true,
+      assistantDraft: existing.assistantDraft + text,
+    },
+  };
+}
+
+function upsertLiveRunFromEvent(
+  liveRuns: Record<string, LiveRunView>,
+  event: RuntimeEvent,
+  runId: string,
+) {
+  const existing = liveRuns[runId] ?? emptyLiveRun(runId, event.session_id);
+  let next: LiveRunView = {
+    ...existing,
+    runId,
+    sessionId: event.session_id ?? existing.sessionId,
+    debugEvents: mergeTimelineEvents([...existing.debugEvents, event]).slice(-200),
+  };
+  if (event.type === "run_started") {
+    next = { ...next, active: true };
+  }
+  if (event.type === "run_activity") {
+    const activity = liveActivityFromEvent(event, runId);
+    if (activity) {
+      const terminalStatus = runActivityTerminalStatus(activity);
+      next = {
+        ...next,
+        active: terminalStatus ? false : next.active,
+        terminalStatus: terminalStatus ?? next.terminalStatus,
+        hasNativeActivity: true,
+        activities: upsertLiveActivity(next.activities, activity),
+        summary: summarizeStoredLiveRun({
+          ...next,
+          terminalStatus: terminalStatus ?? next.terminalStatus,
+          activities: upsertLiveActivity(next.activities, activity),
+        }),
+      };
+    }
+  }
+  if (event.type === "done") {
+    next = {
+      ...next,
+      active: false,
+      terminalStatus: "succeeded",
+      finalText: messageContentFromPayload(event.payload),
+    };
+  }
+  if (event.type === "cancelled") {
+    next = { ...next, active: false, terminalStatus: "cancelled" };
+  }
+  if (event.type === "error" || event.type === "interrupted") {
+    next = { ...next, active: false, terminalStatus: "failed" };
+  }
+  return { ...liveRuns, [runId]: next };
+}
+
+function emptyLiveRun(runId: string, sessionId?: string): LiveRunView {
+  return {
+    runId,
+    sessionId,
+    active: true,
+    assistantDraft: "",
+    finalText: "",
+    summary: "",
+    activities: [],
+    debugEvents: [],
+    hasNativeActivity: false,
+  };
+}
+
+function liveActivityFromEvent(event: RuntimeEvent, runId: string) {
+  const payload = event.payload as Partial<RunActivityPayload>;
+  if (!payload.activity_id || !payload.kind || !payload.status) return undefined;
+  const rawTitle = String(payload.title ?? "");
+  const rawDetail = String(payload.detail ?? "");
+  return {
+    id: payload.activity_id,
+    runId,
+    kind: payload.kind,
+    status: payload.status,
+    title: localizedRunActivityTitle(payload.kind, payload.status, rawTitle),
+    detail: localizedRunActivityDetail(payload.kind, payload.status, rawDetail),
+    target: String(payload.target ?? ""),
+    visibility: payload.visibility ?? "user",
+    timestamp: event.timestamp,
+    toolCallId: payload.tool_call_id,
+    permissionRequestId: payload.permission_request_id,
+    durationMs: payload.duration_ms,
+  };
+}
+
+function isOperationalActivity(activity: LiveRunView["activities"][number]) {
+  return !["request", "thinking", "final_response"].includes(activity.kind);
+}
+
+function activitySummaryText(
+  activity: LiveRunView["activities"][number],
+  operationalCount: number,
+) {
+  const parts = [activity.title];
+  if (activity.status === "failed" || activity.status === "blocked") {
+    const detail = truncateActivityDetail(activity.detail || activity.target);
+    if (detail && detail !== activity.title) parts.push(detail);
+  } else if (operationalCount > 0) {
+    parts.push(`${operationalCount} ${t("actions")}`);
+  }
+  return parts.filter(Boolean).join(" - ");
+}
+
+function truncateActivityDetail(detail: string) {
+  const normalized = detail.trim();
+  if (normalized.length <= 120) return normalized;
+  return `${normalized.slice(0, 117)}...`;
+}
+
+function localizedRunActivityTitle(
+  kind: RunActivityKind,
+  status: RunActivityStatus,
+  fallback: string,
+) {
+  if (status === "queued") return t("activityQueued");
+  if (status === "blocked") return t("activityWaitingPermission");
+  if (status === "cancelled") return t("agentStopped");
+  if (status === "failed") {
+    if (kind === "file_edit") return t("activityFileEditFailed");
+    if (kind === "command") return t("activityCommandFailed");
+    if (kind === "verification") return t("failedVerification");
+    if (kind === "permission") return t("activityPermissionDenied");
+    if (kind === "error") return t("failed");
+    return knownBackendActivityText(fallback) || t("failed");
+  }
+  if (status === "succeeded") {
+    switch (kind) {
+      case "request":
+        return t("activityRequestAccepted");
+      case "thinking":
+        return t("activityToolCompleted");
+      case "project_scan":
+        return t("activityInspectedProject");
+      case "file_read":
+        return t("activityReadFiles");
+      case "code_search":
+        return t("activitySearchedCode");
+      case "web_search":
+        return t("activitySearchedWeb");
+      case "web_read":
+        return t("activityReadWebPage");
+      case "file_edit":
+        return t("activityEditedFiles");
+      case "command":
+        return t("activityCommandCompleted");
+      case "verification":
+        return t("passedVerification");
+      case "permission":
+        return t("activityPermissionApproved");
+      case "checkpoint":
+        return t("activityCheckpointCreated");
+      case "final_response":
+        return t("activityFinalResponseReady");
+      case "error":
+        return t("failed");
+      default:
+        return knownBackendActivityText(fallback) || t("activityToolCompleted");
+    }
+  }
+  switch (kind) {
+    case "request":
+      return t("activityRequestAccepted");
+    case "thinking":
+      return t("activityPlanningWork");
+    case "project_scan":
+      return t("activityInspectingProject");
+    case "file_read":
+      return t("activityReadingFiles");
+    case "code_search":
+      return t("activitySearchingCode");
+    case "web_search":
+      return t("activitySearchingWeb");
+    case "web_read":
+      return t("activityReadingWebPage");
+    case "file_edit":
+      return t("activityEditingFiles");
+    case "command":
+      return t("activityRunningCommand");
+    case "verification":
+      return t("activityVerifying");
+    case "permission":
+      return t("activityWaitingPermission");
+    case "checkpoint":
+      return t("activityCheckpointCreated");
+    case "final_response":
+      return t("activityDraftingResponse");
+    case "error":
+      return t("failed");
+    default:
+      return knownBackendActivityText(fallback) || t("activityUsingTool");
+  }
+}
+
+function localizedRunActivityDetail(
+  kind: RunActivityKind,
+  status: RunActivityStatus,
+  detail: string,
+) {
+  const normalized = detail.trim();
+  if (!normalized) return "";
+  const known = knownBackendActivityText(normalized);
+  if (known) return known;
+  if (/^tool failed; see execution details\.?$/i.test(normalized)) {
+    return t("executionDetails");
+  }
+  if (/^exit code\s+0$/i.test(normalized)) {
+    return kind === "verification"
+      ? t("passedVerification")
+      : t("activityCommandCompleted");
+  }
+  if (/^exit code\s+-?\d+$/i.test(normalized)) {
+    return kind === "verification"
+      ? t("failedVerification")
+      : t("activityCommandFailed");
+  }
+  if (status === "succeeded" && /^completed$/i.test(normalized)) {
+    return t("done");
+  }
+  return normalized;
+}
+
+function knownBackendActivityText(value: string) {
+  const normalized = value.trim().toLowerCase();
+  const keyByText: Record<string, string> = {
+    "request submitted": "agentSubmitted",
+    "request accepted": "activityRequestAccepted",
+    "runtime accepted the task": "activityRequestAccepted",
+    "preparing inputs": "activityPreparingInputs",
+    "connecting model": "activityInitializingModel",
+    "preparing tools": "activityLoadingTools",
+    "starting runtime": "activityStartingRuntime",
+    "drafting response": "activityDraftingResponse",
+    "planning work": "activityPlanningWork",
+    "inspecting project": "activityInspectingProject",
+    "inspected project": "activityInspectedProject",
+    "reading file": "activityReadingFiles",
+    "read file": "activityReadFiles",
+    "searching code": "activitySearchingCode",
+    "searched code": "activitySearchedCode",
+    "searching web": "activitySearchingWeb",
+    "searched web": "activitySearchedWeb",
+    "reading web page": "activityReadingWebPage",
+    "read web page": "activityReadWebPage",
+    "editing file": "activityEditingFiles",
+    "edited file": "activityEditedFiles",
+    "running command": "activityRunningCommand",
+    "command completed": "activityCommandCompleted",
+    "command failed": "activityCommandFailed",
+    "verifying result": "activityVerifying",
+    "final response ready": "activityFinalResponseReady",
+    "checkpoint created": "activityCheckpointCreated",
+    "waiting for approval": "activityWaitingPermission",
+    "approval granted": "activityPermissionApproved",
+    "approval denied": "activityPermissionDenied",
+  };
+  const key = keyByText[normalized];
+  return key ? t(key as Parameters<typeof t>[0]) : "";
+}
+
+function upsertLiveActivity(
+  activities: LiveRunView["activities"],
+  activity: LiveRunView["activities"][number],
+) {
+  const index = activities.findIndex((item) => item.id === activity.id);
+  if (index < 0) return [...activities, activity];
+  const next = activities.slice();
+  next[index] = activity;
+  return next;
+}
+
+function summarizeStoredLiveRun(run: LiveRunView) {
+  const visible = run.activities.filter((item) => item.visibility !== "debug");
+  const operationalCount = visible.filter(isOperationalActivity).length;
+  if (run.terminalStatus === "succeeded") {
+    return operationalCount > 0
+      ? `${t("runComplete")} - ${operationalCount} ${t("actions")}`
+      : t("runComplete");
+  }
+  if (run.terminalStatus === "cancelled") return t("agentStopped");
+  const failed = [...visible].reverse().find((item) => item.status === "failed");
+  if (failed) return activitySummaryText(failed, operationalCount);
+  const runningOperational = [...visible]
+    .reverse()
+    .find(
+      (item) =>
+        isOperationalActivity(item) &&
+        (item.status === "running" || item.status === "blocked" || item.status === "queued"),
+    );
+  if (runningOperational) return activitySummaryText(runningOperational, operationalCount);
+  const running = [...visible]
+    .reverse()
+    .find(
+      (item) =>
+        operationalCount === 0 &&
+        (item.status === "running" || item.status === "blocked" || item.status === "queued"),
+    );
+  if (running) return activitySummaryText(running, operationalCount);
+  return operationalCount > 0 ? `${operationalCount} ${t("actions")}` : "";
+}
+
+function runActivityTerminalStatus(
+  activity: LiveRunView["activities"][number],
+): LiveRunView["terminalStatus"] | undefined {
+  if (activity.kind !== "final_response" && activity.kind !== "error") {
+    return undefined;
+  }
+  if (activity.status === "succeeded") return "succeeded";
+  if (activity.status === "failed") return "failed";
+  if (activity.status === "cancelled") return "cancelled";
+  return undefined;
+}
+
+function runtimeEventRunId(event: RuntimeEvent) {
+  const payload = event.payload as { run_id?: string; runId?: string };
+  return event.run_id ?? payload.run_id ?? payload.runId;
+}
+
+function messageContentFromPayload(payload: RuntimeEvent["payload"]) {
+  const message = (payload as { message?: { content?: unknown } }).message;
+  return typeof message?.content === "string" ? message.content : "";
+}
+
 export function applyRuntimeEvent(
   state: SessionWorkspaceState,
   event: RuntimeEvent,
@@ -630,6 +1071,19 @@ export function applyRuntimeEvent(
     ...state,
     timeline: mergeTimelineEvents([...timelineBase, event]).slice(-200),
   };
+  const runId = event.run_id ?? runtimeEventRunId(event);
+  if (runId) {
+    next.activeRunId = runId;
+    if (next.pendingAssistantDraft) {
+      next.liveRuns = appendLiveRunDraft(
+        next.liveRuns,
+        runId,
+        next.pendingAssistantDraft,
+      );
+      next.pendingAssistantDraft = "";
+    }
+    next.liveRuns = upsertLiveRunFromEvent(next.liveRuns, event, runId);
+  }
   if (event.type === "permission_request") {
     const mode = (event.payload as { mode?: string }).mode;
     if (authorizationLevel === "full") {
@@ -649,6 +1103,10 @@ export function applyRuntimeEvent(
   }
   if (event.type === "interrupted") {
     next.pendingPermission = undefined;
+    next.streamingText = "";
+    next.pendingAssistantDraft = "";
+    next.runActive = false;
+    next.submittedMessage = undefined;
     const payload = event.payload as {
       error?: string;
       message?: string;
@@ -666,14 +1124,21 @@ export function applyRuntimeEvent(
     next.errorDiagnostic = undefined;
     next.pendingPermission = undefined;
     next.streamingText = "";
+    next.pendingAssistantDraft = "";
     next.runActive = false;
+    next.submittedMessage = undefined;
   }
   if (
     event.type === "agent_status" &&
     (event.payload as { source?: string }).source !== "frontend"
   ) {
-    next.runActive =
-      (event.payload as { recoverable?: boolean }).recoverable !== true;
+    next.runActive = agentStatusKeepsRunActive(event.payload);
+  }
+  if (eventStartsToolPhase(event)) {
+    next.streamingText = "";
+  }
+  if (isRunActivityEvent(event) && !eventEndsRun(event)) {
+    next.runActive = true;
   }
   if (event.type === "run_started") {
     next.runActive = true;
@@ -681,12 +1146,16 @@ export function applyRuntimeEvent(
   if (event.type === "done") {
     next.pendingPermission = undefined;
     next.streamingText = "";
+    next.pendingAssistantDraft = "";
     next.runActive = false;
+    next.submittedMessage = undefined;
   }
   if (event.type === "error") {
     next.pendingPermission = undefined;
     next.streamingText = "";
+    next.pendingAssistantDraft = "";
     next.runActive = false;
+    next.submittedMessage = undefined;
     const payload = event.payload as {
       error?: string;
       envelope?: ErrorEnvelope;
@@ -696,6 +1165,80 @@ export function applyRuntimeEvent(
     );
   }
   return next;
+}
+
+function eventEndsRun(event: RuntimeEvent) {
+  if (event.type === "done" || event.type === "error" || event.type === "interrupted" || event.type === "cancelled") {
+    return true;
+  }
+  if (event.type !== "run_activity") return false;
+  const payload = event.payload as Partial<RunActivityPayload>;
+  return (payload.kind === "final_response" || payload.kind === "error") &&
+    (payload.status === "succeeded" || payload.status === "failed" || payload.status === "cancelled");
+}
+
+function agentStatusKeepsRunActive(payload: RuntimeEvent["payload"]) {
+  const phase = String((payload as { phase?: unknown }).phase ?? "");
+  return phase !== "recoverable_interrupted";
+}
+
+function isRunActivityEvent(event: RuntimeEvent) {
+  return [
+    "assistant_message_completed",
+    "run_activity",
+    "tool_call_start",
+    "tool_call_delta",
+    "tool_call_completed",
+    "tool_result",
+    "permission_request",
+    "permission_resolved",
+    "file_change",
+    "checkpoint_created",
+    "context_compacted",
+  ].includes(event.type);
+}
+
+function eventStartsToolPhase(event: RuntimeEvent) {
+  if (
+    event.type === "tool_call_start" ||
+    event.type === "tool_call_delta" ||
+    event.type === "tool_call_completed"
+  ) {
+    return true;
+  }
+  if (event.type !== "assistant_message_completed") {
+    return false;
+  }
+  const message = (event.payload as { message?: { tool_calls?: unknown } }).message;
+  return Array.isArray(message?.tool_calls) && message.tool_calls.length > 0;
+}
+
+function localSubmittedMessage(message: string): SessionMessage | undefined {
+  const trimmed = message.trim();
+  if (!trimmed) return undefined;
+  return {
+    role: "user",
+    content: trimmed,
+    timestamp: `local-submitted-message-${Date.now()}`,
+    tool_calls: 0,
+  };
+}
+
+function upsertSubmittedUserMessage(
+  messages: SessionMessage[],
+  submitted: SessionMessage | undefined,
+): SessionMessage[] {
+  if (!submitted) return messages;
+  if (
+    messages.some(
+      (message) =>
+        message.role === "user" &&
+        message.content.trim() === submitted.content.trim(),
+    )
+  ) {
+    return messages;
+  }
+  return [...messages, submitted];
 }
 
 export function getInitialTheme(): ThemeMode {

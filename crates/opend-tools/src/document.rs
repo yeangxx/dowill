@@ -6,7 +6,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashSet},
     fs,
-    io::{self, Write},
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     process::Stdio,
     sync::Arc,
@@ -14,6 +14,7 @@ use std::{
 };
 use tokio::{process::Command, sync::Semaphore, time};
 use url::Url;
+use zip::ZipArchive;
 
 const DEFAULT_DOCUMENT_TIMEOUT_SECS: u64 = 45;
 const DEFAULT_DOCUMENT_CACHE_MAX_BYTES: u64 = 50 * 1024 * 1024;
@@ -26,6 +27,7 @@ const SMALL_FILE_BYTES: u64 = 512 * 1024;
 const MARKITDOWN_FORMATS: &[&str] = &[
     "docx", "pptx", "xlsx", "html", "htm", "csv", "json", "xml", "epub", "zip",
 ];
+const OFFICE_OPEN_XML_FORMATS: &[&str] = &["docx", "pptx", "xlsx"];
 const TEXT_FORMATS: &[&str] = &["txt", "md", "markdown", "csv", "json", "xml", "html", "htm"];
 const IMAGE_FORMATS: &[&str] = &[
     "png", "jpg", "jpeg", "tif", "tiff", "bmp", "gif", "webp", "heic", "heif",
@@ -239,6 +241,7 @@ impl DocumentTool {
             ParserKind::NativeJson => parse_native_json(source, options),
             ParserKind::NativeCsv => parse_native_csv(source, options),
             ParserKind::NativeHtml => parse_native_html(source, options),
+            ParserKind::OfficeOpenXml => parse_office_open_xml(source, options),
             ParserKind::MarkItDown => self.parse_external(parser, source, options).await,
             ParserKind::Docling => self.parse_external(parser, source, options).await,
             ParserKind::Marker => self.parse_external(parser, source, options).await,
@@ -656,6 +659,7 @@ enum ParserKind {
     NativeJson,
     NativeCsv,
     NativeHtml,
+    OfficeOpenXml,
     MarkItDown,
     Docling,
     Marker,
@@ -670,6 +674,7 @@ impl ParserKind {
             Self::NativeJson => "native_json",
             Self::NativeCsv => "native_csv",
             Self::NativeHtml => "native_html",
+            Self::OfficeOpenXml => "office_open_xml",
             Self::MarkItDown => "markitdown",
             Self::Docling => "docling",
             Self::Marker => "marker",
@@ -694,6 +699,7 @@ impl ParserPlan {
         let is_pdf = kind == "pdf";
         let is_image = IMAGE_FORMATS.contains(&kind);
         let is_text = TEXT_FORMATS.contains(&kind);
+        let is_office_open_xml = OFFICE_OPEN_XML_FORMATS.contains(&kind);
         let likely_scanned =
             is_image || (is_pdf && source.size_bytes > 2 * 1024 * 1024 && options.ocr_enabled());
         let quality = options.quality_mode || matches!(options.mode, DocumentMode::Quality);
@@ -729,6 +735,9 @@ impl ParserPlan {
             }
             parsers.push(ParserKind::Tika);
         } else if MARKITDOWN_FORMATS.contains(&kind) {
+            if is_office_open_xml {
+                parsers.push(ParserKind::OfficeOpenXml);
+            }
             if fast && is_text {
                 parsers.push(ParserKind::Tika);
             }
@@ -1084,6 +1093,316 @@ fn parse_native_html(
     ))
 }
 
+#[derive(Clone, Debug)]
+struct OfficeOpenXmlExtraction {
+    markdown: String,
+    part_count: usize,
+    item_count: usize,
+    page_count: Option<usize>,
+}
+
+fn parse_office_open_xml(
+    source: &DocumentSource,
+    options: &DocumentOptions,
+) -> Result<DocumentOutput, String> {
+    let file = fs::File::open(&source.local_path)
+        .map_err(|error| format!("failed to open Office OpenXML document: {error}"))?;
+    let mut archive = ZipArchive::new(file)
+        .map_err(|error| format!("not a valid Office OpenXML zip package: {error}"))?;
+
+    let extraction = match source.kind.as_str() {
+        "pptx" => extract_pptx_open_xml(&mut archive)?,
+        "docx" => extract_docx_open_xml(&mut archive)?,
+        "xlsx" => extract_xlsx_open_xml(&mut archive)?,
+        kind => return Err(format!("Office OpenXML parser does not support {kind}")),
+    };
+    if extraction.markdown.trim().is_empty() {
+        return Err("Office OpenXML package contained no extractable text".to_owned());
+    }
+
+    let mut output = build_text_output(
+        apply_chunking(extraction.markdown, options),
+        "office_open_xml",
+        source,
+        options,
+        0.7,
+    );
+    output.page_count = extraction.page_count.or(output.page_count);
+    output.metadata.insert(
+        "office_open_xml_parts".to_owned(),
+        json!(extraction.part_count),
+    );
+    output.metadata.insert(
+        "office_open_xml_items".to_owned(),
+        json!(extraction.item_count),
+    );
+    Ok(output)
+}
+
+fn extract_pptx_open_xml(
+    archive: &mut ZipArchive<fs::File>,
+) -> Result<OfficeOpenXmlExtraction, String> {
+    let slides = zip_text_entries(archive, |name| {
+        name.starts_with("ppt/slides/slide") && name.ends_with(".xml")
+    })?;
+    let notes = zip_text_entries(archive, |name| {
+        name.starts_with("ppt/notesSlides/notesSlide") && name.ends_with(".xml")
+    })?;
+    let mut markdown = String::new();
+    let mut item_count = 0usize;
+    let mut visible_slide_count = 0usize;
+
+    for (index, (name, xml)) in slides.iter().enumerate() {
+        let values = xml_text_values(xml);
+        if values.is_empty() {
+            continue;
+        }
+        visible_slide_count += 1;
+        let slide_number = part_number(name).unwrap_or(index + 1);
+        markdown.push_str(&format!("## Slide {slide_number}\n\n"));
+        for value in values {
+            item_count += 1;
+            markdown.push_str("- ");
+            markdown.push_str(&value);
+            markdown.push('\n');
+        }
+        markdown.push('\n');
+    }
+
+    for (index, (name, xml)) in notes.iter().enumerate() {
+        let values = xml_text_values(xml);
+        if values.is_empty() {
+            continue;
+        }
+        let note_number = part_number(name).unwrap_or(index + 1);
+        markdown.push_str(&format!("## Notes {note_number}\n\n"));
+        for value in values {
+            item_count += 1;
+            markdown.push_str("- ");
+            markdown.push_str(&value);
+            markdown.push('\n');
+        }
+        markdown.push('\n');
+    }
+
+    Ok(OfficeOpenXmlExtraction {
+        markdown,
+        part_count: slides.len() + notes.len(),
+        item_count,
+        page_count: (visible_slide_count > 0).then_some(visible_slide_count),
+    })
+}
+
+fn extract_docx_open_xml(
+    archive: &mut ZipArchive<fs::File>,
+) -> Result<OfficeOpenXmlExtraction, String> {
+    let parts = zip_text_entries(archive, |name| {
+        name == "word/document.xml"
+            || (name.starts_with("word/header") && name.ends_with(".xml"))
+            || (name.starts_with("word/footer") && name.ends_with(".xml"))
+            || name == "word/footnotes.xml"
+            || name == "word/endnotes.xml"
+    })?;
+    let mut markdown = String::new();
+    let mut item_count = 0usize;
+
+    for (name, xml) in &parts {
+        let values = xml_paragraph_values(xml);
+        if values.is_empty() {
+            continue;
+        }
+        if name == "word/document.xml" {
+            markdown.push_str("# Document Text\n\n");
+        } else {
+            markdown.push_str(&format!("## {}\n\n", office_part_label(name)));
+        }
+        for value in values {
+            item_count += 1;
+            markdown.push_str(&value);
+            markdown.push_str("\n\n");
+        }
+    }
+
+    Ok(OfficeOpenXmlExtraction {
+        markdown,
+        part_count: parts.len(),
+        item_count,
+        page_count: None,
+    })
+}
+
+fn extract_xlsx_open_xml(
+    archive: &mut ZipArchive<fs::File>,
+) -> Result<OfficeOpenXmlExtraction, String> {
+    let shared_strings = zip_text_entries(archive, |name| name == "xl/sharedStrings.xml")?;
+    let sheets = zip_text_entries(archive, |name| {
+        name.starts_with("xl/worksheets/sheet") && name.ends_with(".xml")
+    })?;
+    let mut markdown = String::new();
+    let mut item_count = 0usize;
+
+    for (_, xml) in &shared_strings {
+        let values = xml_text_values(xml);
+        if !values.is_empty() {
+            markdown.push_str("# Shared Strings\n\n");
+            for value in values {
+                item_count += 1;
+                markdown.push_str("- ");
+                markdown.push_str(&value);
+                markdown.push('\n');
+            }
+            markdown.push('\n');
+        }
+    }
+
+    for (index, (name, xml)) in sheets.iter().enumerate() {
+        let values = xlsx_inline_values(xml);
+        if values.is_empty() {
+            continue;
+        }
+        let sheet_number = part_number(name).unwrap_or(index + 1);
+        markdown.push_str(&format!("## Sheet {sheet_number}\n\n"));
+        for value in values {
+            item_count += 1;
+            markdown.push_str("- ");
+            markdown.push_str(&value);
+            markdown.push('\n');
+        }
+        markdown.push('\n');
+    }
+
+    Ok(OfficeOpenXmlExtraction {
+        markdown,
+        part_count: shared_strings.len() + sheets.len(),
+        item_count,
+        page_count: None,
+    })
+}
+
+fn zip_text_entries<F>(
+    archive: &mut ZipArchive<fs::File>,
+    predicate: F,
+) -> Result<Vec<(String, String)>, String>
+where
+    F: Fn(&str) -> bool,
+{
+    let mut entries = Vec::new();
+    for index in 0..archive.len() {
+        let mut file = archive
+            .by_index(index)
+            .map_err(|error| format!("failed to read Office OpenXML part: {error}"))?;
+        let name = file.name().replace('\\', "/");
+        if !predicate(&name) {
+            continue;
+        }
+        let mut content = String::new();
+        file.read_to_string(&mut content)
+            .map_err(|error| format!("failed to read Office OpenXML part {name}: {error}"))?;
+        entries.push((name, content));
+    }
+    entries.sort_by(|left, right| {
+        part_number(&left.0)
+            .cmp(&part_number(&right.0))
+            .then_with(|| left.0.cmp(&right.0))
+    });
+    Ok(entries)
+}
+
+fn xml_paragraph_values(xml: &str) -> Vec<String> {
+    let paragraph_re =
+        regex::Regex::new(r"(?s)<(?:[A-Za-z0-9_]+:)?p\b[^>]*>(.*?)</(?:[A-Za-z0-9_]+:)?p>")
+            .expect("valid paragraph regex");
+    let mut values = paragraph_re
+        .captures_iter(xml)
+        .filter_map(|capture| capture.get(1))
+        .map(|capture| xml_text_values(capture.as_str()).join(""))
+        .map(|value| collapse_whitespace(&value))
+        .filter(|value| !value.is_empty())
+        .collect::<Vec<_>>();
+    if values.is_empty() {
+        values = xml_text_values(xml);
+    }
+    values
+}
+
+fn xml_text_values(xml: &str) -> Vec<String> {
+    let text_re =
+        regex::Regex::new(r"(?s)<(?:[A-Za-z0-9_]+:)?t\b[^>]*>(.*?)</(?:[A-Za-z0-9_]+:)?t>")
+            .expect("valid text regex");
+    let mut values = Vec::new();
+    for capture in text_re
+        .captures_iter(xml)
+        .filter_map(|capture| capture.get(1))
+    {
+        let text = decode_xml_entities(capture.as_str());
+        let text = collapse_whitespace(&text);
+        if !text.is_empty() {
+            values.push(text);
+        }
+    }
+    values
+}
+
+fn xlsx_inline_values(xml: &str) -> Vec<String> {
+    let mut values = xml_text_values(xml);
+    let value_re =
+        regex::Regex::new(r"(?s)<(?:[A-Za-z0-9_]+:)?v\b[^>]*>(.*?)</(?:[A-Za-z0-9_]+:)?v>")
+            .expect("valid spreadsheet value regex");
+    for capture in value_re
+        .captures_iter(xml)
+        .filter_map(|capture| capture.get(1))
+    {
+        let value = decode_xml_entities(capture.as_str());
+        let value = collapse_whitespace(&value);
+        if !value.is_empty() {
+            values.push(value);
+        }
+    }
+    values
+}
+
+fn decode_xml_entities(value: &str) -> String {
+    let common = value
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&");
+    let entity_re = regex::Regex::new(r"&#(x[0-9A-Fa-f]+|\d+);").expect("valid entity regex");
+    entity_re
+        .replace_all(&common, |capture: &regex::Captures| {
+            let raw = &capture[1];
+            let parsed = raw
+                .strip_prefix('x')
+                .or_else(|| raw.strip_prefix('X'))
+                .map(|hex| u32::from_str_radix(hex, 16))
+                .unwrap_or_else(|| raw.parse::<u32>());
+            parsed
+                .ok()
+                .and_then(char::from_u32)
+                .map(|ch| ch.to_string())
+                .unwrap_or_else(|| capture[0].to_owned())
+        })
+        .into_owned()
+}
+
+fn part_number(path: &str) -> Option<usize> {
+    let file_name = path.rsplit('/').next().unwrap_or(path);
+    let digits = file_name
+        .chars()
+        .filter(|ch| ch.is_ascii_digit())
+        .collect::<String>();
+    digits.parse().ok()
+}
+
+fn office_part_label(path: &str) -> String {
+    path.trim_end_matches(".xml")
+        .rsplit('/')
+        .next()
+        .unwrap_or(path)
+        .replace('_', " ")
+}
+
 fn build_text_output(
     markdown: String,
     parser_used: &str,
@@ -1164,7 +1483,8 @@ fn external_command(
         ParserKind::NativeText
         | ParserKind::NativeJson
         | ParserKind::NativeCsv
-        | ParserKind::NativeHtml => None,
+        | ParserKind::NativeHtml
+        | ParserKind::OfficeOpenXml => None,
     }
 }
 
@@ -1542,6 +1862,10 @@ fn route_reason(
     if source.kind == "pdf" {
         return "text PDF defaults to layout-aware Docling with Marker/Tika fallback".to_owned();
     }
+    if OFFICE_OPEN_XML_FORMATS.contains(&source.kind.as_str()) {
+        return "Office OpenXML format uses native package text extraction before external parsers"
+            .to_owned();
+    }
     if MARKITDOWN_FORMATS.contains(&source.kind.as_str()) {
         return "Office/archive/web data format defaults to MarkItDown with Tika fallback"
             .to_owned();
@@ -1689,7 +2013,10 @@ pub fn read_document_tool_schema() -> Value {
     json!({
         "type": "object",
         "properties": {
-            "path": {"type": "string", "description": "Workspace-relative document path."},
+            "path": {
+                "type": "string",
+                "description": "Workspace-relative document path, or the local_path from a staged attachment."
+            },
             "url": {"type": "string", "description": "HTTP or HTTPS document URL."},
             "bytes": {"type": "string", "description": "Base64 encoded document bytes."},
             "mime_type": {"type": "string", "description": "Optional MIME type for bytes or ambiguous URLs."},
@@ -1737,6 +2064,18 @@ pub fn read_document_tool_schema() -> Value {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+    use zip::{write::SimpleFileOptions, CompressionMethod, ZipWriter};
+
+    #[test]
+    fn schema_documents_staged_attachment_local_path_support() {
+        let schema = read_document_tool_schema();
+        let description = schema["properties"]["path"]["description"]
+            .as_str()
+            .unwrap();
+
+        assert!(description.contains("local_path"));
+        assert!(description.contains("staged attachment"));
+    }
 
     #[tokio::test]
     async fn reads_markdown_with_unified_schema() {
@@ -1759,6 +2098,36 @@ mod tests {
             result.metadata["extracted_links"][0]["url"],
             "https://example.com"
         );
+    }
+
+    #[tokio::test]
+    async fn reads_pptx_with_native_openxml_fallback() {
+        let dir = tempdir().unwrap();
+        write_zip(
+            &dir.path().join("template.pptx"),
+            &[
+                (
+                    "ppt/slides/slide1.xml",
+                    r#"<p:sld><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>Quarterly Plan</a:t></a:r></a:p><a:p><a:r><a:t>Main agenda</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#,
+                ),
+                (
+                    "ppt/slides/slide2.xml",
+                    r#"<p:sld><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>Action item</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>"#,
+                ),
+            ],
+        );
+        let tool = DocumentTool::new(DocumentRuntimeConfig::new(dir.path()));
+
+        let result = tool
+            .execute(&json!({"path": "template.pptx"}), dir.path())
+            .await;
+
+        assert!(result.success, "{:?}", result.error);
+        assert!(result.output.contains("Quarterly Plan"));
+        assert!(result.output.contains("## Slide 2"));
+        assert_eq!(result.metadata["parser_used"], "office_open_xml");
+        assert_eq!(result.metadata["page_count"], 2);
+        assert_eq!(result.metadata["metadata"]["office_open_xml_parts"], 2);
     }
 
     #[tokio::test]
@@ -1840,5 +2209,16 @@ mod tests {
 
         assert!(result.success, "{:?}", result.error);
         assert!(result.output.contains("# Attached"));
+    }
+
+    fn write_zip(path: &Path, entries: &[(&str, &str)]) {
+        let file = fs::File::create(path).unwrap();
+        let mut writer = ZipWriter::new(file);
+        let options = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        for (name, content) in entries {
+            writer.start_file(*name, options).unwrap();
+            writer.write_all(content.as_bytes()).unwrap();
+        }
+        writer.finish().unwrap();
     }
 }

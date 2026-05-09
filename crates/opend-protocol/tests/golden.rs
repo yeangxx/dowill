@@ -2,9 +2,9 @@ use chrono::{TimeZone, Utc};
 use opend_protocol::{
     AgentStatusPayload, AgentStatusPhase, AgentStatusSource, ErrorCode, ErrorEnvelope,
     ErrorPayload, EventId, EventPayload, PermissionDecision, PermissionDecisionRecord,
-    PermissionResolvedPayload, PermissionRuleScope, RequestId, RunId, RuntimeEvent,
-    RuntimeEventType, SessionId, TextDeltaPayload, ToolCallCompletedPayload, ToolCallId,
-    ToolCallInfo,
+    PermissionResolvedPayload, PermissionRuleScope, RequestId, RunActivityKind, RunActivityPayload,
+    RunActivityStatus, RunActivityVisibility, RunId, RuntimeEvent, RuntimeEventType, SessionId,
+    TextDeltaPayload, ToolCallCompletedPayload, ToolCallId, ToolCallInfo,
 };
 use serde_json::json;
 
@@ -74,12 +74,43 @@ fn serializes_permission_resolved_event_with_audit_record() {
 }
 
 #[test]
+fn serializes_run_activity_event() {
+    let event = RuntimeEvent {
+        id: EventId::from("event-3"),
+        run_id: RunId::from("run-1"),
+        session_id: SessionId::from("session-1"),
+        sequence: 3,
+        timestamp: Utc.with_ymd_and_hms(2026, 4, 30, 0, 0, 2).unwrap(),
+        event_type: RuntimeEventType::RunActivity,
+        payload: EventPayload::RunActivity(RunActivityPayload {
+            activity_id: "tool-call-1".to_owned(),
+            kind: RunActivityKind::FileRead,
+            status: RunActivityStatus::Running,
+            title: "Reading file".to_owned(),
+            detail: Some("Inspecting source file".to_owned()),
+            target: Some("src/main.rs".to_owned()),
+            visibility: RunActivityVisibility::User,
+            evidence_event_ids: vec![EventId::from("event-2")],
+            tool_call_id: Some(ToolCallId::from("call-1")),
+            permission_request_id: None,
+            duration_ms: Some(42),
+        }),
+    };
+
+    let golden: serde_json::Value =
+        serde_json::from_str(include_str!("golden/run_activity_event.json")).unwrap();
+
+    assert_eq!(serde_json::to_value(event).unwrap(), golden);
+}
+
+#[test]
 fn terminal_event_detection_matches_protocol() {
     assert!(RuntimeEventType::Done.is_terminal());
     assert!(RuntimeEventType::Cancelled.is_terminal());
     assert!(RuntimeEventType::Interrupted.is_terminal());
     assert!(RuntimeEventType::Error.is_terminal());
     assert!(!RuntimeEventType::TextDelta.is_terminal());
+    assert!(!RuntimeEventType::RunActivity.is_terminal());
 }
 
 #[test]

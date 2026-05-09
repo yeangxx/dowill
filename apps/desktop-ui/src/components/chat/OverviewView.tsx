@@ -8,7 +8,6 @@ import { Button, IconButton, Input, Textarea } from "../ui";
 import { ChatMessage } from "./ChatMessage";
 import { MessageBookmarks } from "./MessageBookmarks";
 import { StreamingText } from "./StreamingText";
-import { StatusIndicator } from "./StatusIndicator";
 import type {
   AgentRunView,
   ErrorDiagnostic,
@@ -16,6 +15,9 @@ import type {
   RunTimelineItem,
   SessionMessage,
   TaskPlan,
+  LiveRunActivity,
+  LiveRunView,
+  UserActivityView,
 } from "../../types";
 
 export function OverviewView({
@@ -24,6 +26,9 @@ export function OverviewView({
   plan,
   verification,
   timelineItems,
+  userActivityView,
+  liveRunView,
+  runInProgress,
   composerValue,
   busy,
   error,
@@ -46,6 +51,9 @@ export function OverviewView({
   plan?: TaskPlan;
   verification: AgentRunView["verification"];
   timelineItems: RunTimelineItem[];
+  userActivityView: UserActivityView;
+  liveRunView: LiveRunView;
+  runInProgress: boolean;
   composerValue: string;
   busy: boolean;
   error: string;
@@ -67,8 +75,9 @@ export function OverviewView({
   const steps = plan?.steps ?? [];
   const activity = agentActivityCopy(runView);
   const overviewDetail = runOverviewDetail(runView, plan);
-  const recentTimeline = timelineItems
-    .filter((item) => item.kind !== "tool" && item.kind !== "verification")
+  const recentActivity = (userActivityView.operations.length > 0
+    ? userActivityView.operations
+    : userActivityView.milestones)
     .slice(-6)
     .reverse();
   const changedFiles = timelineItems
@@ -80,14 +89,25 @@ export function OverviewView({
       message.role === "user" ? [...indexes, index] : indexes,
     [],
   );
-  const currentUserMessageIdx = userMessageIndexes.at(-1) ?? -1;
-  const executionRecordByMessageIndex = buildExecutionRecordMap(
-    userMessageIndexes,
-    timelineItems,
-  );
   const hasMessageBookmarks = userMessageIndexes.length > 1;
   const canSubmit =
     composerValue.trim().length > 0 || pendingAttachments.length > 0;
+  const showLiveRunCard =
+    ((liveRunView.active ||
+      liveRunView.terminalStatus === "failed" ||
+      liveRunView.terminalStatus === "cancelled") &&
+    (
+      liveRunView.activities.length > 0 ||
+      liveRunView.assistantDraft.trim().length > 0 ||
+      liveRunView.summary.trim().length > 0
+    )) ||
+    liveRunView.assistantDraft.trim().length > 0 ||
+    (runInProgress && liveRunView.activities.length > 0);
+  const runningProgressMessageIndex = showLiveRunCard
+    ? lastAssistantMessageIndexAfterLatestUser(messages)
+    : -1;
+  const showStandaloneRunningProgress =
+    showLiveRunCard && runningProgressMessageIndex < 0;
 
   async function submitPlan(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -143,7 +163,7 @@ export function OverviewView({
             <small>{overviewDetail}</small>
           </span>
           <span className="run-summary-meta">
-            {steps.length} {t("tasks")} 路 {changedFiles.length} {t("files")}
+            {steps.length} {t("tasks")} / {changedFiles.length} {t("files")}
           </span>
         </summary>
         <section className="overview-board">
@@ -190,14 +210,14 @@ export function OverviewView({
               </Button>
             </form>
           </Panel>
-          <Panel title={t("activityTimeline")} className="overview-card">
-            {recentTimeline.length === 0 ? (
+          <Panel title={t("taskProgress")} className="overview-card">
+            {recentActivity.length === 0 ? (
               <div className="muted">{t("empty")}</div>
             ) : (
               <div className="activity-list">
-                {recentTimeline.map((item) => (
+                {recentActivity.map((item, index) => (
                   <div
-                    key={item.id}
+                    key={`${item.id}-${index}`}
                     className={`activity-row ${item.status ?? ""}`}
                   >
                     <span className="activity-pin" aria-hidden="true" />
@@ -209,6 +229,26 @@ export function OverviewView({
                 ))}
               </div>
             )}
+          </Panel>
+          <Panel title={t("executionDetails")} className="overview-card">
+            <details className="technical-details">
+              <summary>{t("showTechnicalDetails")}</summary>
+              {timelineItems.length === 0 ? (
+                <div className="muted">{t("empty")}</div>
+              ) : (
+                <div className="debug-timeline">
+                  {timelineItems
+                    .slice()
+                    .reverse()
+                    .map((item) => (
+                      <div key={item.id} className="debug-timeline-row">
+                        <strong>{item.title}</strong>
+                        <small>{debugItemDetail(item)}</small>
+                      </div>
+                    ))}
+                </div>
+              )}
+            </details>
           </Panel>
           <Panel title={t("filesChanged")} className="overview-card">
             {changedFiles.length === 0 ? (
@@ -241,9 +281,12 @@ export function OverviewView({
                 <strong>{draftTask ? t("newTask") : t("agentReady")}</strong>
                 <span>{t("askOpenD")}</span>
                 <span className="muted" style={{ fontSize: 12 }}>
-                  {activity.title}
+                  {userActivityView.current.title || activity.title}
                 </span>
               </div>
+              {showStandaloneRunningProgress && (
+                <RunLiveCard run={liveRunView} />
+              )}
             </div>
           </div>
         ) : (
@@ -258,24 +301,17 @@ export function OverviewView({
                 {threadStatus}
                 {messages.map((message, index) => (
                   <Fragment key={message.timestamp}>
-                    <ChatMessage message={message} />
-                    {(executionRecordByMessageIndex.has(index) ||
-                      (index === currentUserMessageIdx &&
-                        isRunInProgress(runView.status))) && (
-                      <StatusIndicator
-                        timelineItems={
-                          executionRecordByMessageIndex.get(index) ?? []
-                        }
-                        className="thread-status-indicator"
-                        pending={
-                          index === currentUserMessageIdx &&
-                          isRunInProgress(runView.status)
-                        }
-                      />
-                    )}
+                    <ChatMessage message={message}>
+                      {index === runningProgressMessageIndex ? (
+                        <RunLiveInline run={liveRunView} />
+                      ) : null}
+                    </ChatMessage>
                   </Fragment>
                 ))}
-                {streamingText && (
+                {showStandaloneRunningProgress && (
+                  <RunLiveCard run={liveRunView} />
+                )}
+                {streamingText && !showLiveRunCard && (
                   <article className="content-card content-card-assistant content-card-streaming">
                     <div className="content-card-header">
                       <div
@@ -365,7 +401,7 @@ function attachmentDetail(attachment: PendingAttachment) {
   const parts = [];
   if (attachment.mime_type) parts.push(attachment.mime_type);
   if (typeof attachment.size === "number") parts.push(formatBytes(attachment.size));
-  return parts.join(" · ") || t("pending");
+  return parts.join(" - ") || t("pending");
 }
 
 function formatBytes(bytes: number) {
@@ -431,58 +467,167 @@ function isErrorDiagnostic(value: unknown): value is ErrorDiagnostic {
   );
 }
 
-function buildExecutionRecordMap(
-  userMessageIndexes: number[],
-  timelineItems: RunTimelineItem[],
-) {
-  const records = new Map<number, RunTimelineItem[]>();
-  if (userMessageIndexes.length === 0 || timelineItems.length === 0) {
-    return records;
-  }
-
-  const groups = groupTimelineItemsByRun(timelineItems);
-  const alignedGroups =
-    groups.length > userMessageIndexes.length
-      ? groups.slice(groups.length - userMessageIndexes.length)
-      : groups;
-  const firstUserIdx =
-    userMessageIndexes.length - alignedGroups.length;
-
-  alignedGroups.forEach((group, offset) => {
-    const messageIndex = userMessageIndexes[firstUserIdx + offset];
-    if (messageIndex !== undefined) {
-      records.set(messageIndex, group);
-    }
-  });
-
-  return records;
-}
-
-function groupTimelineItemsByRun(timelineItems: RunTimelineItem[]) {
-  const groups: RunTimelineItem[][] = [];
-  for (const item of timelineItems) {
-    if (isRunBoundaryItem(item)) {
-      groups.push([item]);
-      continue;
-    }
-    if (groups.length === 0) {
-      groups.push([]);
-    }
-    groups[groups.length - 1].push(item);
-  }
-  return groups.filter((group) => group.length > 0);
-}
-
-function isRunBoundaryItem(item: RunTimelineItem) {
+function RunLiveCard({ run }: { run: LiveRunView }) {
   return (
-    item.type === "run_started" ||
-    (item.kind === "runtime" &&
-      typeof item.payload.input === "string" &&
-      !item.status &&
-      !item.command)
+    <article className="content-card content-card-assistant content-card-running">
+      <div className="content-card-header">
+        <div className="content-card-agent-avatar" aria-hidden="true">
+          D
+        </div>
+        <span className="content-card-agent-name">DoWill</span>
+      </div>
+      <div className="content-card-body">
+        <RunLiveInline run={run} />
+      </div>
+    </article>
   );
 }
 
-function isRunInProgress(status: AgentRunView["status"]) {
-  return status === "running" || status === "planning" || status === "blocked";
+function lastAssistantMessageIndexAfterLatestUser(messages: SessionMessage[]) {
+  let latestUserIndex = -1;
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    if (messages[index].role === "user") {
+      latestUserIndex = index;
+      break;
+    }
+  }
+  for (let index = messages.length - 1; index > latestUserIndex; index -= 1) {
+    if (messages[index].role === "assistant") return index;
+  }
+  return -1;
+}
+
+function RunLiveInline({ run }: { run: LiveRunView }) {
+  const visibleActivities = run.activities
+    .filter((item) => item.visibility !== "debug")
+    .slice()
+    .reverse();
+  const showDetailsOpen = run.terminalStatus === "failed" || run.terminalStatus === "cancelled";
+  const displayText = runLiveDisplayText(run, visibleActivities);
+  return (
+    <div className={`running-progress-inline ${run.active ? "is-active" : ""}`}>
+      {visibleActivities.length > 0 ? (
+        <details className="run-live-summary run-live-main-summary" open={showDetailsOpen}>
+          <summary className="running-progress-main">
+            <span className="running-progress-title">{displayText}</span>
+          </summary>
+          <RunActivityList activities={visibleActivities} />
+        </details>
+      ) : (
+        <div className="running-progress-main">
+          <StreamingText text={displayText} />
+        </div>
+      )}
+      {!run.active && run.debugEvents.length > 0 ? (
+        <details className="run-live-debug">
+          <summary>{t("executionDetails")}</summary>
+          <div className="debug-timeline">
+            {run.debugEvents.slice().reverse().map((event, index) => (
+              <div key={`${event.id ?? event.type}-${index}`} className="debug-timeline-row">
+                <strong>{event.type}</strong>
+                <small>{safeRuntimeEventDetail(event)}</small>
+              </div>
+            ))}
+          </div>
+        </details>
+      ) : null}
+    </div>
+  );
+}
+
+function runLiveDisplayText(run: LiveRunView, activities: LiveRunActivity[]) {
+  const hasOperationalActivity = activities.some(
+    (activity) =>
+      activity.kind !== "request" &&
+      activity.kind !== "thinking" &&
+      activity.kind !== "final_response",
+  );
+  const draft = run.assistantDraft.trim();
+  if (draft && !hasOperationalActivity) {
+    return draft;
+  }
+  if (run.summary) {
+    return run.summary;
+  }
+  return run.active ? t("agentWorking") : t("runComplete");
+}
+
+function RunActivityList({ activities }: { activities: LiveRunActivity[] }) {
+  return (
+    <div
+      className="running-operation-list"
+      aria-label={t("activityTimeline")}
+    >
+      {activities.map((item, index) => (
+        <div
+          key={`${item.id}-${index}`}
+          className={`running-operation-row ${item.status} ${item.status === "succeeded" ? "done" : ""}`}
+        >
+          <span
+            className="running-operation-dot"
+            data-kind={item.kind}
+            aria-hidden="true"
+          />
+          <span className="running-operation-text">
+            <strong>{item.title}</strong>
+            {item.target || item.detail ? (
+              <small>{item.target || item.detail}</small>
+            ) : null}
+          </span>
+          <span className={`running-operation-badge ${item.status}`}>
+            {operationStatusLabel(item.status)}
+          </span>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function operationStatusLabel(status: LiveRunActivity["status"]) {
+  if (status === "running") return t("running");
+  if (status === "succeeded") return t("done");
+  if (status === "failed") return t("failed");
+  if (status === "blocked") return t("blocked");
+  if (status === "queued") return t("pending");
+  if (status === "cancelled") return t("agentStopped");
+  return "";
+}
+
+function safeRuntimeEventDetail(event: { payload: Record<string, unknown>; type: string }) {
+  if (event.type === "done" || event.type === "assistant_message_completed") {
+    return event.type === "done" ? t("runComplete") : t("activityFinalResponseReady");
+  }
+  const payload = event.payload;
+  const detail = [
+    stringValue(payload, "summary"),
+    stringValue(payload, "error"),
+    stringValue(payload, "message.content"),
+    stringValue(payload, "result.error"),
+    stringValue(payload, "result.command.exit_code"),
+  ].filter(Boolean).join(" - ");
+  return detail || event.type;
+}
+
+function stringValue(payload: Record<string, unknown>, path: string) {
+  const value = path.split(".").reduce<unknown>((current, key) => {
+    if (typeof current === "object" && current !== null && key in current) {
+      return (current as Record<string, unknown>)[key];
+    }
+    return undefined;
+  }, payload);
+  if (typeof value === "string") return value;
+  if (typeof value === "number") return String(value);
+  return "";
+}
+
+function debugItemDetail(item: RunTimelineItem) {
+  return [
+    item.type,
+    item.command,
+    item.status,
+    item.exit_code !== undefined ? `exit ${item.exit_code}` : "",
+    item.detail,
+  ]
+    .filter(Boolean)
+    .join(" - ");
 }

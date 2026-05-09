@@ -1282,6 +1282,12 @@ impl BuiltInToolRegistry {
                 return ToolResult::fail(format!("command denied by pattern: {pattern}"));
             }
         }
+        #[cfg(windows)]
+        if shell {
+            if let Some(error) = windows_shell_compatibility_error(&command_display) {
+                return ToolResult::fail(error);
+            }
+        }
 
         let mut command = match build_command(arguments, shell) {
             Ok(command) => command,
@@ -1330,6 +1336,8 @@ impl BuiltInToolRegistry {
                     && (stdout_raw.contains("?") || stderr_raw.contains("?"))
                 {
                     Some("Hint: This command may require interactive input. Use non-interactive flags (e.g., --yes, -y, --template) or provide answers via stdin.".to_owned())
+                } else if !success {
+                    Some(command_failure_hint(exit_code, &stdout, &stderr))
                 } else {
                     None
                 };
@@ -2402,7 +2410,9 @@ fn build_command(arguments: &Value, shell: bool) -> Result<Command, String> {
         #[cfg(windows)]
         {
             let mut command = Command::new("cmd");
-            command.arg("/C").arg(command_text);
+            command.arg("/D");
+            command.raw_arg(" /C ");
+            command.raw_arg(command_text);
             return Ok(command);
         }
         #[cfg(not(windows))]
@@ -2673,7 +2683,7 @@ fn core_tool_definitions() -> Vec<ToolDefinition> {
         ),
         tool_definition(
             "run_command",
-            "Run a non-interactive command with timeout, cwd boundary, and captured output.",
+            "Run a non-interactive command with timeout, cwd boundary, and captured output. Prefer an argv array with shell=false. On Windows, shell=true runs through cmd.exe; POSIX heredocs are unsupported.",
             PermissionLevel::Execute,
             json!({
                 "type": "object",
@@ -2711,7 +2721,7 @@ fn dynamic_factory_tool_definitions() -> Vec<ToolDefinition> {
         ),
         tool_definition(
             "tool_factory_install",
-            "Install a generated tool only after reuse and capability-gap analysis, manifest generation, validation, and registry registration.",
+            "Install a generated Node.js JSON-RPC tool after reuse and capability-gap analysis, manifest generation, validation, and registry registration. The entrypoint must be a .js file that reads one JSON-RPC request from stdin and writes JSON to stdout.",
             PermissionLevel::Execute,
             json!({
                 "type": "object",
@@ -2721,13 +2731,24 @@ fn dynamic_factory_tool_definitions() -> Vec<ToolDefinition> {
                     "version": {"type": "string"},
                     "tool_kind": {"type": "string", "enum": ["temporary", "persistent"]},
                     "session_id": {"type": "string"},
-                    "entrypoint": {"type": "string"},
-                    "source_code": {"type": "string"},
-                    "proposal": {"type": "object"},
+                    "entrypoint": {"type": "string", "description": "Node.js entrypoint filename, usually index.js. Python, shell, and other runtime entrypoints are not supported by generated tools."},
+                    "source_code": {"type": "string", "description": "Complete Node.js JSON-RPC source code. It must read stdin, parse the JSON-RPC request, and print a JSON-RPC response."},
+                    "proposal": {
+                        "type": "object",
+                        "description": "Optional creation rationale. If omitted, OpenD derives a conservative low-risk proposal.",
+                        "properties": {
+                            "reason": {"type": "string"},
+                            "expected_benefit": {"type": "string"},
+                            "why_existing_tools_are_insufficient": {"type": "string"},
+                            "expected_reusability": {"type": "string"},
+                            "estimated_risk": {"type": "string", "enum": ["low", "medium", "high", "critical"]},
+                            "proposed_category": {"type": "string"}
+                        }
+                    },
                     "input_schema": {"type": "object"},
                     "output_schema": {"type": "object"}
                 },
-                "required": ["task_description", "tool_name", "version", "tool_kind", "entrypoint", "source_code", "proposal"]
+                "required": ["task_description", "tool_name", "version", "tool_kind", "entrypoint", "source_code"]
             }),
         ),
         tool_definition(
@@ -2779,25 +2800,40 @@ fn parse_tool_factory_install_request(
     let tool_name = required_string(arguments, "tool_name")?;
     let version = required_string(arguments, "version")?;
     let entrypoint = required_string(arguments, "entrypoint")?;
+    if !entrypoint.to_ascii_lowercase().ends_with(".js") {
+        return Err(
+            "tool_factory_install supports node-json-rpc tools only; entrypoint must be a .js file"
+                .to_owned(),
+        );
+    }
     let source_code = required_string(arguments, "source_code")?;
     let tool_kind = match required_string(arguments, "tool_kind")?.as_str() {
         "temporary" => GeneratedToolKind::Temporary,
         "persistent" => GeneratedToolKind::Persistent,
         other => return Err(format!("unsupported tool_kind: {other}")),
     };
-    let proposal_value = arguments
-        .get("proposal")
-        .cloned()
-        .ok_or_else(|| "proposal is required".to_owned())?;
-    let proposal = parse_tool_proposal(proposal_value)?;
+    let proposal = match arguments.get("proposal").cloned() {
+        Some(value) => parse_tool_proposal(value)?,
+        None => default_tool_proposal(&task_description, &tool_name),
+    };
+    let session_id = arguments
+        .get("session_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            if matches!(tool_kind, GeneratedToolKind::Temporary) {
+                Some("session".to_owned())
+            } else {
+                None
+            }
+        });
     Ok(ToolFactoryInstallRequest {
         task_description,
         proposal,
         tool_kind,
-        session_id: arguments
-            .get("session_id")
-            .and_then(Value::as_str)
-            .map(ToOwned::to_owned),
+        session_id,
         tool_name,
         version,
         source_code,
@@ -2811,6 +2847,20 @@ fn parse_tool_factory_install_request(
             .cloned()
             .unwrap_or_else(|| json!({"type": "object"})),
     })
+}
+
+fn default_tool_proposal(task_description: &str, tool_name: &str) -> ToolProposal {
+    ToolProposal {
+        reason: format!("Generated tool for {tool_name}"),
+        expected_benefit: "Provide a reusable tool for the requested workflow".to_owned(),
+        why_existing_tools_are_insufficient: format!(
+            "No existing registered generated tool was selected for: {}",
+            task_description.trim()
+        ),
+        expected_reusability: "Reusable for similar local tasks".to_owned(),
+        estimated_risk: GeneratedToolRiskLevel::Low,
+        proposed_category: "general".to_owned(),
+    }
 }
 
 fn parse_tool_proposal(value: Value) -> Result<ToolProposal, String> {
@@ -2837,6 +2887,42 @@ fn parse_tool_proposal(value: Value) -> Result<ToolProposal, String> {
         estimated_risk,
         proposed_category: value_string(&value, "proposed_category", "general"),
     })
+}
+
+fn command_failure_hint(exit_code: Option<i32>, stdout: &str, stderr: &str) -> String {
+    let prefix = match exit_code {
+        Some(code) => format!("command exited with code {code}"),
+        None => "command failed".to_owned(),
+    };
+    let detail = first_non_empty_line(stderr).or_else(|| first_non_empty_line(stdout));
+    match detail {
+        Some(line) => format!("{prefix}: {}", trim_tool_error_detail(line)),
+        None => prefix,
+    }
+}
+
+fn first_non_empty_line(text: &str) -> Option<&str> {
+    text.lines().map(str::trim).find(|line| !line.is_empty())
+}
+
+fn trim_tool_error_detail(detail: &str) -> String {
+    const MAX_CHARS: usize = 160;
+    if detail.chars().count() <= MAX_CHARS {
+        return detail.to_owned();
+    }
+    let mut output = detail.chars().take(MAX_CHARS).collect::<String>();
+    output.push_str("...");
+    output
+}
+
+#[cfg(windows)]
+fn windows_shell_compatibility_error(command: &str) -> Option<String> {
+    if command.contains("<<") {
+        return Some(
+            "POSIX shell heredoc syntax is not supported by the Windows command runner; use an argv array with shell=false or write a temporary script file before running it.".to_owned(),
+        );
+    }
+    None
 }
 
 fn value_string(value: &Value, key: &str, default: &str) -> String {
@@ -2906,6 +2992,87 @@ mod tests {
         assert_eq!(variants[0]["type"], "string");
         assert_eq!(variants[1]["type"], "array");
         assert_eq!(variants[1]["items"]["type"], "string");
+    }
+
+    #[test]
+    fn tool_factory_install_defaults_missing_proposal_and_temporary_session() {
+        let request = parse_tool_factory_install_request(&json!({
+            "task_description": "Create a reusable JSON helper for a local workflow",
+            "tool_name": "json_helper",
+            "version": "0.1.0",
+            "tool_kind": "temporary",
+            "entrypoint": "index.js",
+            "source_code": "process.stdin.resume();"
+        }))
+        .unwrap();
+
+        assert_eq!(request.session_id.as_deref(), Some("session"));
+        assert_eq!(request.proposal.estimated_risk, GeneratedToolRiskLevel::Low);
+        assert!(request
+            .proposal
+            .why_existing_tools_are_insufficient
+            .contains("Create a reusable JSON helper"));
+    }
+
+    #[test]
+    fn tool_factory_install_rejects_non_node_entrypoint() {
+        let error = parse_tool_factory_install_request(&json!({
+            "task_description": "Create a Python helper",
+            "tool_name": "python_helper",
+            "version": "0.1.0",
+            "tool_kind": "temporary",
+            "entrypoint": "helper.py",
+            "source_code": "print('ok')"
+        }))
+        .unwrap_err();
+
+        assert!(error.contains("node-json-rpc"));
+        assert!(error.contains(".js"));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn run_command_shell_preserves_nested_quotes_on_windows() {
+        let dir = tempdir().unwrap();
+        let registry = registry(dir.path());
+
+        let result = registry
+            .execute_named(
+                "run_command",
+                json!({
+                    "command": "powershell -NoProfile -Command \"Write-Output opend-shell-quote\"",
+                    "shell": true,
+                    "timeout": 10
+                }),
+            )
+            .await;
+
+        assert!(result.success, "{result:?}");
+        assert!(result.output.contains("opend-shell-quote"));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn run_command_rejects_posix_heredoc_on_windows() {
+        let dir = tempdir().unwrap();
+        let registry = registry(dir.path());
+
+        let result = registry
+            .execute_named(
+                "run_command",
+                json!({
+                    "command": "python - <<'PY'\nprint('hi')\nPY",
+                    "shell": true,
+                    "timeout": 10
+                }),
+            )
+            .await;
+
+        assert!(!result.success);
+        assert!(result
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("POSIX shell heredoc")));
     }
 
     #[tokio::test]

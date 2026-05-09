@@ -2488,6 +2488,15 @@ textarea:focus-visible {
     background: var(--accent-text);
 }
 
+.status-timeline-dot[data-kind="progress"],
+.status-timeline-dot[data-kind="complete"] {
+    background: var(--accent-text);
+}
+
+.status-timeline-dot[data-kind="failed"] {
+    background: var(--danger);
+}
+
 .status-timeline-content {
     flex: 1;
     display: grid;
@@ -2529,6 +2538,21 @@ textarea:focus-visible {
 .status-timeline-badge.cancelled {
     background: var(--muted-bg);
     color: var(--muted);
+}
+
+.status-timeline-badge.running {
+    background: var(--panel-muted);
+    color: var(--muted);
+}
+
+.status-timeline-badge.blocked {
+    background: color-mix(in srgb, var(--permission) 12%, var(--panel));
+    color: var(--permission);
+}
+
+.status-timeline-badge.done {
+    background: var(--success-bg);
+    color: var(--accent-text);
 }
 
 /* Git changes page ------------------------------------------------------ */

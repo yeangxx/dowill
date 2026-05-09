@@ -21,6 +21,7 @@ pub use event::{
     AgentStatusPayload, AgentStatusPhase, AgentStatusSource, AssistantMessageCompletedPayload,
     CancelledPayload, CheckpointCreatedPayload, ContextCompactedPayload, DonePayload, ErrorPayload,
     EventPayload, FileChangePayload, InterruptedPayload, PermissionResolvedPayload,
+    RunActivityKind, RunActivityPayload, RunActivityStatus, RunActivityVisibility,
     RunStartedPayload, RuntimeEvent, RuntimeEventType, TextDeltaPayload, ToolCallCompletedPayload,
     ToolCallDeltaPayload, ToolCallStartPayload, ToolResultPayload, UsageUpdatedPayload,
 };

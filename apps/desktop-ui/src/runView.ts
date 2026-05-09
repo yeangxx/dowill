@@ -1,12 +1,20 @@
 import { t } from "./i18n";
 import type {
   AgentRunView,
+  LiveRunActivity,
+  LiveRunView,
   PermissionReview,
+  RunActivityPayload,
+  RunActivityVisibility,
   RunPhaseSummary,
   RunTimelineItem,
   RuntimeEvent,
   SessionMessage,
   TaskPlan,
+  UserActivityCurrent,
+  UserActivityItem,
+  UserActivityStatus,
+  UserActivityView,
   VerificationStatus,
   VerificationSummary,
 } from "./types";
@@ -21,6 +29,7 @@ interface RunViewInput {
 const terminalEventTypes = new Set([
   "run_started",
   "agent_status",
+  "run_activity",
   "tool_call_start",
   "tool_call_delta",
   "tool_call_completed",
@@ -115,9 +124,10 @@ export function mergeAssistantTurns(messages: SessionMessage[]): SessionMessage[
 }
 
 export function deriveAgentRunView(input: RunViewInput): AgentRunView {
-  const timeline = deriveRunTimeline(input.timeline);
+  const events = latestRunActivityEvents(input.timeline)
+    .filter((event) => event.type !== "text_delta");
+  const timeline = deriveDebugTimeline(events);
   const verification = deriveVerificationSummary(timeline);
-  const events = input.timeline.filter((event) => event.type !== "text_delta");
   const lastEvent = events.at(-1);
   const finalText = finalAssistantText(input.messages, events);
 
@@ -125,7 +135,7 @@ export function deriveAgentRunView(input: RunViewInput): AgentRunView {
     const phase = deriveAgentPhase(events, input.pendingPermission);
     return {
       status: "blocked",
-      title: taskTitle(input),
+      title: taskTitle(input, events),
       summary: permissionSummary(input.pendingPermission),
       last_event: input.pendingPermission,
       event_count: events.length,
@@ -147,20 +157,30 @@ export function deriveAgentRunView(input: RunViewInput): AgentRunView {
   }
 
   if (lastEvent?.type === "error" || lastEvent?.type === "interrupted") {
-    return runView("failed", taskTitle(input), lastEvent, events.length, verification, finalText);
+    return runView("failed", taskTitle(input, events), lastEvent, events.length, verification, finalText);
   }
   if (lastEvent?.type === "cancelled") {
-    return runView("cancelled", taskTitle(input), lastEvent, events.length, verification, finalText);
+    return runView("cancelled", taskTitle(input, events), lastEvent, events.length, verification, finalText);
+  }
+  const terminalActivityStatus = terminalRunActivityStatus(lastEvent);
+  if (terminalActivityStatus === "failed") {
+    return runView("failed", taskTitle(input, events), lastEvent!, events.length, verification, finalText);
+  }
+  if (terminalActivityStatus === "cancelled") {
+    return runView("cancelled", taskTitle(input, events), lastEvent!, events.length, verification, finalText);
+  }
+  if (terminalActivityStatus === "succeeded") {
+    return runView("complete", taskTitle(input, events), lastEvent!, events.length, verification, finalText);
   }
   const hasDoneEvent = events.some((event) => event.type === "done");
   if (lastEvent && (lastEvent.type === "done" || (lastEvent.type === "usage_updated" && hasDoneEvent))) {
-    return runView("complete", taskTitle(input), lastEvent, events.length, verification, finalText);
+    return runView("complete", taskTitle(input, events), lastEvent, events.length, verification, finalText);
   }
   if (input.plan?.steps.some((step) => step.status === "running")) {
     const phase = deriveAgentPhase(events, input.pendingPermission);
     return {
       status: "planning",
-      title: taskTitle(input),
+      title: taskTitle(input, events),
       summary: input.plan.goal,
       last_event: lastEvent,
       event_count: events.length,
@@ -174,7 +194,7 @@ export function deriveAgentRunView(input: RunViewInput): AgentRunView {
     const phase = deriveAgentPhase(events, input.pendingPermission);
     return {
       status: "running",
-      title: taskTitle(input),
+      title: taskTitle(input, events),
       summary: eventSummary(lastEvent),
       last_event: lastEvent,
       event_count: events.length,
@@ -196,7 +216,11 @@ export function deriveAgentRunView(input: RunViewInput): AgentRunView {
 }
 
 export function deriveRunTimeline(events: RuntimeEvent[]): RunTimelineItem[] {
-  // Build tool_call_id → tool_name map so tool_result items can resolve the tool name
+  return deriveDebugTimeline(events);
+}
+
+export function deriveDebugTimeline(events: RuntimeEvent[]): RunTimelineItem[] {
+  // Build tool_call_id to tool_name map so tool_result items can resolve the tool name
   const toolCallNames = new Map<string, string>();
   for (const e of events) {
     if (e.type === "tool_call_start") {
@@ -236,6 +260,431 @@ export function deriveRunTimeline(events: RuntimeEvent[]): RunTimelineItem[] {
         payload: event.payload,
       };
     });
+}
+
+export function deriveUserActivityTimeline(events: RuntimeEvent[]): UserActivityItem[] {
+  return deriveUserActivityView(events).milestones;
+}
+
+export function deriveUserActivityView(events: RuntimeEvent[]): UserActivityView {
+  const activityEvents = latestRunActivityEvents(events);
+  const state = createRunEvidenceState(events.length);
+  let fallbackStatus: UserActivityCurrent | undefined;
+
+  activityEvents.forEach((event, index) => {
+    const sequence = event.sequence ?? index;
+    if (event.type === "text_delta" || event.type === "usage_updated" || event.type === "tool_call_delta") {
+      return;
+    }
+
+    if (event.type === "run_started") {
+      state.runStarted = true;
+      fallbackStatus = currentFromEvent(event, t("activityRequestStarted"), t("agentWorking"), "running", sequence);
+      return;
+    }
+
+    if (event.type === "agent_status") {
+      fallbackStatus = currentFromEvent(
+        event,
+        userAgentStatusTitleFromEvent(event),
+        userAgentStatusDetailFromEvent(event),
+        "running",
+        sequence,
+      );
+      return;
+    }
+
+    if (event.type === "tool_call_start") {
+      const tool = toolCallEvidence(event, sequence);
+      if (tool) {
+        state.openTools.set(tool.id, tool);
+        state.toolCount += 1;
+        const operation = operationFromToolStart(tool, event);
+        if (operation) {
+          state.operations.push(operation);
+        }
+      }
+      return;
+    }
+
+    if (event.type === "tool_result") {
+      const result = toolResultEvidence(event, sequence, state.openTools);
+      if (result.completedTool) {
+        state.openTools.delete(result.completedTool.id);
+      }
+      if (result.displayTool) {
+        const operation = operationFromToolResult(result.displayTool, event, result.status);
+        if (operation) state.operations.push(operation);
+      }
+      recordCompletedToolCategory(state, result.category);
+      if (result.category === "command") {
+        state.commandCount += 1;
+      }
+      if (result.category === "verification") {
+        state.commandCount += 1;
+        state.verificationCount += 1;
+        state.latestVerification = userActivityFromEvent(
+          event,
+          "verification",
+          verificationTitle(result.status),
+          t("verification"),
+          result.status,
+          state.verificationCount,
+        );
+      }
+      if (result.category === "edit" && result.status === "passed" && result.changedPath) {
+        state.changedFiles.add(result.changedPath);
+      }
+      return;
+    }
+
+    if (event.type === "file_change") {
+      const path = fileChangePath(event);
+      state.changedFiles.add(path ?? `change-${sequence}`);
+      state.operations.push(userActivityFromEvent(
+        event,
+        "file",
+        t("activityFilesChanged"),
+        path ? trimPath(path) : "",
+        "done",
+      ));
+      return;
+    }
+
+    if (event.type === "checkpoint_created") {
+      state.checkpointCreated = event;
+      return;
+    }
+
+    if (event.type === "permission_request") {
+      const id = permissionRequestId(event) ?? `permission-${sequence}`;
+      state.pendingPermissions.set(id, event);
+      state.permissionCount += 1;
+      state.operations.push({
+        ...userActivityFromEvent(
+          event,
+          "permission",
+          t("activityWaitingPermission"),
+          userSafeDetail(permissionSummary(event)),
+          "blocked",
+          state.permissionCount,
+        ),
+        id: permissionOperationId(id),
+      });
+      return;
+    }
+
+    if (event.type === "permission_resolved") {
+      const id = permissionResolvedId(event);
+      if (id) state.pendingPermissions.delete(id);
+      if (id) {
+        state.operations.push({
+          ...userActivityFromEvent(
+            event,
+            "permission",
+            permissionResolvedTitle(event),
+            userSafeDetail(permissionResolvedDetail(event)),
+            permissionResolvedStatus(event),
+          ),
+          id: permissionOperationId(id),
+        });
+      }
+      return;
+    }
+
+    if (isTerminalRunActivityEvent(event)) {
+      state.terminal = userActivityFromTerminalRunActivity(event);
+      return;
+    }
+
+    if (event.type === "done" || event.type === "cancelled" || event.type === "error" || event.type === "interrupted") {
+      state.terminal = userActivityFromTerminal(event);
+    }
+  });
+
+  const milestones = buildUserActivityMilestones(state);
+  const operations = buildUserActivityOperations(state);
+  const current = deriveUserActivityCurrent(state, fallbackStatus);
+  return {
+    current,
+    milestones,
+    operations,
+    operationSummary: buildUserOperationSummary(state),
+    metrics: {
+      inspectedCount: state.inspectedCount,
+      projectInspectCount: state.projectInspectCount,
+      fileReadCount: state.fileReadCount,
+      codeSearchCount: state.codeSearchCount,
+      webSearchCount: state.webSearchCount,
+      webPageCount: state.webPageCount,
+      toolCount: state.toolCount,
+      commandCount: state.commandCount,
+      operationCount: state.toolCount,
+      changedFileCount: state.changedFiles.size,
+      verificationCount: state.verificationCount,
+      permissionCount: state.permissionCount,
+    },
+    status: current.status,
+    terminal: state.terminal,
+    debugCount: state.debugCount,
+  };
+}
+
+export function deriveRunningAssistantText(
+  events: RuntimeEvent[],
+  activityView = deriveUserActivityView(events),
+): string {
+  const activityEvents = latestRunActivityEvents(events);
+  if (activityEvents.some((event) => isRunTerminalEvent(event))) return "";
+
+  const narrationEvent = latestProgressNarrationEvent(activityEvents);
+  if (narrationEvent) return safeAssistantNarration(eventSummary(narrationEvent));
+
+  const current = activityView.current;
+  if (current.status !== "running" && current.status !== "blocked") return "";
+  if (current.title === t("agentReady")) return "";
+
+  const detail =
+    safeAssistantNarration(current.detail) ||
+    safeAssistantNarration(activityMetricDetail(activityView));
+  return [current.title, detail].filter(Boolean).join(" - ");
+}
+
+export function deriveLiveRunView({
+  events,
+  messages,
+  liveRuns = {},
+  activeRunId,
+  runActive = false,
+}: {
+  events: RuntimeEvent[];
+  messages: SessionMessage[];
+  liveRuns?: Record<string, LiveRunView>;
+  activeRunId?: string;
+  runActive?: boolean;
+}): LiveRunView {
+  const runId = activeRunId ?? latestRunId(events) ?? Object.keys(liveRuns).at(-1);
+  const hasRealRunId = Boolean(runId && runId !== "__pending__");
+  const latestEvents = latestRunActivityEvents(events);
+  const runEvents = hasRealRunId
+    ? latestEvents.filter((event) => {
+      const scopedRunId = eventRunId(event);
+      return !scopedRunId || scopedRunId === runId;
+    })
+    : latestEvents;
+  const stored = runId ? liveRuns[runId] : undefined;
+  const nativeActivities = nativeLiveActivities(runEvents, runId);
+  const storedActivities = stored?.activities ?? [];
+  const mergedNativeActivities = mergeLiveActivities(storedActivities, nativeActivities);
+  const hasNativeActivity = mergedNativeActivities.length > 0 || Boolean(stored?.hasNativeActivity);
+  const fallbackActivities = hasNativeActivity
+    ? []
+    : fallbackLiveActivities(runEvents, runId);
+  const activities = hasNativeActivity ? mergedNativeActivities : fallbackActivities;
+  const terminalStatus = liveTerminalStatus(runEvents) ?? stored?.terminalStatus;
+  const active = (runActive || hasOpenLiveActivity(activities)) && terminalStatus === undefined;
+  const finalText = finalAssistantText(messages, runEvents) || stored?.finalText || "";
+  const assistantDraft = active
+    ? stored?.assistantDraft ?? safeAssistantNarration(eventSummary(latestProgressNarrationEvent(runEvents)))
+    : "";
+  const debugEvents = runEvents.filter((event) => event.type !== "text_delta");
+  return {
+    runId,
+    sessionId: runEvents.find((event) => event.session_id)?.session_id ?? stored?.sessionId,
+    active,
+    terminalStatus,
+    assistantDraft,
+    finalText,
+    summary: liveRunSummary(activities, terminalStatus, active),
+    activities,
+    debugEvents,
+    hasNativeActivity,
+  };
+}
+
+function nativeLiveActivities(events: RuntimeEvent[], fallbackRunId?: string): LiveRunActivity[] {
+  const byId = new Map<string, LiveRunActivity>();
+  for (const event of events) {
+    if (event.type !== "run_activity") continue;
+    const payload = event.payload as Partial<RunActivityPayload>;
+    if (!payload.activity_id || !payload.kind || !payload.status) continue;
+    byId.set(payload.activity_id, {
+      id: payload.activity_id,
+      runId: eventRunId(event) ?? fallbackRunId ?? "",
+      kind: payload.kind,
+      status: payload.status,
+      title: localizedRunActivityTitle(payload),
+      detail: userSafeDetail(String(payload.detail ?? "")),
+      target: userSafeDetail(String(payload.target ?? "")),
+      visibility: payload.visibility ?? "user",
+      timestamp: event.timestamp,
+      toolCallId: payload.tool_call_id,
+      permissionRequestId: payload.permission_request_id,
+      durationMs: payload.duration_ms,
+    });
+  }
+  return [...byId.values()].filter((activity) => activity.visibility !== "debug");
+}
+
+function mergeLiveActivities(
+  storedActivities: LiveRunActivity[],
+  nativeActivities: LiveRunActivity[],
+) {
+  if (storedActivities.length === 0) return nativeActivities;
+  if (nativeActivities.length === 0) return storedActivities;
+  const merged = storedActivities.slice();
+  for (const activity of nativeActivities) {
+    const index = merged.findIndex((item) => item.id === activity.id);
+    if (index >= 0) {
+      merged[index] = activity;
+    } else {
+      merged.push(activity);
+    }
+  }
+  return merged;
+}
+
+function fallbackLiveActivities(events: RuntimeEvent[], runId?: string): LiveRunActivity[] {
+  const operations: LiveRunActivity[] = deriveUserActivityView(events).operations.map((item) => ({
+    id: item.id,
+    runId: runId ?? "",
+    kind: liveKindFromUserActivity(item.kind),
+    status: liveStatusFromUserActivity(item.status),
+    title: item.title,
+    detail: item.detail,
+    target: item.detail,
+    visibility: "user" as RunActivityVisibility,
+    timestamp: item.timestamp,
+  }));
+  if (operations.length > 0) return operations;
+  const narration = latestProgressNarrationEvent(events);
+  const title = safeAssistantNarration(eventSummary(narration));
+  if (!title) return operations;
+  return [{
+    id: narration?.id ?? `progress-narration-${narration?.sequence ?? "latest"}`,
+    runId: runId ?? "",
+    kind: "thinking",
+    status: "running",
+    title,
+    detail: "",
+    target: "",
+    visibility: "user" as RunActivityVisibility,
+    timestamp: narration?.timestamp,
+  }];
+}
+
+function localizedRunActivityTitle(payload: Partial<RunActivityPayload>) {
+  const status = payload.status;
+  switch (payload.kind) {
+    case "request":
+      return status === "succeeded" ? t("activityRequestAccepted") : t("agentSubmitted");
+    case "project_scan":
+      return status === "running" ? t("activityInspectingProject") : t("activityInspectedProject");
+    case "file_read":
+      return status === "running" ? t("activityReadingFiles") : t("activityReadFiles");
+    case "code_search":
+      return status === "running" ? t("activitySearchingCode") : t("activitySearchedCode");
+    case "web_search":
+      return status === "running" ? t("activitySearchingWeb") : t("activitySearchedWeb");
+    case "web_read":
+      return status === "running" ? t("activityReadingWebPage") : t("activityReadWebPage");
+    case "file_edit":
+      return status === "failed" ? t("activityFileEditFailed") : status === "running" ? t("activityEditingFiles") : t("activityEditedFiles");
+    case "command":
+      return status === "failed" ? t("activityCommandFailed") : status === "running" ? t("activityRunningCommand") : t("activityCommandCompleted");
+    case "verification":
+      return status === "failed" ? t("failedVerification") : status === "running" ? t("activityVerifying") : t("passedVerification");
+    case "permission":
+      return status === "blocked" ? t("activityWaitingPermission") : status === "failed" ? t("activityPermissionDenied") : t("activityPermissionApproved");
+    case "final_response":
+      return t("activityFinalResponseReady");
+    case "error":
+      return status === "cancelled" ? t("agentStopped") : t("agentNeedsAttention");
+    default:
+      return payload.title || t("agentWorking");
+  }
+}
+
+function liveKindFromUserActivity(kind: UserActivityItem["kind"]): LiveRunActivity["kind"] {
+  if (kind === "inspect") return "project_scan";
+  if (kind === "read") return "file_read";
+  if (kind === "search") return "code_search";
+  if (kind === "web") return "web_search";
+  if (kind === "file") return "file_edit";
+  if (kind === "command") return "command";
+  if (kind === "verification") return "verification";
+  if (kind === "permission") return "permission";
+  if (kind === "failed") return "error";
+  return "thinking";
+}
+
+function liveStatusFromUserActivity(status: UserActivityItem["status"]): LiveRunActivity["status"] {
+  if (status === "running") return "running";
+  if (status === "failed") return "failed";
+  if (status === "blocked") return "blocked";
+  if (status === "cancelled") return "cancelled";
+  return "succeeded";
+}
+
+function liveTerminalStatus(events: RuntimeEvent[]): LiveRunView["terminalStatus"] {
+  const terminal = [...events].reverse().find(isRunTerminalEvent);
+  if (!terminal) return undefined;
+  if (terminal.type === "done") return "succeeded";
+  if (terminal.type === "cancelled") return "cancelled";
+  const terminalActivity = terminalRunActivityStatus(terminal);
+  if (terminalActivity) return terminalActivity;
+  return "failed";
+}
+
+function hasOpenLiveActivity(activities: LiveRunActivity[]) {
+  return activities.some((activity) =>
+    activity.status === "running" || activity.status === "blocked" || activity.status === "queued"
+  );
+}
+
+function liveRunSummary(
+  activities: LiveRunActivity[],
+  terminalStatus: LiveRunView["terminalStatus"],
+  active: boolean,
+) {
+  const visible = activities.filter((activity) => activity.visibility !== "debug");
+  const completedCount = visible.filter((activity) => activity.status === "succeeded").length;
+  const count = completedCount > 0 ? completedCount : visible.length;
+  const countLabel = count > 0 ? `${count} ${t("actions")}` : "";
+  if (terminalStatus === "failed") {
+    return [...visible].reverse().find((activity) => activity.status === "failed")?.title ?? t("agentNeedsAttention");
+  }
+  if (terminalStatus === "cancelled") return t("agentStopped");
+  if (terminalStatus === "succeeded") {
+    const completed = visible.filter((activity) => activity.status === "succeeded").length;
+    return completed > 0 ? `${t("runComplete")} - ${completed} ${t("actions")}` : t("runComplete");
+  }
+  const current = [...visible].reverse().find((activity) =>
+    activity.status === "running" || activity.status === "blocked"
+  );
+  if (current) {
+    return [
+      [current.title, current.target || current.detail].filter(Boolean).join(" - "),
+      countLabel,
+    ].filter(Boolean).join(" - ");
+  }
+  const latest = [...visible].reverse().find((activity) => activity.status === "succeeded");
+  if (latest) {
+    return [
+      [latest.title, latest.target || latest.detail].filter(Boolean).join(" - "),
+      countLabel,
+    ].filter(Boolean).join(" - ");
+  }
+  return active ? t("agentWorking") : "";
+}
+
+function latestRunId(events: RuntimeEvent[]) {
+  return [...events].reverse().map(eventRunId).find(Boolean);
+}
+
+function eventRunId(event: RuntimeEvent) {
+  const payload = event.payload as { run_id?: string; runId?: string };
+  return event.run_id ?? payload.run_id ?? payload.runId;
 }
 
 export function deriveVerificationSummary(items: RunTimelineItem[]): VerificationSummary {
@@ -323,18 +772,18 @@ function trimPath(path: string): string {
  */
 function humanizeToolName(name: string): string {
   if (name.includes(" ")) return name; // already a shell command phrase
-  const n = name.toLowerCase();
+  const n = normalizeToolName(name);
   if (/^(read_file|read_files|get_file|view_file|cat)$/.test(n)) return t("toolReadFile");
   if (/^(write_file|create_file|save_file|write_to_file|overwrite_file)$/.test(n)) return t("toolWriteFile");
   if (/^(str_replace_in_file|str_replace|replace_in_file|patch_file|edit_file|apply_diff|apply_patch|insert_content|multi_replace|multi_replace_string_in_file)$/.test(n)) return t("toolEditFile");
-  if (/^(search_files|grep_search|file_search|find_files|search_in_file|search_file|semantic_search)$/.test(n)) return t("toolSearchFiles");
+  if (/^(search_files|grep_search|file_search|find_files|search_in_file|search_file|semantic_search|ripgrep|rg)$/.test(n)) return t("toolSearchFiles");
   if (/^(list_dir|list_directory|list_files|read_directory|read_directory_tree)$/.test(n)) return t("toolListDirectory");
   if (/^(run_command|run_terminal_command|execute_command|bash|shell|run_in_terminal)$/.test(n)) return t("toolRunCommand");
-  if (/^(web_search|search_web|search_internet|brave_search)$/.test(n)) return t("toolWebSearch");
-  if (/^(fetch_url|fetch_webpage|read_url|read_webpage|get_url)$/.test(n)) return t("toolFetchUrl");
+  if (/^(web_search|search_web|search_internet|brave_search|search_query|web_search_query|browser_search|openai_search)$/.test(n)) return t("toolWebSearch");
+  if (/^(web_open_page|web_extract_links|web_explore|web_extract_api_spec|fetch_url|fetch_webpage|read_url|read_webpage|get_url|open_url|open_page|browser_open)$/.test(n)) return t("toolFetchUrl");
   if (/^(get_memory|read_memory|memory_read)$/.test(n)) return t("toolGetMemory");
   if (/^(write_memory|update_memory|save_memory|memory_write|create_memory)$/.test(n)) return t("toolWriteMemory");
-  // Unknown tool: snake_case → space-separated words so it's at least readable
+  // Unknown tool: snake_case to space-separated words so it's at least readable
   return name.replace(/_/g, " ");
 }
 
@@ -393,12 +842,883 @@ function humanizeCommandText(cmd: string): { title: string; detail: string } {
   if (/^node\b/.test(c)) {
     return { title: t("permissionCmdRunProgram"), detail: trimPath(c.split(/\s/)[1] ?? "") };
   }
-  // Shell mode — explicitly dangerous
+  // Shell mode - explicitly dangerous
   if (c.includes("|") || c.includes("&&") || c.includes(";")) {
     return { title: t("permissionActionShell"), detail: c.length > 60 ? c.slice(0, 60) + "\u2026" : c };
   }
   // Default
   return { title: t("permissionCmdExecute"), detail: c.length > 60 ? c.slice(0, 60) + "\u2026" : c };
+}
+
+type EvidenceCategory =
+  | "project"
+  | "read"
+  | "search"
+  | "web_search"
+  | "web_page"
+  | "edit"
+  | "verification"
+  | "command"
+  | "tool";
+
+interface ToolEvidence {
+  id: string;
+  name: string;
+  command?: string;
+  target?: string;
+  category: EvidenceCategory;
+  sequence: number;
+  timestamp?: string;
+}
+
+interface RunEvidenceState {
+  runStarted: boolean;
+  openTools: Map<string, ToolEvidence>;
+  pendingPermissions: Map<string, RuntimeEvent>;
+  inspectedCount: number;
+  projectInspectCount: number;
+  fileReadCount: number;
+  codeSearchCount: number;
+  webSearchCount: number;
+  webPageCount: number;
+  toolCount: number;
+  commandCount: number;
+  changedFiles: Set<string>;
+  verificationCount: number;
+  permissionCount: number;
+  latestVerification?: UserActivityItem;
+  checkpointCreated?: RuntimeEvent;
+  terminal?: UserActivityItem;
+  operations: UserActivityItem[];
+  debugCount: number;
+}
+
+function createRunEvidenceState(debugCount: number): RunEvidenceState {
+  return {
+    runStarted: false,
+    openTools: new Map(),
+    pendingPermissions: new Map(),
+    inspectedCount: 0,
+    projectInspectCount: 0,
+    fileReadCount: 0,
+    codeSearchCount: 0,
+    webSearchCount: 0,
+    webPageCount: 0,
+    toolCount: 0,
+    commandCount: 0,
+    changedFiles: new Set(),
+    verificationCount: 0,
+    permissionCount: 0,
+    operations: [],
+    debugCount,
+  };
+}
+
+function buildUserActivityOperations(state: RunEvidenceState): UserActivityItem[] {
+  const latestById = new Map<string, UserActivityItem>();
+  for (const item of state.operations) {
+    latestById.set(operationIdentity(item), item);
+  }
+  const items = [...latestById.values()];
+  if (state.terminal) items.push(state.terminal);
+  return items;
+}
+
+function operationIdentity(item: UserActivityItem) {
+  return item.id;
+}
+
+function recordCompletedToolCategory(state: RunEvidenceState, category: EvidenceCategory) {
+  if (category === "project") {
+    state.projectInspectCount += 1;
+    state.inspectedCount += 1;
+  } else if (category === "read") {
+    state.fileReadCount += 1;
+    state.inspectedCount += 1;
+  } else if (category === "search") {
+    state.codeSearchCount += 1;
+    state.inspectedCount += 1;
+  } else if (category === "web_search") {
+    state.webSearchCount += 1;
+  } else if (category === "web_page") {
+    state.webPageCount += 1;
+  }
+}
+
+function pushMetricMilestone(
+  milestones: UserActivityItem[],
+  id: string,
+  kind: UserActivityItem["kind"],
+  title: string,
+  count: number,
+) {
+  if (count <= 0) return;
+  milestones.push({
+    id,
+    type: "activity_metric",
+    kind,
+    title,
+    detail: `${count} ${t("actions")}`,
+    status: "done",
+    count,
+  });
+}
+
+function buildUserActivityMilestones(state: RunEvidenceState): UserActivityItem[] {
+  const milestones: UserActivityItem[] = [];
+  pushMetricMilestone(
+    milestones,
+    "activity-project-inspected",
+    "inspect",
+    t("activityInspectedProject"),
+    state.projectInspectCount,
+  );
+  pushMetricMilestone(
+    milestones,
+    "activity-files-read",
+    "read",
+    t("activityReadFiles"),
+    state.fileReadCount,
+  );
+  pushMetricMilestone(
+    milestones,
+    "activity-code-searched",
+    "search",
+    t("activitySearchedCode"),
+    state.codeSearchCount,
+  );
+  pushMetricMilestone(
+    milestones,
+    "activity-web-searched",
+    "web",
+    t("activitySearchedWeb"),
+    state.webSearchCount,
+  );
+  pushMetricMilestone(
+    milestones,
+    "activity-web-pages-read",
+    "web",
+    t("activityReadWebPage"),
+    state.webPageCount,
+  );
+  if (state.commandCount > 0) {
+    milestones.push({
+      id: "activity-commands-run",
+      type: "activity_metric",
+      kind: "command",
+      title: t("activityCommandsRun"),
+      detail: `${state.commandCount} ${t("actions")}`,
+      status: "done",
+      count: state.commandCount,
+    });
+  }
+  if (state.changedFiles.size > 0) {
+    milestones.push({
+      id: "activity-files-changed",
+      type: "file_change",
+      kind: "file",
+      title: t("activityFilesChanged"),
+      detail: `${state.changedFiles.size} ${t("files")}`,
+      status: "done",
+      count: state.changedFiles.size,
+    });
+  }
+  if (state.latestVerification) {
+    milestones.push(state.latestVerification);
+  }
+  if (state.pendingPermissions.size > 0) {
+    const permission = lastValue(state.pendingPermissions);
+    milestones.push(userActivityFromEvent(
+      permission,
+      "permission",
+      t("activityWaitingPermission"),
+      userSafeDetail(permissionSummary(permission)),
+      "blocked",
+      state.pendingPermissions.size,
+    ));
+  }
+  if (state.checkpointCreated) {
+    milestones.push(userActivityFromEvent(
+      state.checkpointCreated,
+      "file",
+      t("activityCheckpointCreated"),
+      "",
+      "done",
+    ));
+  }
+  if (state.terminal) {
+    milestones.push(state.terminal);
+  }
+  return milestones.slice(-6);
+}
+
+function buildUserOperationSummary(state: RunEvidenceState) {
+  return [
+    state.projectInspectCount > 0 ? `${t("activityInspectedProject")} ${state.projectInspectCount} ${t("actions")}` : "",
+    state.fileReadCount > 0 ? `${t("activityReadFiles")} ${state.fileReadCount} ${t("actions")}` : "",
+    state.codeSearchCount > 0 ? `${t("activitySearchedCode")} ${state.codeSearchCount} ${t("actions")}` : "",
+    state.webSearchCount > 0 ? `${t("activitySearchedWeb")} ${state.webSearchCount} ${t("actions")}` : "",
+    state.webPageCount > 0 ? `${t("activityReadWebPage")} ${state.webPageCount} ${t("actions")}` : "",
+    state.commandCount > 0 ? `${t("activityCommandsRun")} ${state.commandCount} ${t("actions")}` : "",
+    state.changedFiles.size > 0 ? `${t("activityFilesChanged")} ${state.changedFiles.size} ${t("files")}` : "",
+    state.verificationCount > 0 ? `${state.verificationCount} ${t("verification")}` : "",
+  ].filter(Boolean).join(" - ");
+}
+
+function deriveUserActivityCurrent(
+  state: RunEvidenceState,
+  fallbackStatus: UserActivityCurrent | undefined,
+): UserActivityCurrent {
+  if (state.terminal) {
+    return {
+      title: state.terminal.title,
+      detail: state.terminal.detail,
+      status: state.terminal.status ?? "done",
+      evidenceType: state.terminal.type,
+    };
+  }
+
+  if (state.pendingPermissions.size > 0) {
+    const permission = lastValue(state.pendingPermissions);
+    return currentFromEvent(
+      permission,
+      t("activityWaitingPermission"),
+      userSafeDetail(permissionSummary(permission)),
+      "blocked",
+      permission.sequence,
+    );
+  }
+
+  const openVerification = latestOpenTool(state, "verification");
+  if (openVerification) {
+    return currentFromTool(
+      openVerification,
+      t("activityVerifying"),
+      state.verificationCount > 0 ? `${state.verificationCount} ${t("verification")}` : "",
+      "running",
+    );
+  }
+
+  const openEdit = latestOpenTool(state, "edit");
+  if (openEdit) {
+    return currentFromTool(openEdit, t("activityEditingFiles"), "", "running");
+  }
+
+  const openCommand = latestOpenTool(state, "command");
+  if (openCommand) {
+    return currentFromTool(openCommand, t("activityRunningCommand"), currentMetricDetail(state), "running");
+  }
+
+  const openWebSearch = latestOpenTool(state, "web_search");
+  if (openWebSearch) {
+    return currentFromTool(openWebSearch, t("activitySearchingWeb"), currentMetricDetail(state), "running");
+  }
+
+  const openWebPage = latestOpenTool(state, "web_page");
+  if (openWebPage) {
+    return currentFromTool(openWebPage, t("activityReadingWebPage"), currentMetricDetail(state), "running");
+  }
+
+  const openSearch = latestOpenTool(state, "search");
+  if (openSearch) {
+    return currentFromTool(openSearch, t("activitySearchingCode"), currentMetricDetail(state), "running");
+  }
+
+  const openRead = latestOpenTool(state, "read");
+  if (openRead) {
+    return currentFromTool(openRead, t("activityReadingFiles"), currentMetricDetail(state), "running");
+  }
+
+  const openInspect = latestOpenTool(state, "project");
+  if (openInspect) {
+    return currentFromTool(
+      openInspect,
+      t("activityInspectingProject"),
+      currentMetricDetail(state),
+      "running",
+    );
+  }
+
+  if (fallbackStatus) {
+    return {
+      ...fallbackStatus,
+      detail: fallbackStatus.detail || currentMetricDetail(state),
+    };
+  }
+
+  if (state.runStarted) {
+    return {
+      title: t("agentWorking"),
+      detail: currentMetricDetail(state),
+      status: "running",
+      evidenceType: "run_started",
+    };
+  }
+
+  return {
+    title: t("agentReady"),
+    detail: "",
+    status: "done",
+  };
+}
+
+function currentMetricDetail(state: RunEvidenceState) {
+  return [
+    state.projectInspectCount > 0 ? `${t("activityInspectedProject")} ${state.projectInspectCount} ${t("actions")}` : "",
+    state.fileReadCount > 0 ? `${t("activityReadFiles")} ${state.fileReadCount} ${t("actions")}` : "",
+    state.codeSearchCount > 0 ? `${t("activitySearchedCode")} ${state.codeSearchCount} ${t("actions")}` : "",
+    state.webSearchCount > 0 ? `${t("activitySearchedWeb")} ${state.webSearchCount} ${t("actions")}` : "",
+    state.webPageCount > 0 ? `${t("activityReadWebPage")} ${state.webPageCount} ${t("actions")}` : "",
+    state.commandCount > 0 ? `${state.commandCount} ${t("actions")}` : "",
+    state.changedFiles.size > 0 ? `${state.changedFiles.size} ${t("files")}` : "",
+    state.verificationCount > 0 ? `${state.verificationCount} ${t("verification")}` : "",
+  ].filter(Boolean).join(" - ");
+}
+
+function activityMetricDetail(view: UserActivityView) {
+  return [
+    view.metrics.projectInspectCount > 0 ? `${t("activityInspectedProject")} ${view.metrics.projectInspectCount} ${t("actions")}` : "",
+    view.metrics.fileReadCount > 0 ? `${t("activityReadFiles")} ${view.metrics.fileReadCount} ${t("actions")}` : "",
+    view.metrics.codeSearchCount > 0 ? `${t("activitySearchedCode")} ${view.metrics.codeSearchCount} ${t("actions")}` : "",
+    view.metrics.webSearchCount > 0 ? `${t("activitySearchedWeb")} ${view.metrics.webSearchCount} ${t("actions")}` : "",
+    view.metrics.webPageCount > 0 ? `${t("activityReadWebPage")} ${view.metrics.webPageCount} ${t("actions")}` : "",
+    view.metrics.commandCount > 0 ? `${view.metrics.commandCount} ${t("actions")}` : "",
+    view.metrics.changedFileCount > 0 ? `${view.metrics.changedFileCount} ${t("files")}` : "",
+    view.metrics.verificationCount > 0 ? `${view.metrics.verificationCount} ${t("verification")}` : "",
+  ].filter(Boolean).join(" - ");
+}
+
+function latestProgressNarrationEvent(events: RuntimeEvent[]) {
+  return [...events]
+    .reverse()
+    .find((event) => {
+      if (event.type !== "agent_status") return "";
+      const phase = firstString(event.payload, ["phase"]);
+      return phase === "progress_narration";
+    });
+}
+
+function safeAssistantNarration(text: string) {
+  const trimmed = text.trim();
+  if (!trimmed || trimmed === t("empty")) return "";
+  if (/tool_call_id|stdout|stderr|payload|run id|sequence/i.test(trimmed)) {
+    return "";
+  }
+  if (trimmed === "agent_status") return "";
+  return trimmed.length > 1200 ? `${trimmed.slice(0, 1200)}\u2026` : trimmed;
+}
+
+function isRunTerminalEvent(event: RuntimeEvent) {
+  return event.type === "done" ||
+    event.type === "cancelled" ||
+    event.type === "error" ||
+    event.type === "interrupted" ||
+    isTerminalRunActivityEvent(event);
+}
+
+function isTerminalRunActivityEvent(event: RuntimeEvent | undefined) {
+  return terminalRunActivityStatus(event) !== undefined;
+}
+
+function terminalRunActivityStatus(
+  event: RuntimeEvent | undefined,
+): LiveRunView["terminalStatus"] | undefined {
+  if (!event || event.type !== "run_activity") return undefined;
+  const payload = event.payload as Partial<RunActivityPayload>;
+  if (payload.kind !== "final_response" && payload.kind !== "error") {
+    return undefined;
+  }
+  if (payload.status === "succeeded") return "succeeded";
+  if (payload.status === "failed") return "failed";
+  if (payload.status === "cancelled") return "cancelled";
+  return undefined;
+}
+
+export function latestRunActivityEvents(events: RuntimeEvent[]) {
+  if (events.length === 0) return events;
+  let lastBoundaryIndex = -1;
+  let lastTerminalIndex = -1;
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    if (lastBoundaryIndex < 0 && isRunActivityBoundary(events[index])) {
+      lastBoundaryIndex = index;
+    }
+    if (lastTerminalIndex < 0 && isRunTerminalEvent(events[index])) {
+      lastTerminalIndex = index;
+    }
+    if (lastBoundaryIndex >= 0 && lastTerminalIndex >= 0) {
+      break;
+    }
+  }
+  if (
+    lastTerminalIndex > lastBoundaryIndex &&
+    lastTerminalIndex < events.length - 1 &&
+    events.slice(lastTerminalIndex + 1).some(isPostTerminalRunStartEvidence)
+  ) {
+    return events.slice(lastTerminalIndex + 1);
+  }
+  if (lastBoundaryIndex >= 0) {
+    return events.slice(lastBoundaryIndex);
+  }
+  return events;
+}
+
+function isRunActivityBoundary(event: RuntimeEvent) {
+  if (event.type === "run_started") return true;
+  return event.type === "agent_status" &&
+    firstString(event.payload, ["phase"]) === "submitted";
+}
+
+function isPostTerminalRunStartEvidence(event: RuntimeEvent) {
+  return event.type === "run_started" ||
+    (event.type === "run_activity" && !isTerminalRunActivityEvent(event)) ||
+    event.type === "tool_call_start" ||
+    event.type === "permission_request" ||
+    event.type === "agent_status";
+}
+
+function currentFromEvent(
+  event: RuntimeEvent,
+  title: string,
+  detail: string,
+  status: UserActivityStatus,
+  sequence?: number,
+): UserActivityCurrent {
+  return {
+    title,
+    detail,
+    status,
+    evidenceType: event.type,
+    evidenceSequence: sequence ?? event.sequence,
+  };
+}
+
+function currentFromTool(
+  tool: ToolEvidence,
+  title: string,
+  detail: string,
+  status: UserActivityStatus,
+): UserActivityCurrent {
+  return {
+    title,
+    detail,
+    status,
+    evidenceType: "tool_call_start",
+    evidenceSequence: tool.sequence,
+  };
+}
+
+function userActivityFromEvent(
+  event: RuntimeEvent,
+  kind: UserActivityItem["kind"],
+  title: string,
+  detail: string,
+  status?: UserActivityStatus,
+  count?: number,
+): UserActivityItem {
+  return {
+    id: event.id ?? `${event.sequence ?? title}-${event.type}`,
+    type: event.type,
+    kind,
+    title,
+    detail,
+    timestamp: event.timestamp,
+    status,
+    count,
+  };
+}
+
+function userActivityFromTerminal(event: RuntimeEvent): UserActivityItem {
+  if (event.type === "done") {
+    return userActivityFromEvent(event, "complete", t("agentComplete"), "", "done");
+  }
+  if (event.type === "cancelled") {
+    return userActivityFromEvent(event, "failed", t("agentStopped"), "", "cancelled");
+  }
+  return userActivityFromEvent(event, "failed", t("agentNeedsAttention"), userSafeDetail(eventSummary(event)), "failed");
+}
+
+function userActivityFromTerminalRunActivity(event: RuntimeEvent): UserActivityItem {
+  const status = terminalRunActivityStatus(event);
+  if (status === "succeeded") {
+    return userActivityFromEvent(event, "complete", t("agentComplete"), "", "done");
+  }
+  if (status === "cancelled") {
+    return userActivityFromEvent(event, "failed", t("agentStopped"), "", "cancelled");
+  }
+  return userActivityFromEvent(
+    event,
+    "failed",
+    t("agentNeedsAttention"),
+    userSafeDetail(eventSummary(event)),
+    "failed",
+  );
+}
+
+function activityKindForCategory(category: EvidenceCategory): UserActivityItem["kind"] {
+  if (category === "project") return "inspect";
+  if (category === "read") return "read";
+  if (category === "search") return "search";
+  if (category === "web_search" || category === "web_page") return "web";
+  if (category === "edit") return "file";
+  if (category === "verification") return "verification";
+  if (category === "command") return "command";
+  return "tool";
+}
+
+function runningTitleForCategory(category: EvidenceCategory) {
+  if (category === "project") return t("activityInspectingProject");
+  if (category === "read") return t("activityReadingFiles");
+  if (category === "search") return t("activitySearchingCode");
+  if (category === "web_search") return t("activitySearchingWeb");
+  if (category === "web_page") return t("activityReadingWebPage");
+  if (category === "edit") return t("activityEditingFiles");
+  if (category === "verification") return t("activityVerifying");
+  if (category === "command") return t("activityRunningCommand");
+  return t("activityUsingTool");
+}
+
+function completedTitleForCategory(category: EvidenceCategory, status: UserActivityStatus) {
+  if (category === "project") return t("activityInspectedProject");
+  if (category === "read") return t("activityReadFiles");
+  if (category === "search") return t("activitySearchedCode");
+  if (category === "web_search") return t("activitySearchedWeb");
+  if (category === "web_page") return t("activityReadWebPage");
+  if (category === "edit") return t("activityEditedFiles");
+  if (category === "verification") return verificationTitle(status);
+  if (category === "command") {
+    return status === "failed" ? t("activityCommandFailed") : t("activityCommandCompleted");
+  }
+  return status === "failed" ? t("agentNeedsAttention") : t("activityToolCompleted");
+}
+
+function operationFromToolStart(tool: ToolEvidence, event: RuntimeEvent): UserActivityItem | undefined {
+  const detail = operationDetail(tool);
+  return {
+    ...userActivityFromEvent(
+      event,
+      activityKindForCategory(tool.category),
+      runningTitleForCategory(tool.category),
+      detail,
+      "running",
+    ),
+    id: toolOperationId(tool.id),
+  };
+}
+
+function operationFromToolResult(
+  tool: ToolEvidence,
+  event: RuntimeEvent,
+  status: UserActivityStatus,
+): UserActivityItem | undefined {
+  const detail = operationDetail(tool);
+  return {
+    ...userActivityFromEvent(
+      event,
+      activityKindForCategory(tool.category),
+      completedTitleForCategory(tool.category, status),
+      detail,
+      tool.category === "verification" || tool.category === "command"
+        ? status
+        : status === "failed" ? "failed" : "done",
+    ),
+    id: toolOperationId(tool.id),
+  };
+}
+
+function operationDetail(tool: ToolEvidence) {
+  return userSafeDetail(tool.target ?? "") || userSafeDetail(tool.command ?? "");
+}
+
+function toolOperationId(toolCallId: string) {
+  return `tool:${toolCallId}`;
+}
+
+function permissionOperationId(requestId: string) {
+  return `permission:${requestId}`;
+}
+
+function permissionResolvedTitle(event: RuntimeEvent) {
+  return permissionDecision(event) === "deny"
+    ? t("activityPermissionDenied")
+    : t("activityPermissionApproved");
+}
+
+function permissionResolvedStatus(event: RuntimeEvent): UserActivityStatus {
+  return permissionDecision(event) === "deny" ? "failed" : "done";
+}
+
+function permissionResolvedDetail(event: RuntimeEvent) {
+  const decision = permissionDecision(event);
+  const reason = firstString(event.payload, [
+    "record.reason",
+    "reason",
+  ]);
+  return reason ?? (decision === "deny" ? t("activityPermissionDenied") : t("activityPermissionApproved"));
+}
+
+function permissionDecision(event: RuntimeEvent) {
+  return firstString(event.payload, [
+    "decision",
+    "record.decision",
+  ])?.toLowerCase();
+}
+
+function toolCallEvidence(event: RuntimeEvent, sequence: number): ToolEvidence | undefined {
+  const id = firstString(event.payload, [
+    "tool_call.id",
+    "tool_call.call_id",
+    "tool_call_info.id",
+    "tool_call_info.call_id",
+  ]);
+  const name = firstString(event.payload, [
+    "tool_call.name",
+    "tool_call_info.name",
+  ]);
+  if (!id || !name) return undefined;
+  const command = commandText(event.payload);
+  const target = targetText(event.payload, command);
+  return {
+    id,
+    name,
+    command,
+    target,
+    category: toolCategory(name, command),
+    sequence,
+    timestamp: event.timestamp,
+  };
+}
+
+function toolResultEvidence(
+  event: RuntimeEvent,
+  sequence: number,
+  openTools: Map<string, ToolEvidence>,
+) {
+  const callId = firstString(event.payload, ["tool_call_id", "toolCallId"]);
+  const completedTool = callId ? openTools.get(callId) : undefined;
+  const command = commandText(event.payload) ?? completedTool?.command;
+  const name = completedTool?.name ?? firstString(event.payload, ["tool_name", "toolName", "result.tool_name"]) ?? "";
+  const category = completedTool?.category ?? toolCategory(name, command);
+  const exitCode = numberValue(event.payload, ["exit_code", "exitCode", "code", "result.exit_code", "result.exitCode"]);
+  const status: UserActivityStatus = typeof exitCode === "number"
+    ? exitCode === 0 ? "passed" : "failed"
+    : "passed";
+  const displayTool = completedTool ?? (command || name ? {
+    id: callId ?? `tool-result-${sequence}`,
+    name: name || "run_command",
+    command,
+    target: targetText(event.payload, command),
+    category,
+    sequence,
+    timestamp: event.timestamp,
+  } : undefined);
+  return {
+    completedTool,
+    displayTool,
+    category,
+    status,
+    changedPath: fileChangePath(event),
+    sequence,
+  };
+}
+
+function toolCategory(name: string, command?: string): EvidenceCategory {
+  const normalized = normalizeToolName(name);
+  if (command && verificationPatterns.some((pattern) => pattern.test(command))) {
+    return "verification";
+  }
+  if (/^(web_search|search_web|search_internet|brave_search|search_query|web_search_query|browser_search|openai_search)$/.test(normalized)) {
+    return "web_search";
+  }
+  if (/^(web_open_page|web_extract_links|web_explore|web_extract_api_spec|fetch_url|fetch_webpage|read_url|read_webpage|get_url|open_url|open_page|browser_open)$/.test(normalized)) {
+    return "web_page";
+  }
+  if (/^(search_files|grep_search|file_search|search_in_file|search_file|semantic_search|ripgrep|rg)$/.test(normalized)) {
+    return "search";
+  }
+  if (/^(read_file|read_files|get_file|view_file|cat|show_diff|read_document)$/.test(normalized)) {
+    return "read";
+  }
+  if (/^(list_dir|list_directory|list_files|read_directory|read_directory_tree|find_files|project_tree|scan_project|quick_scan_project_map)$/.test(normalized)) {
+    return "project";
+  }
+  if (/^(write_file|create_file|save_file|write_to_file|overwrite_file|str_replace_in_file|str_replace|replace_in_file|patch_file|edit_file|apply_diff|apply_patch|insert_content|multi_replace|multi_replace_string_in_file|apply_mutation|preview_mutation)$/.test(normalized)) {
+    return "edit";
+  }
+  if (/^(run_command|run_terminal_command|execute_command|bash|shell|run_in_terminal)$/.test(normalized)) {
+    return command && verificationPatterns.some((pattern) => pattern.test(command)) ? "verification" : "command";
+  }
+  return "tool";
+}
+
+function normalizeToolName(name: string) {
+  return name.trim().toLowerCase().replace(/[\s.-]+/g, "_");
+}
+
+function latestOpenTool(state: RunEvidenceState, category: EvidenceCategory) {
+  return [...state.openTools.values()]
+    .filter((tool) => tool.category === category)
+    .sort((a, b) => a.sequence - b.sequence)
+    .at(-1);
+}
+
+function fileChangePath(event: RuntimeEvent) {
+  return firstString(event.payload, [
+    "change.path",
+    "path",
+    "result.path",
+    "result.file",
+    "file",
+  ]);
+}
+
+function permissionRequestId(event: RuntimeEvent) {
+  return firstString(event.payload, ["id", "request_id", "requestId"]);
+}
+
+function permissionResolvedId(event: RuntimeEvent) {
+  return firstString(event.payload, ["request_id", "requestId", "id"]);
+}
+
+function lastValue<T>(map: Map<string, T>) {
+  return [...map.values()].at(-1)!;
+}
+
+function userActivity(
+  item: RunTimelineItem,
+  kind: UserActivityItem["kind"],
+  title: string,
+  detail: string,
+  status?: UserActivityStatus,
+  count?: number,
+): UserActivityItem {
+  return {
+    id: item.id,
+    type: item.type,
+    kind,
+    title,
+    detail,
+    timestamp: item.timestamp,
+    status,
+    count,
+  };
+}
+
+function userToolActivityTitle(item: RunTimelineItem) {
+  const command = item.command ?? "";
+  const toolName = firstString(item.payload, [
+    "tool_call.name",
+    "tool_call_info.name",
+  ]);
+  const category = toolCategory(
+    toolName || toolNameFromTimelineTitle(item.title) || (command ? "run_command" : item.title),
+    command,
+  );
+  return runningTitleForCategory(category);
+}
+
+function toolNameFromTimelineTitle(title: string) {
+  if (title === t("toolReadFile")) return "read_file";
+  if (title === t("toolListDirectory")) return "list_directory";
+  if (title === t("toolSearchFiles")) return "search_files";
+  if (title === t("toolWebSearch")) return "web_search";
+  if (title === t("toolFetchUrl")) return "fetch_url";
+  if (title === t("toolWriteFile")) return "write_file";
+  if (title === t("toolEditFile")) return "edit_file";
+  if (title === t("toolRunCommand")) return "run_command";
+  return "";
+}
+
+function userAgentStatusTitle(item: RunTimelineItem) {
+  const phase = firstString(item.payload, ["phase"]);
+  const stage = firstString(item.payload, ["stage"]);
+  if (phase === "submitted") return t("agentSubmitted");
+  if (phase === "queued" || stage === "queued") return t("activityQueued");
+  if (stage === "staging_attachments") return t("activityPreparingInputs");
+  if (stage === "building_model_provider") return t("activityInitializingModel");
+  if (stage === "loading_tools") return t("activityLoadingTools");
+  if (stage === "spawning_runtime") return t("activityStartingRuntime");
+  if (stage === "model_streaming") return t("activityDraftingResponse");
+  if (phase === "progress_narration") return t("activityPlanningWork");
+  if (phase === "recoverable_interrupted") return t("runtimeInterruptedRecoverable");
+  return t("agentWorking");
+}
+
+function userAgentStatusTitleFromEvent(event: RuntimeEvent) {
+  const phase = firstString(event.payload, ["phase"]);
+  const stage = firstString(event.payload, ["stage"]);
+  if (phase === "submitted") return t("agentSubmitted");
+  if (phase === "queued" || stage === "queued") return t("activityQueued");
+  if (stage === "staging_attachments") return t("activityPreparingInputs");
+  if (stage === "building_model_provider") return t("activityInitializingModel");
+  if (stage === "loading_tools") return t("activityLoadingTools");
+  if (stage === "spawning_runtime") return t("activityStartingRuntime");
+  if (stage === "model_streaming") return t("activityDraftingResponse");
+  if (phase === "progress_narration") return t("activityPlanningWork");
+  if (phase === "recoverable_interrupted") return t("runtimeInterruptedRecoverable");
+  return t("agentWorking");
+}
+
+function userAgentStatusDetail(item: RunTimelineItem) {
+  const phase = firstString(item.payload, ["phase"]);
+  const stage = firstString(item.payload, ["stage"]);
+  if (
+    phase === "submitted" ||
+    phase === "queued" ||
+    stage === "queued" ||
+    stage === "staging_attachments" ||
+    stage === "building_model_provider" ||
+    stage === "loading_tools" ||
+    stage === "spawning_runtime" ||
+    stage === "model_streaming" ||
+    stage === "frontend_reconcile" ||
+    phase === "progress_narration"
+  ) {
+    return "";
+  }
+  return userSafeDetail(item.detail);
+}
+
+function userAgentStatusDetailFromEvent(event: RuntimeEvent) {
+  const phase = firstString(event.payload, ["phase"]);
+  const stage = firstString(event.payload, ["stage"]);
+  if (
+    phase === "submitted" ||
+    phase === "queued" ||
+    stage === "queued" ||
+    stage === "staging_attachments" ||
+    stage === "building_model_provider" ||
+    stage === "loading_tools" ||
+    stage === "spawning_runtime" ||
+    stage === "model_streaming" ||
+    stage === "frontend_reconcile" ||
+    phase === "progress_narration"
+  ) {
+    return "";
+  }
+  return userSafeDetail(itemDetail(event));
+}
+
+function activityStatusFromTimeline(item: RunTimelineItem): UserActivityStatus {
+  if (item.status === "passed") return "passed";
+  if (item.status === "failed") return "failed";
+  if (item.status === "cancelled") return "cancelled";
+  return "running";
+}
+
+function verificationTitle(status: UserActivityStatus) {
+  if (status === "passed") return t("passedVerification");
+  if (status === "failed") return t("failedVerification");
+  if (status === "cancelled") return t("agentStopped");
+  return t("activityVerifying");
+}
+
+function userSafeDetail(detail: string) {
+  if (!detail || detail === t("empty")) return "";
+  const trimmed = detail.trim();
+  if (!trimmed) return "";
+  if (trimmed.length > 120) return "";
+  if (/[\r\n]/.test(trimmed)) return "";
+  return trimmed;
 }
 
 export function safeSummary(value: unknown): string {
@@ -413,7 +1733,7 @@ function runView(
   verification: VerificationSummary,
   finalText?: string,
 ): AgentRunView {
-  const summary = status === "complete" && finalText ? finalText : eventSummary(event);
+  const summary = status === "complete" ? t("runComplete") : eventSummary(event);
   return {
     status,
     title,
@@ -429,7 +1749,9 @@ function runView(
 
 function finalAssistantText(messages: { role: string; content: string }[], events: RuntimeEvent[]) {
   const doneEvent = [...events].reverse().find((event) => event.type === "done" || event.type === "assistant_message_completed");
-  const fromEvent = eventSummary(doneEvent);
+  const fromEvent = doneEvent?.type === "done"
+    ? firstText(messageContent(valueAt(doneEvent.payload, "message")), "")
+    : eventSummary(doneEvent);
   if (fromEvent && fromEvent !== doneEvent?.type && fromEvent !== t("empty")) return fromEvent;
   return [...messages].reverse().find((message) => message.role === "assistant" && message.content)?.content;
 }
@@ -524,10 +1846,29 @@ function commandText(payload: Record<string, unknown>) {
     "cmd",
     "tool_call.arguments.command",
     "tool_call_info.arguments.command",
-    "tool_call_info.name",
-    "tool_call.name",
     "result.command",
   ]);
+}
+
+function targetText(payload: Record<string, unknown>, command?: string) {
+  return firstString(payload, [
+    "path",
+    "target",
+    "query",
+    "url",
+    "tool_call.arguments.path",
+    "tool_call.arguments.target",
+    "tool_call.arguments.query",
+    "tool_call.arguments.url",
+    "tool_call_info.arguments.path",
+    "tool_call_info.arguments.target",
+    "tool_call_info.arguments.query",
+    "tool_call_info.arguments.url",
+    "result.path",
+    "result.file",
+    "result.url",
+    "change.path",
+  ]) ?? command;
 }
 
 function isCommandLike(payload: Record<string, unknown>) {
@@ -570,18 +1911,18 @@ function numberValue(payload: Record<string, unknown>, paths: string[]) {
 
 /**
  * Stable title for the run: the user's original request text.
- * Uses run_started input → first user message → fallback label.
+ * Uses run_started input, then first user message, then fallback label.
  * Must not change as tool calls execute.
  */
-function taskTitle(input: RunViewInput): string {
-  const runStarted = input.timeline.find((e) => e.type === "run_started");
+function taskTitle(input: RunViewInput, events = input.timeline): string {
+  const runStarted = [...events].reverse().find((e) => e.type === "run_started");
   if (runStarted) {
     const text = String(valueAt(runStarted.payload, "input") ?? "").trim();
     if (text) return text.length > 60 ? text.slice(0, 60) + "\u2026" : text;
   }
-  const firstUser = input.messages.find((m) => m.role === "user");
-  if (firstUser?.content) {
-    const text = firstUser.content.trim();
+  const latestUser = [...input.messages].reverse().find((m) => m.role === "user");
+  if (latestUser?.content) {
+    const text = latestUser.content.trim();
     return text.length > 60 ? text.slice(0, 60) + "\u2026" : text;
   }
   return t("agentWorking");

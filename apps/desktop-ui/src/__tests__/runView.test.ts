@@ -1,17 +1,26 @@
 import { describe, expect, it } from "vitest";
 import {
+  deriveDebugTimeline,
   deriveAgentPhase,
   deriveAgentRunView,
+  deriveLiveRunView,
   derivePermissionReview,
   deriveRunTimeline,
+  deriveRunningAssistantText,
+  deriveUserActivityTimeline,
+  deriveUserActivityView,
   deriveVerificationSummary,
   mergeAssistantTurns,
   safeSummary,
 } from "../runView";
-import type { RuntimeEvent, SessionMessage } from "../types";
+import type { LiveRunView, RuntimeEvent, SessionMessage } from "../types";
 
 function event(type: string, payload: Record<string, unknown>): RuntimeEvent {
   return { type, sequence: 1, timestamp: "2026-05-01T00:00:00Z", payload };
+}
+
+function sequencedEvent(sequence: number, type: string, payload: Record<string, unknown>): RuntimeEvent {
+  return { type, sequence, timestamp: "2026-05-01T00:00:00Z", payload };
 }
 
 describe("run view derivation", () => {
@@ -37,14 +46,50 @@ describe("run view derivation", () => {
     }).status).toBe("complete");
   });
 
+  it("treats terminal run_activity after done as the same completed run", () => {
+    const events = [
+      sequencedEvent(1, "run_started", { input: "hello" }),
+      sequencedEvent(2, "done", { message: { content: "final answer" } }),
+      sequencedEvent(3, "run_activity", {
+        activity_id: "run:run-1:final",
+        kind: "final_response",
+        status: "succeeded",
+        title: "Final response ready",
+        visibility: "summary",
+      }),
+    ];
+
+    expect(deriveAgentRunView({ timeline: events, messages: [] }).status).toBe("complete");
+    expect(deriveUserActivityView(events).current.status).toBe("done");
+    expect(deriveRunningAssistantText(events)).toBe("");
+  });
+
+  it("treats terminal run_activity alone as terminal when raw done was trimmed", () => {
+    const events = [
+      sequencedEvent(201, "run_activity", {
+        activity_id: "run:run-1:final",
+        kind: "final_response",
+        status: "succeeded",
+        title: "Final response ready",
+        visibility: "summary",
+      }),
+    ];
+
+    expect(deriveAgentRunView({ timeline: events, messages: [] }).status).toBe("complete");
+    expect(deriveLiveRunView({ events, messages: [] }).active).toBe(false);
+    expect(deriveLiveRunView({ events, messages: [] }).terminalStatus).toBe("succeeded");
+  });
+
   it("extracts text from message payload variants without returning objects", () => {
     expect(deriveAgentRunView({ timeline: [event("assistant_message_completed", { message: { content: "done text" } })], messages: [] }).summary).toBe("done text");
-    expect(deriveAgentRunView({ timeline: [event("done", { message: { content: "final text" } })], messages: [] }).summary).toBe("final text");
+    const completed = deriveAgentRunView({ timeline: [event("done", { message: { content: "final text" } })], messages: [] });
+    expect(completed.summary).toBe("Run complete");
+    expect(completed.final_text).toBe("final text");
     expect(safeSummary({ content: "object text" })).toBe("object text");
   });
 
   it("aggregates terminal items from command-like events", () => {
-    const items = deriveRunTimeline([
+    const items = deriveDebugTimeline([
       event("tool_call_start", { tool_call: { name: "run_command", arguments: { command: "cargo test", cwd: "." } } }),
       event("tool_result", { result: { output: "ok", command: "cargo test", exit_code: 0 } }),
       event("text_delta", { text: "ignored" }),
@@ -54,6 +99,370 @@ describe("run view derivation", () => {
     expect(items[1].detail).toContain("ok");
   });
 
+  it("keeps raw tool output out of user activity while preserving debug details", () => {
+    const events = [
+      event("tool_call_start", { tool_call: { id: "read-1", name: "read_file", arguments: { path: "src/main.rs" } } }),
+      event("tool_result", {
+        tool_call_id: "read-1",
+        result: {
+          output: "raw stdout file contents",
+          stdout: "stdout contents",
+          stderr: "stderr contents",
+        },
+      }),
+    ];
+    const userItems = deriveUserActivityTimeline(events);
+    const debugItems = deriveDebugTimeline(events);
+
+    expect(userItems.map((item) => item.detail).join(" ")).not.toMatch(
+      /raw stdout|stdout contents|stderr contents/,
+    );
+    expect(userItems.some((item) => item.title.match(/Read files|读取文件/))).toBe(true);
+    expect(debugItems.map((item) => item.detail).join(" ")).toMatch(/raw stdout/);
+  });
+
+  it("aggregates repeated file-read tools into one precise milestone", () => {
+    const events = Array.from({ length: 60 }, (_, index) => [
+      sequencedEvent(index * 2 + 1, "tool_call_start", {
+        tool_call: { id: `read-${index}`, name: "read_file", arguments: { path: `src/${index}.ts` } },
+      }),
+      sequencedEvent(index * 2 + 2, "tool_result", {
+        tool_call_id: `read-${index}`,
+        result: { output: `file ${index}` },
+      }),
+    ]).flat();
+
+    const view = deriveUserActivityView(events);
+
+    expect(view.metrics.inspectedCount).toBe(60);
+    expect(view.metrics.fileReadCount).toBe(60);
+    expect(view.milestones.filter((item) => item.kind === "read")).toHaveLength(1);
+    expect(view.milestones[0].detail).toMatch(/60/);
+    expect(view.operations).toHaveLength(60);
+    expect(view.operations.filter((item) => item.kind === "read")).toHaveLength(60);
+    expect(view.metrics.operationCount).toBe(60);
+  });
+
+  it("keeps repeated reads of the same path as distinct proved operations", () => {
+    const view = deriveUserActivityView([
+      sequencedEvent(1, "tool_call_start", {
+        tool_call: { id: "read-a", name: "read_file", arguments: { path: "src/App.tsx" } },
+      }),
+      sequencedEvent(2, "tool_result", {
+        tool_call_id: "read-a",
+        result: { output: "first raw output" },
+      }),
+      sequencedEvent(3, "tool_call_start", {
+        tool_call: { id: "read-b", name: "read_file", arguments: { path: "src/App.tsx" } },
+      }),
+      sequencedEvent(4, "tool_result", {
+        tool_call_id: "read-b",
+        result: { output: "second raw output" },
+      }),
+    ]);
+
+    const readOperations = view.operations.filter((item) => item.kind === "read");
+    expect(readOperations).toHaveLength(2);
+    expect(readOperations.every((item) => item.status === "done")).toBe(true);
+    expect(readOperations.map((item) => item.detail).join(" ")).not.toMatch(/raw output/i);
+  });
+
+  it("shows file reading only while a read tool call is open", () => {
+    const start = sequencedEvent(1, "tool_call_start", {
+      tool_call: { id: "read-1", name: "read_file", arguments: { path: "src/main.rs" } },
+    });
+
+    expect(deriveUserActivityView([start]).current.title).toMatch(/Reading files|读取文件/);
+
+    const result = sequencedEvent(2, "tool_result", {
+      tool_call_id: "read-1",
+      result: { output: "content" },
+    });
+    const view = deriveUserActivityView([start, result]);
+
+    expect(view.current.title).not.toMatch(/Reading files|读取文件/);
+    expect(view.metrics.inspectedCount).toBe(1);
+    expect(view.metrics.fileReadCount).toBe(1);
+    expect(view.milestones.some((item) => item.detail.match(/1/))).toBe(true);
+  });
+
+  it("classifies web search as web activity instead of project inspection", () => {
+    const start = sequencedEvent(1, "tool_call_start", {
+      tool_call: {
+        id: "web-1",
+        name: "web_search",
+        arguments: { query: "OpenAI official coding programming Codex API code generation" },
+      },
+    });
+
+    const running = deriveUserActivityView([start]);
+    expect(running.current.title).toMatch(/Searching web|搜索网络/);
+    expect(running.current.title).not.toMatch(/Inspecting project|查看项目/);
+
+    const view = deriveUserActivityView([
+      start,
+      sequencedEvent(2, "tool_result", {
+        tool_call_id: "web-1",
+        result: { output: "raw web results" },
+      }),
+    ]);
+
+    expect(view.metrics.webSearchCount).toBe(1);
+    expect(view.metrics.inspectedCount).toBe(0);
+    expect(view.milestones.some((item) => item.kind === "web" && item.title.match(/Searched web|搜索网络/))).toBe(true);
+    expect(view.operations.map((item) => item.detail).join(" ")).toContain("OpenAI official coding programming");
+    expect(view.operations.map((item) => item.detail).join(" ")).not.toMatch(/raw web results|stdout|stderr/i);
+  });
+
+  it("derives activity from the latest run instead of previous completed runs", () => {
+    const events = [
+      sequencedEvent(1, "run_started", { input: "previous task" }),
+      sequencedEvent(2, "done", { message: { content: "previous result" } }),
+      sequencedEvent(3, "agent_status", {
+        phase: "submitted",
+        summary: "current task",
+        source: "frontend",
+      }),
+      sequencedEvent(4, "tool_call_start", {
+        tool_call: {
+          id: "web-current",
+          name: "web_open_page",
+          arguments: { url: "https://example.com/docs" },
+        },
+      }),
+    ];
+
+    const view = deriveUserActivityView(events);
+
+    expect(view.current.title).toMatch(/Reading web page|读取网页/);
+    expect(view.current.title).not.toMatch(/complete|完成/i);
+    expect(view.operations.some((item) => item.detail.includes("https://example.com/docs"))).toBe(true);
+    expect(deriveRunningAssistantText(events)).toMatch(/Reading web page|读取网页/);
+  });
+
+  it("derives run status and title from the latest run segment", () => {
+    const view = deriveAgentRunView({
+      timeline: [
+        sequencedEvent(1, "run_started", { input: "previous task" }),
+        sequencedEvent(2, "done", { message: { content: "previous result" } }),
+        sequencedEvent(3, "agent_status", {
+          phase: "submitted",
+          summary: "current URL task",
+          source: "frontend",
+        }),
+        sequencedEvent(4, "tool_call_start", {
+          tool_call: {
+            id: "web-current",
+            name: "web_open_page",
+            arguments: { url: "https://example.com/docs" },
+          },
+        }),
+      ],
+      messages: [
+        { role: "user", content: "previous task" },
+        { role: "assistant", content: "previous result" },
+        { role: "user", content: "current URL task" },
+      ],
+    });
+
+    expect(view.status).toBe("running");
+    expect(view.title).toBe("current URL task");
+    expect(view.summary).not.toMatch(/previous result/);
+  });
+
+  it("merges stored live activities with timeline activities so long runs do not lose earlier steps", () => {
+    const stored: LiveRunView = {
+      runId: "run-1",
+      sessionId: "session-1",
+      active: true,
+      assistantDraft: "",
+      finalText: "",
+      summary: "",
+      hasNativeActivity: true,
+      debugEvents: [],
+      activities: [
+        {
+          id: "tool:read-old",
+          runId: "run-1",
+          kind: "file_read",
+          status: "succeeded",
+          title: "Read file",
+          detail: "",
+          target: "src/old.ts",
+          visibility: "user",
+        },
+      ],
+    };
+
+    const view = deriveLiveRunView({
+      events: [
+        {
+          type: "run_activity",
+          run_id: "run-1",
+          session_id: "session-1",
+          sequence: 201,
+          timestamp: "2026-05-01T00:00:00Z",
+          payload: {
+            activity_id: "tool:read-new",
+            kind: "file_read",
+            status: "succeeded",
+            title: "Read file",
+            target: "src/new.ts",
+            visibility: "user",
+          },
+        },
+      ],
+      messages: [],
+      liveRuns: { "run-1": stored },
+      activeRunId: "run-1",
+      runActive: true,
+    });
+
+    expect(view.activities.map((activity) => activity.id)).toEqual([
+      "tool:read-old",
+      "tool:read-new",
+    ]);
+  });
+
+  it("classifies code search separately from project inspection", () => {
+    const view = deriveUserActivityView([
+      sequencedEvent(1, "tool_call_start", {
+        tool_call: { id: "search-1", name: "search_files", arguments: { query: "StatusIndicator" } },
+      }),
+      sequencedEvent(2, "tool_result", {
+        tool_call_id: "search-1",
+        result: { output: "raw matches" },
+      }),
+    ]);
+
+    expect(view.metrics.codeSearchCount).toBe(1);
+    expect(view.metrics.projectInspectCount).toBe(0);
+    expect(view.milestones.some((item) => item.kind === "search" && item.title.match(/Searched code|搜索代码/))).toBe(true);
+    expect(view.milestones.some((item) => item.title.match(/Inspected project|查看项目/))).toBe(false);
+  });
+
+  it("does not claim files changed before file_change evidence", () => {
+    const start = sequencedEvent(1, "tool_call_start", {
+      tool_call: { id: "edit-1", name: "apply_patch", arguments: { path: "src/App.tsx" } },
+    });
+
+    const running = deriveUserActivityView([start]);
+    expect(running.current.title).toMatch(/Editing|淇敼/);
+    expect(running.metrics.changedFileCount).toBe(0);
+    expect(running.milestones.some((item) => item.kind === "file")).toBe(false);
+
+    const changed = deriveUserActivityView([
+      start,
+      sequencedEvent(2, "tool_result", { tool_call_id: "edit-1", result: { output: "ok" } }),
+      sequencedEvent(3, "file_change", { change: { path: "src/App.tsx" } }),
+    ]);
+
+    expect(changed.metrics.changedFileCount).toBe(1);
+    expect(changed.milestones.some((item) => item.kind === "file" && item.status === "done")).toBe(true);
+    expect(changed.operations.some((item) => item.kind === "file" && item.detail.includes("src/App.tsx"))).toBe(true);
+  });
+
+  it("tracks verification start and result from command evidence", () => {
+    const start = sequencedEvent(1, "tool_call_start", {
+      tool_call: { id: "cmd-1", name: "run_command", arguments: { command: "npm run test" } },
+    });
+    expect(deriveUserActivityView([start]).current.title).toMatch(/Verifying|楠岃瘉/);
+
+    const passed = deriveUserActivityView([
+      start,
+      sequencedEvent(2, "tool_result", {
+        tool_call_id: "cmd-1",
+        result: { command: "npm run test", exit_code: 0 },
+      }),
+    ]);
+    expect(passed.milestones.some((item) => item.kind === "verification" && item.status === "passed")).toBe(true);
+    expect(passed.operations.some((item) => item.kind === "verification" && item.detail === "npm run test")).toBe(true);
+
+    const failed = deriveUserActivityView([
+      start,
+      sequencedEvent(2, "tool_result", {
+        tool_call_id: "cmd-1",
+        result: { command: "npm run test", exit_code: 1 },
+      }),
+    ]);
+    expect(failed.milestones.some((item) => item.kind === "verification" && item.status === "failed")).toBe(true);
+  });
+
+  it("derives user-level command operations without raw output", () => {
+    const view = deriveUserActivityView([
+      sequencedEvent(1, "tool_call_start", {
+        tool_call: {
+          id: "cmd-1",
+          name: "run_command",
+          arguments: { command: "git status --short" },
+        },
+      }),
+      sequencedEvent(2, "tool_result", {
+        tool_call_id: "cmd-1",
+        result: {
+          command: "git status --short",
+          exit_code: 0,
+          stdout: " M secret.ts",
+          output: "raw output",
+        },
+      }),
+    ]);
+
+    expect(view.metrics.commandCount).toBe(1);
+    expect(view.operations.some((item) => item.kind === "command" && item.detail === "git status --short")).toBe(true);
+    expect(view.operations.map((item) => item.detail).join(" ")).not.toMatch(/secret|raw output|stdout|stderr/i);
+    expect(view.operationSummary).toMatch(/1/);
+  });
+
+  it("resolves permission blocked state only after permission_resolved", () => {
+    const request = sequencedEvent(1, "permission_request", {
+      id: "perm-1",
+      reason: "edit file",
+      context: { summary: "src/App.tsx" },
+    });
+
+    expect(deriveUserActivityView([request]).current.status).toBe("blocked");
+    expect(deriveUserActivityView([
+      request,
+      sequencedEvent(2, "permission_resolved", { request_id: "perm-1", decision: "allow" }),
+    ]).current.status).not.toBe("blocked");
+    const resolved = deriveUserActivityView([
+      request,
+      sequencedEvent(2, "permission_resolved", { request_id: "perm-1", decision: "allow" }),
+    ]);
+    expect(resolved.operations.some((item) => item.kind === "permission" && item.status === "done")).toBe(true);
+  });
+
+  it("lets terminal events override open tools and ignores token-only events", () => {
+    const openRead = sequencedEvent(1, "tool_call_start", {
+      tool_call: { id: "read-1", name: "read_file", arguments: { path: "src/main.rs" } },
+    });
+    const view = deriveUserActivityView([
+      openRead,
+      sequencedEvent(2, "text_delta", { text: "I will inspect files" }),
+      sequencedEvent(3, "usage_updated", { total_tokens: 42 }),
+      sequencedEvent(4, "tool_call_delta", { arguments_delta: "{\"path\"" }),
+      sequencedEvent(5, "done", { message: { content: "done" } }),
+    ]);
+
+    expect(view.current.status).toBe("done");
+    expect(view.current.title).toMatch(/complete|瀹屾垚/i);
+  });
+
+  it("summarizes files, permissions, verification, and terminal states for user activity", () => {
+    const items = deriveUserActivityTimeline([
+      event("file_change", { change: { path: "src/main.rs" }, summary: "updated main entry" }),
+      event("permission_request", { id: "p1", reason: "edit file", context: { summary: "src/App.tsx" } }),
+      event("tool_result", { command: "npm run test", exit_code: 0 }),
+      event("done", { message: { content: "done" } }),
+    ]);
+
+    expect(items.some((item) => item.kind === "file" && item.status === "done")).toBe(true);
+    expect(items.some((item) => item.kind === "permission" && item.status === "blocked")).toBe(true);
+    expect(items.some((item) => item.kind === "verification" && item.status === "passed")).toBe(true);
+    expect(items.at(-1)?.kind).toBe("complete");
+  });
+
   it("renders agent status events in the activity timeline", () => {
     const status = event("agent_status", {
       phase: "progress_narration",
@@ -61,14 +470,61 @@ describe("run view derivation", () => {
       recoverable: true,
       source: "runtime",
     });
-    const items = deriveRunTimeline([status]);
+    const view = deriveUserActivityView([status]);
 
-    expect(items).toHaveLength(1);
-    expect(items[0].title).toMatch(/准备|Preparing/);
-    expect(items[0].detail).toContain("继续查找");
+    expect(view.current.title).toMatch(/规划|Planning|Preparing/);
     expect(deriveAgentRunView({ timeline: [status], messages: [] }).status).toBe(
       "running",
     );
+  });
+
+  it("surfaces running assistant narration without exposing raw tool output", () => {
+    const narration = event("agent_status", {
+      phase: "progress_narration",
+      summary: "I will inspect the project first, then summarize the risk.",
+      recoverable: true,
+      source: "runtime",
+    });
+    expect(deriveRunningAssistantText([narration])).toBe(
+      "I will inspect the project first, then summarize the risk.",
+    );
+
+    const unsafe = event("agent_status", {
+      phase: "progress_narration",
+      summary: "stdout: secret payload tool_call_id=abc",
+      source: "runtime",
+    });
+    expect(deriveRunningAssistantText([unsafe])).toBe("");
+  });
+
+  it("falls back to precise activity evidence for running assistant text", () => {
+    const events = [
+      sequencedEvent(1, "tool_call_start", {
+        tool_call: {
+          id: "read-open",
+          name: "read_file",
+          arguments: { path: "src/App.tsx" },
+        },
+      }),
+      sequencedEvent(2, "tool_call_start", {
+        tool_call: {
+          id: "read-done",
+          name: "read_file",
+          arguments: { path: "src/store.ts" },
+        },
+      }),
+      sequencedEvent(3, "tool_result", {
+        tool_call_id: "read-done",
+        result: { output: "raw file output" },
+      }),
+    ];
+
+    const text = deriveRunningAssistantText(events);
+
+    expect(text).toMatch(/Reading files|读取文件/);
+    expect(text).toMatch(/1/);
+    expect(text).not.toMatch(/raw file output|stdout|stderr|tool_call_id/i);
+    expect(deriveRunningAssistantText([...events, event("done", {})])).toBe("");
   });
 
   it("derives verification status from known test commands", () => {

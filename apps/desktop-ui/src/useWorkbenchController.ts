@@ -21,8 +21,11 @@ import {
 } from "./store";
 import {
   deriveAgentRunView,
+  deriveDebugTimeline,
+  deriveLiveRunView,
   derivePermissionReview,
-  deriveRunTimeline,
+  deriveUserActivityView,
+  latestRunActivityEvents,
   mergeAssistantTurns,
 } from "./runView";
 import { formatError } from "./views";
@@ -45,6 +48,7 @@ import type {
   LocaleMode,
   PermissionMode,
   RuntimeEvent,
+  SessionMessage,
   SessionSnapshot,
   SessionSummary,
   ThemeMode,
@@ -275,6 +279,89 @@ function sessionRunStatus(workspace: ReturnType<typeof emptyWorkspace>): AgentRu
   return view.status;
 }
 
+function visibleConversationMessages(
+  messages: SessionMessage[],
+  submittedMessage: SessionMessage | undefined,
+  timeline: RuntimeEvent[],
+  runInProgress: boolean,
+) {
+  const conversation = messages.filter(isConversationMessage);
+  if (
+    submittedMessage &&
+    !conversation.some(
+      (message) =>
+        message.role === "user" &&
+        message.content.trim() === submittedMessage.content.trim(),
+    )
+  ) {
+    conversation.push(submittedMessage);
+  }
+  const fallback = runInProgress ? userMessageFromRunTimeline(timeline) : undefined;
+  if (
+    fallback &&
+    !conversation.some(
+      (message) =>
+        message.role === "user" &&
+        message.content.trim() === fallback.content.trim(),
+    ) &&
+    messageIsNotOlderThan(fallback, conversation.at(-1))
+  ) {
+    conversation.push(fallback);
+  }
+  if (conversation.length > 0 || !runInProgress) {
+    return conversation;
+  }
+  return fallback ? [fallback] : conversation;
+}
+
+function userMessageFromRunTimeline(
+  timeline: RuntimeEvent[],
+): SessionMessage | undefined {
+  for (const event of [...latestRunActivityEvents(timeline)].reverse()) {
+    const payload = event.payload as {
+      input?: unknown;
+      summary?: unknown;
+      source?: unknown;
+    };
+    let content = "";
+    if (event.type === "run_started") {
+      content = payloadText(payload.input);
+    } else if (event.type === "agent_status" && payload.source === "frontend") {
+      content = payloadText(payload.summary);
+    }
+    if (content && content !== t("agentWorking")) {
+      return {
+        role: "user",
+        content,
+        timestamp: event.timestamp ?? `runtime-input-${event.sequence ?? 0}`,
+        tool_calls: 0,
+      };
+    }
+  }
+  return undefined;
+}
+
+function messageIsNotOlderThan(
+  candidate: SessionMessage,
+  reference: SessionMessage | undefined,
+) {
+  if (!reference) return true;
+  const candidateTime = messageTimestampMs(candidate.timestamp);
+  const referenceTime = messageTimestampMs(reference.timestamp);
+  if (candidateTime === undefined || referenceTime === undefined) return true;
+  return candidateTime >= referenceTime;
+}
+
+function messageTimestampMs(timestamp: string | undefined) {
+  if (!timestamp) return undefined;
+  const parsed = Date.parse(timestamp);
+  return Number.isFinite(parsed) ? parsed : undefined;
+}
+
+function payloadText(value: unknown) {
+  return typeof value === "string" ? value.trim() : "";
+}
+
 function eventRequestId(event: RuntimeEvent): string | undefined {
   if (event.type === "permission_request") {
     return (event.payload as { id?: string }).id;
@@ -299,6 +386,27 @@ function isBackendRuntimeEvent(event: RuntimeEvent) {
     event.type === "agent_status" &&
     (event.payload as { source?: string }).source !== "frontend"
   );
+}
+
+function isBackendRuntimeEventForActiveRun(
+  event: RuntimeEvent,
+  app: DesktopAppState,
+) {
+  if (!isBackendRuntimeEvent(event)) return false;
+  const activeRunId = app.active_run_id?.trim();
+  if (!activeRunId) return !isTerminalRuntimeEvent(event);
+  return runtimeEventRunId(event) === activeRunId;
+}
+
+function runtimeEventRunId(event: RuntimeEvent) {
+  const payload = event.payload as { run_id?: unknown; runId?: unknown };
+  const topLevel = (event as RuntimeEvent & { run_id?: unknown }).run_id;
+  const value = topLevel ?? payload.run_id ?? payload.runId;
+  return typeof value === "string" ? value : undefined;
+}
+
+function isTerminalRuntimeEvent(event: RuntimeEvent) {
+  return ["done", "error", "interrupted", "cancelled"].includes(event.type);
 }
 
 function isLocalSubmittedOnlyStatus(event: RuntimeEvent) {
@@ -329,6 +437,15 @@ function backendConfirmationEvent(
       session_id: sessionId,
     },
   };
+}
+
+function appRunMatchesSession(
+  app: DesktopAppState,
+  sessionId: string | null | undefined,
+) {
+  if (!sessionId || !app.active_run) return false;
+  const activeSessionId = app.active_run_session_id ?? app.current_session_id;
+  return activeSessionId === sessionId;
 }
 
 /** Prevents sidebar/bootstrap from wedging indefinitely on a stuck IPC listing. */
@@ -479,15 +596,46 @@ export function useWorkbenchController({
       }),
     [currentWorkspace, locale],
   );
+  const backendRunInCurrentSession = state.app
+    ? appRunMatchesSession(
+        state.app,
+        selectedSessionId ?? state.app.current_session_id,
+      )
+    : false;
   const sessionHasActiveRun =
-    Boolean(state.app?.active_run) ||
+    backendRunInCurrentSession ||
     currentWorkspace.runActive ||
     Boolean(currentWorkspace.pendingPermission);
   const interactionBusy =
     state.busy || submittingMessage || sessionHasActiveRun;
   const timelineItems = useMemo(
-    () => deriveRunTimeline(currentWorkspace.timeline),
+    () => deriveDebugTimeline(currentWorkspace.timeline),
     [currentWorkspace.timeline, locale],
+  );
+  const userActivityView = useMemo(
+    () => deriveUserActivityView(currentWorkspace.timeline),
+    [currentWorkspace.timeline, locale],
+  );
+  const currentRunInProgress =
+    backendRunInCurrentSession ||
+    currentWorkspace.runActive ||
+    Boolean(currentWorkspace.pendingPermission);
+  const liveRunView = useMemo(
+    () => deriveLiveRunView({
+      events: currentWorkspace.timeline,
+      messages: currentWorkspace.messages,
+      liveRuns: currentWorkspace.liveRuns,
+      activeRunId: currentWorkspace.activeRunId,
+      runActive: currentRunInProgress,
+    }),
+    [
+      currentWorkspace.timeline,
+      currentWorkspace.messages,
+      currentWorkspace.liveRuns,
+      currentWorkspace.activeRunId,
+      currentRunInProgress,
+      locale,
+    ],
   );
   const emptyRunView = useMemo(
     () => deriveAgentRunView({ messages: [], timeline: [] }),
@@ -495,8 +643,13 @@ export function useWorkbenchController({
   );
   const visibleMessages = useMemo(() => {
     if (draftTask) return [];
-    const conversation = currentWorkspace.messages.filter(isConversationMessage);
-    if (currentWorkspace.runActive) {
+    const conversation = visibleConversationMessages(
+      currentWorkspace.messages,
+      currentWorkspace.submittedMessage,
+      currentWorkspace.timeline,
+      currentRunInProgress,
+    );
+    if (currentRunInProgress) {
       let lastUserIdx = -1;
       for (let i = conversation.length - 1; i >= 0; i--) {
         if (conversation[i].role === "user") {
@@ -505,15 +658,35 @@ export function useWorkbenchController({
         }
       }
       if (lastUserIdx >= 0) {
-        return conversation.slice(0, lastUserIdx + 1);
+        const baseMessages = conversation.slice(0, lastUserIdx + 1);
+        const inRunAssistantMessages = conversation
+          .slice(lastUserIdx + 1)
+          .filter(
+            (message) =>
+              message.role === "assistant" &&
+              message.content.trim().length > 0,
+        );
+        return mergeAssistantTurns([...baseMessages, ...inRunAssistantMessages]);
       }
-      return [];
+      return mergeAssistantTurns(conversation);
     }
     return mergeAssistantTurns(conversation);
-  }, [draftTask, currentWorkspace.messages, currentWorkspace.runActive]);
+  }, [
+    draftTask,
+    currentWorkspace.messages,
+    currentWorkspace.submittedMessage,
+    currentWorkspace.timeline,
+    currentRunInProgress,
+  ]);
   const visibleRunView = draftTask ? emptyRunView : runView;
   const visiblePlan = draftTask ? undefined : currentWorkspace.plan;
   const visibleTimelineItems = draftTask ? [] : timelineItems;
+  const visibleUserActivityView = draftTask
+    ? deriveUserActivityView([])
+    : userActivityView;
+  const visibleLiveRunView = draftTask
+    ? deriveLiveRunView({ events: [], messages: [] })
+    : liveRunView;
   const visiblePendingPermission = draftTask
     ? undefined
     : currentWorkspace.pendingPermission;
@@ -648,11 +821,37 @@ export function useWorkbenchController({
   async function hydrateWorkbenchRunConfig(sessionId = selectedSessionId) {
     const app = await withTimeout(api.getAppState(sessionId), BOOTSTRAP_TIMEOUT_MS);
     dispatch({ type: "set_app", app });
+    syncActiveRunFromApp(sessionId, app);
     setPermissionDraft(app.permission_mode);
     setAuthorizationDraft(app.authorization_level);
     setModelDraft(app.model);
     await hydrateWorkbenchModelProviders(sessionId);
     return app;
+  }
+
+  function syncActiveRunFromApp(
+    sessionId: string | null | undefined,
+    app: DesktopAppState,
+    snapshot?: SessionSnapshot,
+  ) {
+    if (!sessionId || !appRunMatchesSession(app, sessionId)) {
+      return;
+    }
+    dispatch({ type: "set_run_active", sessionId, active: true });
+    const workspace = stateRef.current.sessionWorkspaces[sessionId];
+    const hasBackendEvent =
+      snapshot?.events.some((event) =>
+        isBackendRuntimeEventForActiveRun(event, app),
+      ) ||
+      workspace?.timeline.some((event) =>
+        isBackendRuntimeEventForActiveRun(event, app),
+      );
+    if (!hasBackendEvent) {
+      dispatch({
+        type: "runtime_event",
+        event: backendConfirmationEvent(sessionId, app),
+      });
+    }
   }
 
   useEffect(() => {
@@ -823,7 +1022,7 @@ export function useWorkbenchController({
     if (!el) return;
     if (!chatStickToBottomRef.current) return;
     el.scrollTop = el.scrollHeight;
-  }, [visibleMessages, streamingText]);
+  }, [visibleMessages, streamingText, visibleLiveRunView]);
 
   async function handleRuntimeEvent(event: RuntimeEvent) {
     const currentSessionId =
@@ -858,6 +1057,7 @@ export function useWorkbenchController({
         dispatch({
           type: "append_streaming_text",
           sessionId: targetSessionId,
+          runId: runtimeEventRunId(event),
           text: payload.text,
         });
       }
@@ -1002,8 +1202,10 @@ export function useWorkbenchController({
       setAuthorizationDraft(app.authorization_level);
       setModelDraft(app.model);
     }
-    await refreshSnapshot(sessionId);
+    const snapshot = await refreshSnapshot(sessionId);
+    syncActiveRunFromApp(sessionId, app, snapshot);
     if (sessionId && app.current_session_id === sessionId && !app.active_run) {
+      dispatch({ type: "set_run_active", sessionId, active: false });
       dispatch({ type: "clear_permission", sessionId });
     }
   }
@@ -1183,10 +1385,11 @@ export function useWorkbenchController({
       setPermissionDraft(app.permission_mode);
       setAuthorizationDraft(app.authorization_level);
       setDraftTask(false);
-      await refreshSnapshot(id, {
+      const snapshot = await refreshSnapshot(id, {
         reportError: true,
         messagePrefix: t("snapshotRefreshTimeout"),
       });
+      syncActiveRunFromApp(id, app, snapshot);
       await refreshFiles(".", id);
       await refreshGitStatus(id);
       await hydrateWorkbenchModelProviders(id);
@@ -2126,6 +2329,9 @@ export function useWorkbenchController({
     visibleRunView,
     visiblePlan,
     visibleTimelineItems,
+    visibleUserActivityView,
+    visibleLiveRunView,
+    currentRunInProgress,
     visiblePendingPermission,
     activeProjectPath,
     fileReview,

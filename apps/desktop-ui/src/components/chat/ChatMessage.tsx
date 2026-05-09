@@ -8,10 +8,12 @@ export function ChatMessage({
   message,
   onRegenerate,
   onContinue,
+  children,
 }: {
   message: SessionMessage;
   onRegenerate?: () => void;
   onContinue?: () => void;
+  children?: React.ReactNode;
 }) {
   const isUser = message.role === "user";
   const roleLabel = isUser
@@ -76,6 +78,7 @@ export function ChatMessage({
         {(message.attachments ?? []).length > 0 ? (
           <AttachmentList attachments={message.attachments ?? []} />
         ) : null}
+        {children}
       </div>
     </article>
   );
@@ -84,6 +87,7 @@ export function ChatMessage({
 export function isConversationMessage(message: SessionMessage) {
   if (message.role === "tool") return false;
   if (message.role === "assistant" && !message.content.trim()) return false;
+  if (message.role === "assistant" && message.tool_calls > 0) return false;
   return ["user", "assistant", "system"].includes(message.role);
 }
 
