@@ -20,6 +20,7 @@ interface RunViewInput {
 
 const terminalEventTypes = new Set([
   "run_started",
+  "agent_status",
   "tool_call_start",
   "tool_call_delta",
   "tool_call_completed",
@@ -455,12 +456,13 @@ function eventKind(event: RuntimeEvent, command?: string): RunTimelineItem["kind
   if (command || event.type.includes("tool")) return verificationPatterns.some((pattern) => pattern.test(command ?? "")) ? "verification" : "tool";
   if (event.type.includes("permission")) return "permission";
   if (event.type.includes("file") || event.type.includes("checkpoint")) return "file";
-  if (event.type.includes("usage") || event.type.includes("assistant") || event.type === "done") return "model";
+  if (event.type.includes("usage") || event.type.includes("assistant") || event.type === "done" || event.type === "agent_status") return "model";
   return "runtime";
 }
 
 function itemTitle(event: RuntimeEvent, command?: string, toolCallNames?: Map<string, string>) {
   if (command) return humanizeToolName(command);
+  if (event.type === "agent_status") return agentStatusTitle(event);
   if (event.type === "run_started") return t("running");
   if (event.type === "done") return t("runComplete");
   if (event.type === "usage_updated") return t("tokensUsed");
@@ -495,6 +497,7 @@ function itemDetail(event: RuntimeEvent) {
 
 function timelineItemDetail(event: RuntimeEvent) {
   if (event.type === "done") return t("agentComplete");
+  if (event.type === "agent_status") return itemDetail(event);
   if (event.type === "usage_updated") {
     const totalTokens = numberValue(event.payload, [
       "usage.total_tokens",
@@ -505,6 +508,14 @@ function timelineItemDetail(event: RuntimeEvent) {
     return totalTokens ? `${totalTokens} ${t("tokensUsed")}` : t("tokensUsed");
   }
   return itemDetail(event);
+}
+
+function agentStatusTitle(event: RuntimeEvent) {
+  const phase = firstString(event.payload, ["phase"]);
+  if (phase === "recoverable_interrupted") return t("runtimeInterruptedRecoverable");
+  if (phase === "progress_narration") return t("agentPreparing");
+  if (phase === "submitted") return t("agentSubmitted");
+  return t("agentWorking");
 }
 
 function commandText(payload: Record<string, unknown>) {

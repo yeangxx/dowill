@@ -246,6 +246,100 @@ describe("workbench state", () => {
     expect(afterRuntimeRefresh.selectedSessionId).toBe("session-2");
   });
 
+  it("keeps optimistic submitted status until backend lifecycle events arrive", () => {
+    const initial = workbenchReducer(createInitialState("light"), {
+      type: "set_selected_session",
+      sessionId: "session-1",
+    });
+    const submitted = workbenchReducer(initial, {
+      type: "local_run_submitted",
+      sessionId: "session-1",
+      message: "implement workflow change",
+    });
+
+    expect(submitted.sessionWorkspaces["session-1"]?.runActive).toBe(true);
+    expect(submitted.sessionWorkspaces["session-1"]?.timeline.at(-1)?.type).toBe(
+      "agent_status",
+    );
+
+    const emptySnapshot = workbenchReducer(submitted, {
+      type: "set_snapshot",
+      snapshot: {
+        session_id: "session-1",
+        messages: [],
+        checkpoints: [],
+        events: [],
+      },
+    });
+
+    expect(emptySnapshot.sessionWorkspaces["session-1"]?.timeline).toHaveLength(1);
+    expect(emptySnapshot.sessionWorkspaces["session-1"]?.timeline[0].type).toBe(
+      "agent_status",
+    );
+
+    const backendQueued = workbenchReducer(emptySnapshot, {
+      type: "runtime_event",
+      event: {
+        id: "event-queued",
+        type: "agent_status",
+        session_id: "session-1",
+        payload: {
+          phase: "queued",
+          summary: "请求已进入执行队列",
+          source: "runtime",
+          recoverable: false,
+          stage: "queued",
+          run_id: "run-1",
+        },
+      },
+    });
+
+    expect(backendQueued.sessionWorkspaces["session-1"]?.timeline).toHaveLength(1);
+    expect(
+      backendQueued.sessionWorkspaces["session-1"]?.timeline[0].payload.source,
+    ).toBe("runtime");
+    expect(backendQueued.sessionWorkspaces["session-1"]?.runActive).toBe(true);
+
+    const realRun = workbenchReducer(backendQueued, {
+      type: "set_snapshot",
+      snapshot: {
+        session_id: "session-1",
+        messages: [],
+        checkpoints: [],
+        events: [
+          {
+            id: "event-queued",
+            type: "agent_status",
+            session_id: "session-1",
+            payload: {
+              phase: "queued",
+              summary: "请求已进入执行队列",
+              source: "runtime",
+              recoverable: false,
+              stage: "queued",
+              run_id: "run-1",
+            },
+          },
+          {
+            id: "event-started",
+            type: "run_started",
+            session_id: "session-1",
+            sequence: 4,
+            payload: { input: "implement workflow change" },
+          },
+        ],
+      },
+    });
+
+    expect(realRun.sessionWorkspaces["session-1"]?.timeline).toHaveLength(2);
+    expect(realRun.sessionWorkspaces["session-1"]?.timeline[0].type).toBe(
+      "agent_status",
+    );
+    expect(realRun.sessionWorkspaces["session-1"]?.timeline[1].type).toBe(
+      "run_started",
+    );
+  });
+
   it("uses localStorage theme overrides and persists toggles", () => {
     localStorage.setItem("opend.theme", "dark");
     expect(getInitialTheme()).toBe("dark");

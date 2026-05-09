@@ -285,6 +285,52 @@ function eventRequestId(event: RuntimeEvent): string | undefined {
   return event.id;
 }
 
+function isBackendRuntimeEvent(event: RuntimeEvent) {
+  if (
+    event.type === "run_started" ||
+    event.type === "done" ||
+    event.type === "error" ||
+    event.type === "interrupted" ||
+    event.type === "cancelled"
+  ) {
+    return true;
+  }
+  return (
+    event.type === "agent_status" &&
+    (event.payload as { source?: string }).source !== "frontend"
+  );
+}
+
+function isLocalSubmittedOnlyStatus(event: RuntimeEvent) {
+  return (
+    event.type === "agent_status" &&
+    (event.payload as { source?: string }).source === "frontend"
+  );
+}
+
+function backendConfirmationEvent(
+  sessionId: string,
+  app: DesktopAppState,
+): RuntimeEvent {
+  const runId = app.active_run_id ?? `active-${sessionId}`;
+  return {
+    id: `runtime-confirmed-${sessionId}-${runId}`,
+    type: "agent_status",
+    session_id: sessionId,
+    sequence: 0,
+    timestamp: new Date().toISOString(),
+    payload: {
+      phase: app.active_run_phase ?? "preparing",
+      summary: t("agentBackendConfirmed"),
+      recoverable: false,
+      source: "runtime",
+      stage: "frontend_reconcile",
+      run_id: runId,
+      session_id: sessionId,
+    },
+  };
+}
+
 /** Prevents sidebar/bootstrap from wedging indefinitely on a stuck IPC listing. */
 const PROJECT_SESSION_REFRESH_TIMEOUT_MS = 12_000;
 const BOOTSTRAP_TIMEOUT_MS = 12_000;
@@ -292,6 +338,7 @@ const SNAPSHOT_TIMEOUT_MS = 12_000;
 const PROVIDER_SETTINGS_TIMEOUT_MS = 8_000;
 const GIT_STATUS_TIMEOUT_MS = 8_000;
 const ACTION_TIMEOUT_MS = 20_000;
+const RUN_CONFIRMATION_RECONCILE_MS = 1_500;
 
 async function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
   let id: number | undefined;
@@ -410,6 +457,7 @@ export function useWorkbenchController({
   const activatedProjectPathRef = useRef("");
   const stateRef = useRef(state);
   const pendingLegacyEventsRef = useRef<RuntimeEvent[]>([]);
+  const runConfirmationTimersRef = useRef<Record<string, number>>({});
   const composerRef = useRef<HTMLTextAreaElement>(null);
   const chatScrollRef = useRef<HTMLDivElement>(null);
   const chatStickToBottomRef = useRef(true);
@@ -752,6 +800,10 @@ export function useWorkbenchController({
     return () => {
       disposed = true;
       unlisten?.();
+      Object.values(runConfirmationTimersRef.current).forEach((id) =>
+        window.clearTimeout(id),
+      );
+      runConfirmationTimersRef.current = {};
     };
   }, []);
 
@@ -788,6 +840,14 @@ export function useWorkbenchController({
       return;
     }
     const targetSessionId = eventSessionId || currentSessionId;
+    if (
+      targetSessionId &&
+      (event.type === "agent_status" ||
+        event.type === "run_started" ||
+        ["error", "interrupted", "cancelled", "done"].includes(event.type))
+    ) {
+      clearRunConfirmationTimer(targetSessionId);
+    }
     invalidateSnapshot(targetSessionId);
     // text_delta events are handled entirely by local streamingText state.
     // Dispatching them to the reducer creates a new state.timeline array on
@@ -1293,6 +1353,50 @@ export function useWorkbenchController({
     void loadModelSettings(modelSettingsScope);
   }
 
+  function clearRunConfirmationTimer(sessionId: string | undefined) {
+    if (!sessionId) return;
+    const timer = runConfirmationTimersRef.current[sessionId];
+    if (timer !== undefined) {
+      window.clearTimeout(timer);
+      delete runConfirmationTimersRef.current[sessionId];
+    }
+  }
+
+  function scheduleRunConfirmationReconcile(sessionId: string) {
+    clearRunConfirmationTimer(sessionId);
+    runConfirmationTimersRef.current[sessionId] = window.setTimeout(() => {
+      delete runConfirmationTimersRef.current[sessionId];
+      void reconcileSubmittedRun(sessionId);
+    }, RUN_CONFIRMATION_RECONCILE_MS);
+  }
+
+  async function reconcileSubmittedRun(sessionId: string) {
+    const workspace = stateRef.current.sessionWorkspaces[sessionId];
+    if (!workspace?.timeline.some(isLocalSubmittedOnlyStatus)) {
+      return;
+    }
+    try {
+      const [app, snapshot] = await Promise.all([
+        api.getAppState(sessionId),
+        refreshSnapshot(sessionId),
+      ]);
+      dispatch({ type: "set_app", app });
+      if (
+        app.active_run &&
+        app.active_run_session_id === sessionId &&
+        !snapshot?.events.some(isBackendRuntimeEvent)
+      ) {
+        dispatch({
+          type: "runtime_event",
+          event: backendConfirmationEvent(sessionId, app),
+        });
+      }
+    } catch (error) {
+      dispatch({ type: "set_error", sessionId, error });
+      await explainError(error);
+    }
+  }
+
   function closeSettingsDialog() {
     setSettingsPageOpen(false);
     setModelSettingsResult("");
@@ -1487,21 +1591,24 @@ export function useWorkbenchController({
     });
     dispatch({ type: "clear_error" });
     setSubmittingMessage(true);
+    let targetSessionId = selectedSessionId ?? stateRef.current.app?.current_session_id;
     try {
-      let targetSessionId = selectedSessionId ?? stateRef.current.app?.current_session_id;
       const switched = shouldActivateSelectedProjectForDraft()
         ? await activateProjectIfNeeded(selectedProjectPath)
         : false;
       if (draftTask || !targetSessionId) {
         targetSessionId = await api.newSession();
-      dispatch({
-        type: "set_selected_session",
-        sessionId: targetSessionId,
-        projectPath:
-          selectedProjectPath || stateRef.current.app?.project_path || "",
-      });
-      dispatch({ type: "set_composer", sessionId: targetSessionId, value: "" });
-    }
+        dispatch({
+          type: "set_selected_session",
+          sessionId: targetSessionId,
+          projectPath:
+            selectedProjectPath || stateRef.current.app?.project_path || "",
+        });
+        dispatch({ type: "set_composer", sessionId: targetSessionId, value: "" });
+      }
+      setDraftTask(false);
+      dispatch({ type: "local_run_submitted", sessionId: targetSessionId, message });
+      scheduleRunConfirmationReconcile(targetSessionId);
       const attachments = pendingAttachments.map((attachment) => ({
         path: attachment.path,
       }));
@@ -1515,10 +1622,6 @@ export function useWorkbenchController({
         sessionId: targetSessionId,
         attachments: [],
       });
-      // Drop draftTask immediately so that permission dialogs emitted by the
-      // agent (which starts running on the backend as soon as sendMessage returns)
-      // are visible without waiting for the trailing getAppState/listSessions round-trips.
-      setDraftTask(false);
       const [app, sessions] = await Promise.all([
         api.getAppState(targetSessionId),
         api.listSessions(),
@@ -1549,6 +1652,7 @@ export function useWorkbenchController({
       void hydrateWorkbenchModelProviders(targetSessionId).catch(() => {});
       void refreshSnapshot(targetSessionId).catch(() => {});
     } catch (error) {
+      clearRunConfirmationTimer(targetSessionId);
       if (isActiveRunError(error)) {
         dispatch({
           type: "set_composer",

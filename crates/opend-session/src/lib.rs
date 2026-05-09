@@ -2130,13 +2130,18 @@ fn summary_for(session: &Session) -> SessionSummary {
             .iter()
             .find(|m| m.message.role == MessageRole::User)
             .and_then(|m| m.message.content.clone())
-            .map(|content| {
-                if content.len() > 80 {
-                    format!("{}...", &content[..80])
-                } else {
-                    content
-                }
-            }),
+            .map(|content| truncate_first_message(&content)),
+    }
+}
+
+fn truncate_first_message(content: &str) -> String {
+    const MAX_CHARS: usize = 80;
+    let mut chars = content.chars();
+    let summary = chars.by_ref().take(MAX_CHARS).collect::<String>();
+    if chars.next().is_some() {
+        format!("{summary}...")
+    } else {
+        summary
     }
 }
 
@@ -2686,7 +2691,10 @@ fn event_type_name(event_type: RuntimeEventType) -> &'static str {
 mod tests {
     use super::*;
     use opend_core::SessionStore;
-    use opend_protocol::{EventPayload, RunId, RuntimeEvent, TextDeltaPayload};
+    use opend_protocol::{
+        EventPayload, RunId, RuntimeEvent, TextDeltaPayload, ToolCallCompletedPayload,
+        ToolCallDeltaPayload, ToolCallId, ToolCallInfo, ToolResult, ToolResultPayload,
+    };
     use serde_json::json;
     use tempfile::tempdir;
 
@@ -2734,6 +2742,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn session_summary_truncates_multibyte_first_message_on_char_boundary() {
+        let dir = tempdir().unwrap();
+        let store = LocalSessionStore::new(dir.path()).unwrap();
+        let mut session = store
+            .create_session(CreateSession {
+                project_path: "project-a".to_owned(),
+                model_name: "gpt-test".to_owned(),
+            })
+            .await
+            .unwrap();
+        let content = "现在我的工作流配置中有个自动抄送功能，现在是选择否就是不抄送，是就是抄送。下面是配置参与者，现在要改成选择否那么就给用户提交表单的时候弹出参与者让选择抄送这里面的哪些用户，提交的时候执行抄送，帮我修改。";
+        session.messages.push(user_message(content));
+        store.save_session(&session).unwrap();
+
+        let listed = store
+            .list_sessions(SessionQuery {
+                project_path: Some("project-a".to_owned()),
+                limit: Some(10),
+            })
+            .await
+            .unwrap();
+
+        let first_message = listed[0].first_message.as_deref().unwrap();
+        assert!(first_message.ends_with("..."));
+        assert_eq!(first_message.trim_end_matches("...").chars().count(), 80);
+    }
+
+    #[tokio::test]
     async fn append_event_writes_jsonl() {
         let dir = tempdir().unwrap();
         let store = LocalSessionStore::new(dir.path()).unwrap();
@@ -2759,6 +2795,85 @@ mod tests {
 
         let log = fs::read_to_string(store.event_log_path(&session.id)).unwrap();
         assert!(log.contains("\"type\":\"text_delta\""));
+    }
+
+    #[tokio::test]
+    async fn event_log_round_trips_chinese_tool_events_as_utf8_jsonl() {
+        let dir = tempdir().unwrap();
+        let store = LocalSessionStore::new(dir.path()).unwrap();
+        let session = store
+            .create_session(CreateSession {
+                project_path: "project-a".to_owned(),
+                model_name: "gpt-test".to_owned(),
+            })
+            .await
+            .unwrap();
+
+        store
+            .append_event(RuntimeEvent::new(
+                RunId::from("run-1"),
+                session.id.clone(),
+                1,
+                EventPayload::ToolCallDelta(ToolCallDeltaPayload {
+                    index: 0,
+                    id: Some("call-1".to_owned()),
+                    name_delta: Some("search_files".to_owned()),
+                    arguments_delta: Some("{\"pattern\":\"抄送参与者\"}".to_owned()),
+                }),
+            ))
+            .await
+            .unwrap();
+        store
+            .append_event(RuntimeEvent::new(
+                RunId::from("run-1"),
+                session.id.clone(),
+                2,
+                EventPayload::ToolCallCompleted(ToolCallCompletedPayload {
+                    tool_call_info: ToolCallInfo {
+                        id: ToolCallId::from("call-1"),
+                        call_id: None,
+                        name: "search_files".to_owned(),
+                        arguments: "{\"pattern\":\"抄送参与者\"}".to_owned(),
+                    },
+                }),
+            ))
+            .await
+            .unwrap();
+        store
+            .append_event(RuntimeEvent::new(
+                RunId::from("run-1"),
+                session.id.clone(),
+                3,
+                EventPayload::ToolResult(ToolResultPayload {
+                    tool_call_id: ToolCallId::from("call-1"),
+                    result: ToolResult {
+                        success: true,
+                        output: "找到抄送参与者配置".to_owned(),
+                        error: None,
+                        metadata: Value::Null,
+                        command: None,
+                        file_changes: Vec::new(),
+                    },
+                }),
+            ))
+            .await
+            .unwrap();
+
+        let log = fs::read_to_string(store.event_log_path(&session.id)).unwrap();
+        assert!(log.contains("抄送参与者"));
+        let page = store
+            .session_events(SessionEventQuery {
+                session_id: session.id.clone(),
+                tail: Some(10),
+            })
+            .unwrap();
+        assert_eq!(page.events.len(), 3);
+        assert!(page.diagnostics.is_empty());
+        assert!(matches!(
+            &page.events[2].payload,
+            EventPayload::ToolResult(ToolResultPayload { result, .. })
+                if result.output.contains("抄送参与者")
+        ));
     }
 
     #[tokio::test]

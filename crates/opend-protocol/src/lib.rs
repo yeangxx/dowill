@@ -18,11 +18,11 @@ pub use cloud::{
 };
 pub use error::{ErrorCode, ErrorEnvelope, ProtocolError, ProtocolResult};
 pub use event::{
-    AssistantMessageCompletedPayload, CancelledPayload, CheckpointCreatedPayload,
-    ContextCompactedPayload, DonePayload, ErrorPayload, EventPayload, FileChangePayload,
-    InterruptedPayload, PermissionResolvedPayload, RunStartedPayload, RuntimeEvent,
-    RuntimeEventType, TextDeltaPayload, ToolCallCompletedPayload, ToolCallDeltaPayload,
-    ToolCallStartPayload, ToolResultPayload, UsageUpdatedPayload,
+    AgentStatusPayload, AgentStatusPhase, AgentStatusSource, AssistantMessageCompletedPayload,
+    CancelledPayload, CheckpointCreatedPayload, ContextCompactedPayload, DonePayload, ErrorPayload,
+    EventPayload, FileChangePayload, InterruptedPayload, PermissionResolvedPayload,
+    RunStartedPayload, RuntimeEvent, RuntimeEventType, TextDeltaPayload, ToolCallCompletedPayload,
+    ToolCallDeltaPayload, ToolCallStartPayload, ToolResultPayload, UsageUpdatedPayload,
 };
 pub use ids::{ChangeId, CheckpointId, EventId, RequestId, RunId, SessionId, ToolCallId};
 pub use mcp::{McpAdapterConfig, McpServerConfig};

@@ -1,7 +1,7 @@
 //! Tauri backend bridge for the OpenD desktop app.
 
 use anyhow::{Context, Result};
-use futures_util::StreamExt;
+use futures_util::{FutureExt, StreamExt};
 use opend_app::{
     action_summary, build_model_provider as build_shared_model_provider, context_assembler_options,
     cost_ledger, credential_source as shared_credential_source,
@@ -22,9 +22,10 @@ use opend_core::{
 use opend_credentials::{redact_json, redact_text};
 use opend_model::{ModelEvent, ModelProbeReport, ModelProvider, ModelRequest, ToolSchemaMode};
 use opend_protocol::{
-    path_risk_reason, Action, AuthorizationLevel, CheckpointCreatedPayload, CheckpointId,
-    CleanupReport, CreateSession, ErrorCode, ErrorEnvelope, ErrorPayload, EventPayload,
-    FileChangePayload, GeneratedToolsLoadMode, InterruptedPayload, MessageAttachment, MessageRole,
+    path_risk_reason, Action, AgentStatusPayload, AgentStatusPhase, AgentStatusSource,
+    AuthorizationLevel, CheckpointCreatedPayload, CheckpointId, CleanupReport, CreateSession,
+    ErrorCode, ErrorEnvelope, ErrorPayload, EventPayload, FileChangePayload,
+    GeneratedToolsLoadMode, InterruptedPayload, MessageAttachment, MessageRole,
     MutationApplyRequest, MutationApplyResult, MutationOperation, MutationPreview,
     PermissionDecision, PermissionLevel, PermissionMode, PermissionRequest,
     PermissionResolvedPayload, PermissionRisk, PermissionRule, PermissionRuleScope, RequestId,
@@ -87,7 +88,25 @@ struct DesktopStateInner {
 /// detach a newer run registered for the same `SessionId`.
 struct ActiveRunLane {
     lane_id: u64,
+    run_id: RunId,
+    phase: AgentStatusPhase,
     cancel: CancellationToken,
+}
+
+struct ActiveRunSnapshot {
+    session_id: SessionId,
+    run_id: RunId,
+    phase: AgentStatusPhase,
+}
+
+#[cfg(test)]
+fn test_active_run_lane(lane_id: u64, cancel: CancellationToken) -> ActiveRunLane {
+    ActiveRunLane {
+        lane_id,
+        run_id: RunId::new(),
+        phase: AgentStatusPhase::Queued,
+        cancel,
+    }
 }
 
 struct SnapshotTrace {
@@ -394,6 +413,12 @@ pub struct DesktopAppState {
     pub project_path: String,
     pub current_session_id: Option<String>,
     pub active_run: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_run_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_run_phase: Option<AgentStatusPhase>,
     pub model: String,
     pub permission_mode: PermissionMode,
     pub authorization_level: AuthorizationLevel,
@@ -1478,9 +1503,10 @@ impl DesktopState {
         if let Some(trace) = trace.as_mut() {
             trace.stage("read_current_session");
         }
-        let active_run = current_session_id
+        let active_lane = current_session_id
             .as_ref()
-            .is_some_and(|session_id| self.session_has_active_run(session_id));
+            .and_then(|session_id| self.active_run_lane(session_id));
+        let active_run = active_lane.is_some();
         if let Some(trace) = trace.as_mut() {
             trace.stage("read_active_run");
         }
@@ -1491,6 +1517,13 @@ impl DesktopState {
             project_path,
             current_session_id: current_session_id.map(|id| id.as_str().to_owned()),
             active_run,
+            active_run_session_id: active_lane
+                .as_ref()
+                .map(|lane| lane.session_id.as_str().to_owned()),
+            active_run_id: active_lane
+                .as_ref()
+                .map(|lane| lane.run_id.as_str().to_owned()),
+            active_run_phase: active_lane.as_ref().map(|lane| lane.phase),
             model: resolved_model,
             permission_mode: config.permissions.mode,
             authorization_level: config.permissions.authorization_level,
@@ -1525,12 +1558,17 @@ impl DesktopState {
         Ok(self.snapshot())
     }
 
-    fn session_has_active_run(&self, session_id: &SessionId) -> bool {
+    fn active_run_lane(&self, session_id: &SessionId) -> Option<ActiveRunSnapshot> {
         self.inner
             .active_runs
             .lock()
             .unwrap()
-            .contains_key(session_id)
+            .get(session_id)
+            .map(|lane| ActiveRunSnapshot {
+                session_id: session_id.clone(),
+                run_id: lane.run_id.clone(),
+                phase: lane.phase,
+            })
     }
 
     fn cancel_all_active_runs(&self, reason: &str) {
@@ -1838,34 +1876,10 @@ impl DesktopState {
     async fn send_message(&self, input: SendMessageInput) -> Result<()> {
         let session_id = self.ensure_session(input.session_id.as_deref()).await?;
         let (_, binding) = self.require_session_binding(Some(session_id.as_str()))?;
-        if self
-            .inner
-            .active_runs
-            .lock()
-            .unwrap()
-            .contains_key(&session_id)
-        {
-            anyhow::bail!("session already has an active run");
-        }
-        let attachment_inputs = input
-            .attachments
-            .iter()
-            .map(|attachment| StageAttachmentInput {
-                path: PathBuf::from(&attachment.path),
-            })
-            .collect::<Vec<_>>();
-        let attachments = binding.session_store.stage_attachments(
-            &session_id,
-            &binding.project_path,
-            &attachment_inputs,
-            binding.config.context.max_file_size,
-        )?;
-        let model = build_model_provider(&binding.project_path, &binding.config).await?;
-        let tools = Arc::new(
-            ProjectToolRegistry::new(tool_runtime_config(&binding.project_path, &binding.config))
-                .await?,
-        );
         let cancel = CancellationToken::new();
+        let run_id = RunId::new();
+        let mut sequence = 1u64;
+        let started_at = Instant::now();
         let run_lane_id = {
             let mut n = self.inner.next_run_lane_id.lock().unwrap();
             *n += 1;
@@ -1880,51 +1894,246 @@ impl DesktopState {
                 session_id.clone(),
                 ActiveRunLane {
                     lane_id: run_lane_id,
+                    run_id: run_id.clone(),
+                    phase: AgentStatusPhase::Queued,
                     cancel: cancel.clone(),
                 },
             );
         }
-        let resolved_model = binding.config.model.resolved();
-        let permission_engine = self.permission_engine_for_binding(&binding, &session_id);
 
-        let runtime = AgentRuntime::new(
-            model,
-            Arc::new(binding.session_store.clone()),
-            tools,
-            permission_engine,
-            self.inner.events.clone(),
-            RuntimeConfig {
-                permission_mode: binding.config.permissions.mode,
-                max_iterations: binding.config.agent.max_iterations,
-                temperature: Some(resolved_model.temperature),
-                max_tokens: Some(resolved_model.max_tokens),
-                cost_ledger: cost_ledger(&binding.config),
-                context_options: context_assembler_options(&binding.config),
-            },
+        eprintln!(
+            "[opend-desktop] send_message.accepted session={} run_id={} lane_id={}",
+            session_id.as_str(),
+            run_id.as_str(),
+            run_lane_id
         );
 
-        let request = RunAgentRequest {
-            session_id: session_id.clone(),
-            project_root: binding.project_path.display().to_string(),
-            input: input.message,
-            attachments,
-        };
-        let session_store = binding.session_store.clone();
-        let events = self.inner.events.clone();
-        let inner = self.inner.clone();
-        tokio::spawn(run_agent_task(RunAgentTask {
-            runtime,
-            request,
-            cancel,
-            project_path: binding.project_path.clone(),
-            config: binding.config.clone(),
-            session_store,
-            events,
-            session_id,
-            run_lane_id,
-            inner,
-        }));
+        if let Err(error) = self
+            .send_message_preflight(
+                input,
+                session_id.clone(),
+                binding,
+                run_id,
+                &mut sequence,
+                cancel.clone(),
+                run_lane_id,
+                started_at,
+            )
+            .await
+        {
+            clear_completed_run_cancel(&self.inner, &session_id, run_lane_id, &cancel);
+            return Err(error);
+        }
         Ok(())
+    }
+
+    async fn send_message_preflight(
+        &self,
+        input: SendMessageInput,
+        session_id: SessionId,
+        binding: SessionBinding,
+        run_id: RunId,
+        sequence: &mut u64,
+        cancel: CancellationToken,
+        run_lane_id: u64,
+        started_at: Instant,
+    ) -> Result<()> {
+        let preflight = async {
+            self.emit_agent_status(
+                &binding.session_store,
+                &run_id,
+                &session_id,
+                sequence,
+                AgentStatusPhase::Queued,
+                "Run queued",
+                "queued",
+                false,
+                AgentStatusSource::Runtime,
+                started_at,
+                None,
+            )
+            .await?;
+            self.set_active_run_phase(&session_id, run_lane_id, AgentStatusPhase::Preparing);
+            eprintln!(
+                "[opend-desktop] preflight.started session={} run_id={} lane_id={}",
+                session_id.as_str(),
+                run_id.as_str(),
+                run_lane_id
+            );
+
+            self.emit_agent_status(
+                &binding.session_store,
+                &run_id,
+                &session_id,
+                sequence,
+                AgentStatusPhase::Preparing,
+                "Staging attachments",
+                "staging_attachments",
+                false,
+                AgentStatusSource::Runtime,
+                started_at,
+                None,
+            )
+            .await?;
+            let attachment_inputs = input
+                .attachments
+                .iter()
+                .map(|attachment| StageAttachmentInput {
+                    path: PathBuf::from(&attachment.path),
+                })
+                .collect::<Vec<_>>();
+            let attachments = binding.session_store.stage_attachments(
+                &session_id,
+                &binding.project_path,
+                &attachment_inputs,
+                binding.config.context.max_file_size,
+            )?;
+
+            self.emit_agent_status(
+                &binding.session_store,
+                &run_id,
+                &session_id,
+                sequence,
+                AgentStatusPhase::Preparing,
+                "Initializing model",
+                "building_model_provider",
+                false,
+                AgentStatusSource::Runtime,
+                started_at,
+                None,
+            )
+            .await?;
+            let model = build_model_provider(&binding.project_path, &binding.config).await?;
+
+            self.emit_agent_status(
+                &binding.session_store,
+                &run_id,
+                &session_id,
+                sequence,
+                AgentStatusPhase::Preparing,
+                "Loading tools",
+                "loading_tools",
+                false,
+                AgentStatusSource::Runtime,
+                started_at,
+                None,
+            )
+            .await?;
+            let tools = Arc::new(
+                ProjectToolRegistry::new(tool_runtime_config(
+                    &binding.project_path,
+                    &binding.config,
+                ))
+                .await?,
+            );
+
+            self.set_active_run_phase(&session_id, run_lane_id, AgentStatusPhase::RunStarting);
+            self.emit_agent_status(
+                &binding.session_store,
+                &run_id,
+                &session_id,
+                sequence,
+                AgentStatusPhase::RunStarting,
+                "Starting runtime",
+                "spawning_runtime",
+                false,
+                AgentStatusSource::Runtime,
+                started_at,
+                None,
+            )
+            .await?;
+
+            let resolved_model = binding.config.model.resolved();
+            let permission_engine = self.permission_engine_for_binding(&binding, &session_id);
+
+            let runtime = AgentRuntime::new(
+                model,
+                Arc::new(binding.session_store.clone()),
+                tools,
+                permission_engine,
+                self.inner.events.clone(),
+                RuntimeConfig {
+                    permission_mode: binding.config.permissions.mode,
+                    max_iterations: binding.config.agent.max_iterations,
+                    temperature: Some(resolved_model.temperature),
+                    max_tokens: Some(resolved_model.max_tokens),
+                    cost_ledger: cost_ledger(&binding.config),
+                    context_options: context_assembler_options(&binding.config),
+                },
+            );
+
+            let request = RunAgentRequest {
+                session_id: session_id.clone(),
+                project_root: binding.project_path.display().to_string(),
+                input: input.message,
+                attachments,
+                run_id: Some(run_id.clone()),
+                sequence_start: Some(*sequence),
+            };
+            let session_store = binding.session_store.clone();
+            let events = self.inner.events.clone();
+            let inner = self.inner.clone();
+            tokio::spawn(run_agent_task(RunAgentTask {
+                runtime,
+                request,
+                cancel,
+                project_path: binding.project_path.clone(),
+                config: binding.config.clone(),
+                session_store,
+                events,
+                session_id: session_id.clone(),
+                run_lane_id,
+                inner,
+            }));
+            eprintln!(
+                "[opend-desktop] runtime.spawned session={} run_id={} lane_id={} elapsed_ms={}",
+                session_id.as_str(),
+                run_id.as_str(),
+                run_lane_id,
+                started_at.elapsed().as_millis()
+            );
+            Ok::<(), anyhow::Error>(())
+        };
+
+        match preflight.await {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                eprintln!(
+                    "[opend-desktop] preflight.failed session={} run_id={} lane_id={} error={}",
+                    session_id.as_str(),
+                    run_id.as_str(),
+                    run_lane_id,
+                    error
+                );
+                let details = error.to_string();
+                self.emit_agent_status(
+                    &binding.session_store,
+                    &run_id,
+                    &session_id,
+                    sequence,
+                    AgentStatusPhase::RecoverableInterrupted,
+                    "Failed to start run; current session was preserved",
+                    "preflight_failed",
+                    true,
+                    AgentStatusSource::Runtime,
+                    started_at,
+                    Some(details.clone()),
+                )
+                .await?;
+                self.emit_runtime_event(
+                    &binding.session_store,
+                    &run_id,
+                    &session_id,
+                    sequence,
+                    EventPayload::Error(ErrorPayload {
+                        error: details.clone(),
+                        envelope: Some(ErrorEnvelope::new(ErrorCode::Runtime, details)),
+                    }),
+                )
+                .await?;
+                Err(error)
+            }
+        }
     }
 
     fn stop_generation(&self, session_id: Option<&str>) {
@@ -2332,6 +2541,55 @@ impl DesktopState {
         session_store.append_event(event.clone()).await?;
         self.inner.events.publish(event).await?;
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn emit_agent_status(
+        &self,
+        session_store: &ConfiguredSessionStore,
+        run_id: &RunId,
+        session_id: &SessionId,
+        sequence: &mut u64,
+        phase: AgentStatusPhase,
+        summary: &str,
+        stage: &str,
+        recoverable: bool,
+        source: AgentStatusSource,
+        started_at: Instant,
+        details: Option<String>,
+    ) -> Result<()> {
+        self.emit_runtime_event(
+            session_store,
+            run_id,
+            session_id,
+            sequence,
+            EventPayload::AgentStatus(AgentStatusPayload {
+                phase,
+                summary: summary.to_owned(),
+                recoverable,
+                source,
+                stage: Some(stage.to_owned()),
+                run_id: Some(run_id.clone()),
+                session_id: Some(session_id.clone()),
+                elapsed_ms: Some(started_at.elapsed().as_millis() as u64),
+                details,
+            }),
+        )
+        .await
+    }
+
+    fn set_active_run_phase(
+        &self,
+        session_id: &SessionId,
+        run_lane_id: u64,
+        phase: AgentStatusPhase,
+    ) {
+        let mut runs = self.inner.active_runs.lock().unwrap();
+        if let Some(lane) = runs.get_mut(session_id) {
+            if lane.lane_id == run_lane_id {
+                lane.phase = phase;
+            }
+        }
     }
 
     fn revert_checkpoint(&self, session_query: Option<&str>, id: &str) -> Result<String> {
@@ -3138,19 +3396,25 @@ async fn run_agent_task(task: RunAgentTask) {
         inner,
     } = task;
 
-    match runtime.run_agent(request, cancel.clone()).await {
-        Ok(outcome) => {
+    let session_for_panic = session_id.clone();
+    let result = std::panic::AssertUnwindSafe(runtime.run_agent(request, cancel.clone()))
+        .catch_unwind()
+        .await;
+
+    match result {
+        Ok(Ok(outcome)) => {
             eprintln!(
-                "[opend-desktop] run_agent_task session={} lane_id={} cancelled={} interrupted={}",
+                "[opend-desktop] runtime.terminal session={} run_id={} lane_id={} cancelled={} interrupted={}",
                 session_id.as_str(),
+                outcome.run_id.as_str(),
                 run_lane_id,
                 outcome.cancelled,
                 outcome.interrupted
             );
         }
-        Err(error) => {
+        Ok(Err(error)) => {
             eprintln!(
-                "[opend-desktop] run_agent_task session={} lane_id={} error={}",
+                "[opend-desktop] runtime.terminal session={} lane_id={} error={}",
                 session_id.as_str(),
                 run_lane_id,
                 error
@@ -3160,8 +3424,84 @@ async fn run_agent_task(task: RunAgentTask) {
                 publish_runtime_error_fallback(&session_store, &events, session_id.clone(), error)
                     .await;
         }
+        Err(panic) => {
+            let message = format!("runtime task panicked: {}", panic_payload_text(&panic));
+            eprintln!(
+                "[opend-desktop] runtime.terminal session={} lane_id={} panic={}",
+                session_id.as_str(),
+                run_lane_id,
+                message
+            );
+            let _ = save_last_error_file(&project_path, &config, &message);
+            let _ =
+                publish_runtime_panic_fallback(&session_store, &events, session_for_panic, message)
+                    .await;
+        }
     }
     clear_completed_run_cancel(&inner, &session_id, run_lane_id, &cancel);
+}
+
+fn panic_payload_text(payload: &Box<dyn std::any::Any + Send>) -> String {
+    if let Some(message) = payload.downcast_ref::<&str>() {
+        (*message).to_owned()
+    } else if let Some(message) = payload.downcast_ref::<String>() {
+        message.clone()
+    } else {
+        "unknown panic payload".to_owned()
+    }
+}
+
+async fn publish_runtime_panic_fallback(
+    session_store: &ConfiguredSessionStore,
+    events: &DesktopEventTransport,
+    session_id: SessionId,
+    message: String,
+) -> CoreResult<()> {
+    if let Ok(Some((_run_id, Some(_terminal_event)))) = latest_run_state(session_store, &session_id)
+    {
+        return Ok(());
+    }
+    let (run_id, mut sequence) = session_store
+        .session_events(SessionEventQuery {
+            session_id: session_id.clone(),
+            tail: None,
+        })
+        .map(|page| {
+            page.events.last().map_or((RunId::new(), 1), |event| {
+                (event.run_id.clone(), event.sequence + 1)
+            })
+        })
+        .unwrap_or_else(|_| (RunId::new(), 1));
+    let status = redacted_event(RuntimeEvent::new(
+        run_id.clone(),
+        session_id.clone(),
+        sequence,
+        EventPayload::AgentStatus(AgentStatusPayload {
+            phase: AgentStatusPhase::RecoverableInterrupted,
+            summary: "Runtime interrupted before the model loop started".to_owned(),
+            recoverable: true,
+            source: AgentStatusSource::Runtime,
+            stage: Some("runtime_panic".to_owned()),
+            run_id: Some(run_id.clone()),
+            session_id: Some(session_id.clone()),
+            elapsed_ms: None,
+            details: Some(message.clone()),
+        }),
+    ));
+    session_store.append_event(status.clone()).await?;
+    events.publish(status).await?;
+    sequence += 1;
+    let error = redacted_event(RuntimeEvent::new(
+        run_id,
+        session_id,
+        sequence,
+        EventPayload::Error(ErrorPayload {
+            error: message.clone(),
+            envelope: Some(ErrorEnvelope::new(ErrorCode::Runtime, message)),
+        }),
+    ));
+    session_store.append_event(error.clone()).await?;
+    events.publish(error).await
 }
 
 fn clear_completed_run_cancel(
@@ -4386,10 +4726,7 @@ mod tests {
         let mut active_runs_a = HashMap::new();
         active_runs_a.insert(
             session.id.clone(),
-            ActiveRunLane {
-                lane_id: 1,
-                cancel: CancellationToken::new(),
-            },
+            test_active_run_lane(1, CancellationToken::new()),
         );
         let state = test_state(
             config,
@@ -4416,6 +4753,77 @@ mod tests {
             .contains("session already has an active run"));
     }
 
+    #[tokio::test]
+    async fn send_message_preflight_failure_persists_recoverable_status_and_clears_active_run() {
+        let project = tempdir().unwrap();
+        let sessions = tempdir().unwrap();
+        let runtime = tempdir().unwrap();
+        let mut config = AppConfig::default();
+        config.session.save_dir = sessions.path().display().to_string();
+        let session_store = ConfiguredSessionStore::json(&config.session.save_dir).unwrap();
+        let session = session_store
+            .create_session(CreateSession {
+                project_path: project.path().display().to_string(),
+                model_name: "gpt-test".to_owned(),
+            })
+            .await
+            .unwrap();
+        let state = test_state(
+            config,
+            project.path().canonicalize().unwrap(),
+            session_store.clone(),
+            Some(session.id.clone()),
+            runtime.path(),
+        );
+
+        let result = state
+            .send_message(SendMessageInput {
+                session_id: Some(session.id.as_str().to_owned()),
+                message: "run with missing attachment".to_owned(),
+                attachments: vec![AttachmentInput {
+                    path: project.path().join("missing.txt").display().to_string(),
+                }],
+            })
+            .await;
+
+        assert!(result.is_err());
+        assert!(!state
+            .inner
+            .active_runs
+            .lock()
+            .unwrap()
+            .contains_key(&session.id));
+        let events = session_store
+            .session_events(SessionEventQuery {
+                session_id: session.id.clone(),
+                tail: None,
+            })
+            .unwrap()
+            .events;
+        assert!(events.iter().any(|event| {
+            matches!(
+                &event.payload,
+                EventPayload::AgentStatus(AgentStatusPayload {
+                    phase: AgentStatusPhase::Queued,
+                    ..
+                })
+            )
+        }));
+        assert!(events.iter().any(|event| {
+            matches!(
+                &event.payload,
+                EventPayload::AgentStatus(AgentStatusPayload {
+                    phase: AgentStatusPhase::RecoverableInterrupted,
+                    recoverable: true,
+                    ..
+                })
+            )
+        }));
+        assert!(events
+            .iter()
+            .any(|event| matches!(event.payload, EventPayload::Error(_))));
+    }
+
     #[test]
     fn clear_completed_run_does_not_cancel_completed_or_other_sessions() {
         let project = tempdir().unwrap();
@@ -4434,17 +4842,11 @@ mod tests {
             active_runs: Mutex::new(HashMap::from([
                 (
                     session_a.clone(),
-                    ActiveRunLane {
-                        lane_id: 1,
-                        cancel: old_cancel.clone(),
-                    },
+                    test_active_run_lane(1, old_cancel.clone()),
                 ),
                 (
                     session_b.clone(),
-                    ActiveRunLane {
-                        lane_id: 2,
-                        cancel: next_cancel.clone(),
-                    },
+                    test_active_run_lane(2, next_cancel.clone()),
                 ),
             ])),
             session_bindings: Mutex::new(HashMap::new()),
@@ -4484,20 +4886,8 @@ mod tests {
                 session_bindings: Mutex::new(HashMap::new()),
                 known_projects: Mutex::new(HashSet::from([project.path().canonicalize().unwrap()])),
                 active_runs: Mutex::new(HashMap::from([
-                    (
-                        session_a.clone(),
-                        ActiveRunLane {
-                            lane_id: 1,
-                            cancel: cancel_a,
-                        },
-                    ),
-                    (
-                        session_b.clone(),
-                        ActiveRunLane {
-                            lane_id: 2,
-                            cancel: cancel_b,
-                        },
-                    ),
+                    (session_a.clone(), test_active_run_lane(1, cancel_a)),
+                    (session_b.clone(), test_active_run_lane(2, cancel_b)),
                 ])),
                 next_run_lane_id: Mutex::new(2),
                 permission_hub: Arc::new(DesktopPermissionHub::new()),
@@ -4534,20 +4924,8 @@ mod tests {
                 session_bindings: Mutex::new(HashMap::new()),
                 known_projects: Mutex::new(HashSet::from([project.path().canonicalize().unwrap()])),
                 active_runs: Mutex::new(HashMap::from([
-                    (
-                        session_a.clone(),
-                        ActiveRunLane {
-                            lane_id: 1,
-                            cancel: cancel_a.clone(),
-                        },
-                    ),
-                    (
-                        session_b.clone(),
-                        ActiveRunLane {
-                            lane_id: 2,
-                            cancel: cancel_b.clone(),
-                        },
-                    ),
+                    (session_a.clone(), test_active_run_lane(1, cancel_a.clone())),
+                    (session_b.clone(), test_active_run_lane(2, cancel_b.clone())),
                 ])),
                 next_run_lane_id: Mutex::new(2),
                 permission_hub: Arc::new(DesktopPermissionHub::new()),
@@ -4593,10 +4971,7 @@ mod tests {
                 known_projects: Mutex::new(HashSet::from([project.path().canonicalize().unwrap()])),
                 active_runs: Mutex::new(HashMap::from([(
                     session_a.clone(),
-                    ActiveRunLane {
-                        lane_id: 1,
-                        cancel: CancellationToken::new(),
-                    },
+                    test_active_run_lane(1, CancellationToken::new()),
                 )])),
                 next_run_lane_id: Mutex::new(1),
                 permission_hub: Arc::new(DesktopPermissionHub::new()),
@@ -4609,10 +4984,7 @@ mod tests {
 
         state.inner.active_runs.lock().unwrap().insert(
             session_b.clone(),
-            ActiveRunLane {
-                lane_id: 2,
-                cancel: CancellationToken::new(),
-            },
+            test_active_run_lane(2, CancellationToken::new()),
         );
 
         assert!(state.snapshot().active_run);
@@ -4719,6 +5091,66 @@ mod tests {
             &events.last().unwrap().payload,
             EventPayload::Error(payload) if payload.error == "existing error"
         ));
+    }
+
+    #[tokio::test]
+    async fn runtime_panic_fallback_persists_recoverable_status_and_error() {
+        let project = tempdir().unwrap();
+        let sessions = tempdir().unwrap();
+        let store = ConfiguredSessionStore::json(sessions.path()).unwrap();
+        let session = store
+            .create_session(CreateSession {
+                project_path: project.path().display().to_string(),
+                model_name: "gpt-test".to_owned(),
+            })
+            .await
+            .unwrap();
+        let run_id = RunId::new();
+        store
+            .append_event(RuntimeEvent::new(
+                run_id.clone(),
+                session.id.clone(),
+                1,
+                EventPayload::AgentStatus(AgentStatusPayload {
+                    phase: AgentStatusPhase::RunStarting,
+                    summary: "Starting runtime".to_owned(),
+                    recoverable: false,
+                    source: AgentStatusSource::Runtime,
+                    stage: Some("spawning_runtime".to_owned()),
+                    run_id: Some(run_id.clone()),
+                    session_id: Some(session.id.clone()),
+                    elapsed_ms: Some(5),
+                    details: None,
+                }),
+            ))
+            .await
+            .unwrap();
+
+        publish_runtime_panic_fallback(
+            &store,
+            &DesktopEventTransport::default(),
+            session.id.clone(),
+            "runtime task panicked: char boundary".to_owned(),
+        )
+        .await
+        .unwrap();
+
+        let events = store
+            .session_events(SessionEventQuery {
+                session_id: session.id,
+                tail: None,
+            })
+            .unwrap()
+            .events;
+        assert_eq!(events.len(), 3);
+        assert!(matches!(
+            &events[1].payload,
+            EventPayload::AgentStatus(payload)
+                if payload.phase == AgentStatusPhase::RecoverableInterrupted
+                    && payload.stage.as_deref() == Some("runtime_panic")
+                    && payload.recoverable
+        ));
+        assert!(matches!(&events[2].payload, EventPayload::Error(_)));
     }
 
     #[tokio::test]
@@ -4853,10 +5285,7 @@ mod tests {
         );
         state.inner.active_runs.lock().unwrap().insert(
             session.id.clone(),
-            ActiveRunLane {
-                lane_id: 1,
-                cancel: CancellationToken::new(),
-            },
+            test_active_run_lane(1, CancellationToken::new()),
         );
         let binding = state.shell_binding();
 
@@ -4942,13 +5371,12 @@ mod tests {
             Some(session_id.clone()),
             runtime.path(),
         );
-        state.inner.active_runs.lock().unwrap().insert(
-            session_id.clone(),
-            ActiveRunLane {
-                lane_id: 7,
-                cancel: cancel.clone(),
-            },
-        );
+        state
+            .inner
+            .active_runs
+            .lock()
+            .unwrap()
+            .insert(session_id.clone(), test_active_run_lane(7, cancel.clone()));
         *state.inner.next_run_lane_id.lock().unwrap() = 8;
 
         state

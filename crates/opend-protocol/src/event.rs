@@ -11,6 +11,7 @@ use crate::{
 #[serde(rename_all = "snake_case")]
 pub enum RuntimeEventType {
     RunStarted,
+    AgentStatus,
     TextDelta,
     AssistantMessageCompleted,
     ToolCallStart,
@@ -82,6 +83,7 @@ impl RuntimeEvent {
 #[serde(untagged)]
 pub enum EventPayload {
     RunStarted(RunStartedPayload),
+    AgentStatus(AgentStatusPayload),
     TextDelta(TextDeltaPayload),
     AssistantMessageCompleted(AssistantMessageCompletedPayload),
     ToolCallStart(ToolCallStartPayload),
@@ -104,6 +106,7 @@ impl EventPayload {
     pub fn event_type(&self) -> RuntimeEventType {
         match self {
             EventPayload::RunStarted(_) => RuntimeEventType::RunStarted,
+            EventPayload::AgentStatus(_) => RuntimeEventType::AgentStatus,
             EventPayload::TextDelta(_) => RuntimeEventType::TextDelta,
             EventPayload::AssistantMessageCompleted(_) => {
                 RuntimeEventType::AssistantMessageCompleted
@@ -128,6 +131,7 @@ impl EventPayload {
     pub fn name(&self) -> &'static str {
         match self {
             EventPayload::RunStarted(_) => "RunStartedPayload",
+            EventPayload::AgentStatus(_) => "AgentStatusPayload",
             EventPayload::TextDelta(_) => "TextDeltaPayload",
             EventPayload::AssistantMessageCompleted(_) => "AssistantMessageCompletedPayload",
             EventPayload::ToolCallStart(_) => "ToolCallStartPayload",
@@ -155,6 +159,45 @@ pub struct RunStartedPayload {
     pub input: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<MessageAttachment>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentStatusPayload {
+    pub phase: AgentStatusPhase,
+    pub summary: String,
+    #[serde(default)]
+    pub recoverable: bool,
+    pub source: AgentStatusSource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<RunId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<SessionId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentStatusPhase {
+    Queued,
+    Submitted,
+    Preparing,
+    RunStarting,
+    ProgressNarration,
+    RecoverableInterrupted,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentStatusSource {
+    Frontend,
+    Runtime,
+    ModelTimeout,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

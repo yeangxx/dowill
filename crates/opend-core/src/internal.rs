@@ -11,16 +11,16 @@ use opend_model::{
     ModelCompletion, ModelError, ModelEvent, ModelProvider, ModelRequest, ToolChoice,
 };
 use opend_protocol::{
-    path_risk_reason, Action, AssistantMessageCompletedPayload, CancelledPayload,
-    ContextCompactedPayload, CreateSession, DonePayload, ErrorCode, ErrorEnvelope, ErrorPayload,
-    EventPayload, FileChangePayload, InterruptedPayload, Message, MessageAttachment, MessageRole,
-    PermissionContext, PermissionDecision, PermissionDecisionRecord, PermissionLevel,
-    PermissionMode, PermissionRequest, PermissionResolvedPayload, PermissionRisk,
-    PermissionRuleScope, RemoteEndpoint, RemoteEventTransportKind, RequestId, RunId,
-    RunStartedPayload, RuntimeEvent, Session, SessionId, SessionMessage, SessionQuery,
-    SessionSummary, TextDeltaPayload, ToolCall, ToolCallCompletedPayload, ToolCallDeltaPayload,
-    ToolCallId, ToolCallStartPayload, ToolContext, ToolDefinition, ToolProviderKind, ToolResult,
-    ToolResultPayload, UsageUpdatedPayload,
+    path_risk_reason, Action, AgentStatusPayload, AgentStatusPhase, AgentStatusSource,
+    AssistantMessageCompletedPayload, CancelledPayload, ContextCompactedPayload, CreateSession,
+    DonePayload, ErrorCode, ErrorEnvelope, ErrorPayload, EventPayload, FileChangePayload,
+    InterruptedPayload, Message, MessageAttachment, MessageRole, PermissionContext,
+    PermissionDecision, PermissionDecisionRecord, PermissionLevel, PermissionMode,
+    PermissionRequest, PermissionResolvedPayload, PermissionRisk, PermissionRuleScope,
+    RemoteEndpoint, RemoteEventTransportKind, RequestId, RunId, RunStartedPayload, RuntimeEvent,
+    Session, SessionId, SessionMessage, SessionQuery, SessionSummary, TextDeltaPayload, ToolCall,
+    ToolCallCompletedPayload, ToolCallDeltaPayload, ToolCallId, ToolCallStartPayload, ToolContext,
+    ToolDefinition, ToolProviderKind, ToolResult, ToolResultPayload, UsageUpdatedPayload,
 };
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, VecDeque};
@@ -356,6 +356,7 @@ impl ToolCallHistory {
 const PROGRESS_NARRATION_FOLLOWUP: &str = "The previous assistant message was progress narration only. Continue by calling the appropriate tool(s) now. Only finish with plain text when the task is complete, blocked, or needs user confirmation.";
 const SUMMARY_MAX_MESSAGES: usize = 40;
 const SUMMARY_CONTENT_LIMIT: usize = 400;
+const TEXT_DELTA_FLUSH_CHARS: usize = 160;
 
 impl Default for RuntimeConfig {
     fn default() -> Self {
@@ -414,6 +415,8 @@ pub struct RunAgentRequest {
     pub project_root: String,
     pub input: String,
     pub attachments: Vec<MessageAttachment>,
+    pub run_id: Option<RunId>,
+    pub sequence_start: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -466,8 +469,8 @@ impl AgentRuntime {
         request: RunAgentRequest,
         cancellation: CancellationToken,
     ) -> CoreResult<RunOutcome> {
-        let run_id = RunId::new();
-        let mut sequence = 1u64;
+        let run_id = request.run_id.clone().unwrap_or_else(RunId::new);
+        let mut sequence = request.sequence_start.unwrap_or(1);
         let session = self
             .sessions
             .load_session(request.session_id.clone())
@@ -505,6 +508,11 @@ impl AgentRuntime {
             }),
         )
         .await?;
+        eprintln!(
+            "[opend-core] runtime.started session={} run_id={}",
+            request.session_id.as_str(),
+            run_id.as_str()
+        );
 
         if let Some(payload) = context.compacted {
             self.emit(
@@ -569,6 +577,13 @@ impl AgentRuntime {
                         .await;
                 }
                 Err(error) => {
+                    self.emit_recoverable_status_for_model_error(
+                        &run_id,
+                        &request.session_id,
+                        &mut sequence,
+                        &error,
+                    )
+                    .await?;
                     return self
                         .interrupted(&run_id, &request.session_id, &mut sequence, error)
                         .await;
@@ -577,16 +592,33 @@ impl AgentRuntime {
 
             let mut completion = None;
             let mut round_usage = None;
+            let mut round_text = String::new();
+            let mut pending_text_delta = String::new();
             while let Some(event) = stream.next().await {
                 match event {
                     Ok(ModelEvent::TextDelta(text)) => {
-                        self.emit(
-                            &run_id,
-                            &request.session_id,
-                            &mut sequence,
-                            EventPayload::TextDelta(TextDeltaPayload { text }),
-                        )
-                        .await?;
+                        round_text.push_str(&text);
+                        pending_text_delta.push_str(&text);
+                        if pending_text_delta.chars().count() >= TEXT_DELTA_FLUSH_CHARS {
+                            self.emit(
+                                &run_id,
+                                &request.session_id,
+                                &mut sequence,
+                                EventPayload::AgentStatus(AgentStatusPayload {
+                                    phase: AgentStatusPhase::Preparing,
+                                    summary: progress_status_summary(&round_text),
+                                    recoverable: false,
+                                    source: AgentStatusSource::Runtime,
+                                    stage: Some("model_streaming".to_owned()),
+                                    run_id: Some(run_id.clone()),
+                                    session_id: Some(request.session_id.clone()),
+                                    elapsed_ms: None,
+                                    details: None,
+                                }),
+                            )
+                            .await?;
+                            pending_text_delta.clear();
+                        }
                     }
                     Ok(ModelEvent::Usage(usage)) => {
                         round_usage = Some(usage.clone());
@@ -633,6 +665,13 @@ impl AgentRuntime {
                             .await;
                     }
                     Err(error) => {
+                        self.emit_recoverable_status_for_model_error(
+                            &run_id,
+                            &request.session_id,
+                            &mut sequence,
+                            &error,
+                        )
+                        .await?;
                         return self
                             .interrupted(&run_id, &request.session_id, &mut sequence, error)
                             .await;
@@ -651,14 +690,7 @@ impl AgentRuntime {
                     .await;
             };
 
-            messages.push(completion.message.clone());
             let usage = completion.usage.clone().or(round_usage);
-            self.sessions
-                .append_message(
-                    request.session_id.clone(),
-                    session_message(redacted_message(completion.message.clone())),
-                )
-                .await?;
             if let Some(usage) = usage.clone() {
                 self.sessions
                     .add_usage(request.session_id.clone(), usage.clone())
@@ -673,9 +705,6 @@ impl AgentRuntime {
                         .await?;
                 }
             }
-            self.emit_completion(&run_id, &request.session_id, &mut sequence, &completion)
-                .await?;
-
             let tool_calls = completion
                 .tool_calls_as_calls()
                 .map_err(|error| CoreError::Model(error.to_string()))?;
@@ -693,6 +722,29 @@ impl AgentRuntime {
                 // guard the loop never terminates: every completion summary triggers
                 // a forced tool call, the counter resets, and the cycle repeats.
                 if tool_rounds == 0 && should_retry_progress_narration(&completion) {
+                    self.emit(
+                        &run_id,
+                        &request.session_id,
+                        &mut sequence,
+                        EventPayload::AgentStatus(AgentStatusPayload {
+                            phase: AgentStatusPhase::ProgressNarration,
+                            summary: progress_status_summary(
+                                completion
+                                    .message
+                                    .content
+                                    .as_deref()
+                                    .unwrap_or(round_text.as_str()),
+                            ),
+                            recoverable: true,
+                            source: AgentStatusSource::Runtime,
+                            stage: Some("progress_narration".to_owned()),
+                            run_id: Some(run_id.clone()),
+                            session_id: Some(request.session_id.clone()),
+                            elapsed_ms: None,
+                            details: None,
+                        }),
+                    )
+                    .await?;
                     if progress_narration_retries < PROGRESS_NARRATION_RETRY_LIMIT {
                         progress_narration_retries += 1;
                         messages.push(progress_narration_followup_message());
@@ -714,6 +766,22 @@ impl AgentRuntime {
                     .await?;
                     return Err(CoreError::Runtime(message));
                 }
+                self.emit_buffered_text_delta(
+                    &run_id,
+                    &request.session_id,
+                    &mut sequence,
+                    &round_text,
+                )
+                .await?;
+                messages.push(completion.message.clone());
+                self.sessions
+                    .append_message(
+                        request.session_id.clone(),
+                        session_message(redacted_message(completion.message.clone())),
+                    )
+                    .await?;
+                self.emit_completion(&run_id, &request.session_id, &mut sequence, &completion)
+                    .await?;
                 self.emit(
                     &run_id,
                     &request.session_id,
@@ -735,6 +803,15 @@ impl AgentRuntime {
                 });
             }
             progress_narration_retries = 0;
+            messages.push(completion.message.clone());
+            self.sessions
+                .append_message(
+                    request.session_id.clone(),
+                    session_message(redacted_message(completion.message.clone())),
+                )
+                .await?;
+            self.emit_completion(&run_id, &request.session_id, &mut sequence, &completion)
+                .await?;
 
             // --- Tool Call Validation Layer ---
             // Validate tool calls before execution. Invalid calls get an immediate
@@ -1130,6 +1207,56 @@ impl AgentRuntime {
             EventPayload::AssistantMessageCompleted(AssistantMessageCompletedPayload {
                 message: completion.message.clone(),
                 finish_reason: completion.finish_reason.clone(),
+            }),
+        )
+        .await
+    }
+
+    async fn emit_buffered_text_delta(
+        &self,
+        run_id: &RunId,
+        session_id: &SessionId,
+        sequence: &mut u64,
+        text: &str,
+    ) -> CoreResult<()> {
+        if text.is_empty() {
+            return Ok(());
+        }
+        self.emit(
+            run_id,
+            session_id,
+            sequence,
+            EventPayload::TextDelta(TextDeltaPayload {
+                text: text.to_owned(),
+            }),
+        )
+        .await
+    }
+
+    async fn emit_recoverable_status_for_model_error(
+        &self,
+        run_id: &RunId,
+        session_id: &SessionId,
+        sequence: &mut u64,
+        error: &ModelError,
+    ) -> CoreResult<()> {
+        if !matches!(error, ModelError::Timeout) {
+            return Ok(());
+        }
+        self.emit(
+            run_id,
+            session_id,
+            sequence,
+            EventPayload::AgentStatus(AgentStatusPayload {
+                phase: AgentStatusPhase::RecoverableInterrupted,
+                summary: "模型请求超时，已保留当前进度，可以继续执行。".to_owned(),
+                recoverable: true,
+                source: AgentStatusSource::ModelTimeout,
+                stage: Some("model_timeout".to_owned()),
+                run_id: Some(run_id.clone()),
+                session_id: Some(session_id.clone()),
+                elapsed_ms: None,
+                details: None,
             }),
         )
         .await
@@ -1569,16 +1696,43 @@ fn looks_like_progress_narration(content: &str) -> bool {
         ],
     );
 
-    let chinese_intent = contains_any(trimmed, &["我将", "我先", "先", "接下来", "让我", "开始"]);
+    let chinese_intent = contains_any(
+        trimmed,
+        &[
+            "我将",
+            "我先",
+            "先",
+            "首先",
+            "接下来",
+            "让我",
+            "现在我",
+            "我来",
+            "开始",
+            "继续",
+        ],
+    );
     let chinese_action = contains_any(
         trimmed,
         &[
-            "检查", "检测", "查看", "读取", "打开", "搜索", "运行", "执行", "修改", "编辑", "写入",
-            "创建", "更新", "测试", "构建",
+            "检查", "检测", "查看", "读取", "打开", "搜索", "查找", "运行", "执行", "修改", "编辑",
+            "写入", "创建", "更新", "测试", "构建", "定位",
         ],
     );
 
     (english_intent && english_action) || (chinese_intent && chinese_action)
+}
+
+fn progress_status_summary(content: &str) -> String {
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        return "正在准备执行".to_owned();
+    }
+    let first_line = trimmed
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or(trimmed)
+        .trim();
+    first_line.chars().take(80).collect()
 }
 
 fn contains_any(haystack: &str, needles: &[&str]) -> bool {
@@ -2394,6 +2548,10 @@ mod tests {
             "I'll inspect the README first."
         ));
         assert!(looks_like_progress_narration("我先检查项目文件。"));
+        assert!(looks_like_progress_narration(
+            "让我继续查找抄送服务的实现。"
+        ));
+        assert!(looks_like_progress_narration("现在我来修改前端配置。"));
     }
 
     #[tokio::test]
@@ -2448,8 +2606,24 @@ mod tests {
             .iter()
             .map(|event| event.event_type)
             .collect::<Vec<_>>();
+        assert!(event_types.contains(&RuntimeEventType::AgentStatus));
         assert!(event_types.contains(&RuntimeEventType::ToolCallStart));
         assert_eq!(event_types.last(), Some(&RuntimeEventType::Done));
+        let persisted = runtime
+            .sessions
+            .load_session(SessionId::from("session-1"))
+            .await
+            .unwrap();
+        assert!(
+            !persisted.messages.iter().any(|message| {
+                message
+                    .message
+                    .content
+                    .as_deref()
+                    .is_some_and(|content| content.contains("inspect the workspace"))
+            }),
+            "progress narration must not be persisted as assistant chat"
+        );
     }
 
     #[tokio::test]
@@ -3903,6 +4077,8 @@ mod tests {
             project_root: ".".to_owned(),
             input: "inspect README".to_owned(),
             attachments: Vec::new(),
+            run_id: None,
+            sequence_start: None,
         }
     }
 

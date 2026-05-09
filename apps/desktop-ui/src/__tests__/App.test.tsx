@@ -574,6 +574,49 @@ describe("App", () => {
     expect(api.newSession).toHaveBeenCalledTimes(1);
   });
 
+  it("shows activity immediately for the first message in a new task", async () => {
+    const newSession = vi.fn().mockResolvedValue("session-2");
+    const sendMessage = vi.fn(
+      () => new Promise<void>(() => {
+        // Keep the request pending so the optimistic activity state is observable.
+      }),
+    );
+    const api = createApi({
+      newSession,
+      sendMessage,
+      listSessions: vi
+        .fn()
+        .mockResolvedValueOnce([])
+        .mockResolvedValue([]),
+      getSessionSnapshot: vi.fn().mockResolvedValue({
+        messages: [],
+        checkpoints: [],
+        events: [],
+        session_id: "session-2",
+      }),
+    });
+    render(<App api={api} listenRuntimeEvent={async () => () => undefined} />);
+
+    fireEvent.click(
+      await screen.findByRole("button", { name: /New task home\/doWill/ }),
+    );
+    await waitFor(() => expect(api.newSession).toHaveBeenCalledTimes(1));
+
+    const composer = await screen.findByRole("textbox", { name: /Ask DoWill/ });
+    fireEvent.change(composer, { target: { value: "implement workflow change" } });
+    fireEvent.click(screen.getByRole("button", { name: /Send/ }));
+
+    await waitFor(() =>
+      expect(api.sendMessage).toHaveBeenCalledWith(
+        "implement workflow change",
+        [],
+        "session-2",
+      ),
+    );
+    expect(await screen.findByText(/请求已提交|Request submitted/)).toBeInTheDocument();
+    expect(screen.getAllByText(/implement workflow change/).length).toBeGreaterThan(0);
+  });
+
   it("activates the selected project when starting a new task, then sends without another newSession", async () => {
     const openProject = vi.fn().mockResolvedValue({
       app_name: "OpenD",

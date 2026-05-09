@@ -116,7 +116,8 @@ export type WorkbenchAction =
     }
   | { type: "append_streaming_text"; sessionId?: string; text: string }
   | { type: "set_run_active"; sessionId?: string; active: boolean }
-  | { type: "clear_transient_run_state"; sessionId?: string };
+  | { type: "clear_transient_run_state"; sessionId?: string }
+  | { type: "local_run_submitted"; sessionId: string; message: string };
 
 export function createInitialState(theme = getInitialTheme()): WorkbenchState {
   return {
@@ -260,19 +261,78 @@ function workspaceFromSnapshot(
   snapshot: SessionSnapshot,
   authorizationLevel?: AuthorizationLevel,
 ): SessionWorkspaceState {
+  const timeline = mergeLocalRunEvents(existing.timeline, snapshot.events);
   return {
     ...existing,
     messages: snapshot.messages,
     checkpoints: snapshot.checkpoints,
-    timeline: snapshot.events,
+    timeline,
     plan: snapshot.plan,
     pendingPermission: findUnresolvedPermission(
-      snapshot.events,
+      timeline,
       authorizationLevel,
     ),
     error: "",
     errorDiagnostic: undefined,
   };
+}
+
+function mergeLocalRunEvents(
+  existing: RuntimeEvent[],
+  snapshotEvents: RuntimeEvent[],
+): RuntimeEvent[] {
+  const hasBackendRunEvent = snapshotEvents.some(isBackendRunLifecycleEvent);
+  const localEvents = existing.filter(
+    (event) =>
+      event.type === "agent_status" &&
+      (event.payload as { source?: string }).source === "frontend" &&
+      !hasBackendRunEvent,
+  );
+  return mergeTimelineEvents([...localEvents, ...snapshotEvents]).slice(-200);
+}
+
+function isBackendRunLifecycleEvent(event: RuntimeEvent): boolean {
+  if (
+    event.type === "run_started" ||
+    event.type === "done" ||
+    event.type === "error" ||
+    event.type === "interrupted" ||
+    event.type === "cancelled"
+  ) {
+    return true;
+  }
+  return (
+    event.type === "agent_status" &&
+    (event.payload as { source?: string }).source !== "frontend"
+  );
+}
+
+function mergeTimelineEvents(events: RuntimeEvent[]): RuntimeEvent[] {
+  const seen = new Set<string>();
+  const merged: RuntimeEvent[] = [];
+  for (const event of events) {
+    const key = eventIdentity(event);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    merged.push(event);
+  }
+  return merged;
+}
+
+function eventIdentity(event: RuntimeEvent): string {
+  if (event.id) return `id:${event.id}`;
+  const runId =
+    (event.payload as { run_id?: string }).run_id ??
+    (event.payload as { runId?: string }).runId ??
+    "no-run";
+  return [
+    event.session_id ?? "no-session",
+    runId,
+    event.sequence ?? "no-seq",
+    event.type,
+    (event.payload as { source?: string }).source ?? "",
+    (event.payload as { stage?: string }).stage ?? "",
+  ].join(":");
 }
 
 export function workbenchReducer(
@@ -511,9 +571,45 @@ export function workbenchReducer(
         runActive: false,
       });
     }
+    case "local_run_submitted": {
+      const submitted = localAgentStatusEvent(action.sessionId, action.message);
+      return assignWorkspace(state, action.sessionId, {
+        ...ensureWorkspace(state, action.sessionId),
+        timeline: [
+          ...ensureWorkspace(state, action.sessionId).timeline.filter(
+            (event) =>
+              !(
+                event.type === "agent_status" &&
+                (event.payload as { source?: string }).source === "frontend"
+              ),
+          ),
+          submitted,
+        ].slice(-200),
+        streamingText: "",
+        runActive: true,
+        error: "",
+        errorDiagnostic: undefined,
+      });
+    }
     default:
       return state;
   }
+}
+
+function localAgentStatusEvent(sessionId: string, message: string): RuntimeEvent {
+  return {
+    id: `local-submitted-${sessionId}-${Date.now()}`,
+    type: "agent_status",
+    session_id: sessionId,
+    sequence: 0,
+    timestamp: new Date().toISOString(),
+    payload: {
+      phase: "submitted",
+      summary: message || t("agentWorking"),
+      recoverable: false,
+      source: "frontend",
+    },
+  };
 }
 
 export function applyRuntimeEvent(
@@ -521,9 +617,18 @@ export function applyRuntimeEvent(
   event: RuntimeEvent,
   authorizationLevel?: AuthorizationLevel,
 ): SessionWorkspaceState {
+  const timelineBase = isBackendRunLifecycleEvent(event)
+    ? state.timeline.filter(
+        (item) =>
+          !(
+            item.type === "agent_status" &&
+            (item.payload as { source?: string }).source === "frontend"
+          ),
+      )
+    : state.timeline;
   const next: SessionWorkspaceState = {
     ...state,
-    timeline: [...state.timeline, event].slice(-200),
+    timeline: mergeTimelineEvents([...timelineBase, event]).slice(-200),
   };
   if (event.type === "permission_request") {
     const mode = (event.payload as { mode?: string }).mode;
@@ -562,6 +667,16 @@ export function applyRuntimeEvent(
     next.pendingPermission = undefined;
     next.streamingText = "";
     next.runActive = false;
+  }
+  if (
+    event.type === "agent_status" &&
+    (event.payload as { source?: string }).source !== "frontend"
+  ) {
+    next.runActive =
+      (event.payload as { recoverable?: boolean }).recoverable !== true;
+  }
+  if (event.type === "run_started") {
+    next.runActive = true;
   }
   if (event.type === "done") {
     next.pendingPermission = undefined;
