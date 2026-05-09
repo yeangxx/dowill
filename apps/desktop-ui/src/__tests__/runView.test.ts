@@ -54,6 +54,23 @@ describe("run view derivation", () => {
     expect(items[1].detail).toContain("ok");
   });
 
+  it("renders agent status events in the activity timeline", () => {
+    const status = event("agent_status", {
+      phase: "progress_narration",
+      summary: "让我继续查找抄送服务的实现。",
+      recoverable: true,
+      source: "runtime",
+    });
+    const items = deriveRunTimeline([status]);
+
+    expect(items).toHaveLength(1);
+    expect(items[0].title).toMatch(/准备|Preparing/);
+    expect(items[0].detail).toContain("继续查找");
+    expect(deriveAgentRunView({ timeline: [status], messages: [] }).status).toBe(
+      "running",
+    );
+  });
+
   it("derives verification status from known test commands", () => {
     const passed = deriveVerificationSummary(deriveRunTimeline([event("tool_result", { command: "npm run test", exit_code: 0 })]));
     expect(passed.status).toBe("passed");

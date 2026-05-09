@@ -41,6 +41,9 @@ export interface DesktopAppState {
   project_path: string;
   current_session_id?: string;
   active_run?: boolean;
+  active_run_session_id?: string;
+  active_run_id?: string;
+  active_run_phase?: string;
   model: string;
   permission_mode: PermissionMode;
   authorization_level: AuthorizationLevel;

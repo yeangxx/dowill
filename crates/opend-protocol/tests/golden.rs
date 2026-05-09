@@ -1,9 +1,10 @@
 use chrono::{TimeZone, Utc};
 use opend_protocol::{
-    ErrorCode, ErrorEnvelope, ErrorPayload, EventId, EventPayload, PermissionDecision,
-    PermissionDecisionRecord, PermissionResolvedPayload, PermissionRuleScope, RequestId, RunId,
-    RuntimeEvent, RuntimeEventType, SessionId, TextDeltaPayload, ToolCallCompletedPayload,
-    ToolCallId, ToolCallInfo,
+    AgentStatusPayload, AgentStatusPhase, AgentStatusSource, ErrorCode, ErrorEnvelope,
+    ErrorPayload, EventId, EventPayload, PermissionDecision, PermissionDecisionRecord,
+    PermissionResolvedPayload, PermissionRuleScope, RequestId, RunId, RuntimeEvent,
+    RuntimeEventType, SessionId, TextDeltaPayload, ToolCallCompletedPayload, ToolCallId,
+    ToolCallInfo,
 };
 use serde_json::json;
 
@@ -99,6 +100,35 @@ fn serializes_error_envelope_with_stable_code() {
                 "code": "permission_denied",
                 "message": "permission denied for tool call run_command"
             }
+        })
+    );
+}
+
+#[test]
+fn serializes_agent_status_with_lifecycle_metadata() {
+    let payload = AgentStatusPayload {
+        phase: AgentStatusPhase::Queued,
+        summary: "请求已进入执行队列".to_owned(),
+        recoverable: false,
+        source: AgentStatusSource::Runtime,
+        stage: Some("queued".to_owned()),
+        run_id: Some(RunId::from("run-1")),
+        session_id: Some(SessionId::from("session-1")),
+        elapsed_ms: Some(12),
+        details: None,
+    };
+
+    assert_eq!(
+        serde_json::to_value(payload).unwrap(),
+        json!({
+            "phase": "queued",
+            "summary": "请求已进入执行队列",
+            "recoverable": false,
+            "source": "runtime",
+            "stage": "queued",
+            "run_id": "run-1",
+            "session_id": "session-1",
+            "elapsed_ms": 12
         })
     );
 }
