@@ -968,15 +968,20 @@ textarea:focus-visible {
 .permission {
     position: relative;
     display: grid;
-    gap: 10px;
+    gap: 14px;
     max-width: 840px;
     margin: 0 auto 18px;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-md);
-    background: var(--panel);
-    box-shadow: var(--shadow);
-    padding: 16px;
-    padding-top: 22px;
+    border: 1px solid color-mix(in srgb, var(--border-strong) 28%, var(--border));
+    border-radius: 16px;
+    background: linear-gradient(
+        180deg,
+        color-mix(in srgb, var(--panel) 97%, white 3%) 0%,
+        color-mix(in srgb, var(--panel) 92%, var(--panel-muted) 8%) 100%
+    );
+    box-shadow:
+        0 18px 42px color-mix(in srgb, var(--color-bg-app) 16%, transparent),
+        0 1px 0 color-mix(in srgb, white 10%, transparent) inset;
+    padding: 18px 18px 16px;
     overflow: hidden;
     z-index: 1;
 }
@@ -985,54 +990,91 @@ textarea:focus-visible {
     content: "";
     position: absolute;
     inset: 0 0 auto 0;
-    height: 4px;
-    background: var(--accent);
-    border-radius: var(--radius-md) var(--radius-md) 0 0;
+    height: 1px;
+    background: color-mix(in srgb, white 28%, transparent);
+}
+
+.permission::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    background: radial-gradient(
+        circle at top right,
+        color-mix(in srgb, var(--accent) 10%, transparent) 0%,
+        transparent 46%
+    );
+    pointer-events: none;
 }
 
 .risk {
     align-self: start;
-    border: 1px solid var(--border);
-    border-radius: var(--radius-full);
+    border: 1px solid color-mix(in srgb, var(--border-strong) 24%, var(--border));
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--panel) 82%, var(--panel-muted) 18%);
     color: var(--muted);
-    font-size: 12px;
+    font-size: 11px;
     font-weight: 700;
-    padding: 2px 9px;
+    line-height: 1;
+    padding: 6px 10px;
     white-space: nowrap;
 }
 
 .high-risk {
-    border-color: var(--danger);
+    border-color: color-mix(in srgb, var(--danger) 28%, var(--border));
+    background: color-mix(in srgb, var(--danger) 10%, var(--panel));
     color: var(--danger);
 }
 
 .dangerous-permission {
-    border-color: var(--border);
-    background: var(--panel);
+    border-color: color-mix(in srgb, var(--danger) 18%, var(--border));
 }
 
-.dangerous-permission::before {
-    background: var(--danger);
+.dangerous-permission::after {
+    background: radial-gradient(
+        circle at top right,
+        color-mix(in srgb, var(--danger) 12%, transparent) 0%,
+        transparent 48%
+    );
 }
 
 .permission-head {
+    position: relative;
+    z-index: 1;
     display: flex;
-    gap: 12px;
+    gap: 14px;
     align-items: flex-start;
     justify-content: space-between;
 }
 
+.permission-copy {
+    display: grid;
+    gap: 4px;
+    min-width: 0;
+}
+
+.permission-kicker {
+    color: color-mix(in srgb, var(--text) 68%, var(--muted));
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    line-height: 1;
+    text-transform: uppercase;
+}
+
 .permission-head h2 {
-    margin: 2px 0 4px;
+    margin: 0;
     color: var(--text);
-    font-size: 16px;
-    line-height: 1.35;
+    font-size: 18px;
+    font-weight: 700;
+    letter-spacing: -0.015em;
+    line-height: 1.28;
 }
 
 .permission-head p {
     margin: 0;
     color: var(--muted);
     font-size: 13px;
+    line-height: 1.5;
 }
 
 .permission-target {
@@ -1040,11 +1082,12 @@ textarea:focus-visible {
     color: var(--text);
     font-size: 13px;
     font-family: var(--font-mono, monospace);
-    word-break: break-all;
+    line-height: 1.45;
+    word-break: break-word;
 }
 
 .permission-reason {
-    margin: 6px 0 0;
+    margin: 4px 0 0;
     color: var(--muted);
     font-size: 13px;
 }
@@ -1065,14 +1108,38 @@ textarea:focus-visible {
     word-break: break-word;
 }
 
+.permission-payload {
+    position: relative;
+    z-index: 1;
+    border: 1px solid color-mix(in srgb, var(--border) 78%, transparent);
+    border-radius: 12px;
+    background: color-mix(in srgb, var(--panel-muted) 55%, transparent);
+    padding: 10px 12px;
+}
+
 .permission-payload summary {
     color: var(--muted);
     cursor: pointer;
     font-size: 12px;
+    font-weight: 600;
+    list-style: none;
+}
+
+.permission-payload summary::-webkit-details-marker {
+    display: none;
 }
 
 .permission-payload .json {
-    margin-top: 8px;
+    margin-top: 10px;
+}
+
+.permission-actions {
+    position: relative;
+    z-index: 1;
+    display: flex;
+    justify-content: flex-end;
+    gap: 8px;
+    flex-wrap: wrap;
 }
 
 .inline-error {
@@ -2292,6 +2359,7 @@ textarea:focus-visible {
     overflow: auto;
     margin: 0;
     z-index: 20;
+    backdrop-filter: blur(18px) saturate(1.08);
 }
 
 .project-switcher {

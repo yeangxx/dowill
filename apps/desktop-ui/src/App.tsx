@@ -156,6 +156,7 @@ export function App({ api = defaultApi, listenRuntimeEvent }: AppProps) {
     visibleTimelineItems,
     visibleUserActivityView,
     visibleLiveRunView,
+    runtimeProjection,
     currentRunInProgress,
     visiblePendingPermission,
     activeProjectPath,
@@ -366,6 +367,7 @@ export function App({ api = defaultApi, listenRuntimeEvent }: AppProps) {
               chatScrollRef={chatScrollRef}
               onChatScroll={handleChatScroll}
               streamingText={streamingText}
+              runtimeProjection={runtimeProjection}
             />
           ) : (
             <div className="cockpit-workspace">{workspaceContent}</div>

@@ -8,6 +8,8 @@ import { Button, IconButton, Input, Textarea } from "../ui";
 import { ChatMessage } from "./ChatMessage";
 import { MessageBookmarks } from "./MessageBookmarks";
 import { StreamingText } from "./StreamingText";
+import { ChatTimeline } from "../../features/chat-runtime";
+import type { RuntimeProjectionState } from "../../features/chat-runtime";
 import type {
   AgentRunView,
   ErrorDiagnostic,
@@ -45,6 +47,7 @@ export function OverviewView({
   chatScrollRef,
   onChatScroll,
   streamingText,
+  runtimeProjection,
 }: {
   messages: SessionMessage[];
   runView: AgentRunView;
@@ -70,11 +73,15 @@ export function OverviewView({
   chatScrollRef: React.RefObject<HTMLDivElement | null>;
   onChatScroll: (event: React.UIEvent<HTMLDivElement>) => void;
   streamingText: string;
+  runtimeProjection: RuntimeProjectionState;
 }) {
   const [goal, setGoal] = useState("");
   const steps = plan?.steps ?? [];
   const activity = agentActivityCopy(runView);
   const overviewDetail = runOverviewDetail(runView, plan);
+  const summaryTitle = runSummaryTitle(runView, plan, activity.title);
+  const summaryEyebrow = runSummaryEyebrow(runView);
+  const summaryStatusLabel = runSummaryStatusLabel(runView);
   const recentActivity = (userActivityView.operations.length > 0
     ? userActivityView.operations
     : userActivityView.milestones)
@@ -108,6 +115,11 @@ export function OverviewView({
     : -1;
   const showStandaloneRunningProgress =
     showLiveRunCard && runningProgressMessageIndex < 0;
+  const showRunSummary =
+    messages.length > 0 ||
+    showStandaloneRunningProgress ||
+    Boolean(error) ||
+    runView.status === "cancelled";
 
   async function submitPlan(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -155,18 +167,28 @@ export function OverviewView({
     <div
       className={`codex-chat overview-shell ${hasMessageBookmarks ? "has-message-bookmarks" : ""}`}
     >
-      <details className="run-details">
-        <summary>
-          <span className={`run-status-dot run-status-${runView.status}`} />
-          <span className="run-summary-main">
-            <strong>{runView.title}</strong>
-            <small>{overviewDetail}</small>
-          </span>
-          <span className="run-summary-meta">
-            {steps.length} {t("tasks")} / {changedFiles.length} {t("files")}
-          </span>
-        </summary>
-        <section className="overview-board">
+      {showRunSummary ? (
+        <details className={`run-details run-details-${runView.status}`}>
+          <summary>
+            <span className="run-summary-avatar-wrap" aria-hidden="true">
+              <span className={`run-status-dot run-status-${runView.status}`} />
+              <span className={`run-summary-avatar ${runInProgress ? "is-breathing" : ""}`}>
+                D
+              </span>
+            </span>
+            <span className="run-summary-main">
+              <strong>{summaryTitle}</strong>
+            </span>
+            <span className="run-summary-side">
+              <span className={`run-summary-status run-summary-status-${runView.status}`}>
+                {summaryStatusLabel}
+              </span>
+              <span className="run-summary-meta">
+                {steps.length} {t("tasks")} / {changedFiles.length} {t("files")}
+              </span>
+            </span>
+          </summary>
+          <section className="overview-board">
           <Panel title={t("taskProgress")} className="progress-card">
             <TaskProgress
               runView={runView}
@@ -174,10 +196,16 @@ export function OverviewView({
               plan={plan}
             />
           </Panel>
-          <Panel title={t("currentStep")} className="overview-card">
+          <Panel title={t("currentStep")} className="overview-card current-step-card">
             <div className="current-heading">
-              <strong>{runView.phase?.label ?? activity.title}</strong>
-              <p>{overviewDetail}</p>
+              <div>
+                <span className="current-heading-eyebrow">{summaryEyebrow}</span>
+                <strong>{summaryTitle}</strong>
+                <p>{overviewDetail}</p>
+              </div>
+              <span className={`current-pill current-pill-${runView.status}`}>
+                {summaryStatusLabel}
+              </span>
             </div>
             {steps.length > 0 ? (
               <div className="subtask-list">
@@ -265,8 +293,12 @@ export function OverviewView({
               </div>
             )}
           </Panel>
-        </section>
-      </details>
+          <Panel title="Runtime timeline" className="overview-card">
+            <ChatTimeline runtime={runtimeProjection} />
+          </Panel>
+          </section>
+        </details>
+      ) : null}
 
       <div className="codex-chat-messages">
         {messages.length === 0 ? (
@@ -278,11 +310,7 @@ export function OverviewView({
             <div className="msg-thread-content">
               {threadStatus}
               <div className="codex-chat-empty">
-                <strong>{draftTask ? t("newTask") : t("agentReady")}</strong>
-                <span>{t("askOpenD")}</span>
-                <span className="muted" style={{ fontSize: 12 }}>
-                  {userActivityView.current.title || activity.title}
-                </span>
+                <strong>{t("newTask")}</strong>
               </div>
               {showStandaloneRunningProgress && (
                 <RunLiveCard run={liveRunView} />
@@ -425,6 +453,55 @@ function runOverviewDetail(runView: AgentRunView, plan?: TaskPlan) {
   }
 }
 
+function runSummaryTitle(
+  runView: AgentRunView,
+  plan: TaskPlan | undefined,
+  fallbackTitle: string,
+) {
+  if (runView.phase?.label) return runView.phase.label;
+  if (runView.status === "complete") return runView.title || t("agentComplete");
+  if (runView.status === "failed") return runView.title || t("agentNeedsAttention");
+  if (runView.status === "cancelled") return runView.title || t("agentStopped");
+  if (plan?.goal) return plan.goal;
+  return runView.title || fallbackTitle;
+}
+
+function runSummaryEyebrow(runView: AgentRunView) {
+  switch (runView.status) {
+    case "complete":
+      return t("agentComplete");
+    case "failed":
+      return t("agentNeedsAttention");
+    case "cancelled":
+      return t("agentStopped");
+    case "blocked":
+      return t("activityWaitingPermission");
+    case "planning":
+    case "running":
+      return t("agentWorking");
+    default:
+      return t("agentReady");
+  }
+}
+
+function runSummaryStatusLabel(runView: AgentRunView) {
+  switch (runView.status) {
+    case "complete":
+      return t("done");
+    case "failed":
+      return t("failed");
+    case "cancelled":
+      return t("agentStopped");
+    case "blocked":
+      return t("blocked");
+    case "planning":
+    case "running":
+      return t("running");
+    default:
+      return t("idle");
+  }
+}
+
 function agentActivityCopy(runView: AgentRunView) {
   if (runView.phase?.label) {
     return { title: runView.phase.label };
@@ -469,9 +546,14 @@ function isErrorDiagnostic(value: unknown): value is ErrorDiagnostic {
 
 function RunLiveCard({ run }: { run: LiveRunView }) {
   return (
-    <article className="content-card content-card-assistant content-card-running">
+    <article
+      className={`content-card content-card-assistant content-card-running ${run.active ? "is-active" : ""}`}
+    >
       <div className="content-card-header">
-        <div className="content-card-agent-avatar" aria-hidden="true">
+        <div
+          className={`content-card-agent-avatar ${run.active ? "is-breathing" : ""}`}
+          aria-hidden="true"
+        >
           D
         </div>
         <span className="content-card-agent-name">DoWill</span>
@@ -503,39 +585,79 @@ function RunLiveInline({ run }: { run: LiveRunView }) {
     .slice()
     .reverse();
   const showDetailsOpen = run.terminalStatus === "failed" || run.terminalStatus === "cancelled";
+  const activeTitle = runLiveActiveTitle(run, visibleActivities);
   const displayText = runLiveDisplayText(run, visibleActivities);
   return (
     <div className={`running-progress-inline ${run.active ? "is-active" : ""}`}>
       {visibleActivities.length > 0 ? (
         <details className="run-live-summary run-live-main-summary" open={showDetailsOpen}>
           <summary className="running-progress-main">
-            <span className="running-progress-title">{displayText}</span>
+            <span className="running-progress-copy">
+              <span className="running-progress-title">{activeTitle}</span>
+              <span className="running-progress-detail">{displayText}</span>
+            </span>
           </summary>
           <RunActivityList activities={visibleActivities} />
         </details>
       ) : (
-        <div className="running-progress-main">
-          <StreamingText text={displayText} />
+        <div className="running-progress-main running-progress-main-streaming">
+          <span className="running-progress-copy">
+            <span className="running-progress-title">{activeTitle}</span>
+            <span className="running-progress-detail">
+              <StreamingText text={displayText} />
+            </span>
+          </span>
         </div>
       )}
-      {!run.active && run.debugEvents.length > 0 ? (
-        <details className="run-live-debug">
-          <summary>{t("executionDetails")}</summary>
-          <div className="debug-timeline">
-            {run.debugEvents.slice().reverse().map((event, index) => (
-              <div key={`${event.id ?? event.type}-${index}`} className="debug-timeline-row">
-                <strong>{event.type}</strong>
-                <small>{safeRuntimeEventDetail(event)}</small>
-              </div>
-            ))}
-          </div>
-        </details>
-      ) : null}
     </div>
   );
 }
 
+function runLiveActiveTitle(run: LiveRunView, activities: LiveRunActivity[]) {
+  const terminal =
+    activities.find(
+      (activity) =>
+        activity.status === "failed" || activity.status === "cancelled" || activity.status === "blocked",
+    ) ?? activities[0];
+  if (run.terminalStatus === "failed") {
+    return terminal?.title?.trim()
+      ? `${t("agentNeedsAttention")} - ${terminal.title.trim()}`
+      : t("agentNeedsAttention");
+  }
+  if (run.terminalStatus === "cancelled") {
+    return terminal?.title?.trim()
+      ? `${t("agentStopped")} - ${terminal.title.trim()}`
+      : t("agentStopped");
+  }
+  if (run.terminalStatus === "blocked") {
+    return terminal?.title?.trim()
+      ? `${t("agentWaitingPermission")} - ${terminal.title.trim()}`
+      : t("agentWaitingPermission");
+  }
+  const current = activities.find((activity) => activity.status === "running") ?? activities[0];
+  if (current?.title?.trim()) {
+    return `${t("agentWorking")} - ${current.title.trim()}`;
+  }
+  if (run.summary?.trim()) {
+    return `${t("agentWorking")} - ${run.summary.trim()}`;
+  }
+  return run.active ? t("agentWorking") : t("runComplete");
+}
+
 function runLiveDisplayText(run: LiveRunView, activities: LiveRunActivity[]) {
+  const current =
+    run.terminalStatus === "failed" ||
+    run.terminalStatus === "cancelled" ||
+    run.terminalStatus === "blocked"
+      ? activities.find(
+          (activity) =>
+            activity.status === run.terminalStatus || activity.status === "failed" || activity.status === "cancelled",
+        ) ?? activities[0]
+      : activities.find((activity) => activity.status === "running") ?? activities[0];
+  const detail = current?.target?.trim() || current?.detail?.trim();
+  if (detail) {
+    return detail;
+  }
   const hasOperationalActivity = activities.some(
     (activity) =>
       activity.kind !== "request" &&

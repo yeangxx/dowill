@@ -2,9 +2,9 @@
 
 /* --- Content card base --- */
 .content-card {
-    padding: 16px 0;
+    padding: 12px 0;
     border-bottom: 1px solid color-mix(in srgb, var(--border) 50%, transparent);
-    max-width: min(860px, 100%);
+    max-width: min(980px, 100%);
     margin: 0 auto;
 }
 
@@ -22,8 +22,8 @@
     display: flex;
     align-items: center;
     gap: 8px;
-    margin-bottom: 10px;
-    min-height: 28px;
+    margin-bottom: 8px;
+    min-height: 26px;
 }
 
 .content-card-agent-avatar {
@@ -46,6 +46,13 @@
     color: var(--text);
 }
 
+.codex-chat .content-card-assistant .content-card-agent-name,
+.codex-chat .content-card-system .content-card-agent-name {
+    font-size: 12px;
+    font-weight: 600;
+    color: color-mix(in srgb, var(--text) 94%, var(--muted) 6%);
+}
+
 .content-card-header-spacer {
     flex: 1;
 }
@@ -53,9 +60,9 @@
 .content-card-body {
     min-width: 0;
     color: var(--text);
-    font-size: 15px;
-    line-height: 1.72;
-    max-width: 760px;
+    font-size: 14px;
+    line-height: 1.62;
+    max-width: 900px;
     word-break: break-word;
     overflow-wrap: anywhere;
 }
@@ -135,17 +142,22 @@
 }
 
 /* --- Streaming card --- */
-.content-card-streaming .content-card-agent-avatar {
-    animation: pulse-avatar 2s var(--ease-standard) infinite;
+.content-card-streaming .content-card-agent-avatar,
+.content-card-running.is-active .content-card-agent-avatar.is-breathing {
+    animation: pulse-avatar 2.2s ease-in-out infinite;
 }
 
 @keyframes pulse-avatar {
     0%,
     100% {
         opacity: 1;
+        transform: scale(1);
+        box-shadow: 0 0 0 0 color-mix(in srgb, var(--accent) 24%, transparent);
     }
     50% {
-        opacity: 0.6;
+        opacity: 0.88;
+        transform: scale(1.05);
+        box-shadow: 0 0 0 8px color-mix(in srgb, var(--accent) 10%, transparent);
     }
 }
 

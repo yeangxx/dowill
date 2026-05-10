@@ -22,10 +22,11 @@ export function PermissionDialog({
       }
       role="dialog"
       aria-label={t("permission")}
+      aria-modal="false"
     >
       <div className="permission-head">
-        <div>
-          <div className="label">{t("permission")}</div>
+        <div className="permission-copy">
+          <div className="permission-kicker">{t("permission")}</div>
           <h2>{review.action}</h2>
           {review.affected && (
             <p className="permission-target">{review.affected}</p>
@@ -45,13 +46,13 @@ export function PermissionDialog({
         <summary>{t("showTechnicalDetails")}</summary>
         <pre className="json">{JSON.stringify(review.payload, null, 2)}</pre>
       </details>
-      <div className="row">
+      <div className="permission-actions">
         <Button
           type="button"
-          variant="primary"
-          onClick={() => onRespond(true, false)}
+          variant="danger"
+          onClick={() => onRespond(false, false)}
         >
-          {t("allow")}
+          {t("deny")}
         </Button>
         <Button
           type="button"
@@ -62,10 +63,10 @@ export function PermissionDialog({
         </Button>
         <Button
           type="button"
-          variant="danger"
-          onClick={() => onRespond(false, false)}
+          variant="primary"
+          onClick={() => onRespond(true, false)}
         >
-          {t("deny")}
+          {t("allow")}
         </Button>
       </div>
     </div>

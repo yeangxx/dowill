@@ -40,7 +40,7 @@ use opend_protocol::{
 };
 use opend_session::{
     CheckpointTrigger, ConfiguredSessionStore, SessionEventDiagnostic, SessionEventLogRepair,
-    SessionEventQuery, StageAttachmentInput,
+    SessionEventQuery,
 };
 use opend_tools::{
     cleanup_expired_temporary_tools, BuiltInToolRegistry, GeneratedToolsPathValidator, GitService,
@@ -62,8 +62,9 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
-use crate::session_binding::{
-    collect_known_project_paths, resolve_session_binding_for_query, SessionBinding,
+use crate::{
+    runtime::{DesktopRunOrchestrator, DesktopRunOrchestratorDeps},
+    session_binding::{collect_known_project_paths, resolve_session_binding_for_query, SessionBinding},
 };
 
 pub const APP_NAME: &str = "OpenD";
@@ -2424,7 +2425,18 @@ impl DesktopState {
             run_lane_id,
             started_at,
         } = preflight;
+        let orchestrator = DesktopRunOrchestrator::new(DesktopRunOrchestratorDeps {
+            project_path: binding.project_path.clone(),
+            event_sink: self.inner.events.clone(),
+        });
+        let orchestrator_context = orchestrator.build_context(session_id.clone(), run_id.clone());
+        let orchestrator_command = orchestrator.build_command(&input);
+        let preflight_services = crate::runtime::PreflightServices {
+            session_store: binding.session_store.clone(),
+            config: binding.config.clone(),
+        };
         let preflight = async {
+            let _orchestrator_command = orchestrator_command;
             self.emit_agent_status(
                 &binding.session_store,
                 &run_id,
@@ -2461,19 +2473,10 @@ impl DesktopState {
                 None,
             )
             .await?;
-            let attachment_inputs = input
-                .attachments
-                .iter()
-                .map(|attachment| StageAttachmentInput {
-                    path: PathBuf::from(&attachment.path),
-                })
-                .collect::<Vec<_>>();
-            let attachments = binding.session_store.stage_attachments(
-                &session_id,
-                &binding.project_path,
-                &attachment_inputs,
-                binding.config.context.max_file_size,
-            )?;
+            let prepared_run = orchestrator
+                .prepare_run(&orchestrator_context, &input, &preflight_services)
+                .await?;
+            let attachments = prepared_run.attachments;
 
             self.emit_agent_status(
                 &binding.session_store,
@@ -2512,6 +2515,8 @@ impl DesktopState {
                 ))
                 .await?,
             );
+            let _prepared_model_name = prepared_run.model_name;
+            let _prepared_tool_count_hint = prepared_run.tool_count_hint;
 
             self.set_active_run_phase(&session_id, run_lane_id, AgentStatusPhase::RunStarting);
             self.emit_agent_status(
@@ -3023,11 +3028,12 @@ impl DesktopState {
         sequence: &mut u64,
         payload: EventPayload,
     ) -> Result<()> {
-        let event = RuntimeEvent::new(run_id.clone(), session_id.clone(), *sequence, payload);
-        *sequence += 1;
-        let event = redacted_event(event);
-        session_store.append_event(event.clone()).await?;
-        self.inner.events.publish(event).await?;
+        let pipeline = crate::runtime::RuntimeEventPipeline::new(
+            session_store.clone(),
+            self.inner.events.clone(),
+            redacted_event,
+        );
+        pipeline.emit(run_id, session_id, sequence, payload).await?;
         Ok(())
     }
 
@@ -4035,6 +4041,16 @@ impl EventTransport for DesktopEventTransport {
     async fn publish(&self, event: RuntimeEvent) -> CoreResult<()> {
         if let Some(app) = self.app.lock().unwrap().as_ref() {
             let _ = app.emit("opend://runtime-event", redacted_event(event));
+        }
+        Ok(())
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::runtime::RuntimeEventSink for DesktopEventTransport {
+    async fn publish(&self, event: RuntimeEvent) -> Result<()> {
+        if let Some(app) = self.app.lock().unwrap().as_ref() {
+            let _ = app.emit("opend://runtime-event", event);
         }
         Ok(())
     }
