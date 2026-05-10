@@ -489,14 +489,23 @@ function SessionPermissionFlyout({
             className="permission-card-main"
             onClick={() => item.sessionId && onResume(item.sessionId)}
           >
-            <span>{t("agentWaitingPermission")}</span>
-            <strong>{item.sessionTitle}</strong>
+            <span className="permission-card-kicker">{t("agentWaitingPermission")}</span>
+            <strong>{item.review?.action || item.sessionTitle}</strong>
             <small>{item.review?.affected || shortPath(item.projectPath)}</small>
           </Button>
           <div className="permission-card-actions">
             <Button
               type="button"
               variant="secondary"
+              size="sm"
+              className="permission-card-btn"
+              onClick={() => item.sessionId && onResume(item.sessionId)}
+            >
+              {t("session")}
+            </Button>
+            <Button
+              type="button"
+              variant="danger"
               size="sm"
               className="permission-card-btn"
               onClick={() => onRespond(item.requestId, false, false)}

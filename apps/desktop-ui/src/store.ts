@@ -110,6 +110,11 @@ export type WorkbenchAction =
   | { type: "set_error"; sessionId?: string; error: unknown }
   | { type: "runtime_event"; event: RuntimeEvent }
   | { type: "clear_permission"; sessionId?: string }
+  | {
+      type: "apply_authorization_level";
+      app: DesktopAppState;
+      authorizationLevel: AuthorizationLevel;
+    }
   | { type: "set_git_status"; sessionId?: string; gitStatus: GitStatus }
   | {
       type: "set_runtime_state";
@@ -266,6 +271,35 @@ function upsertGlobalPermission(
     });
   }
   return next;
+}
+
+function reconcilePermissionState(
+  state: WorkbenchState,
+  app: DesktopAppState,
+): WorkbenchState {
+  const nextGlobalPendingPermissions =
+    app.authorization_level === "full"
+      ? []
+      : state.globalPendingPermissions;
+  const nextSessionWorkspaces = Object.fromEntries(
+    Object.entries(state.sessionWorkspaces).map(([sessionId, workspace]) => [
+      sessionId,
+      {
+        ...workspace,
+        pendingPermission:
+          app.authorization_level === "full"
+            ? undefined
+            : findUnresolvedPermission(workspace.timeline, app.authorization_level),
+      },
+    ]),
+  );
+  return {
+    ...state,
+    app,
+    selectedSessionId: state.selectedSessionId ?? app.current_session_id,
+    globalPendingPermissions: nextGlobalPendingPermissions,
+    sessionWorkspaces: nextSessionWorkspaces,
+  };
 }
 
 function workspaceFromSnapshot(
@@ -456,12 +490,7 @@ export function workbenchReducer(
       return next;
     }
     case "set_app":
-      return {
-        ...state,
-        app: action.app,
-        selectedSessionId:
-          state.selectedSessionId ?? action.app.current_session_id,
-      };
+      return reconcilePermissionState(state, action.app);
     case "set_sessions":
       return { ...state, sessions: action.sessions };
     case "set_selected_session":
@@ -592,6 +621,12 @@ export function workbenchReducer(
         ),
       };
     }
+    case "apply_authorization_level": {
+      return reconcilePermissionState(state, {
+        ...action.app,
+        authorization_level: action.authorizationLevel,
+      });
+    }
     case "set_git_status": {
       const sessionId = normalizeSessionId(state, action.sessionId);
       return assignWorkspace(state, sessionId, {
@@ -600,12 +635,7 @@ export function workbenchReducer(
       });
     }
     case "set_runtime_state": {
-      let next: WorkbenchState = {
-        ...state,
-        app: action.app,
-        selectedSessionId:
-          state.selectedSessionId ?? action.app.current_session_id,
-      };
+      let next = reconcilePermissionState(state, action.app);
       if (action.snapshot?.session_id) {
         next = assignWorkspace(
           next,

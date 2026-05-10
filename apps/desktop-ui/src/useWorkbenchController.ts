@@ -28,6 +28,7 @@ import {
   latestRunActivityEvents,
   mergeAssistantTurns,
 } from "./runView";
+import { buildRuntimeProjection } from "./features/chat-runtime";
 import { formatError } from "./views";
 import type {
   AgentRunStatus,
@@ -614,6 +615,10 @@ export function useWorkbenchController({
     Boolean(currentWorkspace.pendingPermission);
   const interactionBusy =
     state.busy || submittingMessage || sessionHasActiveRun;
+  const runtimeProjection = useMemo(
+    () => buildRuntimeProjection(currentWorkspace.timeline),
+    [currentWorkspace.timeline],
+  );
   const timelineItems = useMemo(
     () => deriveDebugTimeline(currentWorkspace.timeline),
     [currentWorkspace.timeline, locale],
@@ -1540,12 +1545,48 @@ export function useWorkbenchController({
   }
 
   async function saveAuthorizationLevel(level: AuthorizationLevel) {
+    const sessionId = selectedSessionId;
+    const currentState = stateRef.current;
+    const workspace = sessionId
+      ? currentState.sessionWorkspaces[sessionId] ?? emptyWorkspace()
+      : emptyWorkspace();
+    const sessionPendingRequestIds = sessionId
+      ? currentState.globalPendingPermissions
+          .filter((item) => item.sessionId === sessionId)
+          .map((item) => item.requestId)
+      : [];
+    const timelinePendingRequestIds = workspace.timeline
+      .filter((event) => event.type === "permission_request")
+      .map((event) => eventRequestId(event))
+      .filter((id): id is string => Boolean(id));
+    const pendingRequestIds = Array.from(
+      new Set([
+        ...sessionPendingRequestIds,
+        ...timelinePendingRequestIds,
+        ((workspace.pendingPermission?.payload as { id?: string } | undefined)?.id ?? ""),
+      ].filter(Boolean)),
+    );
     setAuthorizationDraft(level);
+    if (state.app) {
+      dispatch({
+        type: "apply_authorization_level",
+        app: state.app,
+        authorizationLevel: level,
+      });
+    }
     await runAction(async () => {
-      const app = await api.updateSettings(undefined, level, selectedSessionId);
+      const app = await api.updateSettings(undefined, level, sessionId);
       dispatch({ type: "set_app", app });
       setPermissionDraft(app.permission_mode);
       setAuthorizationDraft(app.authorization_level);
+      if (level === "full" && pendingRequestIds.length > 0) {
+        await Promise.all(
+          pendingRequestIds.map((requestId) =>
+            api.respondPermission(requestId, true, false).catch(() => undefined)
+          ),
+        );
+        await refreshRuntimeState(sessionId);
+      }
     });
   }
 
@@ -2438,6 +2479,7 @@ export function useWorkbenchController({
     visibleTimelineItems,
     visibleUserActivityView,
     visibleLiveRunView,
+    runtimeProjection,
     currentRunInProgress,
     visiblePendingPermission,
     activeProjectPath,
