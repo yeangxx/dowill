@@ -309,6 +309,11 @@ impl DesktopState {
         binding: &SessionBinding,
         session_id: &SessionId,
     ) -> Arc<dyn PermissionEngine> {
+        self.inner.permission_hub.set_session_policy(
+            session_id.as_str(),
+            binding.config.permissions.mode,
+            binding.config.permissions.authorization_level,
+        );
         Arc::new(DesktopPermissionEngine::for_session(
             self.inner.permission_hub.clone(),
             session_id.as_str().to_owned(),
@@ -3102,7 +3107,15 @@ impl DesktopState {
             persist_project_config(&binding.project_path, &input)?;
         }
         self.refresh_binding_after_config_write(target_session_id.as_ref(), &binding.project_path)?;
-        self.snapshot_for_session(session_query)
+        let snapshot = self.snapshot_for_session(session_query)?;
+        if let Some(session_id) = target_session_id.as_ref() {
+            self.inner.permission_hub.set_session_policy(
+                session_id.as_str(),
+                snapshot.permission_mode,
+                snapshot.authorization_level,
+            );
+        }
+        Ok(snapshot)
     }
 
     fn provider_settings(
@@ -4060,6 +4073,13 @@ struct DesktopPermissionHub {
     pending: Arc<Mutex<HashMap<String, PendingPermission>>>,
     early_responses: Arc<Mutex<HashMap<String, PermissionResponse>>>,
     session_allow: Mutex<HashMap<String, Arc<Mutex<HashSet<String>>>>>,
+    session_policy: Mutex<HashMap<String, SessionPermissionPolicy>>,
+}
+
+#[derive(Clone, Copy)]
+struct SessionPermissionPolicy {
+    mode: PermissionMode,
+    authorization_level: AuthorizationLevel,
 }
 
 struct PendingPermission {
@@ -4079,6 +4099,7 @@ impl DesktopPermissionHub {
             pending: Arc::new(Mutex::new(HashMap::new())),
             early_responses: Arc::new(Mutex::new(HashMap::new())),
             session_allow: Mutex::new(HashMap::new()),
+            session_policy: Mutex::new(HashMap::new()),
         }
     }
 
@@ -4087,6 +4108,38 @@ impl DesktopPermissionHub {
         all.entry(session_id.to_owned())
             .or_insert_with(|| Arc::new(Mutex::new(HashSet::new())))
             .clone()
+    }
+
+    fn set_session_policy(
+        &self,
+        session_id: &str,
+        mode: PermissionMode,
+        authorization_level: AuthorizationLevel,
+    ) {
+        self.session_policy.lock().unwrap().insert(
+            session_id.to_owned(),
+            SessionPermissionPolicy {
+                mode,
+                authorization_level,
+            },
+        );
+    }
+
+    fn session_policy_for(
+        &self,
+        session_id: &str,
+        fallback_mode: PermissionMode,
+        fallback_authorization_level: AuthorizationLevel,
+    ) -> SessionPermissionPolicy {
+        self.session_policy
+            .lock()
+            .unwrap()
+            .get(session_id)
+            .copied()
+            .unwrap_or(SessionPermissionPolicy {
+                mode: fallback_mode,
+                authorization_level: fallback_authorization_level,
+            })
     }
 
     fn respond(&self, request_id: &str, allow: bool, always_allow_session: bool) -> Result<()> {
@@ -4170,6 +4223,14 @@ struct DesktopPermissionEngine {
 }
 
 impl DesktopPermissionEngine {
+    fn current_policy(&self) -> SessionPermissionPolicy {
+        self.hub.session_policy_for(
+            &self.session_id,
+            self.mode,
+            self.authorization_level,
+        )
+    }
+
     #[cfg(test)]
     fn new(
         mode: PermissionMode,
@@ -4256,8 +4317,9 @@ impl DesktopPermissionEngine {
 impl PermissionEngine for DesktopPermissionEngine {
     fn needs_user_prompt(&self, request: &PermissionRequest) -> bool {
         let request = self.augment_request(request.clone());
-        let mode = self.mode;
-        let authorization_level = self.authorization_level;
+        let policy = self.current_policy();
+        let mode = policy.mode;
+        let authorization_level = policy.authorization_level;
         if authorization_level == AuthorizationLevel::Full {
             return false;
         }
@@ -4295,8 +4357,9 @@ impl PermissionEngine for DesktopPermissionEngine {
 
     async fn check(&self, request: PermissionRequest) -> PermissionResolution {
         let request = self.augment_request(request);
-        let mode = self.mode;
-        let authorization_level = self.authorization_level;
+        let policy = self.current_policy();
+        let mode = policy.mode;
+        let authorization_level = policy.authorization_level;
         if let Some(matched) = evaluate_permission_rules(&request, &self.rules, chrono::Utc::now())
         {
             return PermissionResolution::new(matched.decision)
@@ -7420,6 +7483,34 @@ model:
     /// Mode controls what is auto-approved, never what is auto-denied.
     /// Dangerous requests in Auto mode and write requests in Plan mode
     /// must block until the user responds — they must not be silently denied.
+    #[tokio::test]
+    async fn permission_engine_uses_latest_session_policy_mid_run() {
+        let hub = Arc::new(DesktopPermissionHub::new());
+        let engine = DesktopPermissionEngine::for_session(
+            hub.clone(),
+            "test-session",
+            ".",
+            PermissionMode::Ask,
+            AuthorizationLevel::Strict,
+            Vec::new(),
+            Vec::new(),
+        );
+        let request = permission_test_request("request-live-policy", "src/lib.rs");
+
+        assert!(engine.needs_user_prompt(&request));
+
+        hub.set_session_policy(
+            "test-session",
+            PermissionMode::Ask,
+            AuthorizationLevel::Full,
+        );
+
+        assert!(!engine.needs_user_prompt(&request));
+        let resolution = engine.check(request).await;
+        assert_eq!(resolution.decision, PermissionDecision::Allow);
+        assert_eq!(resolution.scope, PermissionRuleScope::Global);
+    }
+
     #[tokio::test]
     async fn desktop_permission_modes_respect_risk() {
         // Plan mode: reads are auto-approved without prompting.

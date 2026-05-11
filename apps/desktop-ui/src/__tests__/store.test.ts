@@ -316,6 +316,50 @@ describe("workbench state", () => {
     expect(state.sessionWorkspaces["session-1"]?.pendingPermission).toBeUndefined();
   });
 
+  it("does not keep showing new permission prompts after switching authorization_level to full", () => {
+    const app = {
+      app_name: "OpenD",
+      app_version: "0.1.0",
+      app_identifier: "com.opend",
+      project_path: "/tmp/project",
+      permission_mode: "ask",
+      authorization_level: "auto",
+      model: "test",
+      logs_dir: "/tmp/logs",
+      crash_dir: "/tmp/crash",
+    } as any;
+    const request: RuntimeEvent = {
+      type: "permission_request",
+      session_id: "session-1",
+      payload: { id: "perm-2", action: "write", risk: "write" },
+    };
+
+    const base = workbenchReducer(createInitialState("light"), {
+      type: "bootstrap",
+      app,
+      snapshot: {
+        session_id: "session-1",
+        messages: [],
+        checkpoints: [],
+        events: [],
+      },
+      sessions: [],
+      files: [],
+    });
+    const full = workbenchReducer(base, {
+      type: "apply_authorization_level",
+      app,
+      authorizationLevel: "full",
+    });
+    const next = workbenchReducer(full, {
+      type: "runtime_event",
+      sessionId: "session-1",
+      event: request,
+    });
+
+    expect(next.sessionWorkspaces["session-1"]?.pendingPermission).toBeUndefined();
+  });
+
   it("restores stale permission prompts when authorization_level is not full", () => {
     const request: RuntimeEvent = {
       type: "permission_request",
