@@ -9,7 +9,10 @@ import { ChatMessage } from "./ChatMessage";
 import { MessageBookmarks } from "./MessageBookmarks";
 import { StreamingText } from "./StreamingText";
 import { ChatTimeline } from "../../features/chat-runtime";
-import type { RuntimeProjectionState } from "../../features/chat-runtime";
+import type {
+  RuntimeProjectionState,
+  RuntimeRunDiagnostics,
+} from "../../features/chat-runtime";
 import type {
   AgentRunView,
   AuthorizationLevel,
@@ -20,6 +23,10 @@ import type {
   TaskPlan,
   LiveRunActivity,
   LiveRunView,
+  RunApprovalItem,
+  RunFinalConclusion,
+  RunOperationItem,
+  RunPresentationItemStatus,
   UserActivityView,
 } from "../../types";
 
@@ -49,6 +56,7 @@ export function OverviewView({
   onChatScroll,
   streamingText,
   runtimeProjection,
+  runtimeDiagnostics,
   authorizationLevel,
 }: {
   messages: SessionMessage[];
@@ -76,13 +84,13 @@ export function OverviewView({
   onChatScroll: (event: React.UIEvent<HTMLDivElement>) => void;
   streamingText: string;
   runtimeProjection: RuntimeProjectionState;
+  runtimeDiagnostics?: RuntimeRunDiagnostics;
   authorizationLevel?: AuthorizationLevel;
 }) {
   const [goal, setGoal] = useState("");
   const steps = plan?.steps ?? [];
-  const activity = agentActivityCopy(runView);
   const overviewDetail = runOverviewDetail(runView, plan);
-  const summaryTitle = runSummaryTitle(runView, plan, activity.title);
+  const summaryTitle = runSummaryTitle(runView, plan);
   const summaryEyebrow = runSummaryEyebrow(runView);
   const summaryStatusLabel = runSummaryStatusLabel(runView);
   const recentActivity = (userActivityView.operations.length > 0
@@ -102,12 +110,23 @@ export function OverviewView({
   const hasMessageBookmarks = userMessageIndexes.length > 1;
   const canSubmit =
     composerValue.trim().length > 0 || pendingAttachments.length > 0;
+  const liveRunHasReviewableProgress =
+    (liveRunView.presentation?.operationItems.length ?? 0) > 0 ||
+    (liveRunView.presentation?.approvalItems.length ?? 0) > 0 ||
+    liveRunView.terminalStatus === "failed" ||
+    liveRunView.terminalStatus === "cancelled" ||
+    liveRunView.terminalStatus === "blocked";
+  const shouldRetainLiveRunCard =
+    Boolean(liveRunView.presentation?.retained) &&
+    liveRunHasReviewableProgress;
   const showLiveRunCard =
     (liveRunView.active ||
+      shouldRetainLiveRunCard ||
       liveRunView.terminalStatus === "failed" ||
       liveRunView.terminalStatus === "cancelled" ||
       runInProgress) &&
     (
+      Boolean(liveRunView.presentation) ||
       liveRunView.activities.length > 0 ||
       liveRunView.assistantDraft.trim().length > 0 ||
       liveRunView.summary.trim().length > 0 ||
@@ -122,6 +141,7 @@ export function OverviewView({
     messages.length > 0 ||
     showStandaloneRunningProgress ||
     Boolean(error) ||
+    runView.status === "idle" ||
     runView.status === "cancelled";
 
   async function submitPlan(event: React.FormEvent<HTMLFormElement>) {
@@ -264,6 +284,7 @@ export function OverviewView({
           <Panel title={t("executionDetails")} className="overview-card">
             <details className="technical-details">
               <summary>{t("showTechnicalDetails")}</summary>
+              <RunDiagnosticsView diagnostics={runtimeDiagnostics} />
               {timelineItems.length === 0 ? (
                 <div className="muted">{t("empty")}</div>
               ) : (
@@ -442,7 +463,6 @@ function formatBytes(bytes: number) {
 }
 
 function runOverviewDetail(runView: AgentRunView, plan?: TaskPlan) {
-  if (runView.phase?.detail) return runView.phase.detail;
   if (plan?.goal) return plan.goal;
   switch (runView.status) {
     case "failed":
@@ -459,14 +479,12 @@ function runOverviewDetail(runView: AgentRunView, plan?: TaskPlan) {
 function runSummaryTitle(
   runView: AgentRunView,
   plan: TaskPlan | undefined,
-  fallbackTitle: string,
 ) {
-  if (runView.phase?.label) return runView.phase.label;
   if (runView.status === "complete") return runView.title || t("agentComplete");
   if (runView.status === "failed") return runView.title || t("agentNeedsAttention");
   if (runView.status === "cancelled") return runView.title || t("agentStopped");
   if (plan?.goal) return plan.goal;
-  return runView.title || fallbackTitle;
+  return runView.title || t("agentWorking");
 }
 
 function runSummaryEyebrow(runView: AgentRunView) {
@@ -505,22 +523,6 @@ function runSummaryStatusLabel(runView: AgentRunView) {
   }
 }
 
-function agentActivityCopy(runView: AgentRunView) {
-  if (runView.phase?.label) {
-    return { title: runView.phase.label };
-  }
-  switch (runView.status) {
-    case "failed":
-      return { title: t("agentNeedsAttention") };
-    case "cancelled":
-      return { title: t("agentStopped") };
-    case "complete":
-      return { title: t("agentComplete") };
-    default:
-      return { title: t("agentReady") };
-  }
-}
-
 function ErrorDiagnosticView({ diagnostic }: { diagnostic: ErrorDiagnostic }) {
   return (
     <div className="error-diagnostic">
@@ -535,6 +537,101 @@ function ErrorDiagnosticView({ diagnostic }: { diagnostic: ErrorDiagnostic }) {
       </div>
     </div>
   );
+}
+
+function RunDiagnosticsView({
+  diagnostics,
+}: {
+  diagnostics?: RuntimeRunDiagnostics;
+}) {
+  if (!diagnostics) return null;
+
+  const rows = [
+    ["Trace", diagnostics.traceId],
+    ["Status", diagnostics.status],
+    ["Failure stage", diagnostics.failureStage],
+    ["Error code", diagnostics.errorCode],
+    ["Error source", diagnostics.errorSource],
+    ["Message", diagnostics.errorMessage],
+    ["Recoverable", diagnostics.recoverable ? "true" : "false"],
+    ["Last tool", runtimeToolDetail(diagnostics.lastTool)],
+    ["Permission", runtimePermissionDetail(diagnostics.lastPermission)],
+    ["Stage time", runtimeStageDurationDetail(diagnostics)],
+  ].filter(([, value]) => value);
+
+  if (rows.length === 0 && diagnostics.recentEvidence.length === 0) {
+    return null;
+  }
+
+  return (
+    <div className="runtime-diagnostics">
+      {rows.length > 0 ? (
+        <dl className="runtime-diagnostic-grid">
+          {rows.map(([label, value]) => (
+            <Fragment key={label}>
+              <dt>{label}</dt>
+              <dd>{value}</dd>
+            </Fragment>
+          ))}
+        </dl>
+      ) : null}
+      {diagnostics.recentEvidence.length > 0 ? (
+        <div className="runtime-diagnostic-evidence">
+          {diagnostics.recentEvidence.slice(0, 4).map((item) => (
+            <div key={item.eventId} className="debug-timeline-row">
+              <strong>{item.title}</strong>
+              <small>
+                {[item.type, item.stage, item.status, item.detail]
+                  .filter(Boolean)
+                  .join(" - ")}
+              </small>
+            </div>
+          ))}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function runtimeToolDetail(
+  tool: RuntimeRunDiagnostics["lastTool"],
+): string | undefined {
+  if (!tool) return undefined;
+  return [
+    tool.name,
+    tool.status,
+    tool.target,
+    tool.error,
+    tool.durationMs !== undefined ? `${tool.durationMs} ms` : "",
+  ]
+    .filter(Boolean)
+    .join(" - ");
+}
+
+function runtimePermissionDetail(
+  permission: RuntimeRunDiagnostics["lastPermission"],
+): string | undefined {
+  if (!permission) return undefined;
+  return [
+    permission.status,
+    permission.action,
+    permission.risk,
+    permission.policy,
+    permission.reason,
+    permission.affected,
+  ]
+    .filter(Boolean)
+    .join(" - ");
+}
+
+function runtimeStageDurationDetail(
+  diagnostics: RuntimeRunDiagnostics,
+): string | undefined {
+  const latest = diagnostics.stageDurations.at(-1);
+  if (!latest) return undefined;
+  return [latest.stage, `${latest.durationMs} ms`, latest.status]
+    .filter(Boolean)
+    .join(" - ");
 }
 
 function isErrorDiagnostic(value: unknown): value is ErrorDiagnostic {
@@ -583,6 +680,44 @@ function lastAssistantMessageIndexAfterLatestUser(messages: SessionMessage[]) {
 }
 
 function RunLiveInline({ run, authorizationLevel }: { run: LiveRunView; authorizationLevel?: AuthorizationLevel }) {
+  const presentation = run.presentation;
+  const operationItems = presentation?.operationItems ?? [];
+  const approvalItems = authorizationLevel === "full"
+    ? []
+    : presentation?.approvalItems ?? [];
+  const hasPresentationRows =
+    operationItems.length > 0 ||
+    approvalItems.length > 0 ||
+    Boolean(presentation?.finalConclusion);
+  if (presentation && hasPresentationRows) {
+    const summary = presentation.summaryBar;
+    const showDetailsOpen = run.terminalStatus === "failed" || run.terminalStatus === "cancelled" || run.terminalStatus === "blocked";
+    return (
+      <div className={`running-progress-inline ${run.active ? "is-active" : ""}`}>
+        <details
+          className="run-live-summary run-live-main-summary"
+          {...(showDetailsOpen ? { open: true } : {})}
+        >
+          <summary className="running-progress-main">
+            <span className="running-progress-copy">
+              <span className="running-progress-title">{summaryTitleForPresentation(run, summary.title)}</span>
+              {summary.detail ? (
+                <span className="running-progress-detail">
+                  {[summary.detail, presentationCountText(summary.count)].filter(Boolean).join(" - ")}
+                </span>
+              ) : null}
+            </span>
+          </summary>
+          <RunPresentationDetails
+            operations={operationItems}
+            approvals={approvalItems}
+            finalConclusion={presentation.finalConclusion}
+          />
+        </details>
+      </div>
+    );
+  }
+
   const visibleActivities = run.activities
     .filter((item) => item.visibility !== "debug")
     .filter((item) => !(authorizationLevel === "full" && item.kind === "permission"))
@@ -623,6 +758,18 @@ function RunLiveInline({ run, authorizationLevel }: { run: LiveRunView; authoriz
       )}
     </div>
   );
+}
+
+function summaryTitleForPresentation(run: LiveRunView, title: string) {
+  if (run.terminalStatus === "failed") return `${t("agentNeedsAttention")} - ${title}`;
+  if (run.terminalStatus === "cancelled") return `${t("agentStopped")} - ${title}`;
+  if (run.terminalStatus === "blocked") return `${t("agentWaitingPermission")} - ${title}`;
+  if (run.active) return `${t("agentWorking")} - ${title}`;
+  return title || t("runComplete");
+}
+
+function presentationCountText(count: number) {
+  return count > 0 ? `${count} ${t("actions")}` : "";
 }
 
 function runLiveActiveTitle(run: LiveRunView, activities: LiveRunActivity[]) {
@@ -727,6 +874,126 @@ function liveActivityCountText(activities: LiveRunActivity[]) {
   const completed = operational.filter((activity) => activity.status === "succeeded").length;
   const count = completed > 0 ? completed : operational.length;
   return count > 0 ? `${count} ${t("actions")}` : "";
+}
+
+function RunPresentationDetails({
+  operations,
+  approvals,
+  finalConclusion,
+}: {
+  operations: RunOperationItem[];
+  approvals: RunApprovalItem[];
+  finalConclusion?: RunFinalConclusion;
+}) {
+  return (
+    <div className="running-presentation-list" aria-label={t("activityTimeline")}>
+      {operations.length > 0 ? (
+        <RunPresentationGroup label={t("actions")}>
+          {operations.map((item) => (
+            <RunPresentationRow
+              key={item.id}
+              title={item.title}
+              target={item.target}
+              detail={item.detail}
+              status={item.status}
+              kind={item.kind}
+            />
+          ))}
+        </RunPresentationGroup>
+      ) : null}
+      {approvals.length > 0 ? (
+        <RunPresentationGroup label={t("permission")}>
+          {approvals.map((item) => (
+            <RunPresentationRow
+              key={item.id}
+              title={item.title}
+              target={item.target}
+              detail={item.detail}
+              status={item.status}
+              kind="permission"
+            />
+          ))}
+        </RunPresentationGroup>
+      ) : null}
+      {finalConclusion ? (
+        <RunPresentationGroup label={t("finalResult")}>
+          <RunPresentationRow
+            title={conclusionTitle(finalConclusion)}
+            target={finalConclusion.text}
+            detail=""
+            status={conclusionRowStatus(finalConclusion.type)}
+            kind="final_response"
+          />
+        </RunPresentationGroup>
+      ) : null}
+    </div>
+  );
+}
+
+function RunPresentationGroup({
+  label,
+  children,
+}: {
+  label: string;
+  children: React.ReactNode;
+}) {
+  return (
+    <section className="running-presentation-group">
+      <div className="running-presentation-group-label">{label}</div>
+      <div className="running-operation-list">{children}</div>
+    </section>
+  );
+}
+
+function RunPresentationRow({
+  title,
+  target,
+  detail,
+  status,
+  kind,
+}: {
+  title: string;
+  target: string;
+  detail: string;
+  status: RunPresentationItemStatus;
+  kind: string;
+}) {
+  return (
+    <div className={`running-operation-row ${status} ${status === "done" ? "done" : ""}`}>
+      <span
+        className="running-operation-dot"
+        data-kind={kind}
+        aria-hidden="true"
+      />
+      <span className="running-operation-text">
+        <strong>{title}</strong>
+        <small title={target}>{[target, detail].filter(Boolean).join(" - ")}</small>
+      </span>
+      <span className={`running-operation-badge ${status}`}>
+        {presentationStatusLabel(status)}
+      </span>
+    </div>
+  );
+}
+
+function conclusionTitle(conclusion: RunFinalConclusion) {
+  if (conclusion.type === "success") return t("runComplete");
+  if (conclusion.type === "cancelled") return t("agentStopped");
+  if (conclusion.type === "blocked") return t("blocked");
+  return t("failed");
+}
+
+function conclusionRowStatus(type: RunFinalConclusion["type"]): RunPresentationItemStatus {
+  if (type === "success") return "done";
+  if (type === "blocked") return "blocked";
+  return "failed";
+}
+
+function presentationStatusLabel(status: RunPresentationItemStatus) {
+  if (status === "running") return t("running");
+  if (status === "done") return t("done");
+  if (status === "blocked") return t("blocked");
+  return t("failed");
 }
 
 function specificRunText(value?: string) {

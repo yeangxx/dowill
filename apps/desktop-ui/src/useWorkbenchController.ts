@@ -20,15 +20,15 @@ import {
   workbenchReducer,
 } from "./store";
 import {
-  deriveAgentRunView,
-  deriveDebugTimeline,
-  deriveLiveRunView,
-  derivePermissionReview,
-  deriveUserActivityView,
   latestRunActivityEvents,
   mergeAssistantTurns,
 } from "./runView";
-import { buildRuntimeProjection } from "./features/chat-runtime";
+import {
+  buildRuntimeProjection,
+  selectPendingPermission,
+  selectPermissionReview,
+  selectRuntimeProjectionView,
+} from "./features/chat-runtime";
 import { formatError } from "./views";
 import type {
   AgentRunStatus,
@@ -267,18 +267,17 @@ function mergeSessionsByProject(
 }
 
 function sessionRunStatus(workspace: ReturnType<typeof emptyWorkspace>): AgentRunStatus {
-  if (workspace.pendingPermission) {
+  const projection = buildRuntimeProjection(workspace.timeline);
+  if (selectPendingPermission(projection)) {
     return "blocked";
   }
   if (workspace.runActive) {
     return "running";
   }
-  const view = deriveAgentRunView({
+  const view = selectRuntimeProjectionView(projection, {
     messages: workspace.messages,
-    timeline: workspace.timeline,
     plan: workspace.plan,
-    pendingPermission: workspace.pendingPermission,
-  });
+  }).agentRunView;
   return view.status;
 }
 
@@ -455,6 +454,8 @@ function appRunMatchesSession(
 const PROJECT_SESSION_REFRESH_TIMEOUT_MS = 12_000;
 const BOOTSTRAP_TIMEOUT_MS = 12_000;
 const SNAPSHOT_TIMEOUT_MS = 12_000;
+const SESSION_HISTORY_EVENT_TAIL = 500;
+const PROJECT_WORKSPACE_ID = "__project__";
 const PROVIDER_SETTINGS_TIMEOUT_MS = 8_000;
 const GIT_STATUS_TIMEOUT_MS = 8_000;
 const ACTION_TIMEOUT_MS = 20_000;
@@ -587,22 +588,14 @@ export function useWorkbenchController({
   const chatStickToBottomRef = useRef(true);
   const selectedSessionId =
     state.selectedSessionId ?? state.app?.current_session_id;
+  const activeWorkspaceId =
+    selectedSessionId ?? (state.app?.project_path ? PROJECT_WORKSPACE_ID : undefined);
   const currentWorkspace =
-    (selectedSessionId && state.sessionWorkspaces[selectedSessionId]) ||
+    (activeWorkspaceId && state.sessionWorkspaces[activeWorkspaceId]) ||
     emptyWorkspace();
   const composerValue = currentWorkspace.composerDraft;
   const pendingAttachments = currentWorkspace.pendingAttachments;
   const streamingText = currentWorkspace.streamingText;
-  const runView = useMemo(
-    () =>
-      deriveAgentRunView({
-        messages: currentWorkspace.messages,
-        timeline: currentWorkspace.timeline,
-        plan: currentWorkspace.plan,
-        pendingPermission: currentWorkspace.pendingPermission,
-      }),
-    [currentWorkspace, locale],
-  );
   const backendRunInCurrentSession = state.app
     ? appRunMatchesSession(
         state.app,
@@ -615,41 +608,40 @@ export function useWorkbenchController({
     Boolean(currentWorkspace.pendingPermission);
   const interactionBusy =
     state.busy || submittingMessage || sessionHasActiveRun;
-  const runtimeProjection = useMemo(
-    () => buildRuntimeProjection(currentWorkspace.timeline),
-    [currentWorkspace.timeline],
-  );
-  const timelineItems = useMemo(
-    () => deriveDebugTimeline(currentWorkspace.timeline),
-    [currentWorkspace.timeline, locale],
-  );
-  const userActivityView = useMemo(
-    () => deriveUserActivityView(currentWorkspace.timeline),
-    [currentWorkspace.timeline, locale],
-  );
   const currentRunInProgress =
     backendRunInCurrentSession ||
     currentWorkspace.runActive ||
     Boolean(currentWorkspace.pendingPermission);
-  const liveRunView = useMemo(
-    () => deriveLiveRunView({
-      events: currentWorkspace.timeline,
-      messages: currentWorkspace.messages,
-      liveRuns: currentWorkspace.liveRuns,
-      activeRunId: currentWorkspace.activeRunId,
-      runActive: currentRunInProgress,
-    }),
+  const runtimeProjection = useMemo(
+    () => buildRuntimeProjection(currentWorkspace.timeline),
+    [currentWorkspace.timeline],
+  );
+  const runtimeProjectionView = useMemo(
+    () =>
+      selectRuntimeProjectionView(runtimeProjection, {
+        messages: currentWorkspace.messages,
+        plan: currentWorkspace.plan,
+        authorizationLevel: state.app?.authorization_level ?? authorizationDraft,
+        pendingPermission: currentWorkspace.pendingPermission,
+        liveRuns: currentWorkspace.liveRuns,
+        activeRunId: currentWorkspace.activeRunId,
+        runActive: currentRunInProgress,
+      }),
     [
-      currentWorkspace.timeline,
+      runtimeProjection,
       currentWorkspace.messages,
+      currentWorkspace.plan,
+      currentWorkspace.pendingPermission,
       currentWorkspace.liveRuns,
       currentWorkspace.activeRunId,
       currentRunInProgress,
+      state.app?.authorization_level,
+      authorizationDraft,
       locale,
     ],
   );
-  const emptyRunView = useMemo(
-    () => deriveAgentRunView({ messages: [], timeline: [] }),
+  const emptyRuntimeProjectionView = useMemo(
+    () => selectRuntimeProjectionView(buildRuntimeProjection([]), { messages: [] }),
     [locale],
   );
   const visibleMessages = useMemo(() => {
@@ -689,18 +681,25 @@ export function useWorkbenchController({
     currentWorkspace.timeline,
     currentRunInProgress,
   ]);
-  const visibleRunView = draftTask ? emptyRunView : runView;
+  const visibleRunView = draftTask
+    ? emptyRuntimeProjectionView.agentRunView
+    : runtimeProjectionView.agentRunView;
   const visiblePlan = draftTask ? undefined : currentWorkspace.plan;
-  const visibleTimelineItems = draftTask ? [] : timelineItems;
+  const visibleTimelineItems = draftTask
+    ? []
+    : runtimeProjectionView.debugTimeline;
   const visibleUserActivityView = draftTask
-    ? deriveUserActivityView([])
-    : userActivityView;
+    ? emptyRuntimeProjectionView.userActivityView
+    : runtimeProjectionView.userActivityView;
   const visibleLiveRunView = draftTask
-    ? deriveLiveRunView({ events: [], messages: [] })
-    : liveRunView;
+    ? emptyRuntimeProjectionView.liveRunView
+    : runtimeProjectionView.liveRunView;
   const visiblePendingPermission = draftTask
     ? undefined
-    : currentWorkspace.pendingPermission;
+    : runtimeProjectionView.pendingPermission;
+  const visibleRuntimeDiagnostics = draftTask
+    ? undefined
+    : runtimeProjectionView.diagnostics;
   const activeProjectPath =
     selectedSessionId
       ? findSessionById(projectSessionsByPath, selectedSessionId)?.project_path ??
@@ -744,6 +743,7 @@ export function useWorkbenchController({
   const globalPendingPermissions = useMemo(
     () =>
       state.globalPendingPermissions.map((item) => {
+        const projection = buildRuntimeProjection([item.event]);
         const session =
           (item.sessionId &&
             (findSessionById(projectSessionsByPath, item.sessionId) ??
@@ -754,13 +754,20 @@ export function useWorkbenchController({
           sessionId: item.sessionId,
           sessionTitle: session ? sessionTitle(session) : t("session"),
           projectPath: session?.project_path ?? "",
-          review: derivePermissionReview(item.event),
+          review: selectPermissionReview(
+            selectPendingPermission(
+              projection,
+              state.app?.authorization_level ?? authorizationDraft,
+            ) ?? item.event,
+          ),
         };
       }),
     [
       state.globalPendingPermissions,
       projectSessionsByPath,
       state.sessions,
+      state.app?.authorization_level,
+      authorizationDraft,
       locale,
     ],
   );
@@ -845,7 +852,11 @@ export function useWorkbenchController({
     app: DesktopAppState,
     snapshot?: SessionSnapshot,
   ) {
-    if (!sessionId || !appRunMatchesSession(app, sessionId)) {
+    if (!sessionId) {
+      return;
+    }
+    if (!appRunMatchesSession(app, sessionId)) {
+      dispatch({ type: "set_run_active", sessionId, active: false });
       return;
     }
     dispatch({ type: "set_run_active", sessionId, active: true });
@@ -1074,7 +1085,10 @@ export function useWorkbenchController({
       }
       return;
     }
-    dispatch({ type: "runtime_event", event });
+    dispatch({
+      type: "runtime_event",
+      event: eventSessionId ? event : { ...event, session_id: targetSessionId },
+    });
     if (event.type === "run_started") {
       setSubmittingMessage(false);
       dispatch({ type: "set_run_active", sessionId: targetSessionId, active: true });
@@ -1178,20 +1192,21 @@ export function useWorkbenchController({
     snapshotRequestSeq.current[sessionId] = requestId;
     try {
       const snapshot = await withTimeout(
-        api.getSessionSnapshot(sessionId),
+        api.getSessionHistory(sessionId, SESSION_HISTORY_EVENT_TAIL),
         SNAPSHOT_TIMEOUT_MS,
       );
-      if (
-        snapshot.session_id !== sessionId ||
-        snapshotRequestSeq.current[sessionId] !== requestId
-      ) {
+      if (snapshotRequestSeq.current[sessionId] !== requestId) {
         return snapshot;
       }
+      const normalizedSnapshot = {
+        ...snapshot,
+        session_id: sessionId,
+      };
       dispatch({
         type: "set_snapshot",
-        snapshot,
+        snapshot: normalizedSnapshot,
       });
-      return snapshot;
+      return normalizedSnapshot;
     } catch (error) {
       if (options?.reportError) {
         const message = error instanceof Error ? error.message : String(error);
@@ -1365,18 +1380,11 @@ export function useWorkbenchController({
     await runAction(async () => {
       await activateProjectIfNeeded(session?.project_path);
       await api.resumeSession(id);
-      const [app, sessions] = await Promise.all([
-        api.getAppState(id),
-        api.listSessions(),
-      ]);
+      const app = await api.getAppState(id);
       dispatch({ type: "set_app", app });
-      dispatch({ type: "set_sessions", sessions });
-      setProjectSessionsByPath((current) =>
-        mergeSessionsByProject(current, sessions),
-      );
       const selectedSession =
-        sessions.find((item) => item.id === id) ??
-        findSessionById(projectSessionsByPath, id);
+        findSessionById(projectSessionsByPath, id) ??
+        session;
       dispatch({
         type: "set_selected_session",
         sessionId: id,
@@ -1389,7 +1397,7 @@ export function useWorkbenchController({
         selectedSession?.project_path ??
           session?.project_path ??
           app.project_path,
-        sessions,
+        undefined,
         true,
       );
       setModelDraft(app.model);
@@ -1401,9 +1409,18 @@ export function useWorkbenchController({
         messagePrefix: t("snapshotRefreshTimeout"),
       });
       syncActiveRunFromApp(id, app, snapshot);
-      await refreshFiles(".", id);
-      await refreshGitStatus(id);
-      await hydrateWorkbenchModelProviders(id);
+      void refreshFiles(".", id).catch(() => {});
+      void refreshGitStatus(id).catch(() => {});
+      void hydrateWorkbenchModelProviders(id).catch(() => {});
+      void withTimeout(api.listSessions(), BOOTSTRAP_TIMEOUT_MS)
+        .then((sessions) => {
+          dispatch({ type: "set_sessions", sessions });
+          setProjectSessionsByPath((current) =>
+            mergeSessionsByProject(current, sessions),
+          );
+          void refreshKnownProjectSessions(app.project_path, sessions, projectRegistry).catch(() => {});
+        })
+        .catch(() => {});
     });
   }
 
@@ -1971,17 +1988,9 @@ export function useWorkbenchController({
         sessionId: targetSessionId,
         attachments: [],
       });
-      const [app, sessions] = await Promise.all([
-        api.getAppState(targetSessionId),
-        api.listSessions(),
-      ]);
+      const app = await api.getAppState(targetSessionId);
       dispatch({ type: "set_app", app });
-      dispatch({ type: "set_sessions", sessions });
-      setProjectSessionsByPath((current) =>
-        mergeSessionsByProject(current, sessions),
-      );
       const selectedSession =
-        sessions.find((item) => item.id === targetSessionId) ??
         findSessionById(projectSessionsByPath, targetSessionId ?? "");
       dispatch({
         type: "set_selected_session",
@@ -1992,7 +2001,7 @@ export function useWorkbenchController({
       });
       rememberProject(
         selectedSession?.project_path ?? app.project_path,
-        sessions,
+        undefined,
         true,
       );
       setModelDraft(app.model);
@@ -2000,6 +2009,19 @@ export function useWorkbenchController({
       setAuthorizationDraft(app.authorization_level);
       void hydrateWorkbenchModelProviders(targetSessionId).catch(() => {});
       void refreshSnapshot(targetSessionId).catch(() => {});
+      void withTimeout(api.listSessions(), BOOTSTRAP_TIMEOUT_MS)
+        .then((sessions) => {
+          dispatch({ type: "set_sessions", sessions });
+          setProjectSessionsByPath((current) =>
+            mergeSessionsByProject(current, sessions),
+          );
+          void refreshKnownProjectSessions(
+            app.project_path,
+            sessions,
+            projectRegistry,
+          ).catch(() => {});
+        })
+        .catch(() => {});
     } catch (error) {
       clearRunConfirmationTimer(targetSessionId);
       if (isActiveRunError(error)) {
@@ -2089,17 +2111,9 @@ export function useWorkbenchController({
       await api.sendMessage(message, [], targetSessionId);
       // Drop draftTask immediately so permission dialogs are visible right away.
       setDraftTask(false);
-      const [app, sessions] = await Promise.all([
-        api.getAppState(targetSessionId),
-        api.listSessions(),
-      ]);
+      const app = await api.getAppState(targetSessionId);
       dispatch({ type: "set_app", app });
-      dispatch({ type: "set_sessions", sessions });
-      setProjectSessionsByPath((current) =>
-        mergeSessionsByProject(current, sessions),
-      );
       const selectedSession =
-        sessions.find((item) => item.id === targetSessionId) ??
         findSessionById(projectSessionsByPath, targetSessionId ?? "");
       dispatch({
         type: "set_selected_session",
@@ -2110,17 +2124,30 @@ export function useWorkbenchController({
       });
       rememberProject(
         selectedSession?.project_path ?? app.project_path,
-        sessions,
+        undefined,
         true,
       );
       setModelDraft(app.model);
       setPermissionDraft(app.permission_mode);
       setAuthorizationDraft(app.authorization_level);
-      await hydrateWorkbenchModelProviders(targetSessionId);
+      void hydrateWorkbenchModelProviders(targetSessionId).catch(() => {});
       await refreshSnapshot(targetSessionId, {
         reportError: true,
         messagePrefix: t("snapshotRefreshTimeout"),
       });
+      void withTimeout(api.listSessions(), BOOTSTRAP_TIMEOUT_MS)
+        .then((sessions) => {
+          dispatch({ type: "set_sessions", sessions });
+          setProjectSessionsByPath((current) =>
+            mergeSessionsByProject(current, sessions),
+          );
+          void refreshKnownProjectSessions(
+            app.project_path,
+            sessions,
+            projectRegistry,
+          ).catch(() => {});
+        })
+        .catch(() => {});
     } catch (error) {
       if (isActiveRunError(error)) {
         await refreshSnapshot(selectedSessionId, { reportError: true });
@@ -2142,12 +2169,15 @@ export function useWorkbenchController({
     const workspace =
       (currentSessionId && snapshot.sessionWorkspaces[currentSessionId]) ||
       emptyWorkspace();
-    const currentRunView = deriveAgentRunView({
+    const currentRunProjection = buildRuntimeProjection(workspace.timeline);
+    const currentRunView = selectRuntimeProjectionView(currentRunProjection, {
       messages: workspace.messages,
-      timeline: workspace.timeline,
       plan: workspace.plan,
-      pendingPermission: workspace.pendingPermission,
-    });
+      authorizationLevel: snapshot.app?.authorization_level,
+      liveRuns: workspace.liveRuns,
+      activeRunId: workspace.activeRunId,
+      runActive: workspace.runActive,
+    }).agentRunView;
     const shouldMarkCancelled =
       Boolean(app?.active_run) ||
       ["running", "planning", "blocked"].includes(currentRunView.status);
@@ -2388,37 +2418,36 @@ export function useWorkbenchController({
     await runAction(async () => {
       await activateProjectIfNeeded(projectPath);
       const sessionId = await api.newSession();
-      const [app, sessions] = await Promise.all([
-        api.getAppState(sessionId),
-        api.listSessions(),
-      ]);
+      const app = await api.getAppState(sessionId);
+      const resolvedProjectPath = app.project_path || projectPath;
       dispatch({ type: "set_app", app });
-      dispatch({ type: "set_sessions", sessions });
-      setProjectSessionsByPath((current) =>
-        mergeSessionsByProject(current, sessions),
-      );
       dispatch({
         type: "set_selected_session",
         sessionId,
-        projectPath,
+        projectPath: resolvedProjectPath,
       });
       dispatch({ type: "set_inspector_tab", sessionId, tab: "plan" });
-      rememberProject(projectPath, sessions, true);
+      rememberProject(resolvedProjectPath, undefined, true);
       setModelDraft(app.model);
       setPermissionDraft(app.permission_mode);
       setAuthorizationDraft(app.authorization_level);
-      await refreshSnapshot(sessionId, {
+      const snapshot = await refreshSnapshot(sessionId, {
         reportError: true,
         messagePrefix: t("snapshotRefreshTimeout"),
       });
-      await refreshFiles(".", sessionId);
-      await refreshGitStatus(sessionId);
-      await hydrateWorkbenchModelProviders(sessionId);
-      void refreshKnownProjectSessions(
-        app.project_path,
-        sessions,
-        projectRegistry,
-      ).catch(() => {});
+      syncActiveRunFromApp(sessionId, app, snapshot);
+      void refreshFiles(".", sessionId).catch(() => {});
+      void refreshGitStatus(sessionId).catch(() => {});
+      void hydrateWorkbenchModelProviders(sessionId).catch(() => {});
+      void withTimeout(api.listSessions(), BOOTSTRAP_TIMEOUT_MS)
+        .then((sessions) => {
+          dispatch({ type: "set_sessions", sessions });
+          setProjectSessionsByPath((current) =>
+            mergeSessionsByProject(current, sessions),
+          );
+          void refreshKnownProjectSessions(app.project_path, sessions, projectRegistry).catch(() => {});
+        })
+        .catch(() => {});
     });
     setTimeout(() => composerRef.current?.focus(), 0);
   }
@@ -2428,7 +2457,7 @@ export function useWorkbenchController({
     dispatch({ type: "set_inspector_tab", sessionId: selectedSessionId, tab });
   }
 
-  const changeItems = timelineItems.filter((item) => item.kind === "file");
+  const changeItems = visibleTimelineItems.filter((item) => item.kind === "file");
   const activeProjectSessions =
     projectSessionsByPath[activeProjectPath]?.length ?? state.sessions.length;
   const showChat = currentWorkspace.activeInspectorTab === "plan";
@@ -2480,6 +2509,7 @@ export function useWorkbenchController({
     visibleUserActivityView,
     visibleLiveRunView,
     runtimeProjection,
+    visibleRuntimeDiagnostics,
     currentRunInProgress,
     visiblePendingPermission,
     activeProjectPath,
@@ -2492,7 +2522,7 @@ export function useWorkbenchController({
     currentGitStatus: currentWorkspace.gitStatus,
     currentError: currentWorkspace.error,
     currentErrorDiagnostic: currentWorkspace.errorDiagnostic,
-    timelineItems,
+    timelineItems: visibleTimelineItems,
     changeItems,
     activeProjectSessions,
     showChat,

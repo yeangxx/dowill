@@ -63,6 +63,8 @@
     --duration-fast: 120ms;
     --duration-base: 160ms;
     --duration-slow: 220ms;
+    --duration-avatar-pulse: 2200ms;
+    --duration-avatar-breathe: 2600ms;
     --ease-standard: cubic-bezier(0.2, 0, 0, 1);
     --ease-emphasized: cubic-bezier(0.16, 1, 0.3, 1);
     --z-dropdown: 100;

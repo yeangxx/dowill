@@ -4,6 +4,7 @@ import {
   deriveAgentPhase,
   deriveAgentRunView,
   deriveLiveRunView,
+  deriveRunPresentationModel,
   derivePermissionReview,
   deriveRunTimeline,
   deriveRunningAssistantText,
@@ -462,6 +463,136 @@ describe("run view derivation", () => {
     expect(view.operations.some((item) => item.kind === "command" && item.detail === "git status --short")).toBe(true);
     expect(view.operations.map((item) => item.detail).join(" ")).not.toMatch(/secret|raw output|stdout|stderr/i);
     expect(view.operationSummary).toMatch(/1/);
+  });
+
+  it("builds presentation operations, approvals, and retained terminal conclusions", () => {
+    const events = [
+      sequencedEvent(1, "run_started", { input: "edit and test" }),
+      sequencedEvent(2, "run_activity", {
+        activity_id: "tool:read-1",
+        kind: "file_read",
+        status: "succeeded",
+        title: "Read file",
+        target: "src/App.tsx",
+        visibility: "user",
+      }),
+      sequencedEvent(3, "permission_request", {
+        id: "perm-1",
+        action: { kind: "command", command: ["npm", "run", "test"] },
+        risk: "execute",
+        reason: "Run tests",
+      }),
+      sequencedEvent(4, "permission_resolved", {
+        request_id: "perm-1",
+        decision: "allow",
+      }),
+      sequencedEvent(5, "run_activity", {
+        activity_id: "tool:cmd-1",
+        kind: "verification",
+        status: "succeeded",
+        title: "Passed verification",
+        target: "npm run test",
+        detail: "exit 0",
+        visibility: "user",
+      }),
+      sequencedEvent(6, "done", { message: { content: "Implemented the fix." } }),
+    ];
+
+    const view = deriveLiveRunView({
+      events,
+      messages: [
+        {
+          role: "assistant",
+          content: "Implemented the fix.",
+          timestamp: "2026-05-01T00:00:06Z",
+          tool_calls: 0,
+        },
+      ],
+    });
+
+    expect(view.presentation?.operationItems.map((item) => item.target)).toEqual([
+      "src/App.tsx",
+      "npm run test",
+    ]);
+    expect(view.presentation?.approvalItems).toHaveLength(1);
+    expect(view.presentation?.approvalItems[0].target).toContain("npm run test");
+    expect(view.presentation?.summaryBar.count).toBe(2);
+    expect(view.presentation?.summaryBar.title).toBe("Verification passed");
+    expect(view.presentation?.summaryBar.detail).toBe("npm run test");
+    expect(view.presentation?.finalConclusion).toMatchObject({
+      type: "success",
+      text: "Implemented the fix.",
+    });
+    expect(view.presentation?.retained).toBe(true);
+  });
+
+  it("keeps presentation permission items out of the operation rail", () => {
+    const model = deriveRunPresentationModel({
+      events: [],
+      activities: [
+        {
+          id: "permission:perm-1",
+          runId: "run-1",
+          kind: "permission",
+          status: "blocked",
+          title: "Waiting for permission",
+          detail: "Run command",
+          target: "cargo test",
+          visibility: "summary",
+        },
+        {
+          id: "tool:cmd-1",
+          runId: "run-1",
+          kind: "command",
+          status: "running",
+          title: "Running command",
+          detail: "",
+          target: "cargo test",
+          visibility: "user",
+        },
+        {
+          id: "tool:empty",
+          runId: "run-1",
+          kind: "file_read",
+          status: "succeeded",
+          title: "Read file",
+          detail: "",
+          target: "",
+          visibility: "user",
+        },
+      ],
+      active: true,
+    });
+
+    expect(model.operationItems.map((item) => item.id)).toEqual(["tool:cmd-1"]);
+    expect(model.approvalItems.map((item) => item.id)).toEqual(["permission:perm-1"]);
+    expect(model.summaryBar.detail).toBe("cargo test");
+  });
+
+  it("closes running presentation operations when a terminal event arrives", () => {
+    const model = deriveRunPresentationModel({
+      terminalStatus: "succeeded",
+      events: [sequencedEvent(2, "done", { message: { content: "Done." } })],
+      finalText: "Done.",
+      activities: [
+        {
+          id: "tool:read-open",
+          runId: "run-1",
+          kind: "file_read",
+          status: "running",
+          title: "Reading files",
+          detail: "",
+          target: "src/App.tsx",
+          visibility: "user",
+        },
+      ],
+    });
+
+    expect(model.operationItems).toMatchObject([
+      { id: "tool:read-open", status: "done", target: "src/App.tsx" },
+    ]);
+    expect(model.summaryBar.count).toBe(1);
+    expect(model.finalConclusion?.type).toBe("success");
   });
 
   it("resolves permission blocked state only after permission_resolved", () => {

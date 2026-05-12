@@ -157,6 +157,7 @@ export function App({ api = defaultApi, listenRuntimeEvent }: AppProps) {
     visibleUserActivityView,
     visibleLiveRunView,
     runtimeProjection,
+    visibleRuntimeDiagnostics,
     currentRunInProgress,
     visiblePendingPermission,
     activeProjectPath,
@@ -368,6 +369,7 @@ export function App({ api = defaultApi, listenRuntimeEvent }: AppProps) {
               onChatScroll={handleChatScroll}
               streamingText={streamingText}
               runtimeProjection={runtimeProjection}
+              runtimeDiagnostics={visibleRuntimeDiagnostics}
               authorizationLevel={authorizationDraft}
             />
           ) : (

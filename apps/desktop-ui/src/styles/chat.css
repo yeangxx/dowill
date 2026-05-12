@@ -267,7 +267,7 @@
 }
 
 .run-summary-avatar.is-breathing {
-    animation: run-avatar-breathe 2.6s ease-in-out infinite;
+    animation: run-avatar-breathe var(--duration-avatar-breathe) var(--ease-standard) infinite;
 }
 
 .run-status-dot {
@@ -593,6 +593,38 @@
 .debug-timeline-row small {
     color: var(--muted);
     overflow-wrap: anywhere;
+}
+
+.runtime-diagnostics {
+    display: grid;
+    gap: 10px;
+}
+
+.runtime-diagnostic-grid {
+    display: grid;
+    grid-template-columns: minmax(82px, max-content) minmax(0, 1fr);
+    gap: 6px 12px;
+    margin: 0;
+    padding: 8px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--panel-muted);
+    font-size: 12px;
+}
+
+.runtime-diagnostic-grid dt {
+    color: var(--muted);
+}
+
+.runtime-diagnostic-grid dd {
+    min-width: 0;
+    margin: 0;
+    overflow-wrap: anywhere;
+}
+
+.runtime-diagnostic-evidence {
+    display: grid;
+    gap: 8px;
 }
 
 .codex-chat-empty {
@@ -1115,7 +1147,8 @@
     overflow: hidden;
 }
 
-.run-live-main-summary > .running-operation-list {
+.run-live-main-summary > .running-operation-list,
+.run-live-main-summary > .running-presentation-list {
     opacity: 0;
     max-height: 0;
     margin-top: 0;
@@ -1129,11 +1162,29 @@
         padding-top 220ms var(--ease-standard);
 }
 
-.run-live-main-summary[open] > .running-operation-list {
+.run-live-main-summary[open] > .running-operation-list,
+.run-live-main-summary[open] > .running-presentation-list {
     opacity: 1;
     max-height: min(360px, 42vh);
     margin-top: 6px;
     transform: translateY(0);
+}
+
+.running-presentation-list {
+    display: grid;
+    gap: 10px;
+}
+
+.running-presentation-group {
+    display: grid;
+    gap: 6px;
+}
+
+.running-presentation-group-label {
+    color: var(--muted);
+    font-size: 11px;
+    font-weight: 650;
+    text-transform: uppercase;
 }
 
 .running-progress-copy {

@@ -1914,7 +1914,9 @@ impl DesktopState {
         let mut all = Vec::new();
         let mut seen = HashSet::new();
         for project_path in self.known_project_paths() {
-            let binding = self.load_binding_for_project(&project_path)?;
+            let Ok(binding) = self.load_binding_for_project(&project_path) else {
+                continue;
+            };
             let sessions = binding
                 .session_store
                 .list_sessions(SessionQuery {
@@ -7279,6 +7281,43 @@ model:
             PathBuf::from(&two.project_path).canonicalize().unwrap(),
             project_two.path().canonicalize().unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn list_sessions_skips_unloadable_known_projects() {
+        let project = tempdir().unwrap();
+        let missing_root = tempdir().unwrap();
+        let missing_path = missing_root.path().join("missing-project");
+        let sessions = tempdir().unwrap();
+        let runtime = tempdir().unwrap();
+        let mut config = AppConfig::default();
+        config.session.save_dir = sessions.path().display().to_string();
+        let state = test_state(
+            config,
+            project.path().canonicalize().unwrap(),
+            ConfiguredSessionStore::json(sessions.path()).unwrap(),
+            None,
+            runtime.path(),
+        );
+        let store = ConfiguredSessionStore::json(sessions.path()).unwrap();
+        let session = store
+            .create_session(CreateSession {
+                project_path: project.path().canonicalize().unwrap().display().to_string(),
+                model_name: "gpt-test".to_owned(),
+            })
+            .await
+            .unwrap();
+        state
+            .inner
+            .known_projects
+            .lock()
+            .unwrap()
+            .insert(missing_path);
+
+        let listed = state.list_sessions().await.unwrap();
+
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, session.id.as_str());
     }
 
     #[tokio::test]

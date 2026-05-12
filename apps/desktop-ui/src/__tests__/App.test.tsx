@@ -147,7 +147,7 @@ function runCapabilitySummarySnapshot(): RunCapabilitySummary {
 }
 
 function createApi(overrides: Partial<ApiClient> = {}): ApiClient {
-  return {
+  const api = {
     getAppState: vi.fn().mockResolvedValue(appState),
     listSessions: vi.fn().mockResolvedValue([]),
     listProjectSessions: vi.fn().mockResolvedValue([]),
@@ -290,11 +290,18 @@ function createApi(overrides: Partial<ApiClient> = {}): ApiClient {
       active_run: false,
       model: "gpt-test",
       permission_mode: "ask",
+      authorization_level: "auto",
       logs_dir: "logs",
       crash_dir: "crashes",
     }),
     ...overrides,
   } as ApiClient;
+  if (!overrides.getSessionHistory) {
+    api.getSessionHistory = vi.fn().mockImplementation(
+      async (sessionId?: string) => api.getSessionSnapshot(sessionId),
+    );
+  }
+  return api;
 }
 
 function sequencedRuntimeEvent(
@@ -396,7 +403,7 @@ describe("App", () => {
         .mockResolvedValue([
           { path: "README.md", name: "README.md", directory: false },
         ]),
-      getSessionSnapshot: vi
+      getSessionHistory: vi
         .fn()
         .mockRejectedValue(new Error("request timed out after 12000ms")),
     });
@@ -416,6 +423,45 @@ describe("App", () => {
       await screen.findByRole("button", { name: /README.md/ }),
     ).toBeInTheDocument();
     expect(listenRuntimeEvent).toHaveBeenCalled();
+  });
+
+  it("switches project tabs before a current session exists", async () => {
+    const api = createApi({
+      getAppState: vi.fn().mockResolvedValue({
+        app_name: "OpenD",
+        app_version: "0.1.0",
+        app_identifier: "dev.opend",
+        project_path: "F:/workspace/home/doWill",
+        active_run: false,
+        model: "gpt-test",
+        permission_mode: "ask",
+        authorization_level: "auto",
+        logs_dir: "logs",
+        crash_dir: "crashes",
+      }),
+      listSessions: vi.fn().mockResolvedValue([]),
+      listFiles: vi
+        .fn()
+        .mockResolvedValue([
+          { path: "README.md", name: "README.md", directory: false },
+        ]),
+      getSessionHistory: vi.fn().mockResolvedValue({
+        messages: [],
+        checkpoints: [],
+        events: [],
+      }),
+    });
+
+    render(<App api={api} listenRuntimeEvent={async () => () => undefined} />);
+
+    await screen.findByRole("button", { name: /^Files$/ });
+    fireEvent.click(screen.getByRole("button", { name: /^Files$/ }));
+
+    expect(
+      await screen.findByRole("button", { name: /README.md/ }),
+    ).toBeInTheDocument();
+    expect(api.listFiles).toHaveBeenCalledWith(".", undefined);
+    expect(api.listFiles).toHaveBeenCalledWith(undefined, undefined);
   });
 
   it("does not let a pending runtime listener block bootstrap IPC", async () => {
@@ -680,9 +726,7 @@ describe("App", () => {
             cost_usd: 0,
           },
         ]),
-      getSessionSnapshot: vi
-        .fn()
-        .mockResolvedValue(emptySnapshot),
+      getSessionHistory: vi.fn().mockResolvedValue(emptySnapshot),
       getAppState: vi
         .fn()
         .mockResolvedValueOnce({
@@ -715,6 +759,7 @@ describe("App", () => {
     );
 
     await waitFor(() => expect(api.newSession).toHaveBeenCalledTimes(1));
+    expect(api.getSessionHistory).toHaveBeenCalledWith("session-2", 500);
     expect(
       screen.getByRole("button", { name: /New task home\/doWill/ }),
     ).toBeInTheDocument();
@@ -731,6 +776,71 @@ describe("App", () => {
       ),
     );
     expect(api.newSession).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the new project session usable when listSessions refresh fails", async () => {
+    const newSession = vi.fn().mockResolvedValue("session-2");
+    const listSessions = vi
+      .fn()
+      .mockResolvedValueOnce([])
+      .mockRejectedValue(new Error("broken known project"));
+    const getAppState = vi
+      .fn()
+      .mockResolvedValueOnce({
+        app_name: "OpenD",
+        app_version: "0.1.0",
+        app_identifier: "dev.opend",
+        project_path: "F:/workspace/home/doWill",
+        model: "gpt-test",
+        permission_mode: "ask",
+        logs_dir: "logs",
+        crash_dir: "crashes",
+      })
+      .mockResolvedValue({
+        app_name: "OpenD",
+        app_version: "0.1.0",
+        app_identifier: "dev.opend",
+        project_path: "F:/workspace/home/doWill",
+        current_session_id: "session-2",
+        active_run: false,
+        model: "gpt-test",
+        permission_mode: "ask",
+        logs_dir: "logs",
+        crash_dir: "crashes",
+      });
+    const api = createApi({
+      newSession,
+      listSessions,
+      getAppState,
+      getSessionHistory: vi.fn().mockResolvedValue({
+        session_id: "session-2",
+        messages: [],
+        checkpoints: [],
+        events: [],
+      }),
+    });
+    render(<App api={api} listenRuntimeEvent={async () => () => undefined} />);
+
+    fireEvent.click(
+      await screen.findByRole("button", { name: /New task home\/doWill/ }),
+    );
+
+    await waitFor(() => expect(api.newSession).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(api.getAppState).toHaveBeenCalledWith("session-2"));
+    expect(api.getSessionHistory).toHaveBeenCalledWith("session-2", 500);
+
+    const composer = await screen.findByRole("textbox", { name: /Ask DoWill/ });
+    fireEvent.change(composer, { target: { value: "still works" } });
+    fireEvent.click(screen.getByRole("button", { name: /Send/ }));
+
+    await waitFor(() =>
+      expect(api.sendMessage).toHaveBeenCalledWith(
+        "still works",
+        [],
+        "session-2",
+      ),
+    );
+    expect(api.listSessions).toHaveBeenCalled();
   });
 
   it("shows activity immediately for the first message in a new task", async () => {
@@ -1769,8 +1879,13 @@ describe("App", () => {
     });
 
     await waitFor(() =>
-      expect(document.querySelector(".content-card-running")).toBeNull(),
+      expect(document.querySelector(".content-card-running")).toBeTruthy(),
     );
+    const retainedText =
+      document.querySelector(".content-card-running")?.textContent ?? "";
+    expect(retainedText).toMatch(/Run complete|运行完成|运行已完成/i);
+    expect(retainedText).toContain("src/7.ts");
+    expect(retainedText).not.toMatch(/file 7|tool_call_id|stdout|stderr/i);
   });
 
   it("shows web search as web activity in the running chat progress", async () => {

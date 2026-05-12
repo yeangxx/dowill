@@ -16,6 +16,7 @@ export type {
   CapabilityDescriptor,
   CapabilityGap,
   CapabilitySufficiency,
+  BackendTaskPreview,
   DecisionResult,
   EvidenceSignal,
   FlowKind,

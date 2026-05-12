@@ -716,8 +716,13 @@ impl LocalSessionStore {
             if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
                 continue;
             }
-            let session = read_session_file(&path)?;
-            sessions.push(summary_for(&session));
+            match read_session_file(&path) {
+                Ok(session) => sessions.push(summary_for(&session)),
+                Err(SessionError::Json { .. }) | Err(SessionError::InvalidLegacy(_)) => {
+                    continue;
+                }
+                Err(error) => return Err(error),
+            }
         }
         Ok(sessions)
     }
@@ -2438,9 +2443,23 @@ fn write_json<T: Serialize>(path: &Path, value: &T) -> SessionResult<()> {
         path: path.display().to_string(),
         source,
     })?;
-    fs::write(path, text).map_err(|source| SessionError::Io {
-        path: path.display().to_string(),
+    let tmp_path = path.with_file_name(format!(
+        ".{}.{}.tmp",
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("store"),
+        Uuid::new_v4()
+    ));
+    fs::write(&tmp_path, text).map_err(|source| SessionError::Io {
+        path: tmp_path.display().to_string(),
         source,
+    })?;
+    fs::rename(&tmp_path, path).map_err(|source| {
+        let _ = fs::remove_file(&tmp_path);
+        SessionError::Io {
+            path: path.display().to_string(),
+            source,
+        }
     })
 }
 
@@ -2782,8 +2801,10 @@ fn checkpoint_trigger_name(trigger: CheckpointTrigger) -> &'static str {
 fn event_type_name(event_type: RuntimeEventType) -> &'static str {
     match event_type {
         RuntimeEventType::RunStarted => "run_started",
+        RuntimeEventType::AgentStatus => "agent_status",
         RuntimeEventType::TextDelta => "text_delta",
         RuntimeEventType::AssistantMessageCompleted => "assistant_message_completed",
+        RuntimeEventType::RunActivity => "run_activity",
         RuntimeEventType::ToolCallStart => "tool_call_start",
         RuntimeEventType::ToolCallDelta => "tool_call_delta",
         RuntimeEventType::ToolCallCompleted => "tool_call_completed",
@@ -2853,6 +2874,35 @@ mod tests {
             .unwrap();
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].message_count, 1);
+    }
+
+    #[tokio::test]
+    async fn create_session_recovers_from_corrupt_index_and_skips_bad_session_files() {
+        let dir = tempdir().unwrap();
+        let store = LocalSessionStore::new(dir.path()).unwrap();
+        fs::write(dir.path().join("index.json"), vec![0; 128]).unwrap();
+        fs::write(dir.path().join("bad-session.json"), vec![0; 128]).unwrap();
+
+        let session = store
+            .create_session(CreateSession {
+                project_path: "project-a".to_owned(),
+                model_name: "gpt-test".to_owned(),
+            })
+            .await
+            .unwrap();
+        let listed = store
+            .list_sessions(SessionQuery {
+                project_path: Some("project-a".to_owned()),
+                limit: Some(10),
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, session.id);
+        let rebuilt = read_json::<Vec<SessionSummary>>(&store.index_path()).unwrap();
+        assert_eq!(rebuilt.len(), 1);
+        assert_eq!(rebuilt[0].id, session.id);
     }
 
     #[tokio::test]

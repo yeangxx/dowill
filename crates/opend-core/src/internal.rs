@@ -531,6 +531,27 @@ struct HookRunSummary {
     summary: String,
 }
 
+struct RuntimeCheckpointRequest<'a> {
+    run_id: &'a RunId,
+    session_id: &'a SessionId,
+    sequence: &'a mut u64,
+    label: &'a str,
+    trigger: &'a str,
+    description: &'a str,
+    state: Option<&'a crate::CodeRunState>,
+}
+
+struct ToolHookRequest<'a> {
+    run_id: &'a RunId,
+    session_id: &'a SessionId,
+    project_root: &'a str,
+    sequence: &'a mut u64,
+    phase: HookPhase,
+    call: &'a ToolCall,
+    result: Option<&'a ToolResult>,
+    cancellation: CancellationToken,
+}
+
 impl AgentRuntime {
     pub fn new(
         model: Arc<dyn ModelProvider>,
@@ -768,15 +789,15 @@ impl AgentRuntime {
                 &step_trigger.reasons,
             )
             .await?;
-            self.create_runtime_checkpoint(
-                &run_id,
-                &request.session_id,
-                &mut sequence,
-                "code step entered",
-                "auto",
-                "entered code task execution protocol",
-                Some(&state),
-            )
+            self.create_runtime_checkpoint(RuntimeCheckpointRequest {
+                run_id: &run_id,
+                session_id: &request.session_id,
+                sequence: &mut sequence,
+                label: "code step entered",
+                trigger: "auto",
+                description: "entered code task execution protocol",
+                state: Some(&state),
+            })
             .await?;
             code_step_state = Some(state);
         }
@@ -804,15 +825,15 @@ impl AgentRuntime {
             }
             if cancellation.is_cancelled() {
                 if let Some(state) = code_step_state.as_ref() {
-                    self.create_runtime_checkpoint(
-                        &run_id,
-                        &request.session_id,
-                        &mut sequence,
-                        "run cancelled",
-                        "cancelled",
-                        "cancelled before model request",
-                        Some(state),
-                    )
+                    self.create_runtime_checkpoint(RuntimeCheckpointRequest {
+                        run_id: &run_id,
+                        session_id: &request.session_id,
+                        sequence: &mut sequence,
+                        label: "run cancelled",
+                        trigger: "cancelled",
+                        description: "cancelled before model request",
+                        state: Some(state),
+                    })
                     .await?;
                 }
                 let event = self
@@ -890,19 +911,26 @@ impl AgentRuntime {
                             "model_request_timeout",
                         )
                         .await?;
-                        self.create_runtime_checkpoint(
+                        self.create_runtime_checkpoint(RuntimeCheckpointRequest {
+                            run_id: &run_id,
+                            session_id: &request.session_id,
+                            sequence: &mut sequence,
+                            label: "model request interrupted",
+                            trigger: "model_timeout",
+                            description: "model request failed before stream completion",
+                            state: Some(state),
+                        })
+                        .await?;
+                    }
+                    let recoverable = error.is_transient();
+                    return self
+                        .interrupted(
                             &run_id,
                             &request.session_id,
                             &mut sequence,
-                            "model request interrupted",
-                            "model_timeout",
-                            "model request failed before stream completion",
-                            Some(state),
+                            error,
+                            recoverable,
                         )
-                        .await?;
-                    }
-                    return self
-                        .interrupted(&run_id, &request.session_id, &mut sequence, error)
                         .await;
                 }
             };
@@ -1013,19 +1041,26 @@ impl AgentRuntime {
                                 "model_stream_timeout",
                             )
                             .await?;
-                            self.create_runtime_checkpoint(
+                            self.create_runtime_checkpoint(RuntimeCheckpointRequest {
+                                run_id: &run_id,
+                                session_id: &request.session_id,
+                                sequence: &mut sequence,
+                                label: "model stream interrupted",
+                                trigger: "model_timeout",
+                                description: "model stream failed before completion",
+                                state: Some(state),
+                            })
+                            .await?;
+                        }
+                        let recoverable = error.is_transient();
+                        return self
+                            .interrupted(
                                 &run_id,
                                 &request.session_id,
                                 &mut sequence,
-                                "model stream interrupted",
-                                "model_timeout",
-                                "model stream failed before completion",
-                                Some(state),
+                                error,
+                                recoverable,
                             )
-                            .await?;
-                        }
-                        return self
-                            .interrupted(&run_id, &request.session_id, &mut sequence, error)
                             .await;
                     }
                 }
@@ -1038,6 +1073,7 @@ impl AgentRuntime {
                         &request.session_id,
                         &mut sequence,
                         CoreError::Runtime("model stream ended without a completion".to_owned()),
+                        false,
                     )
                     .await;
             };
@@ -1309,15 +1345,15 @@ impl AgentRuntime {
                     )
                     .await?;
                 if let Some(state) = code_step_state.as_ref() {
-                    self.create_runtime_checkpoint(
-                        &run_id,
-                        &request.session_id,
-                        &mut sequence,
-                        "run completed",
-                        "auto",
-                        "assistant produced final response",
-                        Some(state),
-                    )
+                    self.create_runtime_checkpoint(RuntimeCheckpointRequest {
+                        run_id: &run_id,
+                        session_id: &request.session_id,
+                        sequence: &mut sequence,
+                        label: "run completed",
+                        trigger: "auto",
+                        description: "assistant produced final response",
+                        state: Some(state),
+                    })
                     .await?;
                 }
                 let mut final_completion = completion.clone();
@@ -1732,15 +1768,15 @@ impl AgentRuntime {
 
                 if cancellation.is_cancelled() {
                     if let Some(state) = code_step_state.as_ref() {
-                        self.create_runtime_checkpoint(
-                            &run_id,
-                            &request.session_id,
-                            &mut sequence,
-                            "run cancelled",
-                            "cancelled",
-                            "cancelled before tool execution",
-                            Some(state),
-                        )
+                        self.create_runtime_checkpoint(RuntimeCheckpointRequest {
+                            run_id: &run_id,
+                            session_id: &request.session_id,
+                            sequence: &mut sequence,
+                            label: "run cancelled",
+                            trigger: "cancelled",
+                            description: "cancelled before tool execution",
+                            state: Some(state),
+                        })
                         .await?;
                     }
                     return self
@@ -1750,15 +1786,15 @@ impl AgentRuntime {
 
                 if decision == PermissionDecision::Deny {
                     if let Some(state) = code_step_state.as_ref() {
-                        self.create_runtime_checkpoint(
-                            &run_id,
-                            &request.session_id,
-                            &mut sequence,
-                            "permission blocked",
-                            "permission_denied",
-                            "permission denied before tool execution",
-                            Some(state),
-                        )
+                        self.create_runtime_checkpoint(RuntimeCheckpointRequest {
+                            run_id: &run_id,
+                            session_id: &request.session_id,
+                            sequence: &mut sequence,
+                            label: "permission blocked",
+                            trigger: "permission_denied",
+                            description: "permission denied before tool execution",
+                            state: Some(state),
+                        })
                         .await?;
                     }
                     let reason_text = resolution.reason.as_deref().unwrap_or("no reason provided");
@@ -1798,30 +1834,30 @@ impl AgentRuntime {
 
                 if let Some(state) = code_step_state.as_ref() {
                     if matches!(code_stage_for_tool_call(&call), crate::CodeRunStage::Verify) {
-                        self.create_runtime_checkpoint(
-                            &run_id,
-                            &request.session_id,
-                            &mut sequence,
-                            "verify before",
-                            "verify_before",
-                            "before verification tool execution",
-                            Some(state),
-                        )
+                        self.create_runtime_checkpoint(RuntimeCheckpointRequest {
+                            run_id: &run_id,
+                            session_id: &request.session_id,
+                            sequence: &mut sequence,
+                            label: "verify before",
+                            trigger: "verify_before",
+                            description: "before verification tool execution",
+                            state: Some(state),
+                        })
                         .await?;
                     }
                 }
 
                 let pre_hook = self
-                    .run_tool_hooks(
-                        &run_id,
-                        &request.session_id,
-                        &request.project_root,
-                        &mut sequence,
-                        HookPhase::PreToolCall,
-                        &call,
-                        None,
-                        cancellation.clone(),
-                    )
+                    .run_tool_hooks(ToolHookRequest {
+                        run_id: &run_id,
+                        session_id: &request.session_id,
+                        project_root: &request.project_root,
+                        sequence: &mut sequence,
+                        phase: HookPhase::PreToolCall,
+                        call: &call,
+                        result: None,
+                        cancellation: cancellation.clone(),
+                    })
                     .await?;
 
                 let result = if let Some(pre_hook) = pre_hook.filter(|summary| summary.failed > 0) {
@@ -1843,29 +1879,29 @@ impl AgentRuntime {
                 };
 
                 let post_hook = self
-                    .run_tool_hooks(
-                        &run_id,
-                        &request.session_id,
-                        &request.project_root,
-                        &mut sequence,
-                        HookPhase::PostToolCall,
-                        &call,
-                        Some(&result),
-                        cancellation.clone(),
-                    )
+                    .run_tool_hooks(ToolHookRequest {
+                        run_id: &run_id,
+                        session_id: &request.session_id,
+                        project_root: &request.project_root,
+                        sequence: &mut sequence,
+                        phase: HookPhase::PostToolCall,
+                        call: &call,
+                        result: Some(&result),
+                        cancellation: cancellation.clone(),
+                    })
                     .await?;
                 let result = merge_hook_metadata(result, post_hook);
                 if cancellation.is_cancelled() && !result.success {
                     if let Some(state) = code_step_state.as_ref() {
-                        self.create_runtime_checkpoint(
-                            &run_id,
-                            &request.session_id,
-                            &mut sequence,
-                            "run cancelled",
-                            "cancelled",
-                            "cancelled during tool execution",
-                            Some(state),
-                        )
+                        self.create_runtime_checkpoint(RuntimeCheckpointRequest {
+                            run_id: &run_id,
+                            session_id: &request.session_id,
+                            sequence: &mut sequence,
+                            label: "run cancelled",
+                            trigger: "cancelled",
+                            description: "cancelled during tool execution",
+                            state: Some(state),
+                        })
                         .await?;
                     }
                     return self
@@ -1919,15 +1955,15 @@ impl AgentRuntime {
                     } else {
                         ("code step progress", "auto", "after tool execution")
                     };
-                    self.create_runtime_checkpoint(
-                        &run_id,
-                        &request.session_id,
-                        &mut sequence,
+                    self.create_runtime_checkpoint(RuntimeCheckpointRequest {
+                        run_id: &run_id,
+                        session_id: &request.session_id,
+                        sequence: &mut sequence,
                         label,
                         trigger,
                         description,
-                        Some(state),
-                    )
+                        state: Some(state),
+                    })
                     .await?;
                     self.emit_code_step_activity(
                         &run_id,
@@ -2780,25 +2816,19 @@ impl AgentRuntime {
 
     async fn create_runtime_checkpoint(
         &self,
-        run_id: &RunId,
-        session_id: &SessionId,
-        sequence: &mut u64,
-        label: &str,
-        trigger: &str,
-        description: &str,
-        state: Option<&crate::CodeRunState>,
+        request: RuntimeCheckpointRequest<'_>,
     ) -> CoreResult<Option<RuntimeEvent>> {
         let runtime_state = json!({
-            "run_id": run_id.as_str(),
-            "code_run": state,
+            "run_id": request.run_id.as_str(),
+            "code_run": request.state,
         });
         let checkpoint_id = self
             .sessions
             .create_runtime_checkpoint(
-                session_id.clone(),
-                label.to_owned(),
-                trigger.to_owned(),
-                description.to_owned(),
+                request.session_id.clone(),
+                request.label.to_owned(),
+                request.trigger.to_owned(),
+                request.description.to_owned(),
                 runtime_state,
             )
             .await?;
@@ -2807,23 +2837,27 @@ impl AgentRuntime {
         };
         let event = self
             .emit(
-                run_id,
-                session_id,
-                sequence,
+                request.run_id,
+                request.session_id,
+                request.sequence,
                 EventPayload::CheckpointCreated(CheckpointCreatedPayload { checkpoint_id }),
             )
             .await?;
         self.emit_run_activity(
-            run_id,
-            session_id,
-            sequence,
+            request.run_id,
+            request.session_id,
+            request.sequence,
             RunActivityPayload {
-                activity_id: format!("run:{}:checkpoint:{}", run_id.as_str(), event.sequence),
+                activity_id: format!(
+                    "run:{}:checkpoint:{}",
+                    request.run_id.as_str(),
+                    event.sequence
+                ),
                 kind: RunActivityKind::Checkpoint,
                 status: RunActivityStatus::Succeeded,
                 title: "Checkpoint saved".to_owned(),
-                detail: Some(description.to_owned()),
-                target: Some(label.to_owned()),
+                detail: Some(request.description.to_owned()),
+                target: Some(request.label.to_owned()),
                 visibility: RunActivityVisibility::Debug,
                 evidence_event_ids: vec![event.id.clone()],
                 tool_call_id: None,
@@ -2837,16 +2871,9 @@ impl AgentRuntime {
 
     async fn run_tool_hooks(
         &self,
-        run_id: &RunId,
-        session_id: &SessionId,
-        project_root: &str,
-        sequence: &mut u64,
-        phase: HookPhase,
-        call: &ToolCall,
-        result: Option<&ToolResult>,
-        cancellation: CancellationToken,
+        request: ToolHookRequest<'_>,
     ) -> CoreResult<Option<HookRunSummary>> {
-        let hooks = match phase {
+        let hooks = match request.phase {
             HookPhase::PreToolCall => &self.config.hooks.pre_tool_call,
             HookPhase::PostToolCall => &self.config.hooks.post_tool_call,
         };
@@ -2869,28 +2896,33 @@ impl AgentRuntime {
             };
             let start_event = self
                 .emit(
-                    run_id,
-                    session_id,
-                    sequence,
+                    request.run_id,
+                    request.session_id,
+                    request.sequence,
                     EventPayload::ToolCallStart(ToolCallStartPayload {
                         tool_call: hook_call.clone(),
                     }),
                 )
                 .await?;
             self.emit_run_activity(
-                run_id,
-                session_id,
-                sequence,
+                request.run_id,
+                request.session_id,
+                request.sequence,
                 RunActivityPayload {
                     activity_id: format!(
                         "hook:{phase}:{}:{index}",
-                        call.id.as_str(),
-                        phase = hook_phase_name(phase)
+                        request.call.id.as_str(),
+                        phase = hook_phase_name(request.phase)
                     ),
                     kind: RunActivityKind::Command,
                     status: RunActivityStatus::Running,
-                    title: hook_activity_title(phase, RunActivityStatus::Running).to_owned(),
-                    detail: Some(format!("{} hook for {}", hook_phase_name(phase), call.name)),
+                    title: hook_activity_title(request.phase, RunActivityStatus::Running)
+                        .to_owned(),
+                    detail: Some(format!(
+                        "{} hook for {}",
+                        hook_phase_name(request.phase),
+                        request.call.name
+                    )),
                     target: Some(hook.clone()),
                     visibility: RunActivityVisibility::Debug,
                     evidence_event_ids: vec![start_event.id.clone()],
@@ -2904,18 +2936,18 @@ impl AgentRuntime {
                 .tools
                 .execute_cancellable(
                     ToolContext {
-                        session_id: session_id.clone(),
-                        project_root: project_root.to_owned(),
+                        session_id: request.session_id.clone(),
+                        project_root: request.project_root.to_owned(),
                     },
                     hook_call.clone(),
-                    cancellation.clone(),
+                    request.cancellation.clone(),
                 )
                 .await;
             let result_event = self
                 .emit(
-                    run_id,
-                    session_id,
-                    sequence,
+                    request.run_id,
+                    request.session_id,
+                    request.sequence,
                     EventPayload::ToolResult(ToolResultPayload {
                         tool_call_id: hook_call.id.clone(),
                         result: hook_result.clone(),
@@ -2923,14 +2955,14 @@ impl AgentRuntime {
                 )
                 .await?;
             self.emit_run_activity(
-                run_id,
-                session_id,
-                sequence,
+                request.run_id,
+                request.session_id,
+                request.sequence,
                 RunActivityPayload {
                     activity_id: format!(
                         "hook:{phase}:{}:{index}",
-                        call.id.as_str(),
-                        phase = hook_phase_name(phase)
+                        request.call.id.as_str(),
+                        phase = hook_phase_name(request.phase)
                     ),
                     kind: RunActivityKind::Command,
                     status: if hook_result.success {
@@ -2939,7 +2971,7 @@ impl AgentRuntime {
                         RunActivityStatus::Failed
                     },
                     title: hook_activity_title(
-                        phase,
+                        request.phase,
                         if hook_result.success {
                             RunActivityStatus::Succeeded
                         } else {
@@ -2951,7 +2983,7 @@ impl AgentRuntime {
                         hook_result
                             .error
                             .as_deref()
-                            .unwrap_or_else(|| hook_result.output.as_str()),
+                            .unwrap_or(hook_result.output.as_str()),
                     )),
                     target: Some(hook.clone()),
                     visibility: RunActivityVisibility::Debug,
@@ -2974,17 +3006,17 @@ impl AgentRuntime {
 
         let summary = format!(
             "{} hooks for {} completed: {}",
-            hook_phase_name(phase),
-            call.name,
+            hook_phase_name(request.phase),
+            request.call.name,
             summaries.join(", ")
         );
-        let summary = if let Some(result) = result {
+        let summary = if let Some(result) = request.result {
             format!("{}; tool_success={}", summary, result.success)
         } else {
             summary
         };
         Ok(Some(HookRunSummary {
-            phase,
+            phase: request.phase,
             total: hooks.len(),
             failed,
             summary,
@@ -3048,19 +3080,30 @@ impl AgentRuntime {
         sequence: &mut u64,
         error: &ModelError,
     ) -> CoreResult<()> {
-        if !matches!(error, ModelError::Timeout) {
+        if !error.is_transient() {
             return Ok(());
         }
+        let (summary, stage) = if matches!(error, ModelError::Timeout) {
+            (
+                "模型请求超时，已保留当前进度，可以继续执行。",
+                "model_timeout",
+            )
+        } else {
+            (
+                "模型服务暂时不可用，已保留当前进度，可以继续执行。",
+                "model_transient_error",
+            )
+        };
         self.emit(
             run_id,
             session_id,
             sequence,
             EventPayload::AgentStatus(AgentStatusPayload {
                 phase: AgentStatusPhase::RecoverableInterrupted,
-                summary: "模型请求超时，已保留当前进度，可以继续执行。".to_owned(),
+                summary: summary.to_owned(),
                 recoverable: true,
                 source: AgentStatusSource::ModelTimeout,
-                stage: Some("model_timeout".to_owned()),
+                stage: Some(stage.to_owned()),
                 run_id: Some(run_id.clone()),
                 session_id: Some(session_id.clone()),
                 elapsed_ms: None,
@@ -3116,6 +3159,7 @@ impl AgentRuntime {
         session_id: &SessionId,
         sequence: &mut u64,
         error: impl std::fmt::Display,
+        recoverable: bool,
     ) -> CoreResult<RunOutcome> {
         let message = error.to_string();
         let event = self
@@ -3136,8 +3180,16 @@ impl AgentRuntime {
             sequence,
             terminal_activity(
                 run_id,
-                RunActivityStatus::Failed,
-                "Run interrupted",
+                if recoverable {
+                    RunActivityStatus::Blocked
+                } else {
+                    RunActivityStatus::Failed
+                },
+                if recoverable {
+                    "Run interrupted, ready to continue"
+                } else {
+                    "Run interrupted"
+                },
                 &message,
                 vec![event.id.clone()],
             ),

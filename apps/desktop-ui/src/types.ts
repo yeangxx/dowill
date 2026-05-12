@@ -717,6 +717,72 @@ export interface LiveRunActivity {
   durationMs?: number;
 }
 
+export type RunOperationItemKind =
+  | "read_file"
+  | "search_code"
+  | "edit_file"
+  | "run_command"
+  | "verification"
+  | "project_scan"
+  | "web_search"
+  | "web_read"
+  | "tool";
+
+export type RunPresentationItemStatus =
+  | "running"
+  | "done"
+  | "failed"
+  | "blocked";
+
+export interface RunPresentationEvidence {
+  toolCallId?: string;
+  eventId?: string;
+  fileChanges?: string[];
+}
+
+export interface RunOperationItem {
+  id: string;
+  kind: RunOperationItemKind;
+  title: string;
+  target: string;
+  detail: string;
+  status: RunPresentationItemStatus;
+  timestamp?: string;
+  evidence: RunPresentationEvidence;
+}
+
+export interface RunApprovalItem {
+  id: string;
+  title: string;
+  target: string;
+  detail: string;
+  status: RunPresentationItemStatus;
+  risk?: string;
+  timestamp?: string;
+  evidence: RunPresentationEvidence;
+}
+
+export interface RunSummaryBar {
+  title: string;
+  detail: string;
+  status: RunPresentationItemStatus;
+  count: number;
+}
+
+export interface RunFinalConclusion {
+  type: "success" | "failed" | "cancelled" | "blocked";
+  text: string;
+  sourceEventId?: string;
+}
+
+export interface RunPresentationModel {
+  summaryBar: RunSummaryBar;
+  operationItems: RunOperationItem[];
+  approvalItems: RunApprovalItem[];
+  finalConclusion?: RunFinalConclusion;
+  retained: boolean;
+}
+
 export interface LiveRunView {
   runId?: string;
   sessionId?: string;
@@ -728,6 +794,7 @@ export interface LiveRunView {
   activities: LiveRunActivity[];
   debugEvents: RuntimeEvent[];
   hasNativeActivity: boolean;
+  presentation?: RunPresentationModel;
 }
 
 export interface VerificationSummary {

@@ -4,8 +4,15 @@ import type {
   LiveRunActivity,
   LiveRunView,
   PermissionReview,
+  RunApprovalItem,
   RunActivityPayload,
   RunActivityVisibility,
+  RunFinalConclusion,
+  RunOperationItem,
+  RunOperationItemKind,
+  RunPresentationItemStatus,
+  RunPresentationModel,
+  RunSummaryBar,
   RunPhaseSummary,
   RunTimelineItem,
   RuntimeEvent,
@@ -179,6 +186,9 @@ export function deriveAgentRunView(input: RunViewInput): AgentRunView {
   }
   if (terminalActivityStatus === "cancelled") {
     return runView("cancelled", taskTitle(input, events), lastEvent!, events.length, verification, finalText);
+  }
+  if (terminalActivityStatus === "blocked") {
+    return runView("blocked", taskTitle(input, events), lastEvent!, events.length, verification, finalText);
   }
   if (terminalActivityStatus === "succeeded") {
     return runView("complete", taskTitle(input, events), lastEvent!, events.length, verification, finalText);
@@ -370,16 +380,17 @@ export function deriveUserActivityView(events: RuntimeEvent[]): UserActivityView
     if (event.type === "permission_request") {
       const id = permissionRequestId(event) ?? `permission-${sequence}`;
       state.pendingPermissions.set(id, event);
+      state.permissionRequests.set(id, event);
       state.permissionCount += 1;
       state.operations.push({
-        ...userActivityFromEvent(
-          event,
-          "permission",
-          t("activityWaitingPermission"),
-          userSafeDetail(permissionSummary(event)),
-          "blocked",
-          state.permissionCount,
-        ),
+          ...userActivityFromEvent(
+            event,
+            "permission",
+            t("activityWaitingPermission"),
+            permissionRequestOperationDetail(event),
+            "blocked",
+            state.permissionCount,
+          ),
         id: permissionOperationId(id),
       });
       return;
@@ -389,12 +400,13 @@ export function deriveUserActivityView(events: RuntimeEvent[]): UserActivityView
       const id = permissionResolvedId(event);
       if (id) state.pendingPermissions.delete(id);
       if (id) {
+        const request = state.permissionRequests.get(id);
         state.operations.push({
           ...userActivityFromEvent(
             event,
             "permission",
             permissionResolvedTitle(event),
-            userSafeDetail(permissionResolvedDetail(event)),
+            permissionResolvedOperationDetail(event, request),
             permissionResolvedStatus(event),
           ),
           id: permissionOperationId(id),
@@ -494,11 +506,19 @@ export function deriveLiveRunView({
     : fallbackActivities;
   const terminalStatus = liveTerminalStatus(runEvents) ?? stored?.terminalStatus;
   const active = (runActive || hasOpenLiveActivity(activities)) && terminalStatus === undefined;
-  const finalText = finalAssistantText(messages, runEvents) || stored?.finalText || "";
   const assistantDraft = active
-    ? stored?.assistantDraft ?? safeAssistantNarration(eventSummary(latestProgressNarrationEvent(runEvents)))
+    ? stored?.assistantDraft || safeAssistantNarration(eventSummary(latestProgressNarrationEvent(runEvents)))
     : "";
   const debugEvents = runEvents.filter((event) => event.type !== "text_delta");
+  const finalText = finalAssistantText(messages, runEvents) || stored?.finalText || "";
+  const presentation = deriveRunPresentationModel({
+    activities,
+    events: runEvents,
+    finalText,
+    terminalStatus,
+    active,
+    assistantDraft,
+  });
   return {
     runId,
     sessionId: runEvents.find((event) => event.session_id)?.session_id ?? stored?.sessionId,
@@ -506,11 +526,283 @@ export function deriveLiveRunView({
     terminalStatus,
     assistantDraft,
     finalText,
-    summary: liveRunSummary(activities, terminalStatus, active),
+    summary: liveRunSummary(activities, terminalStatus, active, assistantDraft),
     activities,
     debugEvents,
     hasNativeActivity,
+    presentation,
   };
+}
+
+export function deriveRunPresentationModel({
+  activities,
+  events,
+  finalText,
+  terminalStatus,
+  active,
+  assistantDraft = "",
+}: {
+  activities: LiveRunActivity[];
+  events: RuntimeEvent[];
+  finalText?: string;
+  terminalStatus?: LiveRunView["terminalStatus"];
+  active?: boolean;
+  assistantDraft?: string;
+}): RunPresentationModel {
+  const operationItems = activities
+    .filter((activity) => activity.visibility !== "debug")
+    .filter(isPresentationOperation)
+    .map(operationItemFromActivity)
+    .filter((item): item is RunOperationItem => item !== undefined)
+    .map((item) => closePresentationItem(item, terminalStatus));
+  const approvalItems = activities
+    .filter((activity) => activity.visibility !== "debug")
+    .filter((activity) => activity.kind === "permission")
+    .map(approvalItemFromActivity)
+    .filter((item): item is RunApprovalItem => item !== undefined)
+    .map((item) => closePresentationItem(item, terminalStatus));
+  const finalConclusion = finalConclusionFromRun(
+    terminalStatus,
+    events,
+    finalText,
+    activities,
+  );
+  const summaryBar = buildSummaryBar({
+    operationItems,
+    approvalItems,
+    finalConclusion,
+    terminalStatus,
+    active,
+    assistantDraft,
+  });
+  return {
+    summaryBar,
+    operationItems,
+    approvalItems,
+    finalConclusion,
+    retained: Boolean(finalConclusion),
+  };
+}
+
+function isPresentationOperation(activity: LiveRunActivity): boolean {
+  return (
+    activity.kind === "project_scan" ||
+    activity.kind === "file_read" ||
+    activity.kind === "code_search" ||
+    activity.kind === "web_search" ||
+    activity.kind === "web_read" ||
+    activity.kind === "file_edit" ||
+    activity.kind === "command" ||
+    activity.kind === "verification"
+  );
+}
+
+function operationItemFromActivity(
+  activity: LiveRunActivity,
+): RunOperationItem | undefined {
+  const target = presentationTarget(activity);
+  if (!target) return undefined;
+  return {
+    id: activity.id,
+    kind: operationKind(activity.kind),
+    title: activity.title,
+    target,
+    detail: presentationDetail(activity, target),
+    status: presentationStatus(activity.status),
+    timestamp: activity.timestamp,
+    evidence: {
+      toolCallId: activity.toolCallId,
+      eventId: activity.id,
+    },
+  };
+}
+
+function approvalItemFromActivity(
+  activity: LiveRunActivity,
+): RunApprovalItem | undefined {
+  const target = presentationTarget(activity);
+  if (!target) return undefined;
+  return {
+    id: activity.id,
+    title: activity.title,
+    target,
+    detail: presentationDetail(activity, target),
+    status: presentationStatus(activity.status),
+    timestamp: activity.timestamp,
+    evidence: {
+      toolCallId: activity.toolCallId,
+      eventId: activity.id,
+    },
+  };
+}
+
+function buildSummaryBar({
+  operationItems,
+  approvalItems,
+  finalConclusion,
+  terminalStatus,
+  active,
+  assistantDraft,
+}: {
+  operationItems: RunOperationItem[];
+  approvalItems: RunApprovalItem[];
+  finalConclusion?: RunFinalConclusion;
+  terminalStatus?: LiveRunView["terminalStatus"];
+  active?: boolean;
+  assistantDraft?: string;
+}): RunSummaryBar {
+  const failed =
+    [...operationItems, ...approvalItems]
+      .slice()
+      .reverse()
+      .find((item) => item.status === "failed" || item.status === "blocked") ??
+    undefined;
+  const running = terminalStatus ? undefined : operationItems
+    .slice()
+    .reverse()
+    .find((item) => item.status === "running");
+  const recent = operationItems
+    .slice()
+    .reverse()
+    .find((item) => item.status === "done") ?? operationItems.at(-1);
+  const primary = failed ?? running ?? recent;
+  const countedOperations = terminalStatus
+    ? operationItems
+    : operationItems.filter((item) => item.status !== "running");
+  const count = countedOperations.length;
+  if (primary) {
+    return {
+      title: primary.title,
+      detail: primary.target || primary.detail,
+      status: primary.status,
+      count,
+    };
+  }
+  if (finalConclusion) {
+    return {
+      title: conclusionSummaryTitle(finalConclusion.type),
+      detail: finalConclusion.type === "success" ? "" : finalConclusion.text,
+      status: conclusionStatus(finalConclusion.type),
+      count,
+    };
+  }
+  return {
+    title: active ? t("agentWorking") : terminalStatus ? t("runComplete") : t("agentReady"),
+    detail: assistantDraft?.trim() ?? "",
+    status: active ? "running" : "done",
+    count,
+  };
+}
+
+function finalConclusionFromRun(
+  terminalStatus: LiveRunView["terminalStatus"] | undefined,
+  events: RuntimeEvent[],
+  finalText: string | undefined,
+  activities: LiveRunActivity[],
+): RunFinalConclusion | undefined {
+  if (!terminalStatus) return undefined;
+  const terminalEvent = [...events].reverse().find(isRunTerminalEvent);
+  const sourceEventId = terminalEvent?.id ?? terminalEvent?.type;
+  if (terminalStatus === "succeeded") {
+    return {
+      type: "success",
+      text: userSafeConclusion(finalText) || t("runComplete"),
+      sourceEventId,
+    };
+  }
+  if (terminalStatus === "cancelled") {
+    return {
+      type: "cancelled",
+      text: terminalEvent ? eventSummary(terminalEvent) : t("agentStopped"),
+      sourceEventId,
+    };
+  }
+  const blocked = terminalStatus === "blocked";
+  return {
+    type: blocked ? "blocked" : "failed",
+    text:
+      terminalEvent && eventSummary(terminalEvent) !== terminalEvent.type
+        ? eventSummary(terminalEvent)
+        : activities
+            .slice()
+            .reverse()
+            .find((activity) => activity.status === "failed" || activity.status === "blocked")
+            ?.title ?? t("agentNeedsAttention"),
+    sourceEventId,
+  };
+}
+
+function operationKind(kind: LiveRunActivity["kind"]): RunOperationItemKind {
+  if (kind === "project_scan") return "project_scan";
+  if (kind === "file_read") return "read_file";
+  if (kind === "code_search") return "search_code";
+  if (kind === "web_search") return "web_search";
+  if (kind === "web_read") return "web_read";
+  if (kind === "file_edit") return "edit_file";
+  if (kind === "command") return "run_command";
+  if (kind === "verification") return "verification";
+  return "tool";
+}
+
+function presentationStatus(status: LiveRunActivity["status"]): RunPresentationItemStatus {
+  if (status === "failed" || status === "cancelled") return "failed";
+  if (status === "blocked") return "blocked";
+  if (status === "succeeded") return "done";
+  return "running";
+}
+
+function conclusionStatus(type: RunFinalConclusion["type"]): RunPresentationItemStatus {
+  if (type === "failed" || type === "cancelled") return "failed";
+  if (type === "blocked") return "blocked";
+  return "done";
+}
+
+function conclusionSummaryTitle(type: RunFinalConclusion["type"]) {
+  if (type === "success") return t("runComplete");
+  if (type === "cancelled") return t("agentStopped");
+  if (type === "blocked") return t("blocked");
+  return t("agentNeedsAttention");
+}
+
+function closePresentationItem<T extends RunOperationItem | RunApprovalItem>(
+  item: T,
+  terminalStatus: LiveRunView["terminalStatus"] | undefined,
+): T {
+  if (!terminalStatus || (item.status !== "running" && item.status !== "blocked")) {
+    return item;
+  }
+  if (terminalStatus === "succeeded") {
+    return { ...item, status: "done" };
+  }
+  if (terminalStatus === "blocked") {
+    return { ...item, status: "blocked" };
+  }
+  return { ...item, status: "failed" };
+}
+
+function presentationTarget(activity: LiveRunActivity): string {
+  return userSafeDetail(activity.target) ||
+    userSafeDetail(activity.detail) ||
+    fallbackTargetForActivity(activity);
+}
+
+function presentationDetail(activity: LiveRunActivity, target: string): string {
+  const detail = userSafeDetail(activity.detail);
+  if (detail && detail !== target) return detail;
+  if (activity.durationMs !== undefined) return `${activity.durationMs} ms`;
+  return "";
+}
+
+function fallbackTargetForActivity(activity: LiveRunActivity): string {
+  if (activity.kind === "project_scan") return ".";
+  return "";
+}
+
+function userSafeConclusion(value?: string) {
+  const text = value?.trim() ?? "";
+  if (!text) return "";
+  if (text.length > 180) return `${text.slice(0, 177).trimEnd()}...`;
+  return text;
 }
 
 function nativeLiveActivities(events: RuntimeEvent[], fallbackRunId?: string): LiveRunActivity[] {
@@ -564,7 +856,7 @@ function fallbackLiveActivities(events: RuntimeEvent[], runId?: string): LiveRun
     title: item.title,
     detail: item.detail,
     target: item.detail,
-    visibility: "user" as RunActivityVisibility,
+    visibility: item.kind === "permission" ? "summary" as RunActivityVisibility : "user" as RunActivityVisibility,
     timestamp: item.timestamp,
   }));
   if (operations.length > 0) return operations;
@@ -597,6 +889,7 @@ function localizedRunActivityTitle(payload: Partial<RunActivityPayload>) {
     case "final_response":
       return t("activityFinalResponseReady");
     case "error":
+      if (status === "blocked") return t("runtimeInterruptedRecoverable");
       return status === "cancelled" ? t("agentStopped") : t("agentNeedsAttention");
     default:
       return payload.title || t("agentWorking");
@@ -645,6 +938,7 @@ function liveRunSummary(
   activities: LiveRunActivity[],
   terminalStatus: LiveRunView["terminalStatus"],
   active: boolean,
+  assistantDraft = "",
 ) {
   const visible = activities.filter((activity) => activity.visibility !== "debug");
   const completedCount = visible.filter((activity) => activity.status === "succeeded").length;
@@ -652,6 +946,9 @@ function liveRunSummary(
   const countLabel = count > 0 ? `${count} ${t("actions")}` : "";
   if (terminalStatus === "failed") {
     return [...visible].reverse().find((activity) => activity.status === "failed")?.title ?? t("agentNeedsAttention");
+  }
+  if (terminalStatus === "blocked") {
+    return [...visible].reverse().find((activity) => activity.status === "blocked")?.title ?? t("runtimeInterruptedRecoverable");
   }
   if (terminalStatus === "cancelled") return t("agentStopped");
   if (terminalStatus === "succeeded") {
@@ -675,7 +972,7 @@ function liveRunSummary(
       countLabel,
     ].filter(Boolean).join(" - ");
   }
-  return active ? t("agentWorking") : "";
+  return active ? (assistantDraft.trim() || t("agentWorking")) : "";
 }
 
 function primaryLiveActivity(
@@ -918,6 +1215,7 @@ interface RunEvidenceState {
   runStarted: boolean;
   openTools: Map<string, ToolEvidence>;
   pendingPermissions: Map<string, RuntimeEvent>;
+  permissionRequests: Map<string, RuntimeEvent>;
   inspectedCount: number;
   projectInspectCount: number;
   fileReadCount: number;
@@ -941,6 +1239,7 @@ function createRunEvidenceState(debugCount: number): RunEvidenceState {
     runStarted: false,
     openTools: new Map(),
     pendingPermissions: new Map(),
+    permissionRequests: new Map(),
     inspectedCount: 0,
     projectInspectCount: 0,
     fileReadCount: 0,
@@ -1273,6 +1572,7 @@ function terminalRunActivityStatus(
   }
   if (payload.status === "succeeded") return "succeeded";
   if (payload.status === "failed") return "failed";
+  if (payload.status === "blocked") return "blocked";
   if (payload.status === "cancelled") return "cancelled";
   return undefined;
 }
@@ -1388,6 +1688,15 @@ function userActivityFromTerminalRunActivity(event: RuntimeEvent): UserActivityI
   if (status === "cancelled") {
     return userActivityFromEvent(event, "failed", t("agentStopped"), "", "cancelled");
   }
+  if (status === "blocked") {
+    return userActivityFromEvent(
+      event,
+      "failed",
+      t("runtimeInterruptedRecoverable"),
+      userSafeDetail(eventSummary(event)),
+      "blocked",
+    );
+  }
   return userActivityFromEvent(
     event,
     "failed",
@@ -1497,6 +1806,39 @@ function permissionResolvedDetail(event: RuntimeEvent) {
     "reason",
   ]);
   return reason ?? (decision === "deny" ? t("activityPermissionDenied") : t("activityPermissionApproved"));
+}
+
+function permissionResolvedOperationDetail(
+  event: RuntimeEvent,
+  request?: RuntimeEvent,
+) {
+  const review = derivePermissionReview(request);
+  return userSafeDetail(request ? permissionActionTarget(request) : "") ||
+    userSafeDetail(review?.affected ?? "") ||
+    userSafeDetail(review?.reason ?? "") ||
+    userSafeDetail(permissionResolvedDetail(event));
+}
+
+function permissionRequestOperationDetail(event: RuntimeEvent) {
+  return userSafeDetail(permissionActionTarget(event)) ||
+    userSafeDetail(permissionSummary(event));
+}
+
+function permissionActionTarget(event: RuntimeEvent) {
+  const action = valueAt(event.payload, "action");
+  if (typeof action !== "object" || action === null) return "";
+  const record = action as Record<string, unknown>;
+  const command = record.command;
+  if (Array.isArray(command)) {
+    return command.filter((part): part is string => typeof part === "string").join(" ");
+  }
+  if (typeof command === "string") return command;
+  return firstText(
+    record.path,
+    record.target,
+    valueAt(record, "call.name"),
+    "",
+  );
 }
 
 function permissionDecision(event: RuntimeEvent) {

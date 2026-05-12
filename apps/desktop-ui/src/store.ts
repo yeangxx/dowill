@@ -23,6 +23,7 @@ import type {
 } from "./types";
 
 const themeStorageKey = "opend.theme";
+const projectWorkspaceId = "__project__";
 
 export interface GlobalPermissionInboxItem {
   requestId: string;
@@ -75,7 +76,7 @@ export type WorkbenchAction =
       sessions: SessionSummary[];
       files: FileEntry[];
     }
-  | { type: "set_app"; app: DesktopAppState }
+  | { type: "set_app"; app?: DesktopAppState }
   | { type: "set_sessions"; sessions: SessionSummary[] }
   | {
       type: "set_selected_session";
@@ -206,7 +207,12 @@ function normalizeSessionId(
   state: WorkbenchState,
   sessionId?: string,
 ): string | undefined {
-  return sessionId ?? state.selectedSessionId ?? state.app?.current_session_id;
+  return (
+    sessionId ??
+    state.selectedSessionId ??
+    state.app?.current_session_id ??
+    (state.app?.project_path ? projectWorkspaceId : undefined)
+  );
 }
 
 function findUnresolvedPermission(
@@ -277,8 +283,9 @@ function reconcilePermissionState(
   state: WorkbenchState,
   app: DesktopAppState,
 ): WorkbenchState {
+  const authorizationLevel = app.authorization_level ?? "auto";
   const nextGlobalPendingPermissions =
-    app.authorization_level === "full"
+    authorizationLevel === "full"
       ? []
       : state.globalPendingPermissions;
   const nextSessionWorkspaces = Object.fromEntries(
@@ -287,9 +294,9 @@ function reconcilePermissionState(
       {
         ...workspace,
         pendingPermission:
-          app.authorization_level === "full"
+          authorizationLevel === "full"
             ? undefined
-            : findUnresolvedPermission(workspace.timeline, app.authorization_level),
+            : findUnresolvedPermission(workspace.timeline, authorizationLevel),
       },
     ]),
   );
@@ -490,6 +497,9 @@ export function workbenchReducer(
       return next;
     }
     case "set_app":
+      if (!action.app) {
+        return state;
+      }
       return reconcilePermissionState(state, action.app);
     case "set_sessions":
       return { ...state, sessions: action.sessions };
@@ -509,7 +519,10 @@ export function workbenchReducer(
       });
     }
     case "set_snapshot": {
-      const sessionId = action.snapshot.session_id;
+      const sessionId =
+        action.snapshot.session_id ??
+        state.selectedSessionId ??
+        state.app?.current_session_id;
       if (!sessionId) {
         return state;
       }
@@ -876,7 +889,10 @@ function localizedRunActivityTitle(
   fallback: string,
 ) {
   if (status === "queued") return t("activityQueued");
-  if (status === "blocked") return t("activityWaitingPermission");
+  if (status === "blocked") {
+    if (kind === "error") return t("runtimeInterruptedRecoverable");
+    return t("activityWaitingPermission");
+  }
   if (status === "cancelled") return t("agentStopped");
   if (status === "failed") {
     if (kind === "file_edit") return t("activityFileEditFailed");
@@ -1069,6 +1085,7 @@ function runActivityTerminalStatus(
   }
   if (activity.status === "succeeded") return "succeeded";
   if (activity.status === "failed") return "failed";
+  if (activity.status === "blocked") return "blocked";
   if (activity.status === "cancelled") return "cancelled";
   return undefined;
 }
@@ -1170,6 +1187,15 @@ export function applyRuntimeEvent(
   if (isRunActivityEvent(event) && !eventEndsRun(event)) {
     next.runActive = true;
   }
+  if (event.type === "run_activity" && eventEndsRun(event)) {
+    const payload = event.payload as Partial<RunActivityPayload>;
+    next.runActive = false;
+    next.submittedMessage = undefined;
+    if (payload.kind === "error" && payload.status === "blocked") {
+      next.error = "";
+      next.errorDiagnostic = undefined;
+    }
+  }
   if (event.type === "run_started") {
     next.runActive = true;
   }
@@ -1204,7 +1230,7 @@ function eventEndsRun(event: RuntimeEvent) {
   if (event.type !== "run_activity") return false;
   const payload = event.payload as Partial<RunActivityPayload>;
   return (payload.kind === "final_response" || payload.kind === "error") &&
-    (payload.status === "succeeded" || payload.status === "failed" || payload.status === "cancelled");
+    (payload.status === "succeeded" || payload.status === "failed" || payload.status === "blocked" || payload.status === "cancelled");
 }
 
 function agentStatusKeepsRunActive(payload: RuntimeEvent["payload"]) {

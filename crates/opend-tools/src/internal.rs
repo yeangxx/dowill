@@ -2759,10 +2759,9 @@ fn join_command_output(
 ) -> io::Result<std::process::Output> {
     match output {
         Ok(output) => output,
-        Err(error) => Err(io::Error::new(
-            io::ErrorKind::Other,
-            format!("command wait task failed: {error}"),
-        )),
+        Err(error) => Err(io::Error::other(format!(
+            "command wait task failed: {error}"
+        ))),
     }
 }
 

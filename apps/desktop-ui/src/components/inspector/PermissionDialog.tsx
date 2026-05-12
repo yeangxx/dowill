@@ -1,4 +1,4 @@
-import { derivePermissionReview } from "../../runView";
+import { selectPermissionReview } from "../../features/chat-runtime";
 import { t } from "../../i18n";
 import type { RuntimeEvent } from "../../types";
 import { Button } from "../ui";
@@ -11,7 +11,7 @@ export function PermissionDialog({
   onRespond: (allow: boolean, alwaysAllowSession: boolean) => void;
 }) {
   if (!event) return null;
-  const review = derivePermissionReview(event);
+  const review = selectPermissionReview(event);
   if (!review) return null;
   return (
     <div

@@ -1,0 +1,739 @@
+import {
+  deriveAgentRunView,
+  deriveDebugTimeline,
+  deriveLiveRunView,
+  derivePermissionReview,
+  deriveUserActivityView,
+  latestRunActivityEvents,
+} from "../../../runView";
+import type {
+  AgentRunView,
+  AuthorizationLevel,
+  LiveRunView,
+  PermissionReview,
+  RunActivityPayload,
+  RunActivityStatus,
+  RunTimelineItem,
+  RuntimeEvent,
+  SessionMessage,
+  TaskPlan,
+  UserActivityView,
+} from "../../../types";
+import { isTerminalRuntimeEvent } from "../domain/runtime-event";
+import type { RuntimeProjectionState } from "../domain/run-state";
+
+export interface RuntimeProjectionViewInput {
+  messages: SessionMessage[];
+  plan?: TaskPlan;
+  authorizationLevel?: AuthorizationLevel;
+  pendingPermission?: RuntimeEvent;
+  liveRuns?: Record<string, LiveRunView>;
+  activeRunId?: string;
+  runActive?: boolean;
+}
+
+export interface RuntimeProjectionView {
+  pendingPermission?: RuntimeEvent;
+  permissionReview?: PermissionReview;
+  agentRunView: AgentRunView;
+  debugTimeline: RunTimelineItem[];
+  userActivityView: UserActivityView;
+  liveRunView: LiveRunView;
+  diagnostics?: RuntimeRunDiagnostics;
+}
+
+export type RuntimeDiagnosticStatus =
+  | "idle"
+  | "running"
+  | "blocked"
+  | "failed"
+  | "cancelled"
+  | "succeeded";
+
+export interface RuntimeDiagnosticEvidence {
+  eventId: string;
+  type: string;
+  title: string;
+  detail: string;
+  stage?: string;
+  status?: string;
+  timestamp?: string;
+}
+
+export interface RuntimeDiagnosticTool {
+  id: string;
+  name: string;
+  status: RunActivityStatus | "running";
+  target?: string;
+  command?: string;
+  error?: string;
+  durationMs?: number;
+  timestamp?: string;
+}
+
+export interface RuntimeDiagnosticPermission {
+  requestId?: string;
+  status: "pending" | "allowed" | "denied" | "resolved";
+  action: string;
+  risk?: string;
+  policy?: string;
+  reason?: string;
+  affected?: string;
+  timestamp?: string;
+}
+
+export interface RuntimeStageDuration {
+  stage: string;
+  durationMs: number;
+  status?: string;
+  eventId: string;
+}
+
+export interface RuntimeRunDiagnostics {
+  traceId?: string;
+  runId?: string;
+  sessionId?: string;
+  status: RuntimeDiagnosticStatus;
+  failureStage?: string;
+  errorCode?: string;
+  errorMessage?: string;
+  errorSource?: string;
+  recoverable: boolean;
+  lastFailure?: RuntimeDiagnosticEvidence;
+  lastTool?: RuntimeDiagnosticTool;
+  lastPermission?: RuntimeDiagnosticPermission;
+  stageDurations: RuntimeStageDuration[];
+  recentEvidence: RuntimeDiagnosticEvidence[];
+}
+
+export function selectRuntimeProjectionView(
+  state: RuntimeProjectionState,
+  input: RuntimeProjectionViewInput,
+): RuntimeProjectionView {
+  const pendingPermission = Object.hasOwn(input, "pendingPermission")
+    ? input.pendingPermission
+    : selectPendingPermission(
+        state,
+        input.authorizationLevel,
+      );
+  const events = state.orderedEvents;
+  const debugTimeline = deriveDebugTimeline(events);
+  const userActivityView = deriveUserActivityView(events);
+  const liveRunView = deriveLiveRunView({
+    events,
+    messages: input.messages,
+    liveRuns: input.liveRuns,
+    activeRunId: input.activeRunId ?? state.draft.activeRunId,
+    runActive: input.runActive ?? state.draft.streaming,
+  });
+  const agentRunView = deriveAgentRunView({
+    messages: input.messages,
+    timeline: events,
+    plan: input.plan,
+    pendingPermission,
+  });
+
+  return {
+    pendingPermission,
+    permissionReview: derivePermissionReview(pendingPermission),
+    agentRunView,
+    debugTimeline,
+    userActivityView,
+    liveRunView,
+    diagnostics: selectRunDiagnostics(state, {
+      pendingPermission,
+      liveRunView,
+    }),
+  };
+}
+
+export function selectPendingPermission(
+  state: RuntimeProjectionState,
+  authorizationLevel?: AuthorizationLevel,
+): RuntimeEvent | undefined {
+  if (authorizationLevel === "full") {
+    return undefined;
+  }
+
+  const events = latestRunActivityEvents(state.orderedEvents);
+  const resolvedIds = new Set<string>();
+  for (const event of events) {
+    if (event.type !== "permission_resolved") {
+      continue;
+    }
+    const id = permissionEventId(event);
+    if (id) {
+      resolvedIds.add(id);
+    }
+  }
+
+  let latestRunEnded = false;
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index];
+    if (isProjectionTerminalEvent(event)) {
+      latestRunEnded = true;
+      continue;
+    }
+    if (event.type !== "permission_request" || latestRunEnded) {
+      continue;
+    }
+    const mode = stringAt(event.payload, "mode");
+    if (mode === "auto" || mode === "plan") {
+      continue;
+    }
+    const id = permissionEventId(event);
+    if (!id || !resolvedIds.has(id)) {
+      return event;
+    }
+  }
+
+  return undefined;
+}
+
+export function selectRunDiagnostics(
+  state: RuntimeProjectionState,
+  input: {
+    pendingPermission?: RuntimeEvent;
+    liveRunView?: LiveRunView;
+  } = {},
+): RuntimeRunDiagnostics | undefined {
+  const events = latestRunActivityEvents(state.orderedEvents)
+    .filter((event) => event.type !== "text_delta");
+  if (events.length === 0 && !input.pendingPermission) {
+    return undefined;
+  }
+
+  const terminal = [...events].reverse().find(isProjectionTerminalEvent);
+  const failedEvent = [...events].reverse().find(isFailureEvidence);
+  const errorInfo = extractErrorInfo(failedEvent ?? terminal);
+  const runId = [...events].reverse().map(eventRunId).find(Boolean);
+  const sessionId = [...events].reverse().map((event) => event.session_id).find(Boolean);
+  const traceId =
+    firstNonEmptyString(
+      errorInfo.traceId,
+      runId,
+      sessionId,
+      state.draft.activeRunId,
+    ) ?? undefined;
+  const status = diagnosticStatus({
+    terminal,
+    failedEvent,
+    pendingPermission: input.pendingPermission,
+    liveRunView: input.liveRunView,
+    events,
+  });
+
+  return {
+    traceId,
+    runId,
+    sessionId,
+    status,
+    failureStage: failureStage(failedEvent ?? terminal),
+    errorCode: errorInfo.code ?? fallbackErrorCode(failedEvent ?? terminal),
+    errorMessage: errorInfo.message,
+    errorSource: errorInfo.source,
+    recoverable: isRecoverable(events, failedEvent ?? terminal),
+    lastFailure: failedEvent ? evidenceFromEvent(failedEvent) : undefined,
+    lastTool: selectLastTool(events),
+    lastPermission: selectLastPermission(events, input.pendingPermission),
+    stageDurations: selectStageDurations(events),
+    recentEvidence: events
+      .filter(isDiagnosticEvidenceEvent)
+      .slice()
+      .reverse()
+      .slice(0, 6)
+      .map(evidenceFromEvent),
+  };
+}
+
+export function selectLatestRunEvents(
+  state: RuntimeProjectionState,
+): RuntimeEvent[] {
+  return latestRunActivityEvents(state.orderedEvents);
+}
+
+export function selectPermissionReview(
+  event: RuntimeEvent | undefined,
+): PermissionReview | undefined {
+  return derivePermissionReview(event);
+}
+
+function diagnosticStatus({
+  terminal,
+  failedEvent,
+  pendingPermission,
+  liveRunView,
+  events,
+}: {
+  terminal?: RuntimeEvent;
+  failedEvent?: RuntimeEvent;
+  pendingPermission?: RuntimeEvent;
+  liveRunView?: LiveRunView;
+  events: RuntimeEvent[];
+}): RuntimeDiagnosticStatus {
+  if (pendingPermission) {
+    return "blocked";
+  }
+  if (failedEvent) {
+    if (failedEvent.type === "cancelled") {
+      return "cancelled";
+    }
+    const payload = failedEvent.payload as Partial<RunActivityPayload>;
+    if (failedEvent.type === "run_activity" && payload.status === "blocked") {
+      return "blocked";
+    }
+    return "failed";
+  }
+  if (terminal?.type === "done") {
+    return "succeeded";
+  }
+  if (terminal?.type === "cancelled") {
+    return "cancelled";
+  }
+  if (terminal?.type === "run_activity") {
+    const status = (terminal.payload as Partial<RunActivityPayload>).status;
+    if (status === "succeeded") return "succeeded";
+    if (status === "cancelled") return "cancelled";
+    if (status === "blocked") return "blocked";
+    if (status === "failed") return "failed";
+  }
+  if (liveRunView?.active || events.length > 0) {
+    return "running";
+  }
+  return "idle";
+}
+
+function selectLastTool(events: RuntimeEvent[]): RuntimeDiagnosticTool | undefined {
+  const tools = new Map<string, RuntimeDiagnosticTool>();
+  let latest: RuntimeDiagnosticTool | undefined;
+  for (const event of events) {
+    if (!isToolEvent(event)) {
+      continue;
+    }
+    const id = toolEventId(event) ?? event.id ?? `tool-${event.sequence ?? tools.size}`;
+    const previous = tools.get(id);
+    const payload = event.payload;
+    const result = objectAt(payload, "result");
+    const command = firstNonEmptyString(
+      stringAt(payload, "tool_call.arguments.command"),
+      stringAt(payload, "tool_call_info.arguments.command"),
+      stringAt(payload, "command"),
+      stringAt(payload, "result.command"),
+      previous?.command,
+    );
+    const next: RuntimeDiagnosticTool = {
+      id,
+      name:
+        firstNonEmptyString(
+          stringAt(payload, "tool_call.name"),
+          stringAt(payload, "tool_call_info.name"),
+          stringAt(payload, "result.tool_name"),
+          previous?.name,
+        ) ?? "tool",
+      status: toolEventStatus(event),
+      target:
+        firstNonEmptyString(
+          stringAt(payload, "tool_call.arguments.path"),
+          stringAt(payload, "tool_call.arguments.target"),
+          stringAt(payload, "tool_call.arguments.query"),
+          stringAt(payload, "tool_call.arguments.url"),
+          stringAt(payload, "tool_call_info.arguments.path"),
+          stringAt(payload, "tool_call_info.arguments.target"),
+          stringAt(payload, "tool_call_info.arguments.query"),
+          stringAt(payload, "tool_call_info.arguments.url"),
+          stringAt(payload, "result.path"),
+          stringAt(payload, "result.file"),
+          stringAt(payload, "target"),
+          command,
+          previous?.target,
+        ) ?? undefined,
+      command: command ?? undefined,
+      error:
+        firstNonEmptyString(
+          typeof result?.error === "string" ? result.error : undefined,
+          stringAt(payload, "error"),
+          previous?.error,
+        ) ?? undefined,
+      durationMs:
+        numberAt(payload, "duration_ms") ??
+        numberAt(payload, "durationMs") ??
+        numberAt(payload, "result.duration_ms") ??
+        previous?.durationMs,
+      timestamp: event.timestamp ?? previous?.timestamp,
+    };
+    tools.set(id, next);
+    latest = next;
+  }
+  return latest;
+}
+
+function selectLastPermission(
+  events: RuntimeEvent[],
+  pendingPermission?: RuntimeEvent,
+): RuntimeDiagnosticPermission | undefined {
+  const permissions = new Map<string, RuntimeDiagnosticPermission>();
+  let latest: RuntimeDiagnosticPermission | undefined;
+  for (const event of events) {
+    if (event.type !== "permission_request" && event.type !== "permission_resolved") {
+      continue;
+    }
+    const id = permissionEventId(event) ?? event.id ?? `permission-${event.sequence ?? permissions.size}`;
+    const previous = permissions.get(id);
+    if (event.type === "permission_request") {
+      const review = derivePermissionReview(event);
+      latest = {
+        requestId: id,
+        status: "pending",
+        action: review?.action ?? "permission",
+        risk: review?.risk,
+        policy: permissionPolicy(event),
+        reason: review?.reason,
+        affected: review?.affected,
+        timestamp: event.timestamp,
+      };
+    } else {
+      const decision = firstNonEmptyString(
+        stringAt(event.payload, "decision"),
+        stringAt(event.payload, "record.decision"),
+      )?.toLowerCase();
+      latest = {
+        requestId: id,
+        status:
+          decision === "allow"
+            ? "allowed"
+            : decision === "deny"
+              ? "denied"
+              : "resolved",
+        action: previous?.action ?? "permission",
+        risk: previous?.risk,
+        policy: permissionPolicy(event) ?? previous?.policy,
+        reason:
+          firstNonEmptyString(
+            stringAt(event.payload, "reason"),
+            stringAt(event.payload, "record.reason"),
+            previous?.reason,
+          ) ?? undefined,
+        affected: previous?.affected,
+        timestamp: event.timestamp ?? previous?.timestamp,
+      };
+    }
+    permissions.set(id, latest);
+  }
+
+  if (pendingPermission) {
+    const id = permissionEventId(pendingPermission);
+    return (id ? permissions.get(id) : undefined) ?? selectLastPermission([pendingPermission]);
+  }
+
+  return latest;
+}
+
+function selectStageDurations(events: RuntimeEvent[]): RuntimeStageDuration[] {
+  return events.flatMap((event) => {
+    const durationMs =
+      numberAt(event.payload, "duration_ms") ??
+      numberAt(event.payload, "durationMs") ??
+      numberAt(event.payload, "elapsed_ms") ??
+      numberAt(event.payload, "elapsedMs");
+    if (durationMs === undefined) {
+      return [];
+    }
+    return [{
+      stage: stageForEvent(event),
+      durationMs,
+      status: eventStatus(event),
+      eventId: event.id ?? `${event.type}:${event.sequence ?? ""}`,
+    }];
+  });
+}
+
+function extractErrorInfo(event?: RuntimeEvent): {
+  code?: string;
+  message?: string;
+  source?: string;
+  traceId?: string;
+} {
+  if (!event) {
+    return {};
+  }
+  const envelope = objectAt(event.payload, "envelope");
+  return {
+    code: firstNonEmptyString(
+      typeof envelope?.code === "string" ? envelope.code : undefined,
+      stringAt(event.payload, "error_code"),
+      stringAt(event.payload, "errorCode"),
+      stringAt(event.payload, "code"),
+    ) ?? undefined,
+    message: firstNonEmptyString(
+      typeof envelope?.message === "string" ? envelope.message : undefined,
+      stringAt(event.payload, "error"),
+      stringAt(event.payload, "message.content"),
+      stringAt(event.payload, "message"),
+      stringAt(event.payload, "summary"),
+      stringAt(event.payload, "detail"),
+      stringAt(event.payload, "title"),
+    ) ?? undefined,
+    source: firstNonEmptyString(
+      typeof envelope?.source === "string" ? envelope.source : undefined,
+      stringAt(event.payload, "source"),
+    ) ?? undefined,
+    traceId: firstNonEmptyString(
+      stringAt(event.payload, "trace_id"),
+      stringAt(event.payload, "traceId"),
+      stringAt(event.payload, "run_id"),
+      event.run_id,
+    ) ?? undefined,
+  };
+}
+
+function fallbackErrorCode(event?: RuntimeEvent): string | undefined {
+  if (!event || !isFailureEvidence(event)) {
+    return undefined;
+  }
+  if (event.type === "interrupted") return "runtime_interrupted";
+  if (event.type === "cancelled") return "runtime_cancelled";
+  if (event.type === "run_activity") {
+    const payload = event.payload as Partial<RunActivityPayload>;
+    return payload.status === "blocked" ? "runtime_blocked" : "runtime_error";
+  }
+  return "runtime_error";
+}
+
+function failureStage(event?: RuntimeEvent): string | undefined {
+  if (!event || !isFailureEvidence(event)) {
+    return undefined;
+  }
+  return stageForEvent(event);
+}
+
+function isRecoverable(events: RuntimeEvent[], failure?: RuntimeEvent): boolean {
+  const failureRecoverable = booleanAt(failure?.payload, "recoverable");
+  if (failureRecoverable !== undefined) {
+    return failureRecoverable;
+  }
+  return events.some((event) => {
+    if (event.type !== "agent_status") return false;
+    return (
+      stringAt(event.payload, "phase") === "recoverable_interrupted" ||
+      booleanAt(event.payload, "recoverable") === true
+    );
+  });
+}
+
+function isFailureEvidence(event: RuntimeEvent | undefined): event is RuntimeEvent {
+  if (!event) return false;
+  if (event.type === "error" || event.type === "interrupted" || event.type === "cancelled") {
+    return true;
+  }
+  if (event.type !== "run_activity") return false;
+  const payload = event.payload as Partial<RunActivityPayload>;
+  return (
+    (payload.kind === "error" || payload.kind === "final_response") &&
+    (payload.status === "failed" ||
+      payload.status === "blocked" ||
+      payload.status === "cancelled")
+  );
+}
+
+function isProjectionTerminalEvent(event: RuntimeEvent): boolean {
+  if (isTerminalRuntimeEvent(event)) {
+    return true;
+  }
+  if (event.type !== "run_activity") {
+    return false;
+  }
+  const payload = event.payload as Partial<RunActivityPayload>;
+  return (
+    (payload.kind === "final_response" || payload.kind === "error") &&
+    (payload.status === "succeeded" ||
+      payload.status === "failed" ||
+      payload.status === "blocked" ||
+      payload.status === "cancelled")
+  );
+}
+
+function isDiagnosticEvidenceEvent(event: RuntimeEvent): boolean {
+  return (
+    event.type === "agent_status" ||
+    event.type === "run_activity" ||
+    event.type === "tool_call_start" ||
+    event.type === "tool_call_completed" ||
+    event.type === "tool_result" ||
+    event.type === "permission_request" ||
+    event.type === "permission_resolved" ||
+    isProjectionTerminalEvent(event)
+  );
+}
+
+function evidenceFromEvent(event: RuntimeEvent): RuntimeDiagnosticEvidence {
+  return {
+    eventId: event.id ?? `${event.type}:${event.sequence ?? ""}`,
+    type: event.type,
+    title: evidenceTitle(event),
+    detail: evidenceDetail(event),
+    stage: stageForEvent(event),
+    status: eventStatus(event),
+    timestamp: event.timestamp,
+  };
+}
+
+function evidenceTitle(event: RuntimeEvent): string {
+  return firstNonEmptyString(
+    stringAt(event.payload, "title"),
+    stringAt(event.payload, "summary"),
+    stringAt(event.payload, "tool_call.name"),
+    stringAt(event.payload, "tool_call_info.name"),
+    stringAt(event.payload, "result.tool_name"),
+    stringAt(event.payload, "reason"),
+    event.type,
+  )!;
+}
+
+function evidenceDetail(event: RuntimeEvent): string {
+  return firstNonEmptyString(
+    stringAt(event.payload, "detail"),
+    stringAt(event.payload, "target"),
+    stringAt(event.payload, "error"),
+    stringAt(event.payload, "message.content"),
+    stringAt(event.payload, "result.error"),
+    stringAt(event.payload, "result.output"),
+    stringAt(event.payload, "tool_call.arguments.path"),
+    stringAt(event.payload, "tool_call.arguments.command"),
+    stringAt(event.payload, "tool_call_info.arguments.path"),
+    stringAt(event.payload, "tool_call_info.arguments.command"),
+    stringAt(event.payload, "decision"),
+    "",
+  )!;
+}
+
+function stageForEvent(event: RuntimeEvent): string {
+  if (event.type === "run_activity") {
+    return firstNonEmptyString(
+      stringAt(event.payload, "kind"),
+      stringAt(event.payload, "title"),
+      event.type,
+    )!;
+  }
+  if (event.type === "agent_status") {
+    return firstNonEmptyString(
+      stringAt(event.payload, "stage"),
+      stringAt(event.payload, "phase"),
+      event.type,
+    )!;
+  }
+  return event.type;
+}
+
+function eventStatus(event: RuntimeEvent): string | undefined {
+  return firstNonEmptyString(
+    stringAt(event.payload, "status"),
+    stringAt(event.payload, "phase"),
+    event.type === "tool_result" ? toolEventStatus(event) : undefined,
+  );
+}
+
+function isToolEvent(event: RuntimeEvent): boolean {
+  return (
+    event.type === "tool_call_start" ||
+    event.type === "tool_call_completed" ||
+    event.type === "tool_result"
+  );
+}
+
+function toolEventStatus(event: RuntimeEvent): RunActivityStatus | "running" {
+  if (event.type !== "tool_result") {
+    return "running";
+  }
+  const success = booleanAt(event.payload, "result.success");
+  const exitCode =
+    numberAt(event.payload, "exit_code") ??
+    numberAt(event.payload, "exitCode") ??
+    numberAt(event.payload, "result.exit_code") ??
+    numberAt(event.payload, "result.exitCode");
+  const error = firstNonEmptyString(
+    stringAt(event.payload, "result.error"),
+    stringAt(event.payload, "error"),
+  );
+  if (success === false || error || (exitCode !== undefined && exitCode !== 0)) {
+    return "failed";
+  }
+  return "succeeded";
+}
+
+function toolEventId(event: RuntimeEvent): string | undefined {
+  return firstNonEmptyString(
+    stringAt(event.payload, "tool_call.id"),
+    stringAt(event.payload, "tool_call.call_id"),
+    stringAt(event.payload, "tool_call_info.id"),
+    stringAt(event.payload, "tool_call_info.call_id"),
+    stringAt(event.payload, "tool_call_id"),
+  );
+}
+
+function permissionEventId(event: RuntimeEvent): string | undefined {
+  return firstNonEmptyString(
+    stringAt(event.payload, "id"),
+    stringAt(event.payload, "request_id"),
+    stringAt(event.payload, "requestId"),
+    stringAt(event.payload, "permission_request_id"),
+  );
+}
+
+function permissionPolicy(event: RuntimeEvent): string | undefined {
+  return firstNonEmptyString(
+    stringAt(event.payload, "policy"),
+    stringAt(event.payload, "mode"),
+    stringAt(event.payload, "risk"),
+    stringAt(event.payload, "record.policy"),
+    stringAt(event.payload, "record.mode"),
+  ) ?? undefined;
+}
+
+function eventRunId(event: RuntimeEvent): string | undefined {
+  return firstNonEmptyString(
+    event.run_id,
+    stringAt(event.payload, "run_id"),
+    stringAt(event.payload, "runId"),
+  ) ?? undefined;
+}
+
+function stringAt(source: unknown, path: string): string | undefined {
+  const value = valueAt(source, path);
+  return typeof value === "string" && value.trim() ? value : undefined;
+}
+
+function numberAt(source: unknown, path: string): number | undefined {
+  const value = valueAt(source, path);
+  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
+
+function booleanAt(source: unknown, path: string): boolean | undefined {
+  const value = valueAt(source, path);
+  return typeof value === "boolean" ? value : undefined;
+}
+
+function objectAt(source: unknown, path: string): Record<string, unknown> | undefined {
+  const value = valueAt(source, path);
+  return typeof value === "object" && value !== null
+    ? value as Record<string, unknown>
+    : undefined;
+}
+
+function valueAt(source: unknown, path: string): unknown {
+  return path.split(".").reduce<unknown>((value, key) => {
+    if (typeof value === "object" && value !== null && key in value) {
+      return (value as Record<string, unknown>)[key];
+    }
+    return undefined;
+  }, source);
+}
+
+function firstNonEmptyString(...values: Array<string | undefined>): string | undefined {
+  for (const value of values) {
+    const trimmed = value?.trim();
+    if (trimmed) {
+      return trimmed;
+    }
+  }
+  return undefined;
+}

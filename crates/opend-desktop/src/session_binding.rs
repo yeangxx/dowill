@@ -55,7 +55,9 @@ pub(crate) fn resolve_session_binding_for_query(
     }
 
     for project_path in project_paths {
-        let binding = load_binding_for_project(&project_path)?;
+        let Ok(binding) = load_binding_for_project(&project_path) else {
+            continue;
+        };
         if let Some(session) = binding.session_store.find_session(query)? {
             let session_id = session.id.clone();
             session_bindings.insert(session_id.clone(), binding.clone());
@@ -129,5 +131,44 @@ mod tests {
         );
         assert!(session_bindings.contains_key(&session_two.id));
         assert!(!session_bindings.contains_key(&session_one.id));
+    }
+
+    #[tokio::test]
+    async fn resolve_session_binding_skips_unloadable_project_paths() {
+        let project = tempdir().unwrap();
+        let sessions = tempdir().unwrap();
+        let store = ConfiguredSessionStore::json(sessions.path()).unwrap();
+        let session = store
+            .create_session(CreateSession {
+                project_path: project.path().display().to_string(),
+                model_name: "gpt-test".to_owned(),
+            })
+            .await
+            .unwrap();
+        let shell = project.path().canonicalize().unwrap();
+        let missing = project.path().join("missing");
+        let project_paths = vec![missing, shell.clone()];
+        let mut session_bindings = HashMap::new();
+
+        let resolved = resolve_session_binding_for_query(
+            session.id.as_str(),
+            project_paths,
+            &mut session_bindings,
+            |project_path| {
+                if project_path == shell {
+                    Ok(SessionBinding {
+                        project_path: shell.clone(),
+                        config: AppConfig::default(),
+                        session_store: store.clone(),
+                    })
+                } else {
+                    anyhow::bail!("missing project")
+                }
+            },
+        )
+        .unwrap()
+        .expect("session should resolve");
+
+        assert_eq!(resolved.0, session.id);
     }
 }

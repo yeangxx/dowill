@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { createRequestControlPlane } from "../request-control";
-import type { RequestContext } from "../request-control";
+import type { RequestContext, BackendTaskPreview } from "../request-control";
 
 const baseContext: Partial<RequestContext> = {
   projectOpen: true,
@@ -17,7 +17,51 @@ const baseContext: Partial<RequestContext> = {
   },
 };
 
-const eligibleExtendBackendPreview: RequestContext["backendPreview"] = {
+function backendPreview(
+  overrides: Partial<BackendTaskPreview>,
+): BackendTaskPreview {
+  return {
+    primaryGoal: "understand",
+    target: undefined,
+    targetKind: undefined,
+    constraints: [],
+    missingContext: [],
+    nextAction: undefined,
+    allowDynamicTool: false,
+    doneWhen: undefined,
+    dynamicToolRegistered: false,
+    dynamicToolEnabled: false,
+    dynamicToolEligible: false,
+    capabilityGap: false,
+    needsWebResearch: false,
+    needsSkillDraft: false,
+    needsToolDraft: false,
+    dynamicToolConfigDisabled: false,
+    executionGraphTriggered: false,
+    executionGraphReasons: [],
+    executionGraphStatus: undefined,
+    executionGraphCurrentNode: undefined,
+    executionGraphNodes: [],
+    executionGraphEvidenceCount: 0,
+    executionGraphDraftCount: 0,
+    executionGraphBlockerCount: 0,
+    codeStepRunnerTriggered: false,
+    codeStepRunnerReasons: [],
+    codeStepRunnerStatus: undefined,
+    codeStepRunnerCurrentStage: undefined,
+    codeStepRunnerCompletedSteps: 0,
+    codeStepRunnerEvidenceCount: 0,
+    codeStepRunnerFileChangeCount: 0,
+    codeStepRunnerTestResultCount: 0,
+    codeStepRunnerContinuationsLeft: 0,
+    exposedTools: [],
+    hiddenDynamicTools: [],
+    unknowns: [],
+    ...overrides,
+  };
+}
+
+const eligibleExtendBackendPreview: BackendTaskPreview = backendPreview({
   primaryGoal: "extend",
   target: "External or currently unavailable capability.",
   targetKind: "external_capability",
@@ -54,7 +98,7 @@ const eligibleExtendBackendPreview: RequestContext["backendPreview"] = {
   exposedTools: ["read_file", "tool_discovery_analysis"],
   hiddenDynamicTools: ["tool_factory_install", "tool_registry_invoke"],
   unknowns: [],
-};
+});
 
 describe("request control plane", () => {
   it("routes clear code edit requests to CodeEditFlow", () => {
@@ -174,7 +218,7 @@ describe("request control plane", () => {
       userRequest: "我需要一个科比扣篮的视频，尽可能真实",
       context: {
         ...baseContext,
-        backendPreview: {
+        backendPreview: backendPreview({
           primaryGoal: "extend",
           target: "video generation",
           targetKind: "external_capability",
@@ -215,7 +259,7 @@ describe("request control plane", () => {
           exposedTools: ["web_search"],
           hiddenDynamicTools: [],
           unknowns: [],
-        },
+        }),
         activeFilePath: undefined,
       },
     });
@@ -232,7 +276,7 @@ describe("request control plane", () => {
         "闇€瑕佸緢澶氭枃浠跺拰澶氭鎼滅储鎵嶈兘淇杩欎釜 bug锛屼笉瑕佸洜涓哄鏉傚氨鍒涘缓宸ュ叿",
       context: {
         ...baseContext,
-        backendPreview: {
+        backendPreview: backendPreview({
           primaryGoal: "modify",
           target: "Code or test artifact.",
           targetKind: "code",
@@ -251,7 +295,7 @@ describe("request control plane", () => {
             "tool_registry_invoke",
           ],
           unknowns: [],
-        },
+        }),
       },
     });
 
@@ -267,7 +311,7 @@ describe("request control plane", () => {
       userRequest: "鍙垎鏋愪负浠€涔堝け璐ワ紝涓嶈鏀逛唬鐮佷篃涓嶈鍒涘缓宸ュ叿",
       context: {
         ...baseContext,
-        backendPreview: {
+        backendPreview: backendPreview({
           primaryGoal: "understand",
           target: "Current project.",
           targetKind: "project",
@@ -286,7 +330,7 @@ describe("request control plane", () => {
           exposedTools: ["read_file", "search_code"],
           hiddenDynamicTools: ["tool_factory_install"],
           unknowns: [],
-        },
+        }),
       },
     });
 

@@ -155,6 +155,17 @@ impl ModelRequest {
     }
 }
 
+impl ModelError {
+    pub fn is_transient(&self) -> bool {
+        match self {
+            ModelError::Timeout => true,
+            ModelError::HttpStatus { status, .. } => is_retryable_status(*status),
+            ModelError::Http(error) => error.is_timeout() || error.is_connect(),
+            _ => false,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ToolCallDelta {
     pub index: u64,

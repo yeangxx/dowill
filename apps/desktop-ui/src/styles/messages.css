@@ -144,7 +144,7 @@
 /* --- Streaming card --- */
 .content-card-streaming .content-card-agent-avatar,
 .content-card-running.is-active .content-card-agent-avatar.is-breathing {
-    animation: pulse-avatar 2.2s ease-in-out infinite;
+    animation: pulse-avatar var(--duration-avatar-pulse) var(--ease-standard) infinite;
 }
 
 @keyframes pulse-avatar {

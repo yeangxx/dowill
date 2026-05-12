@@ -206,6 +206,32 @@ describe("workbench state", () => {
     expect(state.sessionWorkspaces["session-1"]?.pendingPermission).toBeUndefined();
   });
 
+  it("stores inspector tab state for a project before a session exists", () => {
+    const app: DesktopAppState = {
+      app_name: "OpenD",
+      app_version: "0.1.0",
+      app_identifier: "dev.opend",
+      project_path: "F:/workspace/testspace/test2",
+      model: "gpt-test",
+      permission_mode: "ask",
+      authorization_level: "auto",
+      logs_dir: "logs",
+      crash_dir: "crashes",
+    };
+    const loaded = workbenchReducer(createInitialState("light"), {
+      type: "set_app",
+      app,
+    });
+    const switched = workbenchReducer(loaded, {
+      type: "set_inspector_tab",
+      tab: "files",
+    });
+
+    expect(switched.sessionWorkspaces.__project__?.activeInspectorTab).toBe(
+      "files",
+    );
+  });
+
   it("stores visible runtime errors but keeps user cancellation out of the error banner", () => {
     const failed = workbenchReducer(createInitialState("light"), {
       type: "set_selected_session",
@@ -353,7 +379,6 @@ describe("workbench state", () => {
     });
     const next = workbenchReducer(full, {
       type: "runtime_event",
-      sessionId: "session-1",
       event: request,
     });
 
