@@ -270,15 +270,7 @@ impl ToolRuntimeConfig {
             max_output_lines: DEFAULT_MAX_OUTPUT_LINES,
             max_command_output_bytes: DEFAULT_MAX_COMMAND_OUTPUT_BYTES,
             default_command_timeout: Duration::from_secs(DEFAULT_COMMAND_TIMEOUT_SECS),
-            denied_command_patterns: vec![
-                "rm -rf /".to_owned(),
-                "rm -rf ~".to_owned(),
-                "sudo rm".to_owned(),
-                "mkfs".to_owned(),
-                "dd if=".to_owned(),
-                "del /f /s /q".to_owned(),
-                "format ".to_owned(),
-            ],
+            denied_command_patterns: opend_config::default_denied_command_patterns(),
             built_in_tools: BTreeMap::new(),
             dynamic_tools: opend_config::DynamicToolSettings::default(),
             web: web::WebRuntimeConfig::default(),
@@ -1389,6 +1381,9 @@ impl BuiltInToolRegistry {
             Ok(command) => command,
             Err(error) => return ToolResult::fail(error),
         };
+        if let Err(error) = apply_command_env(&mut command, arguments) {
+            return ToolResult::fail(error);
+        }
         configure_process_group(&mut command);
         command.current_dir(&cwd);
         command.kill_on_drop(true);
@@ -2754,6 +2749,31 @@ fn build_command(arguments: &Value, shell: bool) -> Result<Command, String> {
     Err("command must be a string or string array".to_owned())
 }
 
+fn apply_command_env(command: &mut Command, arguments: &Value) -> Result<(), String> {
+    let Some(env) = arguments.get("env") else {
+        return Ok(());
+    };
+    let env = env
+        .as_object()
+        .ok_or_else(|| "env must be an object of string values".to_owned())?;
+    for (key, value) in env {
+        if key.is_empty() || key.contains('=') || key.contains('\0') {
+            return Err(format!("invalid env var name: {key}"));
+        }
+        if value.is_null() {
+            command.env_remove(key);
+        } else if let Some(value) = value.as_str() {
+            if value.contains('\0') {
+                return Err(format!("env var {key} contains a NUL byte"));
+            }
+            command.env(key, value);
+        } else {
+            return Err(format!("env var {key} must be a string or null"));
+        }
+    }
+    Ok(())
+}
+
 fn join_command_output(
     output: Result<io::Result<std::process::Output>, tokio::task::JoinError>,
 ) -> io::Result<std::process::Output> {
@@ -3142,6 +3162,11 @@ fn core_tool_definitions() -> Vec<ToolDefinition> {
                     },
                     "shell": {"type": "boolean"},
                     "cwd": {"type": "string"},
+                    "env": {
+                        "type": "object",
+                        "additionalProperties": {"type": ["string", "null"]},
+                        "description": "Optional per-command environment overrides. Null removes a variable."
+                    },
                     "timeout": {"type": "integer", "minimum": 1}
                 },
                 "required": ["command"]
@@ -4037,6 +4062,33 @@ mod tests {
         assert!(result.success, "{result:?}");
         assert!(result.output.contains("hello"));
         assert_eq!(result.command.unwrap().exit_code, Some(0));
+    }
+
+    #[tokio::test]
+    async fn run_command_applies_env_overrides() {
+        let dir = tempdir().unwrap();
+        let registry = registry(dir.path());
+
+        let command = if cfg!(windows) {
+            json!(["cmd", "/C", "echo %OPEND_TEST_HOOK_ENV%"])
+        } else {
+            json!(["sh", "-c", "printf %s \"$OPEND_TEST_HOOK_ENV\""])
+        };
+        let result = registry
+            .execute_named(
+                "run_command",
+                json!({
+                    "command": command,
+                    "timeout": 5,
+                    "env": {
+                        "OPEND_TEST_HOOK_ENV": "from-hook-env"
+                    }
+                }),
+            )
+            .await;
+
+        assert!(result.success, "{result:?}");
+        assert!(result.output.contains("from-hook-env"));
     }
 
     #[tokio::test]

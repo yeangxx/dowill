@@ -32,10 +32,10 @@ use opend_protocol::{
     MessageRole, PermissionContext, PermissionDecision, PermissionDecisionRecord, PermissionLevel,
     PermissionMode, PermissionRequest, PermissionResolvedPayload, PermissionRisk,
     PermissionRuleScope, RemoteEndpoint, RemoteEventTransportKind, RequestId, RunActivityKind,
-    RunActivityPayload, RunActivityStatus, RunActivityVisibility, RunId, RunStartedPayload,
-    RuntimeEvent, Session, SessionId, SessionMessage, SessionQuery, SessionSummary,
-    TextDeltaPayload, ToolCall, ToolCallCompletedPayload, ToolCallDeltaPayload, ToolCallId,
-    ToolCallStartPayload, ToolContext, ToolDefinition, ToolProviderKind, ToolResult,
+    RunActivityPayload, RunActivityStatus, RunActivityVisibility, RunDiagnostics, RunId,
+    RunStartedPayload, RuntimeEvent, Session, SessionId, SessionMessage, SessionQuery,
+    SessionSummary, TextDeltaPayload, ToolCall, ToolCallCompletedPayload, ToolCallDeltaPayload,
+    ToolCallId, ToolCallStartPayload, ToolContext, ToolDefinition, ToolProviderKind, ToolResult,
     ToolResultPayload, UsageUpdatedPayload,
 };
 use serde_json::{json, Value};
@@ -290,6 +290,7 @@ pub struct RuntimeConfig {
     pub dynamic_tool_policy: DynamicToolPolicyInput,
     pub capability_runtime: CapabilityRuntimeConfig,
     pub hooks: RuntimeHookConfig,
+    pub denied_command_patterns: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -409,6 +410,7 @@ impl Default for RuntimeConfig {
             dynamic_tool_policy: DynamicToolPolicyInput::default(),
             capability_runtime: CapabilityRuntimeConfig::default(),
             hooks: RuntimeHookConfig::default(),
+            denied_command_patterns: Vec::new(),
         }
     }
 }
@@ -521,6 +523,8 @@ struct ExecutionGraphRunOutput {
 enum HookPhase {
     PreToolCall,
     PostToolCall,
+    PreResponse,
+    PostResponse,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -549,6 +553,25 @@ struct ToolHookRequest<'a> {
     phase: HookPhase,
     call: &'a ToolCall,
     result: Option<&'a ToolResult>,
+    cancellation: CancellationToken,
+}
+
+struct ToolExecutionRequest<'a> {
+    run_id: &'a RunId,
+    session_id: &'a SessionId,
+    project_root: &'a str,
+    sequence: &'a mut u64,
+    call: &'a ToolCall,
+    cancellation: CancellationToken,
+}
+
+struct ResponseHookRequest<'a> {
+    run_id: &'a RunId,
+    session_id: &'a SessionId,
+    project_root: &'a str,
+    sequence: &'a mut u64,
+    message: &'a Message,
+    finish_reason: Option<&'a str>,
     cancellation: CancellationToken,
 }
 
@@ -631,6 +654,7 @@ impl AgentRuntime {
         let mut tool_evidence_retries = 0usize;
         let mut code_step_evidence_retries = 0usize;
         let mut code_step_state: Option<crate::CodeRunState> = None;
+        let restored_code_step_state = restored_code_run_state(&session, &run_id, &request.input);
 
         let run_started_event = self
             .emit(
@@ -659,6 +683,7 @@ impl AgentRuntime {
                 tool_call_id: None,
                 permission_request_id: None,
                 duration_ms: None,
+                diagnostics: None,
             },
         )
         .await?;
@@ -715,6 +740,16 @@ impl AgentRuntime {
             };
             self.emit_buffered_text_delta(&run_id, &request.session_id, &mut sequence, &content)
                 .await?;
+            self.run_pre_response_hooks(ResponseHookRequest {
+                run_id: &run_id,
+                session_id: &request.session_id,
+                project_root: &request.project_root,
+                sequence: &mut sequence,
+                message: &final_message,
+                finish_reason: Some("capability_gap"),
+                cancellation: cancellation.clone(),
+            })
+            .await?;
             self.sessions
                 .append_message(
                     request.session_id.clone(),
@@ -728,6 +763,19 @@ impl AgentRuntime {
             };
             self.emit_completion(&run_id, &request.session_id, &mut sequence, &completion)
                 .await?;
+            {
+                let mut hook_request = ResponseHookRequest {
+                    run_id: &run_id,
+                    session_id: &request.session_id,
+                    project_root: &request.project_root,
+                    sequence: &mut sequence,
+                    message: &final_message,
+                    finish_reason: Some("capability_gap"),
+                    cancellation: cancellation.clone(),
+                };
+                self.run_response_hooks(HookPhase::PostResponse, &mut hook_request)
+                    .await?;
+            }
             let done_event = self
                 .emit(
                     &run_id,
@@ -756,6 +804,7 @@ impl AgentRuntime {
                     tool_call_id: None,
                     permission_request_id: None,
                     duration_ms: None,
+                    diagnostics: None,
                 },
             )
             .await?;
@@ -775,7 +824,28 @@ impl AgentRuntime {
             tools: &available_tools,
             execution_graph_triggered: graph_trigger.should_enter,
         });
-        if step_trigger.should_enter {
+        if let Some(state) = restored_code_step_state {
+            messages.push(code_step_restore_context_message(&state));
+            self.emit_code_step_activity(
+                &run_id,
+                &request.session_id,
+                &mut sequence,
+                &state,
+                &["checkpoint_restored".to_owned()],
+            )
+            .await?;
+            self.create_runtime_checkpoint(RuntimeCheckpointRequest {
+                run_id: &run_id,
+                session_id: &request.session_id,
+                sequence: &mut sequence,
+                label: "code step restored",
+                trigger: "restore",
+                description: "restored code task execution protocol state",
+                state: Some(&state),
+            })
+            .await?;
+            code_step_state = Some(state);
+        } else if step_trigger.should_enter {
             let mut state = crate::CodeRunState::new(run_id.as_str(), request.input.as_str());
             state.last_model_partial = Some(format!(
                 "trigger_reasons={}",
@@ -1337,6 +1407,16 @@ impl AgentRuntime {
                         }
                     }
                 }
+                self.run_pre_response_hooks(ResponseHookRequest {
+                    run_id: &run_id,
+                    session_id: &request.session_id,
+                    project_root: &request.project_root,
+                    sequence: &mut sequence,
+                    message: &final_message,
+                    finish_reason: completion.finish_reason.as_deref(),
+                    cancellation: cancellation.clone(),
+                })
+                .await?;
                 messages.push(final_message.clone());
                 self.sessions
                     .append_message(
@@ -1365,6 +1445,19 @@ impl AgentRuntime {
                     &final_completion,
                 )
                 .await?;
+                {
+                    let mut hook_request = ResponseHookRequest {
+                        run_id: &run_id,
+                        session_id: &request.session_id,
+                        project_root: &request.project_root,
+                        sequence: &mut sequence,
+                        message: &final_message,
+                        finish_reason: completion.finish_reason.as_deref(),
+                        cancellation: cancellation.clone(),
+                    };
+                    self.run_response_hooks(HookPhase::PostResponse, &mut hook_request)
+                        .await?;
+                }
                 let done_event = self
                     .emit(
                         &run_id,
@@ -1393,6 +1486,7 @@ impl AgentRuntime {
                         tool_call_id: None,
                         permission_request_id: None,
                         duration_ms: None,
+                        diagnostics: None,
                     },
                 )
                 .await?;
@@ -1832,65 +1926,45 @@ impl AgentRuntime {
                     return Err(CoreError::PermissionDenied(call.name));
                 }
 
-                if let Some(state) = code_step_state.as_ref() {
-                    if matches!(code_stage_for_tool_call(&call), crate::CodeRunStage::Verify) {
-                        self.create_runtime_checkpoint(RuntimeCheckpointRequest {
+                let mut stage_contract_blocked = false;
+                let result = if let Some(state) = code_step_state.as_mut() {
+                    if !code_step_tool_allowed(state.current_stage, &call) {
+                        stage_contract_blocked = true;
+                        stage_contract_violation_result(state, &call)
+                    } else {
+                        if matches!(code_stage_for_tool_call(&call), crate::CodeRunStage::Verify) {
+                            self.create_runtime_checkpoint(RuntimeCheckpointRequest {
+                                run_id: &run_id,
+                                session_id: &request.session_id,
+                                sequence: &mut sequence,
+                                label: "verify before",
+                                trigger: "verify_before",
+                                description: "before verification tool execution",
+                                state: Some(state),
+                            })
+                            .await?;
+                        }
+                        self.execute_tool_call_with_hooks(ToolExecutionRequest {
                             run_id: &run_id,
                             session_id: &request.session_id,
+                            project_root: &request.project_root,
                             sequence: &mut sequence,
-                            label: "verify before",
-                            trigger: "verify_before",
-                            description: "before verification tool execution",
-                            state: Some(state),
+                            call: &call,
+                            cancellation: cancellation.clone(),
                         })
-                        .await?;
+                        .await?
                     }
-                }
-
-                let pre_hook = self
-                    .run_tool_hooks(ToolHookRequest {
-                        run_id: &run_id,
-                        session_id: &request.session_id,
-                        project_root: &request.project_root,
-                        sequence: &mut sequence,
-                        phase: HookPhase::PreToolCall,
-                        call: &call,
-                        result: None,
-                        cancellation: cancellation.clone(),
-                    })
-                    .await?;
-
-                let result = if let Some(pre_hook) = pre_hook.filter(|summary| summary.failed > 0) {
-                    ToolResult::fail(format!(
-                        "pre_tool_call hook blocked tool '{}': {}",
-                        call.name, pre_hook.summary
-                    ))
                 } else {
-                    self.tools
-                        .execute_cancellable(
-                            ToolContext {
-                                session_id: request.session_id.clone(),
-                                project_root: request.project_root.clone(),
-                            },
-                            call.clone(),
-                            cancellation.clone(),
-                        )
-                        .await
-                };
-
-                let post_hook = self
-                    .run_tool_hooks(ToolHookRequest {
+                    self.execute_tool_call_with_hooks(ToolExecutionRequest {
                         run_id: &run_id,
                         session_id: &request.session_id,
                         project_root: &request.project_root,
                         sequence: &mut sequence,
-                        phase: HookPhase::PostToolCall,
                         call: &call,
-                        result: Some(&result),
                         cancellation: cancellation.clone(),
                     })
-                    .await?;
-                let result = merge_hook_metadata(result, post_hook);
+                    .await?
+                };
                 if cancellation.is_cancelled() && !result.success {
                     if let Some(state) = code_step_state.as_ref() {
                         self.create_runtime_checkpoint(RuntimeCheckpointRequest {
@@ -1938,13 +2012,21 @@ impl AgentRuntime {
                 if let Some(state) = code_step_state.as_mut() {
                     let tool_definition = exposed_tools.iter().find(|tool| tool.name == call.name);
                     let stage = code_stage_for_tool_call(&call);
-                    state.record_tool_result(stage, &call.name, tool_definition, &result);
-                    self.advance_code_step_state_after_tool(state, &call, &result)?;
+                    if !stage_contract_blocked {
+                        state.record_tool_result(stage, &call.name, tool_definition, &result);
+                        self.advance_code_step_state_after_tool(state, &call, &result)?;
+                    }
                     let (label, trigger, description) = if !result.file_changes.is_empty() {
                         (
                             "mutation committed",
                             "post_mutation",
                             "after successful file mutation",
+                        )
+                    } else if stage_contract_blocked {
+                        (
+                            "stage contract violation",
+                            "stage_contract_violation",
+                            "tool call rejected before execution",
                         )
                     } else if matches!(stage, crate::CodeRunStage::Verify) {
                         (
@@ -2686,7 +2768,8 @@ impl AgentRuntime {
     }
 
     fn permission_request(&self, call: &ToolCall, tools: &[ToolDefinition]) -> PermissionRequest {
-        let classification = classify_tool_call(call, tools);
+        let classification =
+            classify_tool_call_with_patterns(call, tools, &self.config.denied_command_patterns);
         PermissionRequest {
             id: RequestId::new(),
             action: classification.action,
@@ -2793,6 +2876,7 @@ impl AgentRuntime {
                 format!("continuation_blocked {}", blocker.message)
             }
         };
+        let diagnostics_reasons = vec![detail.clone()];
         self.emit_run_activity(
             run_id,
             session_id,
@@ -2809,6 +2893,7 @@ impl AgentRuntime {
                 tool_call_id: None,
                 permission_request_id: None,
                 duration_ms: None,
+                diagnostics: Some(code_step_run_diagnostics(state, &diagnostics_reasons)),
             },
         )
         .await
@@ -2863,10 +2948,120 @@ impl AgentRuntime {
                 tool_call_id: None,
                 permission_request_id: None,
                 duration_ms: None,
+                diagnostics: request
+                    .state
+                    .map(|state| code_step_run_diagnostics(state, &[request.trigger.to_owned()])),
             },
         )
         .await?;
         Ok(Some(event))
+    }
+
+    async fn execute_tool_call_with_hooks(
+        &self,
+        request: ToolExecutionRequest<'_>,
+    ) -> CoreResult<ToolResult> {
+        let pre_hook = self
+            .run_tool_hooks(ToolHookRequest {
+                run_id: request.run_id,
+                session_id: request.session_id,
+                project_root: request.project_root,
+                sequence: &mut *request.sequence,
+                phase: HookPhase::PreToolCall,
+                call: request.call,
+                result: None,
+                cancellation: request.cancellation.clone(),
+            })
+            .await?;
+
+        let result = if let Some(pre_hook) = pre_hook.filter(|summary| summary.failed > 0) {
+            ToolResult::fail(format!(
+                "pre_tool_call hook blocked tool '{}': {}",
+                request.call.name, pre_hook.summary
+            ))
+        } else {
+            self.tools
+                .execute_cancellable(
+                    ToolContext {
+                        session_id: request.session_id.clone(),
+                        project_root: request.project_root.to_owned(),
+                    },
+                    request.call.clone(),
+                    request.cancellation.clone(),
+                )
+                .await
+        };
+
+        let post_hook = self
+            .run_tool_hooks(ToolHookRequest {
+                run_id: request.run_id,
+                session_id: request.session_id,
+                project_root: request.project_root,
+                sequence: &mut *request.sequence,
+                phase: HookPhase::PostToolCall,
+                call: request.call,
+                result: Some(&result),
+                cancellation: request.cancellation,
+            })
+            .await?;
+        Ok(merge_hook_metadata(result, post_hook))
+    }
+
+    async fn run_pre_response_hooks(&self, mut request: ResponseHookRequest<'_>) -> CoreResult<()> {
+        let summary = self
+            .run_response_hooks(HookPhase::PreResponse, &mut request)
+            .await?;
+        if let Some(summary) = summary.filter(|summary| summary.failed > 0) {
+            let message = format!(
+                "pre_response hook blocked final response: {}",
+                summary.summary
+            );
+            let error_event = self
+                .emit(
+                    request.run_id,
+                    request.session_id,
+                    request.sequence,
+                    EventPayload::Error(ErrorPayload {
+                        error: message.clone(),
+                        envelope: Some(ErrorEnvelope::new(ErrorCode::Runtime, message.clone())),
+                    }),
+                )
+                .await?;
+            self.emit_run_activity(
+                request.run_id,
+                request.session_id,
+                request.sequence,
+                terminal_activity(
+                    request.run_id,
+                    RunActivityStatus::Failed,
+                    "Run failed",
+                    &message,
+                    vec![error_event.id.clone()],
+                ),
+            )
+            .await?;
+            return Err(CoreError::Runtime(message));
+        }
+        Ok(())
+    }
+
+    async fn run_response_hooks(
+        &self,
+        phase: HookPhase,
+        request: &mut ResponseHookRequest<'_>,
+    ) -> CoreResult<Option<HookRunSummary>> {
+        let call = response_hook_call(request.message, request.finish_reason);
+        self.run_tool_hooks(ToolHookRequest {
+            run_id: request.run_id,
+            session_id: request.session_id,
+            project_root: request.project_root,
+            sequence: request.sequence,
+            phase,
+            call: &call,
+            result: None,
+            cancellation: request.cancellation.clone(),
+        })
+        .await
     }
 
     async fn run_tool_hooks(
@@ -2876,6 +3071,8 @@ impl AgentRuntime {
         let hooks = match request.phase {
             HookPhase::PreToolCall => &self.config.hooks.pre_tool_call,
             HookPhase::PostToolCall => &self.config.hooks.post_tool_call,
+            HookPhase::PreResponse => &self.config.hooks.pre_response,
+            HookPhase::PostResponse => &self.config.hooks.post_response,
         };
         if hooks.is_empty() {
             return Ok(None);
@@ -2892,6 +3089,7 @@ impl AgentRuntime {
                     "shell": true,
                     "timeout": 10,
                     "cwd": ".",
+                    "env": tool_hook_env(&request),
                 }),
             };
             let start_event = self
@@ -2929,6 +3127,7 @@ impl AgentRuntime {
                     tool_call_id: Some(hook_call.id.clone()),
                     permission_request_id: None,
                     duration_ms: None,
+                    diagnostics: None,
                 },
             )
             .await?;
@@ -2991,6 +3190,7 @@ impl AgentRuntime {
                     tool_call_id: Some(hook_call.id.clone()),
                     permission_request_id: None,
                     duration_ms: None,
+                    diagnostics: None,
                 },
             )
             .await?;
@@ -3276,6 +3476,7 @@ fn terminal_activity(
         tool_call_id: None,
         permission_request_id: None,
         duration_ms: None,
+        diagnostics: None,
     }
 }
 
@@ -3309,6 +3510,27 @@ fn code_step_activity_payload(
         tool_call_id: None,
         permission_request_id: None,
         duration_ms: None,
+        diagnostics: Some(code_step_run_diagnostics(state, reasons)),
+    }
+}
+
+fn code_step_run_diagnostics(state: &crate::CodeRunState, reasons: &[String]) -> RunDiagnostics {
+    let decision = crate::final_decision(state);
+    RunDiagnostics {
+        stage: Some(crate::code_stage_name(state.current_stage).to_owned()),
+        status: Some(crate::code_status_name(state.status).to_owned()),
+        final_outcome: Some(format!("{:?}", decision.outcome)),
+        recoverable: Some(matches!(
+            state.status,
+            crate::CodeRunStatus::Running | crate::CodeRunStatus::RecoverableInterrupted
+        )),
+        completed_steps: Some(state.completed_steps.len() as u64),
+        evidence_count: Some(state.tool_evidence.len() as u64),
+        file_change_count: Some(state.file_changes.len() as u64),
+        test_result_count: Some(state.test_results.len() as u64),
+        blocker_count: Some(state.blockers.len() as u64),
+        continuations_left: Some(state.remaining_budget.max_continuations_per_run as u64),
+        reasons: reasons.to_vec(),
     }
 }
 
@@ -3334,6 +3556,7 @@ fn tool_activity_payload(
         tool_call_id: Some(call.id.clone()),
         permission_request_id: None,
         duration_ms: None,
+        diagnostics: None,
     }
 }
 
@@ -3376,11 +3599,89 @@ fn code_step_tool_allowed(stage: crate::CodeRunStage, call: &ToolCall) -> bool {
     }
 }
 
+fn stage_contract_violation_result(state: &mut crate::CodeRunState, call: &ToolCall) -> ToolResult {
+    let source_stage = state.current_stage;
+    let message = format!(
+        "tool '{}' is not allowed during {} stage",
+        call.name,
+        crate::code_stage_name(source_stage)
+    );
+    state.status = crate::CodeRunStatus::Blocked;
+    state.blockers.push(crate::CodeBlocker {
+        code: "stage_contract_violation".to_owned(),
+        message: message.clone(),
+        source_stage,
+    });
+    if crate::can_code_stage_transition(source_stage, crate::CodeRunStage::Blocked) {
+        let _ = state.complete_stage(crate::CodeRunStage::Blocked);
+    } else {
+        state.current_stage = crate::CodeRunStage::Blocked;
+    }
+    ToolResult {
+        success: false,
+        output: String::new(),
+        error: Some(message),
+        metadata: json!({"error_kind": "stage_contract_violation"}),
+        command: None,
+        file_changes: Vec::new(),
+    }
+}
+
 fn hook_phase_name(phase: HookPhase) -> &'static str {
     match phase {
         HookPhase::PreToolCall => "pre_tool_call",
         HookPhase::PostToolCall => "post_tool_call",
+        HookPhase::PreResponse => "pre_response",
+        HookPhase::PostResponse => "post_response",
     }
+}
+
+fn response_hook_call(message: &Message, finish_reason: Option<&str>) -> ToolCall {
+    ToolCall {
+        id: ToolCallId::new(),
+        name: "assistant_response".to_owned(),
+        arguments: json!({
+            "content": message.content.as_deref().unwrap_or_default(),
+            "finish_reason": finish_reason,
+        }),
+    }
+}
+
+fn redacted_json_string<T: serde::Serialize>(value: &T) -> String {
+    let mut value = serde_json::to_value(value).unwrap_or(Value::Null);
+    redact_json(&mut value);
+    serde_json::to_string(&value).unwrap_or_default()
+}
+
+fn tool_hook_env(request: &ToolHookRequest<'_>) -> Value {
+    let mut env = serde_json::Map::new();
+    env.insert(
+        "OPEND_HOOK_PHASE".to_owned(),
+        json!(hook_phase_name(request.phase)),
+    );
+    env.insert(
+        "OPEND_HOOK_TOOL_NAME".to_owned(),
+        json!(request.call.name.as_str()),
+    );
+    env.insert(
+        "OPEND_HOOK_TOOL_CALL_ID".to_owned(),
+        json!(request.call.id.as_str()),
+    );
+    env.insert(
+        "OPEND_HOOK_TOOL_CALL".to_owned(),
+        json!(redacted_json_string(request.call)),
+    );
+    if let Some(result) = request.result {
+        env.insert(
+            "OPEND_HOOK_TOOL_SUCCESS".to_owned(),
+            json!(result.success.to_string()),
+        );
+        env.insert(
+            "OPEND_HOOK_TOOL_RESULT".to_owned(),
+            json!(redacted_json_string(result)),
+        );
+    }
+    Value::Object(env)
 }
 
 fn hook_activity_title(phase: HookPhase, status: RunActivityStatus) -> &'static str {
@@ -3391,6 +3692,12 @@ fn hook_activity_title(phase: HookPhase, status: RunActivityStatus) -> &'static 
         (HookPhase::PostToolCall, RunActivityStatus::Running) => "Post-tool hook running",
         (HookPhase::PostToolCall, RunActivityStatus::Succeeded) => "Post-tool hook passed",
         (HookPhase::PostToolCall, RunActivityStatus::Failed) => "Post-tool hook failed",
+        (HookPhase::PreResponse, RunActivityStatus::Running) => "Pre-response hook running",
+        (HookPhase::PreResponse, RunActivityStatus::Succeeded) => "Pre-response hook passed",
+        (HookPhase::PreResponse, RunActivityStatus::Failed) => "Pre-response hook failed",
+        (HookPhase::PostResponse, RunActivityStatus::Running) => "Post-response hook running",
+        (HookPhase::PostResponse, RunActivityStatus::Succeeded) => "Post-response hook passed",
+        (HookPhase::PostResponse, RunActivityStatus::Failed) => "Post-response hook failed",
         _ => "Tool hook",
     }
 }
@@ -3439,6 +3746,58 @@ fn semantic_progress_marker(
     )
 }
 
+fn restored_code_run_state(
+    session: &Session,
+    run_id: &RunId,
+    user_goal: &str,
+) -> Option<crate::CodeRunState> {
+    let value = session.runtime_state.get("code_run")?;
+    if value.is_null() {
+        return None;
+    }
+    let mut state = serde_json::from_value::<crate::CodeRunState>(value.clone()).ok()?;
+    if !matches!(
+        state.status,
+        crate::CodeRunStatus::Running | crate::CodeRunStatus::RecoverableInterrupted
+    ) {
+        return None;
+    }
+    if matches!(
+        state.current_stage,
+        crate::CodeRunStage::Blocked | crate::CodeRunStage::Completed | crate::CodeRunStage::Failed
+    ) {
+        return None;
+    }
+    state.run_id = run_id.as_str().to_owned();
+    if !user_goal.trim().is_empty() {
+        state.user_goal = user_goal.to_owned();
+    }
+    state.status = crate::CodeRunStatus::Running;
+    state.last_model_partial = Some(match state.last_model_partial {
+        Some(previous) => format!("restored_checkpoint; previous_partial={previous}"),
+        None => "restored_checkpoint".to_owned(),
+    });
+    Some(state)
+}
+
+fn code_step_restore_context_message(state: &crate::CodeRunState) -> Message {
+    Message {
+        role: MessageRole::System,
+        content: Some(format!(
+            "A recoverable code-task checkpoint was restored. Continue from stage={} with file_changes={}, verification_results={}, blockers={}, continuations_left={}. Do not repeat already recorded file mutations unless a new change is required.",
+            crate::code_stage_name(state.current_stage),
+            state.file_changes.len(),
+            state.test_results.len(),
+            state.blockers.len(),
+            state.remaining_budget.max_continuations_per_run,
+        )),
+        reasoning_content: None,
+        attachments: Vec::new(),
+        tool_calls: Vec::new(),
+        tool_call_id: None,
+    }
+}
+
 fn permission_activity_payload(
     request: &PermissionRequest,
     status: RunActivityStatus,
@@ -3464,6 +3823,7 @@ fn permission_activity_payload(
         tool_call_id: None,
         permission_request_id: Some(request.id.clone()),
         duration_ms: None,
+        diagnostics: None,
     }
 }
 
@@ -3825,6 +4185,16 @@ fn build_context_messages(
             tool_call_id: None,
         });
     }
+    if let Some(context) = code_task_runtime_context(session) {
+        messages.push(Message {
+            role: MessageRole::System,
+            content: Some(context),
+            reasoning_content: None,
+            attachments: Vec::new(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        });
+    }
 
     let history = recent_context_history(session, history_limit);
     messages.extend(history.clone());
@@ -4004,6 +4374,60 @@ fn task_plan_context(plan: &opend_protocol::TaskPlan) -> String {
         lines.push(format!("{}. {:?}: {}", step.id, step.status, step.title));
     }
     lines.join("\n")
+}
+
+fn code_task_runtime_context(session: &Session) -> Option<String> {
+    let value = session.runtime_state.get("code_run")?;
+    if value.is_null() {
+        return None;
+    }
+    let state = serde_json::from_value::<crate::CodeRunState>(value.clone()).ok()?;
+    let mut lines = vec![
+        "Current code-task runtime state from the latest checkpoint.".to_owned(),
+        format!("Stage: {}", crate::code_stage_name(state.current_stage)),
+        format!("Status: {}", crate::code_status_name(state.status)),
+        format!(
+            "Evidence: file_changes={}, verification_results={}, blockers={}, tool_evidence={}, continuations_left={}",
+            state.file_changes.len(),
+            state.test_results.len(),
+            state.blockers.len(),
+            state.tool_evidence.len(),
+            state.remaining_budget.max_continuations_per_run,
+        ),
+    ];
+    let files = state
+        .file_changes
+        .iter()
+        .rev()
+        .take(5)
+        .map(|change| change.path.as_str())
+        .collect::<Vec<_>>();
+    if !files.is_empty() {
+        lines.push(format!("Recent changed files: {}", files.join(", ")));
+    }
+    if let Some(test) = state.test_results.last() {
+        lines.push(format!(
+            "Latest verification: {:?} `{}` - {}",
+            test.outcome, test.command, test.summary
+        ));
+    }
+    if let Some(blocker) = state.blockers.last() {
+        lines.push(format!(
+            "Latest blocker: {} - {}",
+            blocker.code, blocker.message
+        ));
+    }
+    if let Some(partial) = state
+        .last_model_partial
+        .as_deref()
+        .filter(|partial| !partial.trim().is_empty())
+    {
+        lines.push(format!(
+            "Last partial model output: {}",
+            truncate_chars(partial, 240)
+        ));
+    }
+    Some(lines.join("\n"))
 }
 
 fn system_context(
@@ -4268,7 +4692,16 @@ struct PermissionClassification {
     permission_key: String,
 }
 
+#[cfg(test)]
 fn classify_tool_call(call: &ToolCall, tools: &[ToolDefinition]) -> PermissionClassification {
+    classify_tool_call_with_patterns(call, tools, &[])
+}
+
+fn classify_tool_call_with_patterns(
+    call: &ToolCall,
+    tools: &[ToolDefinition],
+    denied_command_patterns: &[String],
+) -> PermissionClassification {
     let level = tools
         .iter()
         .find(|tool| tool.name == call.name)
@@ -4323,9 +4756,11 @@ fn classify_tool_call(call: &ToolCall, tools: &[ToolDefinition]) -> PermissionCl
                     Some("shell execution can run compound or destructive commands".to_owned());
                 Action::Shell { command }
             } else {
-                if is_dangerous_command(&command) {
+                if let Some(pattern) =
+                    command_matches_denied_pattern(&command, denied_command_patterns)
+                {
                     risk = PermissionRisk::Dangerous;
-                    reason = Some(format!("dangerous command pattern: {command}"));
+                    reason = Some(format!("dangerous command pattern: {pattern}"));
                 }
                 Action::Command {
                     command: split_command(&command),
@@ -4460,8 +4895,7 @@ fn split_command(command: &str) -> Vec<String> {
 }
 
 fn is_dangerous_command(command: &str) -> bool {
-    let lowered = command.to_ascii_lowercase();
-    [
+    let default_patterns = [
         "rm -rf",
         "del /f",
         "rmdir /s",
@@ -4471,9 +4905,27 @@ fn is_dangerous_command(command: &str) -> bool {
         "git reset --hard",
         "git clean -fd",
         "shutdown",
-    ]
-    .iter()
-    .any(|pattern| lowered.contains(pattern))
+    ];
+    default_patterns
+        .iter()
+        .any(|pattern| command_matches_pattern(command, pattern))
+}
+
+fn command_matches_denied_pattern<'a>(command: &str, patterns: &'a [String]) -> Option<&'a str> {
+    patterns
+        .iter()
+        .map(String::as_str)
+        .find(|pattern| command_matches_pattern(command, pattern))
+}
+
+fn command_matches_pattern(command: &str, pattern: &str) -> bool {
+    let pattern = pattern.trim();
+    if pattern.is_empty() {
+        return false;
+    }
+    command
+        .to_ascii_lowercase()
+        .contains(&pattern.to_ascii_lowercase())
 }
 
 fn dynamic_factory_execution_allowed(
@@ -4791,12 +5243,17 @@ mod tests {
 
         async fn create_runtime_checkpoint(
             &self,
-            _id: SessionId,
+            id: SessionId,
             _label: String,
             _trigger: String,
             _description: String,
             runtime_state: Value,
         ) -> CoreResult<Option<CheckpointId>> {
+            let mut session_guard = self.session.lock().unwrap();
+            let session =
+                session_guard.get_or_insert_with(|| session(id.as_str(), ".", "gpt-test"));
+            session.runtime_state = runtime_state.clone();
+            session.updated_at = Utc::now();
             let mut checkpoints = self.runtime_checkpoints.lock().unwrap();
             checkpoints.push(runtime_state);
             Ok(Some(CheckpointId::from(format!(
@@ -4994,6 +5451,7 @@ mod tests {
 
     struct HookedTools {
         hook_success: bool,
+        read_calls: Arc<Mutex<usize>>,
         write_calls: Arc<Mutex<usize>>,
     }
 
@@ -5001,6 +5459,12 @@ mod tests {
     impl ToolRegistry for HookedTools {
         fn list_tools(&self) -> Vec<ToolDefinition> {
             vec![
+                ToolDefinition {
+                    name: "read_file".to_owned(),
+                    description: "Read a file".to_owned(),
+                    parameters_schema: json!({"type": "object"}),
+                    permission_level: opend_protocol::PermissionLevel::Read,
+                },
                 ToolDefinition {
                     name: "write_file".to_owned(),
                     description: "Write a file".to_owned(),
@@ -5020,6 +5484,10 @@ mod tests {
             match call.name.as_str() {
                 "run_command" if self.hook_success => ToolResult::ok("hook ok"),
                 "run_command" => ToolResult::fail("hook failed"),
+                "read_file" => {
+                    *self.read_calls.lock().unwrap() += 1;
+                    ToolResult::ok("file contents")
+                }
                 "write_file" => {
                     *self.write_calls.lock().unwrap() += 1;
                     ToolResult {
@@ -5550,10 +6018,30 @@ mod tests {
                     "",
                     "tool_calls",
                     vec![ToolCallInfo {
+                        id: ToolCallId::from("call-inspect"),
+                        call_id: None,
+                        name: "read_file".to_owned(),
+                        arguments: r#"{"path":"src/main.rs"}"#.to_owned(),
+                    }],
+                ))],
+                vec![ModelEvent::Done(completion(
+                    "",
+                    "tool_calls",
+                    vec![ToolCallInfo {
                         id: ToolCallId::from("call-1"),
                         call_id: None,
                         name: "write_file".to_owned(),
                         arguments: r#"{"path":"src/main.rs","content":"fn main() {}"}"#.to_owned(),
+                    }],
+                ))],
+                vec![ModelEvent::Done(completion(
+                    "",
+                    "tool_calls",
+                    vec![ToolCallInfo {
+                        id: ToolCallId::from("call-verify"),
+                        call_id: None,
+                        name: "run_command".to_owned(),
+                        arguments: r#"{"command":"cargo check -p opend-core"}"#.to_owned(),
                     }],
                 ))],
                 vec![ModelEvent::Done(completion(
@@ -5565,7 +6053,7 @@ mod tests {
             session_store,
             transport.clone(),
             RuntimeConfig::default(),
-            Arc::new(WritingTools),
+            Arc::new(CodeWorkflowTools),
         );
 
         let outcome = runtime
@@ -5593,10 +6081,9 @@ mod tests {
             .collect::<Vec<_>>();
         assert!(activities.iter().any(|activity| {
             activity.title == "Code StepRunner"
-                && activity
-                    .detail
-                    .as_deref()
-                    .is_some_and(|detail| detail.contains("file_changes=1"))
+                && activity.detail.as_deref().is_some_and(|detail| {
+                    detail.contains("file_changes=1") && detail.contains("tests=1")
+                })
         }));
     }
 
@@ -5751,6 +6238,7 @@ mod tests {
     async fn pre_tool_hook_failure_blocks_actual_tool() {
         let session_store = Arc::new(MockSessionStore::default());
         let transport = Arc::new(CapturingTransport::default());
+        let read_calls = Arc::new(Mutex::new(0usize));
         let write_calls = Arc::new(Mutex::new(0usize));
         let runtime = runtime_with_tools(
             vec![
@@ -5758,10 +6246,10 @@ mod tests {
                     "",
                     "tool_calls",
                     vec![ToolCallInfo {
-                        id: ToolCallId::from("call-write"),
+                        id: ToolCallId::from("call-read"),
                         call_id: None,
-                        name: "write_file".to_owned(),
-                        arguments: r#"{"path":"src/main.rs","content":"fn main() {}"}"#.to_owned(),
+                        name: "read_file".to_owned(),
+                        arguments: r#"{"path":"README.md"}"#.to_owned(),
                     }],
                 ))],
                 vec![ModelEvent::Done(completion(
@@ -5781,6 +6269,7 @@ mod tests {
             },
             Arc::new(HookedTools {
                 hook_success: false,
+                read_calls: read_calls.clone(),
                 write_calls: write_calls.clone(),
             }),
         );
@@ -5788,7 +6277,7 @@ mod tests {
         runtime
             .run_agent(
                 RunAgentRequest {
-                    input: "implement a small code change".to_owned(),
+                    input: "inspect README".to_owned(),
                     ..run_request()
                 },
                 CancellationToken::new(),
@@ -5796,6 +6285,7 @@ mod tests {
             .await
             .unwrap();
 
+        assert_eq!(*read_calls.lock().unwrap(), 0);
         assert_eq!(*write_calls.lock().unwrap(), 0);
         let events = transport.events.lock().unwrap();
         let blocked = events.iter().any(|event| {
@@ -5816,6 +6306,7 @@ mod tests {
     async fn successful_pre_tool_hook_allows_actual_tool() {
         let session_store = Arc::new(MockSessionStore::default());
         let transport = Arc::new(CapturingTransport::default());
+        let read_calls = Arc::new(Mutex::new(0usize));
         let write_calls = Arc::new(Mutex::new(0usize));
         let runtime = runtime_with_tools(
             vec![
@@ -5823,14 +6314,14 @@ mod tests {
                     "",
                     "tool_calls",
                     vec![ToolCallInfo {
-                        id: ToolCallId::from("call-write"),
+                        id: ToolCallId::from("call-read"),
                         call_id: None,
-                        name: "write_file".to_owned(),
-                        arguments: r#"{"path":"src/main.rs","content":"fn main() {}"}"#.to_owned(),
+                        name: "read_file".to_owned(),
+                        arguments: r#"{"path":"README.md"}"#.to_owned(),
                     }],
                 ))],
                 vec![ModelEvent::Done(completion(
-                    "Updated src/main.rs.",
+                    "README inspected.",
                     "stop",
                     Vec::new(),
                 ))],
@@ -5846,6 +6337,7 @@ mod tests {
             },
             Arc::new(HookedTools {
                 hook_success: true,
+                read_calls: read_calls.clone(),
                 write_calls: write_calls.clone(),
             }),
         );
@@ -5853,7 +6345,7 @@ mod tests {
         runtime
             .run_agent(
                 RunAgentRequest {
-                    input: "implement a small code change".to_owned(),
+                    input: "inspect README".to_owned(),
                     ..run_request()
                 },
                 CancellationToken::new(),
@@ -5861,7 +6353,208 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(*write_calls.lock().unwrap(), 1);
+        assert_eq!(*read_calls.lock().unwrap(), 1);
+        assert_eq!(*write_calls.lock().unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn pre_response_hook_failure_blocks_final_response() {
+        let session_store = Arc::new(MockSessionStore::default());
+        let transport = Arc::new(CapturingTransport::default());
+        let runtime = runtime_with_tools(
+            vec![vec![ModelEvent::Done(completion(
+                "Done.",
+                "stop",
+                Vec::new(),
+            ))]],
+            session_store,
+            transport.clone(),
+            RuntimeConfig {
+                hooks: RuntimeHookConfig {
+                    pre_response: vec!["check final response".to_owned()],
+                    ..RuntimeHookConfig::default()
+                },
+                ..RuntimeConfig::default()
+            },
+            Arc::new(HookedTools {
+                hook_success: false,
+                read_calls: Arc::new(Mutex::new(0)),
+                write_calls: Arc::new(Mutex::new(0)),
+            }),
+        );
+
+        let error = runtime
+            .run_agent(run_request(), CancellationToken::new())
+            .await
+            .unwrap_err();
+
+        assert!(error
+            .to_string()
+            .contains("pre_response hook blocked final response"));
+        let events = transport.events.lock().unwrap();
+        assert!(events.iter().any(|event| {
+            matches!(
+                &event.payload,
+                EventPayload::ToolCallStart(payload)
+                    if payload.tool_call.name == "run_command"
+                        && payload.tool_call.arguments["env"]["OPEND_HOOK_PHASE"]
+                            == json!("pre_response")
+                        && payload.tool_call.arguments["env"]["OPEND_HOOK_TOOL_NAME"]
+                            == json!("assistant_response")
+            )
+        }));
+        assert!(!events
+            .iter()
+            .any(|event| event.event_type == RuntimeEventType::Done));
+    }
+
+    #[tokio::test]
+    async fn response_hook_payload_is_redacted_and_post_response_runs() {
+        let session_store = Arc::new(MockSessionStore::default());
+        let transport = Arc::new(CapturingTransport::default());
+        let runtime = runtime_with_tools(
+            vec![vec![ModelEvent::Done(completion(
+                "api_key=sk-secret123456789",
+                "stop",
+                Vec::new(),
+            ))]],
+            session_store,
+            transport.clone(),
+            RuntimeConfig {
+                hooks: RuntimeHookConfig {
+                    post_response: vec!["audit final response".to_owned()],
+                    ..RuntimeHookConfig::default()
+                },
+                ..RuntimeConfig::default()
+            },
+            Arc::new(HookedTools {
+                hook_success: true,
+                read_calls: Arc::new(Mutex::new(0)),
+                write_calls: Arc::new(Mutex::new(0)),
+            }),
+        );
+
+        runtime
+            .run_agent(run_request(), CancellationToken::new())
+            .await
+            .unwrap();
+
+        let events = transport.events.lock().unwrap();
+        let hook_call = events
+            .iter()
+            .find_map(|event| match &event.payload {
+                EventPayload::ToolCallStart(payload)
+                    if payload.tool_call.name == "run_command"
+                        && payload.tool_call.arguments["env"]["OPEND_HOOK_PHASE"]
+                            == json!("post_response") =>
+                {
+                    Some(payload.tool_call.clone())
+                }
+                _ => None,
+            })
+            .expect("post_response hook command");
+        let payload = hook_call.arguments["env"]["OPEND_HOOK_TOOL_CALL"]
+            .as_str()
+            .unwrap();
+        assert!(payload.contains("[REDACTED]"));
+        assert!(!payload.contains("sk-secret123456789"));
+        assert!(events
+            .iter()
+            .any(|event| event.event_type == RuntimeEventType::Done));
+    }
+
+    #[tokio::test]
+    async fn restored_code_step_state_blocks_out_of_stage_tool_before_execution() {
+        let session_store = Arc::new(MockSessionStore::default());
+        let transport = Arc::new(CapturingTransport::default());
+        let write_calls = Arc::new(Mutex::new(0usize));
+        let mut code_state = crate::CodeRunState::new("old-run", "fix src/main.rs");
+        code_state.current_stage = crate::CodeRunStage::Verify;
+        code_state.status = crate::CodeRunStatus::RecoverableInterrupted;
+        code_state.file_changes.push(crate::CodeFileChangeRecord {
+            path: "src/main.rs".to_owned(),
+            change_id: "change-1".to_owned(),
+        });
+        let mut restored = session("session-1", ".", "gpt-test");
+        restored.runtime_state = json!({
+            "run_id": "old-run",
+            "code_run": code_state,
+        });
+        *session_store.session.lock().unwrap() = Some(restored);
+
+        let runtime = runtime_with_tools(
+            vec![
+                vec![ModelEvent::Done(completion(
+                    "",
+                    "tool_calls",
+                    vec![ToolCallInfo {
+                        id: ToolCallId::from("call-write"),
+                        call_id: None,
+                        name: "write_file".to_owned(),
+                        arguments: r#"{"path":"src/main.rs","content":"fn main() {}"}"#.to_owned(),
+                    }],
+                ))],
+                vec![ModelEvent::Done(completion(
+                    "Blocked by the restored verification stage.",
+                    "stop",
+                    Vec::new(),
+                ))],
+            ],
+            session_store,
+            transport.clone(),
+            RuntimeConfig::default(),
+            Arc::new(HookedTools {
+                hook_success: true,
+                read_calls: Arc::new(Mutex::new(0)),
+                write_calls: write_calls.clone(),
+            }),
+        );
+
+        runtime
+            .run_agent(
+                RunAgentRequest {
+                    input: "continue".to_owned(),
+                    ..run_request()
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(*write_calls.lock().unwrap(), 0);
+        let events = transport.events.lock().unwrap();
+        assert!(events.iter().any(|event| {
+            matches!(
+                &event.payload,
+                EventPayload::ToolResult(payload)
+                    if payload.result.metadata["error_kind"] == json!("stage_contract_violation")
+            )
+        }));
+        assert!(events.iter().any(|event| {
+            matches!(
+                &event.payload,
+                EventPayload::RunActivity(payload)
+                    if payload.title == "Code StepRunner"
+                        && payload.diagnostics.as_ref().is_some_and(|diagnostics| {
+                            diagnostics
+                                .reasons
+                                .iter()
+                                .any(|reason| reason == "checkpoint_restored")
+                        })
+            )
+        }));
+        assert!(events.iter().any(|event| {
+            matches!(
+                &event.payload,
+                EventPayload::RunActivity(payload)
+                    if payload.title == "Code StepRunner"
+                        && payload
+                            .diagnostics
+                            .as_ref()
+                            .is_some_and(|diagnostics| diagnostics.stage.as_deref() == Some("blocked")
+                                && diagnostics.blocker_count == Some(1))
+            )
+        }));
     }
 
     #[tokio::test]
@@ -7255,6 +7948,54 @@ mod tests {
             .contains("Current task plan"));
     }
 
+    #[test]
+    fn context_messages_include_code_task_runtime_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = session("session-1", dir.path().display().to_string(), "gpt-test");
+        let mut state = crate::CodeRunState::new("run-1", "fix src/main.rs");
+        state.current_stage = crate::CodeRunStage::Verify;
+        state.file_changes.push(crate::CodeFileChangeRecord {
+            path: "src/main.rs".to_owned(),
+            change_id: "change-1".to_owned(),
+        });
+        state.test_results.push(crate::CodeTestResult {
+            command: "cargo test -p opend-core".to_owned(),
+            outcome: crate::VerifyOutcome::FailedNeedRepair,
+            summary: "compile error".to_owned(),
+        });
+        state.blockers.push(crate::CodeBlocker {
+            code: "compile_error".to_owned(),
+            message: "missing field".to_owned(),
+            source_stage: crate::CodeRunStage::Verify,
+        });
+        session.runtime_state = json!({
+            "run_id": "run-1",
+            "code_run": state,
+        });
+
+        let outcome = build_context_messages(
+            &dir.path().display().to_string(),
+            &session,
+            &ContextAssemblerOptions::default(),
+        );
+
+        let runtime_context = outcome
+            .messages
+            .iter()
+            .find(|message| {
+                message
+                    .content
+                    .as_deref()
+                    .is_some_and(|content| content.contains("Current code-task runtime state"))
+            })
+            .expect("runtime state context message");
+        let content = runtime_context.content.as_deref().unwrap();
+        assert!(content.contains("Stage: verify"));
+        assert!(content.contains("Recent changed files: src/main.rs"));
+        assert!(content.contains("cargo test -p opend-core"));
+        assert!(content.contains("Latest blocker: compile_error"));
+    }
+
     #[tokio::test]
     async fn summarize_session_returns_compact_context_text() {
         let session_store = Arc::new(MockSessionStore::default());
@@ -7390,6 +8131,35 @@ mod tests {
         assert!(matches!(shell.action, Action::Shell { .. }));
         assert_eq!(shell.risk, opend_protocol::PermissionRisk::Dangerous);
         assert!(shell.reason.unwrap().contains("shell execution"));
+    }
+
+    #[test]
+    fn permission_request_uses_runtime_denied_command_patterns() {
+        let tools = vec![ToolDefinition {
+            name: "run_command".to_owned(),
+            description: "Run".to_owned(),
+            parameters_schema: json!({}),
+            permission_level: opend_protocol::PermissionLevel::Execute,
+        }];
+        let call = ToolCall {
+            id: ToolCallId::from("call-run"),
+            name: "run_command".to_owned(),
+            arguments: json!({"command": "danger --target repo", "shell": false}),
+        };
+
+        let default_classification = classify_tool_call(&call, &tools);
+        assert_eq!(
+            default_classification.risk,
+            opend_protocol::PermissionRisk::Execute
+        );
+
+        let configured_classification =
+            classify_tool_call_with_patterns(&call, &tools, &["danger".to_owned()]);
+        assert_eq!(
+            configured_classification.risk,
+            opend_protocol::PermissionRisk::Dangerous
+        );
+        assert!(configured_classification.reason.unwrap().contains("danger"));
     }
 
     #[test]
@@ -7785,6 +8555,7 @@ mod tests {
             model_name: model_name.into(),
             cost_usd: 0.0,
             plan: None,
+            runtime_state: Value::Null,
         }
     }
 }

@@ -10,7 +10,7 @@ use opend_context::{
 };
 use opend_core::{
     CapabilityRuntimeConfig, CapabilityRuntimeMode as CoreCapabilityRuntimeMode, CostLedger,
-    DynamicToolPolicyInput, ModelPricing, RuntimeHookConfig,
+    DynamicToolPolicyInput, ModelPricing, RuntimeConfig, RuntimeHookConfig,
 };
 use opend_credentials::{resolve_credential, CredentialScope};
 use opend_model::{
@@ -370,6 +370,22 @@ pub fn runtime_hook_config(config: &AppConfig) -> RuntimeHookConfig {
         post_tool_call: config.hooks.post_tool_call.clone(),
         pre_response: config.hooks.pre_response.clone(),
         post_response: config.hooks.post_response.clone(),
+    }
+}
+
+pub fn runtime_config(config: &AppConfig) -> RuntimeConfig {
+    let resolved_model = config.model.resolved();
+    RuntimeConfig {
+        permission_mode: config.permissions.mode,
+        max_iterations: config.agent.max_iterations,
+        temperature: Some(resolved_model.temperature),
+        max_tokens: Some(resolved_model.max_tokens),
+        cost_ledger: cost_ledger(config),
+        context_options: context_assembler_options(config),
+        dynamic_tool_policy: dynamic_tool_policy_input(config),
+        capability_runtime: capability_runtime_config(config),
+        hooks: runtime_hook_config(config),
+        denied_command_patterns: config.permissions.denied_commands.clone(),
     }
 }
 

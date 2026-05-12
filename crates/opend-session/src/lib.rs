@@ -462,7 +462,7 @@ impl LocalSessionStore {
             },
             messages: session.messages.clone(),
             usage: session.usage.clone(),
-            runtime_state: Value::Null,
+            runtime_state: session.runtime_state.clone(),
         };
         self.save_checkpoint(&checkpoint)?;
         self.cleanup_checkpoints(&session.id)?;
@@ -477,7 +477,10 @@ impl LocalSessionStore {
         description: impl Into<String>,
         runtime_state: Value,
     ) -> SessionResult<LocalCheckpoint> {
-        let session = self.load(session_id)?;
+        let mut session = self.load(session_id)?;
+        session.runtime_state = runtime_state.clone();
+        session.updated_at = Utc::now();
+        self.save_session(&session)?;
         let mut checkpoint = self.create_checkpoint(&session, label, trigger, description)?;
         checkpoint.runtime_state = runtime_state;
         self.save_checkpoint(&checkpoint)?;
@@ -545,6 +548,7 @@ impl LocalSessionStore {
         let checkpoint = self.load_checkpoint(session_id, checkpoint_id)?;
         session.messages = checkpoint.messages;
         session.usage = checkpoint.usage;
+        session.runtime_state = checkpoint.runtime_state;
         session.updated_at = Utc::now();
         self.save_session(&session)?;
         Ok(session)
@@ -1297,6 +1301,21 @@ impl SessionStore for ConfiguredSessionStore {
         ConfiguredSessionStore::list_sessions(self, query).await
     }
 
+    async fn create_runtime_checkpoint(
+        &self,
+        id: SessionId,
+        label: String,
+        trigger: String,
+        description: String,
+        runtime_state: Value,
+    ) -> CoreResult<Option<CheckpointId>> {
+        let trigger = checkpoint_trigger_from_runtime(&trigger);
+        let checkpoint = self
+            .create_runtime_checkpoint(&id, label, trigger, description, runtime_state)
+            .map_err(CoreError::from)?;
+        Ok(Some(checkpoint.metadata.id))
+    }
+
     fn resolve_attachment_path(&self, storage_path: &str) -> Option<String> {
         ConfiguredSessionStore::resolve_attachment_path(self, storage_path)
     }
@@ -1509,6 +1528,8 @@ impl SqliteSessionStore {
             description,
             runtime_state,
         )?;
+        let session = self.json.load(session_id)?;
+        self.upsert_session(&session)?;
         self.upsert_checkpoint(&checkpoint)?;
         Ok(checkpoint)
     }
@@ -2050,6 +2071,7 @@ impl SessionStore for SqliteSessionStore {
             model_name: input.model_name,
             cost_usd: 0.0,
             plan: None,
+            runtime_state: Value::Null,
         };
         self.save_session(&session).map_err(CoreError::from)?;
         let _ = self.create_checkpoint(
@@ -2123,6 +2145,7 @@ impl SessionStore for LocalSessionStore {
             model_name: input.model_name,
             cost_usd: 0.0,
             plan: None,
+            runtime_state: Value::Null,
         };
         self.save_session(&session).map_err(CoreError::from)?;
         let _ = self.create_checkpoint(
@@ -2631,6 +2654,7 @@ fn parse_legacy_session(path: &Path) -> SessionResult<Session> {
             .to_owned(),
         cost_usd: data.get("cost_usd").and_then(Value::as_f64).unwrap_or(0.0),
         plan: None,
+        runtime_state: Value::Null,
     })
 }
 
@@ -3556,6 +3580,7 @@ mod tests {
             model_name: "gpt-test".to_owned(),
             cost_usd: 0.0,
             plan: None,
+            runtime_state: Value::Null,
         };
         store.save_session(&session).unwrap();
         let checkpoint = store
@@ -3616,6 +3641,24 @@ mod tests {
             checkpoint.runtime_state["code_run"]["current_stage"],
             json!("verify")
         );
+        let loaded = store.load(&session.id).unwrap();
+        assert_eq!(
+            loaded.runtime_state["code_run"]["current_stage"],
+            json!("verify")
+        );
+
+        store
+            .append_message(session.id.clone(), user_message("continue"))
+            .await
+            .unwrap();
+        let restored = store
+            .restore_checkpoint(&session.id, &checkpoint_id)
+            .unwrap();
+        assert_eq!(
+            restored.runtime_state["code_run"]["current_stage"],
+            json!("verify")
+        );
+        assert_eq!(restored.messages.len(), 1);
     }
 
     #[test]
@@ -3632,6 +3675,7 @@ mod tests {
             model_name: "m".to_owned(),
             cost_usd: 0.0,
             plan: None,
+            runtime_state: Value::Null,
         };
         let mut second = first.clone();
         second.id = SessionId::from("second");
@@ -3695,6 +3739,61 @@ mod tests {
         assert!(error
             .to_string()
             .contains("sqlite session storage is not enabled"));
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn sqlite_runtime_checkpoint_restores_runtime_state() {
+        let dir = tempdir().unwrap();
+        let store = ConfiguredSessionStore::new(dir.path(), SessionStorageBackend::Sqlite).unwrap();
+        let session = store
+            .create_session(CreateSession {
+                project_path: "project-a".to_owned(),
+                model_name: "gpt-test".to_owned(),
+            })
+            .await
+            .unwrap();
+        store
+            .append_message(session.id.clone(), user_message("fix src/main.rs"))
+            .await
+            .unwrap();
+
+        let checkpoint_id = SessionStore::create_runtime_checkpoint(
+            &store,
+            session.id.clone(),
+            "verify stage".to_owned(),
+            "post_mutation".to_owned(),
+            "after mutation".to_owned(),
+            json!({
+                "run_id": "run-sqlite",
+                "code_run": {
+                    "current_stage": "verify",
+                    "file_changes": [{"path": "src/main.rs"}]
+                }
+            }),
+        )
+        .await
+        .unwrap()
+        .expect("runtime checkpoint id");
+        store
+            .append_message(session.id.clone(), user_message("continue"))
+            .await
+            .unwrap();
+
+        let restored = store
+            .restore_checkpoint(&session.id, &checkpoint_id)
+            .unwrap();
+
+        assert_eq!(
+            restored.runtime_state["code_run"]["current_stage"],
+            json!("verify")
+        );
+        assert_eq!(restored.messages.len(), 1);
+        let reloaded = store.load(&session.id).unwrap();
+        assert_eq!(
+            reloaded.runtime_state["code_run"]["current_stage"],
+            json!("verify")
+        );
     }
 
     #[cfg(feature = "sqlite")]

@@ -1,11 +1,10 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use opend_app::{
-    action_summary, build_model_provider as build_shared_model_provider, capability_runtime_config,
-    cli_error_envelope, context_assembler_options, cost_ledger,
-    credential_source as shared_credential_source, dynamic_tool_policy_input,
-    parse_config_cli_value, runtime_hook_config, session_store as build_session_store,
-    set_nested_value, tool_runtime_config, CredentialScopeMode,
+    action_summary, build_model_provider as build_shared_model_provider, cli_error_envelope,
+    cost_ledger, credential_source as shared_credential_source, parse_config_cli_value,
+    runtime_config as build_runtime_config, session_store as build_session_store, set_nested_value,
+    tool_runtime_config, CredentialScopeMode,
 };
 use opend_config::{
     diagnose_model_config, evaluate_permission_rules, explain_error_text, AppConfig, ConfigLoader,
@@ -15,7 +14,7 @@ use opend_core::{
     compact_session_summary, promotion_allowed, validate_capability_report, AgentRuntime,
     CapabilityLoadReport, CapabilityPromotionDecision, CapabilityStatus, CapabilityTrustLevel,
     CoreResult, EventTransport, FileCapabilityRegistry, PermissionEngine, PermissionResolution,
-    RunAgentRequest, RuntimeConfig, ToolRegistry,
+    RunAgentRequest, ToolRegistry,
 };
 use opend_credentials::{
     redact_text, resolve_credential, Credential, CredentialScope, CredentialStore,
@@ -512,24 +511,13 @@ async fn run_noninteractive(
     } else {
         Arc::new(CliEventTransport)
     };
-    let resolved_model = config.model.resolved();
     let runtime = AgentRuntime::new(
         model,
         session_store.clone(),
         tools,
         permissions,
         events,
-        RuntimeConfig {
-            permission_mode: config.permissions.mode,
-            max_iterations: config.agent.max_iterations,
-            temperature: Some(resolved_model.temperature),
-            max_tokens: Some(resolved_model.max_tokens),
-            cost_ledger: cost_ledger(&config),
-            context_options: context_assembler_options(&config),
-            dynamic_tool_policy: dynamic_tool_policy_input(&config),
-            capability_runtime: capability_runtime_config(&config),
-            hooks: runtime_hook_config(&config),
-        },
+        build_runtime_config(&config),
     );
 
     let cancellation = CancellationToken::new();
@@ -735,24 +723,13 @@ async fn run_interactive(
         config.permissions.rules.clone(),
     ));
     let events = Arc::new(CliEventTransport);
-    let resolved_model = config.model.resolved();
     let runtime = AgentRuntime::new(
         model,
         session_store.clone(),
         tools,
         permissions,
         events,
-        RuntimeConfig {
-            permission_mode: config.permissions.mode,
-            max_iterations: config.agent.max_iterations,
-            temperature: Some(resolved_model.temperature),
-            max_tokens: Some(resolved_model.max_tokens),
-            cost_ledger: cost_ledger(&config),
-            context_options: context_assembler_options(&config),
-            dynamic_tool_policy: dynamic_tool_policy_input(&config),
-            capability_runtime: capability_runtime_config(&config),
-            hooks: runtime_hook_config(&config),
-        },
+        build_runtime_config(&config),
     );
 
     println!("OpenD {}", env!("CARGO_PKG_VERSION"));
@@ -3030,6 +3007,7 @@ mod tests {
             model_name: "gpt-test".to_owned(),
             cost_usd: 0.0,
             plan: None,
+            runtime_state: serde_json::Value::Null,
         };
         for index in 0..25 {
             session.messages.push(opend_protocol::SessionMessage {

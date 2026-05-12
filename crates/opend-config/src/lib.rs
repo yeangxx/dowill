@@ -1201,6 +1201,23 @@ pub struct PermissionConfig {
     pub rules: Vec<PermissionRule>,
 }
 
+pub const DEFAULT_DENIED_COMMAND_PATTERNS: &[&str] = &[
+    "rm -rf /",
+    "rm -rf ~",
+    "sudo rm",
+    "mkfs",
+    "dd if=",
+    "del /f /s /q",
+    "format ",
+];
+
+pub fn default_denied_command_patterns() -> Vec<String> {
+    DEFAULT_DENIED_COMMAND_PATTERNS
+        .iter()
+        .map(|pattern| (*pattern).to_owned())
+        .collect()
+}
+
 impl Default for PermissionConfig {
     fn default() -> Self {
         Self {
@@ -1212,13 +1229,7 @@ impl Default for PermissionConfig {
                 "search_files".to_owned(),
                 "find_files".to_owned(),
             ],
-            denied_commands: vec![
-                "rm -rf /".to_owned(),
-                "rm -rf ~".to_owned(),
-                "sudo rm".to_owned(),
-                "mkfs".to_owned(),
-                "dd if=".to_owned(),
-            ],
+            denied_commands: default_denied_command_patterns(),
             rules: Vec::new(),
         }
     }

@@ -3,8 +3,9 @@ use opend_protocol::{
     AgentStatusPayload, AgentStatusPhase, AgentStatusSource, ErrorCode, ErrorEnvelope,
     ErrorPayload, EventId, EventPayload, PermissionDecision, PermissionDecisionRecord,
     PermissionResolvedPayload, PermissionRuleScope, RequestId, RunActivityKind, RunActivityPayload,
-    RunActivityStatus, RunActivityVisibility, RunId, RuntimeEvent, RuntimeEventType, SessionId,
-    TextDeltaPayload, ToolCallCompletedPayload, ToolCallId, ToolCallInfo,
+    RunActivityStatus, RunActivityVisibility, RunDiagnostics, RunId, RuntimeEvent,
+    RuntimeEventType, SessionId, TextDeltaPayload, ToolCallCompletedPayload, ToolCallId,
+    ToolCallInfo,
 };
 use serde_json::json;
 
@@ -94,6 +95,7 @@ fn serializes_run_activity_event() {
             tool_call_id: Some(ToolCallId::from("call-1")),
             permission_request_id: None,
             duration_ms: Some(42),
+            diagnostics: None,
         }),
     };
 
@@ -182,6 +184,67 @@ fn deserializes_text_delta_payload_without_falling_back_to_run_started() {
     assert_eq!(event.event_type, RuntimeEventType::TextDelta);
     assert!(matches!(event.payload, EventPayload::TextDelta(_)));
     event.validate().unwrap();
+}
+
+#[test]
+fn deserializes_run_activity_without_diagnostics() {
+    let payload: RunActivityPayload = serde_json::from_value(json!({
+        "activity_id": "activity-1",
+        "kind": "checkpoint",
+        "status": "running",
+        "title": "Code StepRunner",
+        "visibility": "summary"
+    }))
+    .unwrap();
+
+    assert!(payload.diagnostics.is_none());
+}
+
+#[test]
+fn serializes_run_activity_with_diagnostics() {
+    let payload = RunActivityPayload {
+        activity_id: "activity-1".to_owned(),
+        kind: RunActivityKind::Checkpoint,
+        status: RunActivityStatus::Blocked,
+        title: "Code StepRunner".to_owned(),
+        detail: Some("stage contract violation".to_owned()),
+        target: Some("verify".to_owned()),
+        visibility: RunActivityVisibility::Summary,
+        evidence_event_ids: Vec::new(),
+        tool_call_id: None,
+        permission_request_id: None,
+        duration_ms: None,
+        diagnostics: Some(RunDiagnostics {
+            stage: Some("verify".to_owned()),
+            status: Some("blocked".to_owned()),
+            final_outcome: Some("Blocker".to_owned()),
+            recoverable: Some(false),
+            completed_steps: Some(3),
+            evidence_count: Some(4),
+            file_change_count: Some(1),
+            test_result_count: Some(1),
+            blocker_count: Some(1),
+            continuations_left: Some(0),
+            reasons: vec!["stage_contract_violation".to_owned()],
+        }),
+    };
+
+    assert_eq!(
+        serde_json::to_value(payload).unwrap()["diagnostics"],
+        json!({
+            "stage": "verify",
+            "status": "blocked",
+            "final_outcome": "Blocker",
+            "recoverable": false,
+            "completed_steps": 3,
+            "evidence_count": 4,
+            "file_change_count": 1,
+            "test_result_count": 1,
+            "blocker_count": 1,
+            "continuations_left": 0,
+            "reasons": ["stage_contract_violation"]
+        })
+    );
 }
 
 #[test]

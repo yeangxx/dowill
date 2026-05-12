@@ -1,5 +1,6 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::{CheckpointId, Message, SessionId, TokenUsage};
 
@@ -25,6 +26,8 @@ pub struct Session {
     pub cost_usd: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan: Option<TaskPlan>,
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub runtime_state: Value,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

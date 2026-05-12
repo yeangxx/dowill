@@ -205,6 +205,7 @@ export function selectRunDiagnostics(
 
   const terminal = [...events].reverse().find(isProjectionTerminalEvent);
   const failedEvent = [...events].reverse().find(isFailureEvidence);
+  const protocolDiagnostics = latestProtocolDiagnostics(events);
   const errorInfo = extractErrorInfo(failedEvent ?? terminal);
   const runId = [...events].reverse().map(eventRunId).find(Boolean);
   const sessionId = [...events].reverse().map((event) => event.session_id).find(Boolean);
@@ -228,11 +229,11 @@ export function selectRunDiagnostics(
     runId,
     sessionId,
     status,
-    failureStage: failureStage(failedEvent ?? terminal),
+    failureStage: protocolDiagnostics.stage ?? failureStage(failedEvent ?? terminal),
     errorCode: errorInfo.code ?? fallbackErrorCode(failedEvent ?? terminal),
     errorMessage: errorInfo.message,
     errorSource: errorInfo.source,
-    recoverable: isRecoverable(events, failedEvent ?? terminal),
+    recoverable: protocolDiagnostics.recoverable ?? isRecoverable(events, failedEvent ?? terminal),
     lastFailure: failedEvent ? evidenceFromEvent(failedEvent) : undefined,
     lastTool: selectLastTool(events),
     lastPermission: selectLastPermission(events, input.pendingPermission),
@@ -244,6 +245,25 @@ export function selectRunDiagnostics(
       .slice(0, 6)
       .map(evidenceFromEvent),
   };
+}
+
+function latestProtocolDiagnostics(events: RuntimeEvent[]): {
+  stage?: string;
+  recoverable?: boolean;
+} {
+  for (const event of [...events].reverse()) {
+    if (event.type !== "run_activity") continue;
+    const diagnostics = objectAt(event.payload, "diagnostics");
+    if (!diagnostics) continue;
+    return {
+      stage: firstNonEmptyString(
+        stringAt(diagnostics, "stage"),
+        stringAt(event.payload, "kind"),
+      ),
+      recoverable: booleanAt(diagnostics, "recoverable"),
+    };
+  }
+  return {};
 }
 
 export function selectLatestRunEvents(
@@ -592,6 +612,7 @@ function evidenceTitle(event: RuntimeEvent): string {
 function evidenceDetail(event: RuntimeEvent): string {
   return firstNonEmptyString(
     stringAt(event.payload, "detail"),
+    protocolDiagnosticsSummary(event),
     stringAt(event.payload, "target"),
     stringAt(event.payload, "error"),
     stringAt(event.payload, "message.content"),
@@ -609,6 +630,7 @@ function evidenceDetail(event: RuntimeEvent): string {
 function stageForEvent(event: RuntimeEvent): string {
   if (event.type === "run_activity") {
     return firstNonEmptyString(
+      stringAt(event.payload, "diagnostics.stage"),
       stringAt(event.payload, "kind"),
       stringAt(event.payload, "title"),
       event.type,
@@ -626,10 +648,22 @@ function stageForEvent(event: RuntimeEvent): string {
 
 function eventStatus(event: RuntimeEvent): string | undefined {
   return firstNonEmptyString(
+    stringAt(event.payload, "diagnostics.status"),
     stringAt(event.payload, "status"),
     stringAt(event.payload, "phase"),
     event.type === "tool_result" ? toolEventStatus(event) : undefined,
   );
+}
+
+function protocolDiagnosticsSummary(event: RuntimeEvent): string | undefined {
+  const diagnostics = objectAt(event.payload, "diagnostics");
+  if (!diagnostics) return undefined;
+  const parts = [
+    stringAt(diagnostics, "status"),
+    stringAt(diagnostics, "final_outcome"),
+    stringAt(diagnostics, "continuations_left"),
+  ].filter(Boolean);
+  return parts.length > 0 ? parts.join(" ") : undefined;
 }
 
 function isToolEvent(event: RuntimeEvent): boolean {

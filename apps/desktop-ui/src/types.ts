@@ -700,6 +700,21 @@ export interface RunActivityPayload {
   tool_call_id?: string;
   permission_request_id?: string;
   duration_ms?: number;
+  diagnostics?: RunDiagnostics;
+}
+
+export interface RunDiagnostics {
+  stage?: string;
+  status?: string;
+  final_outcome?: string;
+  recoverable?: boolean;
+  completed_steps?: number;
+  evidence_count?: number;
+  file_change_count?: number;
+  test_result_count?: number;
+  blocker_count?: number;
+  continuations_left?: number;
+  reasons?: string[];
 }
 
 export interface LiveRunActivity {

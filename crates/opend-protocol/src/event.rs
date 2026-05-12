@@ -256,6 +256,33 @@ pub enum RunActivityVisibility {
     Debug,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunDiagnostics {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_outcome: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recoverable: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_steps: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_change_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_result_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocker_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continuations_left: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reasons: Vec<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RunActivityPayload {
@@ -276,6 +303,8 @@ pub struct RunActivityPayload {
     pub permission_request_id: Option<RequestId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostics: Option<RunDiagnostics>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

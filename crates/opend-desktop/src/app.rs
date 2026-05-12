@@ -4,10 +4,10 @@ use anyhow::{Context, Result};
 use futures_util::{FutureExt, StreamExt};
 use opend_app::{
     action_summary, build_model_provider as build_shared_model_provider, capability_runtime_config,
-    context_assembler_options, cost_ledger, credential_source as shared_credential_source,
-    desktop_error_envelope as to_error_envelope, dynamic_tool_policy_input, parse_config_cli_value,
-    resolve_project_root_with_env, runtime_hook_config, session_store as build_session_store,
-    set_nested_value, tool_runtime_config, CredentialScopeMode, PROJECT_ROOT_ENV,
+    credential_source as shared_credential_source, desktop_error_envelope as to_error_envelope,
+    dynamic_tool_policy_input, parse_config_cli_value, resolve_project_root_with_env,
+    runtime_config as build_runtime_config, session_store as build_session_store, set_nested_value,
+    tool_runtime_config, CredentialScopeMode, PROJECT_ROOT_ENV,
 };
 use opend_config::{
     diagnose_model_config, evaluate_permission_rules, explain_error_text, load_project_config,
@@ -22,8 +22,8 @@ use opend_core::{
     CapabilityManifest, CapabilityMapInput, CapabilityPromotionDecision, CapabilityStatus,
     CapabilityTrustLevel, CoreError, CoreResult, EventTransport, ExecutionGraphPlanInput,
     ExecutionGraphTriggerInput, FileCapabilityRegistry, IntentCompilerInput, NextActionKind,
-    PermissionEngine, PermissionResolution, PrimaryGoal, RunAgentRequest, RuntimeConfig,
-    StepRunnerTriggerInput, TaskConstraintKind, TaskTargetKind, ToolExposureInput, ToolRegistry,
+    PermissionEngine, PermissionResolution, PrimaryGoal, RunAgentRequest, StepRunnerTriggerInput,
+    TaskConstraintKind, TaskTargetKind, ToolExposureInput, ToolRegistry,
 };
 use opend_credentials::{redact_json, redact_text};
 use opend_model::{ModelEvent, ModelProbeReport, ModelProvider, ModelRequest, ToolSchemaMode};
@@ -2543,7 +2543,6 @@ impl DesktopState {
             )
             .await?;
 
-            let resolved_model = binding.config.model.resolved();
             let permission_engine = self.permission_engine_for_binding(&binding, &session_id);
 
             let runtime = AgentRuntime::new(
@@ -2552,17 +2551,7 @@ impl DesktopState {
                 tools,
                 permission_engine,
                 self.inner.events.clone(),
-                RuntimeConfig {
-                    permission_mode: binding.config.permissions.mode,
-                    max_iterations: binding.config.agent.max_iterations,
-                    temperature: Some(resolved_model.temperature),
-                    max_tokens: Some(resolved_model.max_tokens),
-                    cost_ledger: cost_ledger(&binding.config),
-                    context_options: context_assembler_options(&binding.config),
-                    dynamic_tool_policy: dynamic_tool_policy_input(&binding.config),
-                    capability_runtime: capability_runtime_config(&binding.config),
-                    hooks: runtime_hook_config(&binding.config),
-                },
+                build_runtime_config(&binding.config),
             );
 
             let request = RunAgentRequest {
