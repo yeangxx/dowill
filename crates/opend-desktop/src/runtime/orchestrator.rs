@@ -13,7 +13,7 @@ use crate::{
         event_pipeline::RuntimeEventSink,
         types::{
             OrchestratorCommand, OrchestratorContext, OrchestratorOutcome, OrchestratorStage,
-            PreparedRun, PreflightServices,
+            PreflightServices, PreparedRun,
         },
     },
     AttachmentInput, SendMessageInput,
@@ -69,12 +69,10 @@ impl DesktopRunOrchestrator {
             services.config.context.max_file_size,
         )?;
 
-        let tools = ProjectToolRegistry::new(tool_runtime_config(
-            &context.project_path,
-            &services.config,
-        ))
-        .await?
-        .list_tools();
+        let tools =
+            ProjectToolRegistry::new(tool_runtime_config(&context.project_path, &services.config))
+                .await?
+                .list_tools();
 
         Ok(PreparedRun {
             attachments,

@@ -12,6 +12,7 @@ import { ChatTimeline } from "../../features/chat-runtime";
 import type { RuntimeProjectionState } from "../../features/chat-runtime";
 import type {
   AgentRunView,
+  AuthorizationLevel,
   ErrorDiagnostic,
   PendingAttachment,
   RunTimelineItem,
@@ -48,6 +49,7 @@ export function OverviewView({
   onChatScroll,
   streamingText,
   runtimeProjection,
+  authorizationLevel,
 }: {
   messages: SessionMessage[];
   runView: AgentRunView;
@@ -74,6 +76,7 @@ export function OverviewView({
   onChatScroll: (event: React.UIEvent<HTMLDivElement>) => void;
   streamingText: string;
   runtimeProjection: RuntimeProjectionState;
+  authorizationLevel?: AuthorizationLevel;
 }) {
   const [goal, setGoal] = useState("");
   const steps = plan?.steps ?? [];
@@ -100,16 +103,16 @@ export function OverviewView({
   const canSubmit =
     composerValue.trim().length > 0 || pendingAttachments.length > 0;
   const showLiveRunCard =
-    ((liveRunView.active ||
+    (liveRunView.active ||
       liveRunView.terminalStatus === "failed" ||
-      liveRunView.terminalStatus === "cancelled") &&
+      liveRunView.terminalStatus === "cancelled" ||
+      runInProgress) &&
     (
       liveRunView.activities.length > 0 ||
       liveRunView.assistantDraft.trim().length > 0 ||
-      liveRunView.summary.trim().length > 0
-    )) ||
-    liveRunView.assistantDraft.trim().length > 0 ||
-    (runInProgress && liveRunView.activities.length > 0);
+      liveRunView.summary.trim().length > 0 ||
+      runInProgress
+    );
   const runningProgressMessageIndex = showLiveRunCard
     ? lastAssistantMessageIndexAfterLatestUser(messages)
     : -1;
@@ -331,7 +334,7 @@ export function OverviewView({
                   <Fragment key={message.timestamp}>
                     <ChatMessage message={message}>
                       {index === runningProgressMessageIndex ? (
-                        <RunLiveInline run={liveRunView} />
+                        <RunLiveInline run={liveRunView} authorizationLevel={authorizationLevel} />
                       ) : null}
                     </ChatMessage>
                   </Fragment>
@@ -579,33 +582,42 @@ function lastAssistantMessageIndexAfterLatestUser(messages: SessionMessage[]) {
   return -1;
 }
 
-function RunLiveInline({ run }: { run: LiveRunView }) {
+function RunLiveInline({ run, authorizationLevel }: { run: LiveRunView; authorizationLevel?: AuthorizationLevel }) {
   const visibleActivities = run.activities
     .filter((item) => item.visibility !== "debug")
+    .filter((item) => !(authorizationLevel === "full" && item.kind === "permission"))
     .slice()
     .reverse();
+  const detailActivities = visibleActivities.filter((a) => isVisibleOperationalActivity(a, authorizationLevel));
   const showDetailsOpen = run.terminalStatus === "failed" || run.terminalStatus === "cancelled";
   const activeTitle = runLiveActiveTitle(run, visibleActivities);
   const displayText = runLiveDisplayText(run, visibleActivities);
   return (
     <div className={`running-progress-inline ${run.active ? "is-active" : ""}`}>
-      {visibleActivities.length > 0 ? (
-        <details className="run-live-summary run-live-main-summary" open={showDetailsOpen}>
+      {detailActivities.length > 0 ? (
+        <details
+          className="run-live-summary run-live-main-summary"
+          {...(showDetailsOpen ? { open: true } : {})}
+        >
           <summary className="running-progress-main">
             <span className="running-progress-copy">
               <span className="running-progress-title">{activeTitle}</span>
-              <span className="running-progress-detail">{displayText}</span>
+              {displayText ? (
+                <span className="running-progress-detail">{displayText}</span>
+              ) : null}
             </span>
           </summary>
-          <RunActivityList activities={visibleActivities} />
+          <RunActivityList activities={detailActivities} />
         </details>
       ) : (
         <div className="running-progress-main running-progress-main-streaming">
           <span className="running-progress-copy">
             <span className="running-progress-title">{activeTitle}</span>
-            <span className="running-progress-detail">
-              <StreamingText text={displayText} />
-            </span>
+            {displayText ? (
+              <span className="running-progress-detail">
+                <StreamingText text={displayText} />
+              </span>
+            ) : null}
           </span>
         </div>
       )}
@@ -614,11 +626,7 @@ function RunLiveInline({ run }: { run: LiveRunView }) {
 }
 
 function runLiveActiveTitle(run: LiveRunView, activities: LiveRunActivity[]) {
-  const terminal =
-    activities.find(
-      (activity) =>
-        activity.status === "failed" || activity.status === "cancelled" || activity.status === "blocked",
-    ) ?? activities[0];
+  const terminal = primaryLiveActivity(activities) ?? activities[0];
   if (run.terminalStatus === "failed") {
     return terminal?.title?.trim()
       ? `${t("agentNeedsAttention")} - ${terminal.title.trim()}`
@@ -634,17 +642,19 @@ function runLiveActiveTitle(run: LiveRunView, activities: LiveRunActivity[]) {
       ? `${t("agentWaitingPermission")} - ${terminal.title.trim()}`
       : t("agentWaitingPermission");
   }
-  const current = activities.find((activity) => activity.status === "running") ?? activities[0];
+  const current = primaryLiveActivity(activities.filter(isOperationalLiveActivity));
   if (current?.title?.trim()) {
     return `${t("agentWorking")} - ${current.title.trim()}`;
   }
-  if (run.summary?.trim()) {
-    return `${t("agentWorking")} - ${run.summary.trim()}`;
+  const summary = specificRunText(run.summary);
+  if (summary) {
+    return `${t("agentWorking")} - ${summary}`;
   }
   return run.active ? t("agentWorking") : t("runComplete");
 }
 
 function runLiveDisplayText(run: LiveRunView, activities: LiveRunActivity[]) {
+  const countText = liveActivityCountText(activities);
   const current =
     run.terminalStatus === "failed" ||
     run.terminalStatus === "cancelled" ||
@@ -652,11 +662,11 @@ function runLiveDisplayText(run: LiveRunView, activities: LiveRunActivity[]) {
       ? activities.find(
           (activity) =>
             activity.status === run.terminalStatus || activity.status === "failed" || activity.status === "cancelled",
-        ) ?? activities[0]
-      : activities.find((activity) => activity.status === "running") ?? activities[0];
+        ) ?? primaryLiveActivity(activities)
+      : primaryLiveActivity(activities.filter(isOperationalLiveActivity));
   const detail = current?.target?.trim() || current?.detail?.trim();
   if (detail) {
-    return detail;
+    return [detail, countText].filter(Boolean).join(" - ");
   }
   const hasOperationalActivity = activities.some(
     (activity) =>
@@ -668,10 +678,67 @@ function runLiveDisplayText(run: LiveRunView, activities: LiveRunActivity[]) {
   if (draft && !hasOperationalActivity) {
     return draft;
   }
-  if (run.summary) {
-    return run.summary;
+  const summary = specificRunText(run.summary);
+  if (summary) {
+    return summary;
   }
-  return run.active ? t("agentWorking") : t("runComplete");
+  return countText || (run.active ? "" : t("runComplete"));
+}
+
+function primaryLiveActivity(activities: LiveRunActivity[]) {
+  const newestFirst = activities.slice();
+  const terminal = newestFirst.find(
+    (activity) =>
+      activity.status === "failed" ||
+      activity.status === "cancelled" ||
+      activity.status === "blocked",
+  );
+  if (terminal) return terminal;
+
+  const operational = newestFirst.filter(isOperationalLiveActivity);
+  return (
+    operational.find((activity) => activity.status === "running" || activity.status === "queued") ??
+    operational[0] ??
+    newestFirst.find((activity) => activity.status === "running" || activity.status === "queued") ??
+    newestFirst[0]
+  );
+}
+
+function isOperationalLiveActivity(activity: LiveRunActivity) {
+  return (
+    activity.kind !== "request" &&
+    activity.kind !== "thinking" &&
+    activity.kind !== "final_response"
+  );
+}
+
+function isVisibleOperationalActivity(activity: LiveRunActivity, authorizationLevel?: AuthorizationLevel) {
+  if (activity.kind === "permission" && authorizationLevel === "full") return false;
+  return (
+    isOperationalLiveActivity(activity) ||
+    activity.status === "failed" ||
+    activity.status === "cancelled" ||
+    activity.status === "blocked"
+  );
+}
+
+function liveActivityCountText(activities: LiveRunActivity[]) {
+  const operational = activities.filter(isOperationalLiveActivity);
+  const completed = operational.filter((activity) => activity.status === "succeeded").length;
+  const count = completed > 0 ? completed : operational.length;
+  return count > 0 ? `${count} ${t("actions")}` : "";
+}
+
+function specificRunText(value?: string) {
+  const trimmed = value?.trim() ?? "";
+  if (!trimmed) return "";
+  const generic = new Set([
+    t("agentWorking"),
+    t("agentSubmitted"),
+    t("activityRequestAccepted"),
+    t("runComplete"),
+  ]);
+  return generic.has(trimmed) ? "" : trimmed;
 }
 
 function RunActivityList({ activities }: { activities: LiveRunActivity[] }) {

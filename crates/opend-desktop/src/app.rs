@@ -6,8 +6,8 @@ use opend_app::{
     action_summary, build_model_provider as build_shared_model_provider, capability_runtime_config,
     context_assembler_options, cost_ledger, credential_source as shared_credential_source,
     desktop_error_envelope as to_error_envelope, dynamic_tool_policy_input, parse_config_cli_value,
-    resolve_project_root_with_env, session_store as build_session_store, set_nested_value,
-    tool_runtime_config, CredentialScopeMode, PROJECT_ROOT_ENV,
+    resolve_project_root_with_env, runtime_hook_config, session_store as build_session_store,
+    set_nested_value, tool_runtime_config, CredentialScopeMode, PROJECT_ROOT_ENV,
 };
 use opend_config::{
     diagnose_model_config, evaluate_permission_rules, explain_error_text, load_project_config,
@@ -64,7 +64,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     runtime::{DesktopRunOrchestrator, DesktopRunOrchestratorDeps},
-    session_binding::{collect_known_project_paths, resolve_session_binding_for_query, SessionBinding},
+    session_binding::{
+        collect_known_project_paths, resolve_session_binding_for_query, SessionBinding,
+    },
 };
 
 pub const APP_NAME: &str = "OpenD";
@@ -2557,6 +2559,7 @@ impl DesktopState {
                     context_options: context_assembler_options(&binding.config),
                     dynamic_tool_policy: dynamic_tool_policy_input(&binding.config),
                     capability_runtime: capability_runtime_config(&binding.config),
+                    hooks: runtime_hook_config(&binding.config),
                 },
             );
 
@@ -4224,11 +4227,8 @@ struct DesktopPermissionEngine {
 
 impl DesktopPermissionEngine {
     fn current_policy(&self) -> SessionPermissionPolicy {
-        self.hub.session_policy_for(
-            &self.session_id,
-            self.mode,
-            self.authorization_level,
-        )
+        self.hub
+            .session_policy_for(&self.session_id, self.mode, self.authorization_level)
     }
 
     #[cfg(test)]

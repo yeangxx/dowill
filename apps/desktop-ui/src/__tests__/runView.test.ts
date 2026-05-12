@@ -324,6 +324,56 @@ describe("run view derivation", () => {
     ]);
   });
 
+  it("prefers latest operational activity over stale request activity in live summaries", () => {
+    const events = [
+      sequencedEvent(1, "run_started", { input: "run tests" }),
+      sequencedEvent(2, "run_activity", {
+        activity_id: "run:run-1:request",
+        kind: "request",
+        status: "running",
+        title: "Request submitted",
+        detail: "Runtime accepted the task",
+        visibility: "summary",
+      }),
+      sequencedEvent(3, "run_activity", {
+        activity_id: "tool:cmd-1",
+        kind: "command",
+        status: "running",
+        title: "Running command",
+        target: "cargo test -p opend-core",
+        visibility: "user",
+      }),
+    ];
+
+    const view = deriveLiveRunView({ events, messages: [], runActive: true });
+    const phase = deriveAgentPhase(events);
+
+    expect(view.summary).toMatch(/Running command|正在运行命令/);
+    expect(view.summary).toContain("cargo test -p opend-core");
+    expect(view.summary).not.toMatch(/Request accepted|请求已接收/);
+    expect(phase.label).toMatch(/Running command|正在运行命令/);
+  });
+
+  it("keeps request-only live activity out of the main live summary", () => {
+    const events = [
+      sequencedEvent(1, "run_started", { input: "start task" }),
+      sequencedEvent(2, "run_activity", {
+        activity_id: "run:run-1:request",
+        kind: "request",
+        status: "running",
+        title: "Request submitted",
+        detail: "Runtime accepted the task",
+        visibility: "summary",
+      }),
+    ];
+
+    const view = deriveLiveRunView({ events, messages: [], runActive: true });
+
+    expect(view.active).toBe(true);
+    expect(view.summary).toMatch(/DoWill is working|正在处理/);
+    expect(view.summary).not.toMatch(/Request accepted|请求已接收|Runtime accepted/);
+  });
+
   it("classifies code search separately from project inspection", () => {
     const view = deriveUserActivityView([
       sequencedEvent(1, "tool_call_start", {

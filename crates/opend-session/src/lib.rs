@@ -104,6 +104,8 @@ pub struct LocalCheckpoint {
     pub metadata: LocalCheckpointMetadata,
     pub messages: Vec<SessionMessage>,
     pub usage: TokenUsage,
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub runtime_state: Value,
 }
 
 pub const SESSION_BUNDLE_SCHEMA_VERSION: u32 = 1;
@@ -460,9 +462,25 @@ impl LocalSessionStore {
             },
             messages: session.messages.clone(),
             usage: session.usage.clone(),
+            runtime_state: Value::Null,
         };
         self.save_checkpoint(&checkpoint)?;
         self.cleanup_checkpoints(&session.id)?;
+        Ok(checkpoint)
+    }
+
+    pub fn create_runtime_checkpoint(
+        &self,
+        session_id: &SessionId,
+        label: impl Into<String>,
+        trigger: CheckpointTrigger,
+        description: impl Into<String>,
+        runtime_state: Value,
+    ) -> SessionResult<LocalCheckpoint> {
+        let session = self.load(session_id)?;
+        let mut checkpoint = self.create_checkpoint(&session, label, trigger, description)?;
+        checkpoint.runtime_state = runtime_state;
+        self.save_checkpoint(&checkpoint)?;
         Ok(checkpoint)
     }
 
@@ -1045,6 +1063,35 @@ impl ConfiguredSessionStore {
         }
     }
 
+    pub fn create_runtime_checkpoint(
+        &self,
+        session_id: &SessionId,
+        label: impl Into<String>,
+        trigger: CheckpointTrigger,
+        description: impl Into<String>,
+        runtime_state: Value,
+    ) -> SessionResult<LocalCheckpoint> {
+        let label = label.into();
+        let description = description.into();
+        match self {
+            Self::Json(store) => store.create_runtime_checkpoint(
+                session_id,
+                label,
+                trigger,
+                description,
+                runtime_state,
+            ),
+            #[cfg(feature = "sqlite")]
+            Self::Sqlite(store) => store.create_runtime_checkpoint(
+                session_id,
+                label,
+                trigger,
+                description,
+                runtime_state,
+            ),
+        }
+    }
+
     pub fn save_checkpoint(&self, checkpoint: &LocalCheckpoint) -> SessionResult<()> {
         match self {
             Self::Json(store) => store.save_checkpoint(checkpoint),
@@ -1439,6 +1486,25 @@ impl SqliteSessionStore {
             .json
             .create_checkpoint(session, label, trigger, description)?;
         self.sync_checkpoints(&session.id)?;
+        Ok(checkpoint)
+    }
+
+    pub fn create_runtime_checkpoint(
+        &self,
+        session_id: &SessionId,
+        label: impl Into<String>,
+        trigger: CheckpointTrigger,
+        description: impl Into<String>,
+        runtime_state: Value,
+    ) -> SessionResult<LocalCheckpoint> {
+        let checkpoint = self.json.create_runtime_checkpoint(
+            session_id,
+            label,
+            trigger,
+            description,
+            runtime_state,
+        )?;
+        self.upsert_checkpoint(&checkpoint)?;
         Ok(checkpoint)
     }
 
@@ -2018,6 +2084,21 @@ impl SessionStore for SqliteSessionStore {
             .map_err(CoreError::from)
     }
 
+    async fn create_runtime_checkpoint(
+        &self,
+        id: SessionId,
+        label: String,
+        trigger: String,
+        description: String,
+        runtime_state: Value,
+    ) -> CoreResult<Option<CheckpointId>> {
+        let trigger = checkpoint_trigger_from_runtime(&trigger);
+        let checkpoint = self
+            .create_runtime_checkpoint(&id, label, trigger, description, runtime_state)
+            .map_err(CoreError::from)?;
+        Ok(Some(checkpoint.metadata.id))
+    }
+
     fn resolve_attachment_path(&self, storage_path: &str) -> Option<String> {
         SqliteSessionStore::resolve_attachment_path(self, storage_path)
     }
@@ -2108,6 +2189,21 @@ impl SessionStore for LocalSessionStore {
             .map_err(CoreError::from)
     }
 
+    async fn create_runtime_checkpoint(
+        &self,
+        id: SessionId,
+        label: String,
+        trigger: String,
+        description: String,
+        runtime_state: Value,
+    ) -> CoreResult<Option<CheckpointId>> {
+        let trigger = checkpoint_trigger_from_runtime(&trigger);
+        let checkpoint = self
+            .create_runtime_checkpoint(&id, label, trigger, description, runtime_state)
+            .map_err(CoreError::from)?;
+        Ok(Some(checkpoint.metadata.id))
+    }
+
     fn resolve_attachment_path(&self, storage_path: &str) -> Option<String> {
         self.attachment_path(storage_path)
             .ok()
@@ -2131,6 +2227,18 @@ fn summary_for(session: &Session) -> SessionSummary {
             .find(|m| m.message.role == MessageRole::User)
             .and_then(|m| m.message.content.clone())
             .map(|content| truncate_first_message(&content)),
+    }
+}
+
+fn checkpoint_trigger_from_runtime(trigger: &str) -> CheckpointTrigger {
+    match trigger {
+        "timed" | "model_timeout" | "timeout" | "cancelled" => CheckpointTrigger::Timed,
+        "pre_edit" | "mutation" | "post_mutation" => CheckpointTrigger::PreEdit,
+        "pre_command" | "verify_before" | "verify_after" | "permission_denied" => {
+            CheckpointTrigger::PreCommand
+        }
+        "session_start" => CheckpointTrigger::SessionStart,
+        _ => CheckpointTrigger::Auto,
     }
 }
 
@@ -3413,6 +3521,51 @@ mod tests {
 
         let undone = store.undo(&session.id).unwrap();
         assert_eq!(undone.messages.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn runtime_checkpoint_persists_structured_state() {
+        let dir = tempdir().unwrap();
+        let store = LocalSessionStore::new(dir.path()).unwrap();
+        let session = store
+            .create_session(CreateSession {
+                project_path: "project-a".to_owned(),
+                model_name: "gpt-test".to_owned(),
+            })
+            .await
+            .unwrap();
+        store
+            .append_message(session.id.clone(), user_message("fix src/main.rs"))
+            .await
+            .unwrap();
+
+        let checkpoint_id = SessionStore::create_runtime_checkpoint(
+            &store,
+            session.id.clone(),
+            "mutation committed".to_owned(),
+            "post_mutation".to_owned(),
+            "after successful file mutation".to_owned(),
+            json!({
+                "run_id": "run-1",
+                "code_run": {
+                    "current_stage": "verify",
+                    "file_changes": [{"path": "src/main.rs"}]
+                }
+            }),
+        )
+        .await
+        .unwrap()
+        .expect("runtime checkpoint id");
+
+        let checkpoint = store.load_checkpoint(&session.id, &checkpoint_id).unwrap();
+        assert_eq!(checkpoint.metadata.label, "mutation committed");
+        assert_eq!(checkpoint.metadata.trigger, CheckpointTrigger::PreEdit);
+        assert_eq!(checkpoint.metadata.message_count, 1);
+        assert_eq!(checkpoint.runtime_state["run_id"], json!("run-1"));
+        assert_eq!(
+            checkpoint.runtime_state["code_run"]["current_stage"],
+            json!("verify")
+        );
     }
 
     #[test]

@@ -21,11 +21,13 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     ffi::OsString,
-    fs, io,
+    fs::{self, File},
+    io::{self, Write},
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
 };
+use tempfile::NamedTempFile;
 use thiserror::Error;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
@@ -33,6 +35,7 @@ use tokio::{
     sync::Mutex as AsyncMutex,
     time,
 };
+use tokio_util::sync::CancellationToken;
 
 pub type ToolsResult<T> = Result<T, ToolsError>;
 
@@ -308,6 +311,8 @@ struct LoadedMcpServer {
 #[derive(Clone, Debug)]
 struct PreparedMutation {
     path: PathBuf,
+    existed_before: bool,
+    before_hash: String,
     updated: String,
     output: String,
     preview: MutationPreview,
@@ -474,6 +479,25 @@ impl ProjectToolRegistry {
         ToolResult::fail(format!("Tool not found: {name}"))
     }
 
+    async fn execute_with_context_cancellable(
+        &self,
+        ctx: ToolContext,
+        name: &str,
+        arguments: Value,
+        cancellation: CancellationToken,
+    ) -> ToolResult {
+        if self.built_in.definitions.contains_key(name) {
+            return self
+                .built_in
+                .execute_named_cancellable(name, arguments, cancellation)
+                .await;
+        }
+        tokio::select! {
+            _ = cancellation.cancelled() => ToolResult::fail("tool execution cancelled"),
+            result = self.execute_with_context(ctx, name, arguments) => result,
+        }
+    }
+
     async fn execute_factory_tool(&self, name: &str, arguments: Value) -> ToolResult {
         let Some(dynamic) = self.dynamic_tools.as_ref() else {
             return ToolResult::fail("dynamic tool creation is not configured");
@@ -575,6 +599,16 @@ impl ToolRegistry for ProjectToolRegistry {
         self.execute_with_context(_ctx, &call.name, call.arguments)
             .await
     }
+
+    async fn execute_cancellable(
+        &self,
+        ctx: ToolContext,
+        call: ToolCall,
+        cancellation: CancellationToken,
+    ) -> ToolResult {
+        self.execute_with_context_cancellable(ctx, &call.name, call.arguments, cancellation)
+            .await
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -606,10 +640,33 @@ impl BuiltInToolRegistry {
     }
 
     pub async fn execute_named(&self, name: &str, arguments: Value) -> ToolResult {
+        self.execute_named_with_cancellation(name, arguments, None)
+            .await
+    }
+
+    async fn execute_named_cancellable(
+        &self,
+        name: &str,
+        arguments: Value,
+        cancellation: CancellationToken,
+    ) -> ToolResult {
+        self.execute_named_with_cancellation(name, arguments, Some(cancellation))
+            .await
+    }
+
+    async fn execute_named_with_cancellation(
+        &self,
+        name: &str,
+        arguments: Value,
+        cancellation: Option<CancellationToken>,
+    ) -> ToolResult {
         if !built_in_tool_enabled(&self.config, name) && is_core_tool_name(name) {
-            return ToolResult::fail(format!("built-in tool is disabled: {name}"));
+            return fail_with_kind(
+                "tool_disabled",
+                format!("built-in tool is disabled: {name}"),
+            );
         }
-        match name {
+        let result = match name {
             "read_file" => self.read_file(&arguments),
             "list_directory" => self.list_directory(&arguments),
             "find_files" => self.find_files(&arguments),
@@ -620,7 +677,7 @@ impl BuiltInToolRegistry {
             "write_file" => self.write_file(&arguments),
             "edit_file" => self.edit_file(&arguments),
             "apply_patch" => self.apply_patch(&arguments),
-            "run_command" => self.run_command(&arguments).await,
+            "run_command" => self.run_command(&arguments, cancellation).await,
             "read_document" => {
                 self.document_tool
                     .execute(&arguments, self.validator.project_root())
@@ -635,8 +692,9 @@ impl BuiltInToolRegistry {
             "web_extract_api_spec" => {
                 web::execute_web_extract_api_spec(&self.config.web, &arguments).await
             }
-            _ => ToolResult::fail(format!("Tool not found: {name}")),
-        }
+            _ => fail_with_kind("tool_not_found", format!("Tool not found: {name}")),
+        };
+        classify_tool_result(result)
     }
 
     pub fn preview_mutation_request(
@@ -653,12 +711,7 @@ impl BuiltInToolRegistry {
     ) -> Result<MutationApplyResult, String> {
         let prepared = self.prepare_mutation(request)?;
         let preview = prepared.preview.clone();
-        if let Some(parent) = prepared.path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|error| format!("failed to create parent directory: {error}"))?;
-        }
-        fs::write(&prepared.path, &prepared.updated)
-            .map_err(|error| format!("failed to write file: {error}"))?;
+        commit_prepared_mutation(&prepared)?;
 
         Ok(MutationApplyResult {
             output: prepared.output,
@@ -686,26 +739,46 @@ impl BuiltInToolRegistry {
             Err(error) => return ToolResult::fail(format!("path safety check failed: {error}")),
         };
         if !path.exists() {
-            return ToolResult::fail(format!("file does not exist: {path_arg}"));
+            return fail_with_kind("not_found", format!("file does not exist: {path_arg}"));
         }
         if path.is_dir() {
-            return ToolResult::fail(format!("path is a directory: {path_arg}"));
+            return fail_with_kind("invalid_input", format!("path is a directory: {path_arg}"));
         }
 
         let file_size = match path.metadata() {
             Ok(metadata) => metadata.len(),
-            Err(error) => return ToolResult::fail(format!("failed to stat file: {error}")),
+            Err(error) => {
+                return fail_with_kind("io", format!("failed to stat file: {error}"));
+            }
         };
         if file_size > self.config.max_file_size && start_line.is_none() && end_line.is_none() {
-            return ToolResult::fail(format!(
+            return fail_with_kind(
+                "file_too_large",
+                format!(
                 "file is too large ({file_size} bytes, limit {} bytes); use start_line/end_line",
                 self.config.max_file_size
-            ));
+                ),
+            );
         }
 
-        let content = match fs::read_to_string(&path) {
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) => return fail_with_kind("io", format!("failed to read file: {error}")),
+        };
+        if looks_binary(&bytes) {
+            return fail_with_kind(
+                "binary_file",
+                format!("file appears to be binary; text read is refused: {path_arg}"),
+            );
+        }
+        let content = match String::from_utf8(bytes) {
             Ok(content) => content,
-            Err(error) => return ToolResult::fail(format!("failed to read file: {error}")),
+            Err(error) => {
+                return fail_with_kind(
+                    "non_utf8_text",
+                    format!("file is not valid UTF-8 text: {error}"),
+                );
+            }
         };
         let lines = content.lines().collect::<Vec<_>>();
         let total_lines = lines.len();
@@ -1204,8 +1277,9 @@ impl BuiltInToolRegistry {
             return Err(format!("path is a directory: {}", request.path));
         }
 
-        let original = if path.exists() {
-            fs::read_to_string(&path).map_err(|error| format!("failed to read file: {error}"))?
+        let existed_before = path.exists();
+        let original = if existed_before {
+            read_text_file_for_mutation(&path)?
         } else {
             match request.mutation {
                 MutationOperation::Write { .. } => String::new(),
@@ -1261,13 +1335,15 @@ impl BuiltInToolRegistry {
         let preview = MutationPreview {
             path: request.path.clone(),
             changed: original != updated,
-            before_hash,
+            before_hash: before_hash.clone(),
             after_hash,
             diff,
         };
 
         Ok(PreparedMutation {
             path,
+            existed_before,
+            before_hash,
             updated,
             output: if preview.diff.is_empty() {
                 output
@@ -1278,7 +1354,11 @@ impl BuiltInToolRegistry {
         })
     }
 
-    async fn run_command(&self, arguments: &Value) -> ToolResult {
+    async fn run_command(
+        &self,
+        arguments: &Value,
+        cancellation: Option<CancellationToken>,
+    ) -> ToolResult {
         let shell = optional_bool(arguments, "shell").unwrap_or(false);
         let timeout_secs = optional_u64(arguments, "timeout")
             .unwrap_or(self.config.default_command_timeout.as_secs());
@@ -1309,15 +1389,41 @@ impl BuiltInToolRegistry {
             Ok(command) => command,
             Err(error) => return ToolResult::fail(error),
         };
+        configure_process_group(&mut command);
         command.current_dir(&cwd);
         command.kill_on_drop(true);
         command.stdin(std::process::Stdio::null());
         command.stdout(std::process::Stdio::piped());
         command.stderr(std::process::Stdio::piped());
 
-        let result = match time::timeout(Duration::from_secs(timeout_secs), command.output()).await
-        {
-            Ok(Ok(output)) => {
+        let child = match command.spawn() {
+            Ok(child) => child,
+            Err(error) => return ToolResult::fail(format!("failed to execute command: {error}")),
+        };
+        let child_id = child.id();
+        let output_task = tokio::spawn(async move { child.wait_with_output().await });
+
+        enum CommandWait {
+            Output(io::Result<std::process::Output>),
+            Timeout,
+            Cancelled,
+        }
+
+        let wait = if let Some(cancellation) = cancellation {
+            tokio::select! {
+                output = output_task => CommandWait::Output(join_command_output(output)),
+                _ = time::sleep(Duration::from_secs(timeout_secs)) => CommandWait::Timeout,
+                _ = cancellation.cancelled() => CommandWait::Cancelled,
+            }
+        } else {
+            tokio::select! {
+                output = output_task => CommandWait::Output(join_command_output(output)),
+                _ = time::sleep(Duration::from_secs(timeout_secs)) => CommandWait::Timeout,
+            }
+        };
+
+        let result = match wait {
+            CommandWait::Output(Ok(output)) => {
                 let stdout_raw = String::from_utf8_lossy(&output.stdout).to_string();
                 let stderr_raw = String::from_utf8_lossy(&output.stderr).to_string();
                 let (stdout, stdout_truncated) = truncate_text(
@@ -1359,21 +1465,58 @@ impl BuiltInToolRegistry {
                 };
                 (success, text, error_hint, command_output)
             }
-            Ok(Err(error)) => {
+            CommandWait::Output(Err(error)) => {
                 return ToolResult::fail(format!("failed to execute command: {error}"));
             }
-            Err(_) => {
+            CommandWait::Timeout => {
+                let kill_status = match child_id {
+                    Some(pid) => kill_process_tree(pid).await,
+                    None => Err("process id unavailable".to_owned()),
+                };
+                let cleanup = match child_id {
+                    Some(pid) => wait_for_process_exit(pid, Duration::from_secs(5)).await,
+                    None => Err("process id unavailable".to_owned()),
+                };
+                let stderr = format_process_termination_stderr(kill_status, cleanup);
                 let command_output = CommandOutput {
                     stdout: String::new(),
-                    stderr: String::new(),
+                    stderr: stderr.clone(),
                     exit_code: None,
                     timed_out: true,
                     truncated: false,
                 };
                 (
                     false,
-                    format!("command timed out after {timeout_secs} seconds"),
-                    Some("command timed out".to_owned()),
+                    format!("command timed out after {timeout_secs} seconds\n{stderr}")
+                        .trim_end()
+                        .to_owned(),
+                    Some("command timed out and process tree was terminated".to_owned()),
+                    command_output,
+                )
+            }
+            CommandWait::Cancelled => {
+                let kill_status = match child_id {
+                    Some(pid) => kill_process_tree(pid).await,
+                    None => Err("process id unavailable".to_owned()),
+                };
+                let cleanup = match child_id {
+                    Some(pid) => wait_for_process_exit(pid, Duration::from_secs(5)).await,
+                    None => Err("process id unavailable".to_owned()),
+                };
+                let stderr = format_process_termination_stderr(kill_status, cleanup);
+                let command_output = CommandOutput {
+                    stdout: String::new(),
+                    stderr: stderr.clone(),
+                    exit_code: None,
+                    timed_out: false,
+                    truncated: false,
+                };
+                (
+                    false,
+                    format!("command cancelled after {timeout_secs} seconds\n{stderr}")
+                        .trim_end()
+                        .to_owned(),
+                    Some("command cancelled and process tree was terminated".to_owned()),
                     command_output,
                 )
             }
@@ -1387,6 +1530,7 @@ impl BuiltInToolRegistry {
                 "cwd": cwd.display().to_string(),
                 "shell": shell,
                 "command": command_display,
+                "timeout_secs": timeout_secs,
             }),
             command: Some(result.3),
             file_changes: Vec::new(),
@@ -1919,6 +2063,79 @@ fn ok_with_metadata(output: String, metadata: Value) -> ToolResult {
     }
 }
 
+fn fail_with_kind(kind: &'static str, error: impl Into<String>) -> ToolResult {
+    ToolResult {
+        success: false,
+        output: String::new(),
+        error: Some(error.into()),
+        metadata: json!({"error_kind": kind}),
+        command: None,
+        file_changes: Vec::new(),
+    }
+}
+
+fn classify_tool_result(mut result: ToolResult) -> ToolResult {
+    if result.success || result.metadata.get("error_kind").is_some() {
+        return result;
+    }
+    let kind = result
+        .error
+        .as_deref()
+        .map(classify_tool_error)
+        .unwrap_or("tool_failed");
+    if let Some(metadata) = result.metadata.as_object_mut() {
+        metadata.insert("error_kind".to_owned(), json!(kind));
+    } else {
+        result.metadata = json!({"error_kind": kind});
+    }
+    result
+}
+
+fn classify_tool_error(error: &str) -> &'static str {
+    let lower = error.to_ascii_lowercase();
+    if lower.contains("non_utf8_text") || lower.contains("not valid utf-8") {
+        "non_utf8_text"
+    } else if lower.contains("timed out") {
+        "timeout"
+    } else if lower.contains("cancelled") {
+        "cancelled"
+    } else if lower.contains("permission denied") {
+        "permission_denied"
+    } else if lower.contains("outside project root")
+        || lower.contains("path safety")
+        || lower.contains("ignored")
+        || lower.contains("sensitive")
+    {
+        "path_policy"
+    } else if lower.contains("hash mismatch") || lower.contains("mutation conflict") {
+        "mutation_conflict"
+    } else if lower.contains("binary") {
+        "binary_file"
+    } else if lower.contains("too large") {
+        "file_too_large"
+    } else if lower.contains("does not exist") || lower.contains("not found") {
+        "not_found"
+    } else if lower.contains("invalid") || lower.contains("parse_error") {
+        "invalid_input"
+    } else if lower.contains("command denied") {
+        "command_denied"
+    } else {
+        "tool_failed"
+    }
+}
+
+fn looks_binary(bytes: &[u8]) -> bool {
+    bytes.iter().take(8192).any(|byte| *byte == 0)
+}
+
+fn read_text_file_for_mutation(path: &Path) -> Result<String, String> {
+    let bytes = fs::read(path).map_err(|error| format!("failed to read file: {error}"))?;
+    if looks_binary(&bytes) {
+        return Err("binary_file: refusing to mutate binary file as text".to_owned());
+    }
+    String::from_utf8(bytes).map_err(|error| format!("non_utf8_text: {error}"))
+}
+
 fn normalize_path(path: PathBuf) -> ToolsResult<PathBuf> {
     if path.exists() {
         return path
@@ -2013,6 +2230,81 @@ fn glob_match(pattern: &str, text: &str) -> bool {
 fn sha256_hex(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn file_sha256_hex(path: &Path) -> io::Result<String> {
+    if !path.exists() {
+        return Ok(sha256_hex(b""));
+    }
+    fs::read(path).map(|bytes| sha256_hex(&bytes))
+}
+
+fn commit_prepared_mutation(prepared: &PreparedMutation) -> Result<(), String> {
+    let parent = prepared
+        .path
+        .parent()
+        .ok_or_else(|| "target path has no parent directory".to_owned())?;
+    fs::create_dir_all(parent)
+        .map_err(|error| format!("failed to create parent directory: {error}"))?;
+
+    let temp = write_temp_file_for_atomic_commit(parent, &prepared.updated)?;
+    let current_exists = prepared.path.exists();
+    if current_exists != prepared.existed_before {
+        return Err(format!(
+            "mutation conflict: target existence changed before commit (prepared {}, current {})",
+            prepared.existed_before, current_exists
+        ));
+    }
+    let current_hash = match file_sha256_hex(&prepared.path) {
+        Ok(hash) => hash,
+        Err(error) => {
+            return Err(format!("failed to hash target before commit: {error}"));
+        }
+    };
+    if current_hash != prepared.before_hash {
+        return Err(format!(
+            "mutation conflict: target changed before commit (prepared {}, current {})",
+            prepared.before_hash, current_hash
+        ));
+    }
+
+    if let Err(error) = temp.persist(&prepared.path) {
+        return Err(format!(
+            "failed to atomically replace file: {}",
+            error.error
+        ));
+    }
+    sync_parent_dir(parent);
+
+    let after_hash = file_sha256_hex(&prepared.path)
+        .map_err(|error| format!("failed to hash target after commit: {error}"))?;
+    if after_hash != prepared.preview.after_hash {
+        return Err(format!(
+            "mutation commit verification failed: expected {}, actual {}",
+            prepared.preview.after_hash, after_hash
+        ));
+    }
+    Ok(())
+}
+
+fn write_temp_file_for_atomic_commit(
+    parent: &Path,
+    updated: &str,
+) -> Result<NamedTempFile, String> {
+    let mut temp = NamedTempFile::new_in(parent)
+        .map_err(|error| format!("failed to create temporary file: {error}"))?;
+    temp.write_all(updated.as_bytes())
+        .map_err(|error| format!("failed to write temporary file: {error}"))?;
+    temp.flush()
+        .and_then(|_| temp.as_file().sync_all())
+        .map_err(|error| format!("failed to flush temporary file: {error}"))?;
+    Ok(temp)
+}
+
+fn sync_parent_dir(parent: &Path) {
+    if let Ok(dir) = File::open(parent) {
+        let _ = dir.sync_all();
+    }
 }
 
 fn unified_diff(
@@ -2460,6 +2752,144 @@ fn build_command(arguments: &Value, shell: bool) -> Result<Command, String> {
     }
 
     Err("command must be a string or string array".to_owned())
+}
+
+fn join_command_output(
+    output: Result<io::Result<std::process::Output>, tokio::task::JoinError>,
+) -> io::Result<std::process::Output> {
+    match output {
+        Ok(output) => output,
+        Err(error) => Err(io::Error::new(
+            io::ErrorKind::Other,
+            format!("command wait task failed: {error}"),
+        )),
+    }
+}
+
+fn configure_process_group(command: &mut Command) {
+    #[cfg(unix)]
+    {
+        command.process_group(0);
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = command;
+    }
+}
+
+async fn kill_process_tree(pid: u32) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let status = Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .await
+            .map_err(|error| format!("failed to start taskkill: {error}"))?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(format!(
+                "taskkill exited with code {}",
+                status.code().unwrap_or(-1)
+            ))
+        }
+    }
+    #[cfg(unix)]
+    {
+        let group = format!("-{pid}");
+        let status = Command::new("kill")
+            .args(["-TERM", &group])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .await
+            .map_err(|error| format!("failed to start kill: {error}"))?;
+        if !status.success() {
+            return Err(format!(
+                "kill -TERM exited with code {}",
+                status.code().unwrap_or(-1)
+            ));
+        }
+        time::sleep(Duration::from_millis(200)).await;
+        let _ = Command::new("kill")
+            .args(["-KILL", &group])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .await;
+        Ok(())
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = pid;
+        Err("process tree termination is not supported on this platform".to_owned())
+    }
+}
+
+async fn wait_for_process_exit(pid: u32, deadline: Duration) -> Result<(), String> {
+    let started = std::time::Instant::now();
+    while started.elapsed() < deadline {
+        if !process_exists(pid).await {
+            return Ok(());
+        }
+        time::sleep(Duration::from_millis(100)).await;
+    }
+    Err(format!(
+        "process tree still visible after {} ms",
+        deadline.as_millis()
+    ))
+}
+
+async fn process_exists(pid: u32) -> bool {
+    #[cfg(windows)]
+    {
+        let output = Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}")])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .await;
+        output
+            .ok()
+            .and_then(|output| String::from_utf8(output.stdout).ok())
+            .is_some_and(|stdout| stdout.contains(&pid.to_string()))
+    }
+    #[cfg(unix)]
+    {
+        Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .await
+            .is_ok_and(|status| status.success())
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
+fn format_process_termination_stderr(
+    kill_status: Result<(), String>,
+    cleanup_status: Result<(), String>,
+) -> String {
+    let mut parts = Vec::new();
+    match kill_status {
+        Ok(()) => parts.push("process tree termination requested".to_owned()),
+        Err(error) => parts.push(format!("process tree termination failed: {error}")),
+    }
+    match cleanup_status {
+        Ok(()) => parts.push("process tree exited".to_owned()),
+        Err(error) => parts.push(format!("process cleanup warning: {error}")),
+    }
+    parts.join("\n")
 }
 
 fn core_tool_definitions() -> Vec<ToolDefinition> {
@@ -3347,6 +3777,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn read_file_rejects_binary_content_with_error_kind() {
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join("image.bin"), [0_u8, 159, 146, 150]).unwrap();
+        let registry = registry(dir.path());
+
+        let result = registry
+            .execute_named("read_file", json!({"path": "image.bin"}))
+            .await;
+
+        assert!(!result.success);
+        assert_eq!(result.metadata["error_kind"], json!("binary_file"));
+        assert!(result
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("binary")));
+    }
+
+    #[tokio::test]
+    async fn apply_mutation_rejects_non_utf8_text_with_error_kind() {
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join("a.txt"), [0xff_u8, 0xfe]).unwrap();
+        let registry = registry(dir.path());
+
+        let result = registry
+            .execute_named(
+                "apply_mutation",
+                json!({
+                    "path": "a.txt",
+                    "mutation": {
+                        "kind": "replace",
+                        "old_text": "a",
+                        "new_text": "b"
+                    }
+                }),
+            )
+            .await;
+
+        assert!(!result.success);
+        assert_eq!(result.metadata["error_kind"], json!("non_utf8_text"));
+    }
+
+    #[tokio::test]
     async fn apply_mutation_writes_file_and_records_change() {
         let dir = tempdir().unwrap();
         fs::write(dir.path().join("a.txt"), "hello\n").unwrap();
@@ -3500,6 +3972,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn apply_mutation_rechecks_hash_before_atomic_commit() {
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join("a.txt"), "hello\n").unwrap();
+        let registry = registry(dir.path());
+        let request = MutationApplyRequest {
+            path: "a.txt".to_owned(),
+            mutation: MutationOperation::Write {
+                content: "world\n".to_owned(),
+            },
+            expected_hash: None,
+            context_lines: Some(3),
+        };
+        let mut prepared = registry.prepare_mutation(&request).unwrap();
+        fs::write(dir.path().join("a.txt"), "external\n").unwrap();
+        prepared.updated = "world\n".to_owned();
+
+        let error = commit_prepared_mutation(&prepared).unwrap_err();
+
+        assert!(error.contains("mutation conflict"));
+        assert_eq!(
+            fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+            "external\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_mutation_reports_structured_error_kind() {
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join("a.txt"), "hello\n").unwrap();
+        let registry = registry(dir.path());
+
+        let result = registry
+            .execute_named(
+                "apply_mutation",
+                json!({
+                    "path": "a.txt",
+                    "expected_hash": "stale",
+                    "mutation": {
+                        "kind": "write",
+                        "content": "world\n"
+                    }
+                }),
+            )
+            .await;
+
+        assert!(!result.success);
+        assert_eq!(result.metadata["error_kind"], json!("mutation_conflict"));
+    }
+
+    #[tokio::test]
     async fn run_command_captures_output_without_shell() {
         let dir = tempdir().unwrap();
         let registry = registry(dir.path());
@@ -3516,6 +4038,39 @@ mod tests {
         assert!(result.success, "{result:?}");
         assert!(result.output.contains("hello"));
         assert_eq!(result.command.unwrap().exit_code, Some(0));
+    }
+
+    #[tokio::test]
+    async fn run_command_timeout_marks_killed_process_tree() {
+        let dir = tempdir().unwrap();
+        let registry = registry(dir.path());
+
+        let command = if cfg!(windows) {
+            json!([
+                "powershell",
+                "-NoProfile",
+                "-Command",
+                "Start-Sleep -Seconds 10"
+            ])
+        } else {
+            json!(["sh", "-c", "sleep 10"])
+        };
+        let result = registry
+            .execute_named("run_command", json!({"command": command, "timeout": 1}))
+            .await;
+
+        assert!(!result.success);
+        assert!(result.command.as_ref().unwrap().timed_out);
+        assert!(result
+            .command
+            .as_ref()
+            .unwrap()
+            .stderr
+            .contains("process tree"));
+        assert!(result
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("process tree")));
     }
 
     #[tokio::test]

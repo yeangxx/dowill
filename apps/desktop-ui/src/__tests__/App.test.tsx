@@ -2198,6 +2198,59 @@ describe("App", () => {
     );
   });
 
+  it("shows the initial request-only progress with the highlighted activity block", async () => {
+    const api = createApi({
+      getAppState: vi.fn().mockResolvedValue({
+        ...appState,
+        active_run: true,
+        active_run_session_id: "session-1",
+        active_run_id: "run-current",
+      }),
+      getSessionSnapshot: vi.fn().mockResolvedValue({
+        session_id: "session-1",
+        messages: [
+          {
+            role: "user",
+            content: "fix progress title",
+            timestamp: "2026-05-01T00:00:00Z",
+          },
+        ],
+        checkpoints: [],
+        events: [
+          {
+            ...sequencedRuntimeEvent(1, "run_started", { input: "fix progress title" }),
+            run_id: "run-current",
+          },
+          {
+            ...sequencedRuntimeEvent(2, "run_activity", {
+              activity_id: "run:run-current:request",
+              kind: "request",
+              status: "running",
+              title: "Request submitted",
+              detail: "Runtime accepted the task",
+              visibility: "summary",
+            }),
+            run_id: "run-current",
+          },
+        ],
+      }),
+    });
+
+    render(<App api={api} listenRuntimeEvent={async () => () => undefined} />);
+
+    const runningCard = await waitFor(() => {
+      const card = document.querySelector(".content-card-running");
+      expect(card).toBeTruthy();
+      return card;
+    });
+    expect(runningCard?.querySelector(".run-live-main-summary")).toBeNull();
+    expect(runningCard?.querySelector(".running-progress-main-streaming")).toBeTruthy();
+    expect(runningCard?.querySelector(".running-progress-main-compact")).toBeNull();
+    expect(runningCard?.textContent).toMatch(/DoWill is working|正在处理/);
+    expect(runningCard?.textContent).not.toMatch(/DoWill is working.*DoWill is working|正在处理.*正在处理/);
+    expect(runningCard?.textContent).not.toMatch(/Request accepted|请求已接收|Runtime accepted/);
+  });
+
   it("does not attach the current run progress to a previous assistant reply", async () => {
     const api = createApi({
       getAppState: vi.fn().mockResolvedValue({
@@ -2330,6 +2383,70 @@ describe("App", () => {
     );
     expect(document.querySelectorAll(".session-activity-dot")).toHaveLength(0);
     expect(document.querySelector(".run-badge")?.textContent).toBe("complete");
+  });
+
+  it("keeps the live run title aligned with the latest operational activity", async () => {
+    const api = createApi({
+      getAppState: vi.fn().mockResolvedValue({
+        ...appState,
+        active_run: true,
+        active_run_session_id: "session-1",
+        active_run_id: "run-1",
+      }),
+      getSessionSnapshot: vi.fn().mockResolvedValue({
+        session_id: "session-1",
+        messages: [
+          {
+            role: "user",
+            content: "run the focused tests",
+            timestamp: "2026-05-01T00:00:00Z",
+            tool_calls: 0,
+          },
+        ],
+        checkpoints: [],
+        events: [
+          {
+            ...sequencedRuntimeEvent(1, "run_started", {
+              input: "run the focused tests",
+            }),
+            run_id: "run-1",
+          },
+          {
+            ...sequencedRuntimeEvent(2, "run_activity", {
+              activity_id: "run:run-1:request",
+              kind: "request",
+              status: "running",
+              title: "Request submitted",
+              detail: "Runtime accepted the task",
+              visibility: "summary",
+            }),
+            run_id: "run-1",
+          },
+          {
+            ...sequencedRuntimeEvent(3, "run_activity", {
+              activity_id: "tool:cmd-1",
+              kind: "command",
+              status: "running",
+              title: "Running command",
+              target: "cargo test -p opend-core",
+              visibility: "user",
+            }),
+            run_id: "run-1",
+          },
+        ],
+      }),
+    });
+
+    render(<App api={api} listenRuntimeEvent={async () => () => undefined} />);
+
+    const runningCard = await waitFor(() => {
+      const card = document.querySelector(".content-card-running");
+      expect(card).toBeTruthy();
+      return card;
+    });
+    expect(runningCard?.textContent).toMatch(/Running command|正在运行命令/);
+    expect(runningCard?.textContent).toContain("cargo test -p opend-core");
+    expect(runningCard?.textContent).not.toMatch(/Request accepted|请求已接收/);
   });
 
   it("anchors current run progress to the current run input when snapshot messages lag behind", async () => {

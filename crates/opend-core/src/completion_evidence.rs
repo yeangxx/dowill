@@ -8,6 +8,8 @@ pub struct CompletionEvidence {
     pub successful_tool_calls: usize,
     pub successful_mutating_tool_calls: usize,
     pub file_changes: usize,
+    pub completed_tool_calls: usize,
+    pub failed_tool_calls: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,7 +26,9 @@ impl CompletionEvidence {
         tools: &[ToolDefinition],
         result: &ToolResult,
     ) {
+        self.completed_tool_calls += 1;
         if !result.success {
+            self.failed_tool_calls += 1;
             return;
         }
 

@@ -4,8 +4,8 @@ use opend_app::{
     action_summary, build_model_provider as build_shared_model_provider, capability_runtime_config,
     cli_error_envelope, context_assembler_options, cost_ledger,
     credential_source as shared_credential_source, dynamic_tool_policy_input,
-    parse_config_cli_value, session_store as build_session_store, set_nested_value,
-    tool_runtime_config, CredentialScopeMode,
+    parse_config_cli_value, runtime_hook_config, session_store as build_session_store,
+    set_nested_value, tool_runtime_config, CredentialScopeMode,
 };
 use opend_config::{
     diagnose_model_config, evaluate_permission_rules, explain_error_text, AppConfig, ConfigLoader,
@@ -528,6 +528,7 @@ async fn run_noninteractive(
             context_options: context_assembler_options(&config),
             dynamic_tool_policy: dynamic_tool_policy_input(&config),
             capability_runtime: capability_runtime_config(&config),
+            hooks: runtime_hook_config(&config),
         },
     );
 
@@ -750,6 +751,7 @@ async fn run_interactive(
             context_options: context_assembler_options(&config),
             dynamic_tool_policy: dynamic_tool_policy_input(&config),
             capability_runtime: capability_runtime_config(&config),
+            hooks: runtime_hook_config(&config),
         },
     );
 

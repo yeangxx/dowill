@@ -235,11 +235,48 @@ impl CodeRunState {
         tool: Option<&ToolDefinition>,
         result: &ToolResult,
     ) {
+        if let Some(command) = &result.command {
+            let outcome = if result.success && command.exit_code.unwrap_or_default() == 0 {
+                VerifyOutcome::Passed
+            } else if command.timed_out {
+                VerifyOutcome::FailedWithBlocker
+            } else {
+                VerifyOutcome::FailedNeedRepair
+            };
+            self.test_results.push(CodeTestResult {
+                command: tool_name.to_owned(),
+                outcome,
+                summary: command_summary(command.stdout.as_str(), command.stderr.as_str()),
+            });
+            if command.timed_out {
+                self.blockers.push(CodeBlocker {
+                    code: "command_timeout".to_owned(),
+                    message: result
+                        .error
+                        .clone()
+                        .unwrap_or_else(|| "verification command timed out".to_owned()),
+                    source_stage: stage,
+                });
+            }
+        }
+
         if !result.success {
-            if let Some(error) = &result.error {
+            if result.command.is_none() {
+                if let Some(error) = &result.error {
+                    self.blockers.push(CodeBlocker {
+                        code: "tool_failed".to_owned(),
+                        message: error.clone(),
+                        source_stage: stage,
+                    });
+                }
+            } else if matches!(
+                result.command.as_ref().map(|command| command.timed_out),
+                Some(true)
+            ) && result.error.is_some()
+            {
                 self.blockers.push(CodeBlocker {
                     code: "tool_failed".to_owned(),
-                    message: error.clone(),
+                    message: result.error.clone().unwrap_or_default(),
                     source_stage: stage,
                 });
             }
@@ -266,21 +303,6 @@ impl CodeRunState {
             self.file_changes.push(CodeFileChangeRecord {
                 path: change.path.clone(),
                 change_id: change.id.as_str().to_owned(),
-            });
-        }
-
-        if let Some(command) = &result.command {
-            let outcome = if result.success && command.exit_code.unwrap_or_default() == 0 {
-                VerifyOutcome::Passed
-            } else if command.timed_out {
-                VerifyOutcome::FailedWithBlocker
-            } else {
-                VerifyOutcome::FailedNeedRepair
-            };
-            self.test_results.push(CodeTestResult {
-                command: tool_name.to_owned(),
-                outcome,
-                summary: command_summary(command.stdout.as_str(), command.stderr.as_str()),
             });
         }
     }
@@ -577,6 +599,57 @@ pub fn verify_outcome_name(outcome: VerifyOutcome) -> &'static str {
     }
 }
 
+pub fn suggested_verification_commands(state: &CodeRunState) -> Vec<String> {
+    let paths = state
+        .file_changes
+        .iter()
+        .map(|change| change.path.as_str())
+        .collect::<Vec<_>>();
+    if paths.is_empty() {
+        return Vec::new();
+    }
+    let mut commands = Vec::new();
+    if paths.iter().any(|path| path.starts_with("crates/")) {
+        commands.push("cargo test -p <affected-crate>".to_owned());
+        commands.push("cargo check -p <affected-crate>".to_owned());
+    } else if paths
+        .iter()
+        .any(|path| path.ends_with(".rs") || *path == "Cargo.toml")
+    {
+        commands.push("cargo test --workspace".to_owned());
+        commands.push("cargo check --workspace".to_owned());
+    }
+    if paths
+        .iter()
+        .any(|path| path.starts_with("apps/desktop-ui/"))
+    {
+        commands.push("npm run test --prefix apps/desktop-ui".to_owned());
+        commands.push("npm run build --prefix apps/desktop-ui".to_owned());
+    } else if paths.iter().any(|path| {
+        path.ends_with(".ts")
+            || path.ends_with(".tsx")
+            || path.ends_with(".js")
+            || path.ends_with(".jsx")
+    }) {
+        commands.push("npm run test".to_owned());
+        commands.push("npm run build".to_owned());
+    }
+    if paths.iter().any(|path| path.ends_with(".md")) {
+        commands.push("documentation-only change; no code verification required".to_owned());
+    }
+    dedupe_preserve_order(commands)
+}
+
+fn dedupe_preserve_order(values: Vec<String>) -> Vec<String> {
+    let mut out = Vec::new();
+    for value in values {
+        if !out.contains(&value) {
+            out.push(value);
+        }
+    }
+    out
+}
+
 fn normalize(input: &str) -> String {
     input
         .replace("\r\n", "\n")
@@ -839,6 +912,24 @@ mod tests {
         let blocker = continuation_request(&state.checkpoint(), "model_timeout").unwrap_err();
 
         assert_eq!(blocker.code, "continuation_budget_exhausted");
+    }
+
+    #[test]
+    fn suggested_verification_commands_follow_changed_paths() {
+        let mut state = CodeRunState::new("run-1", "fix bug");
+        state.file_changes.push(CodeFileChangeRecord {
+            path: "crates/opend-core/src/internal.rs".to_owned(),
+            change_id: "change-1".to_owned(),
+        });
+        state.file_changes.push(CodeFileChangeRecord {
+            path: "apps/desktop-ui/src/App.tsx".to_owned(),
+            change_id: "change-2".to_owned(),
+        });
+
+        let commands = suggested_verification_commands(&state);
+
+        assert!(commands.contains(&"cargo test -p <affected-crate>".to_owned()));
+        assert!(commands.contains(&"npm run test --prefix apps/desktop-ui".to_owned()));
     }
 
     #[test]

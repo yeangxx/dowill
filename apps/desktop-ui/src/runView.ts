@@ -65,6 +65,17 @@ export function deriveAgentPhase(
     };
   }
 
+  const nativeActivities = nativeLiveActivities(events);
+  const activity =
+    primaryOpenLiveActivity(nativeActivities) ??
+    primaryOpenLiveActivity(fallbackLiveActivities(events).filter(isOperationalLiveActivity));
+  if (activity?.title.trim()) {
+    return {
+      label: activity.title,
+      detail: liveActivityText(activity),
+    };
+  }
+
   const meaningful = events.filter(
     (e) => e.type !== "text_delta" && e.type !== "usage_updated" && e.type !== "tool_call_delta"
   );
@@ -477,10 +488,10 @@ export function deriveLiveRunView({
   const storedActivities = stored?.activities ?? [];
   const mergedNativeActivities = mergeLiveActivities(storedActivities, nativeActivities);
   const hasNativeActivity = mergedNativeActivities.length > 0 || Boolean(stored?.hasNativeActivity);
-  const fallbackActivities = hasNativeActivity
-    ? []
-    : fallbackLiveActivities(runEvents, runId);
-  const activities = hasNativeActivity ? mergedNativeActivities : fallbackActivities;
+  const fallbackActivities = fallbackLiveActivities(runEvents, runId);
+  const activities = hasNativeActivity
+    ? mergeLiveActivities(mergedNativeActivities, fallbackActivities)
+    : fallbackActivities;
   const terminalStatus = liveTerminalStatus(runEvents) ?? stored?.terminalStatus;
   const active = (runActive || hasOpenLiveActivity(activities)) && terminalStatus === undefined;
   const finalText = finalAssistantText(messages, runEvents) || stored?.finalText || "";
@@ -557,20 +568,7 @@ function fallbackLiveActivities(events: RuntimeEvent[], runId?: string): LiveRun
     timestamp: item.timestamp,
   }));
   if (operations.length > 0) return operations;
-  const narration = latestProgressNarrationEvent(events);
-  const title = safeAssistantNarration(eventSummary(narration));
-  if (!title) return operations;
-  return [{
-    id: narration?.id ?? `progress-narration-${narration?.sequence ?? "latest"}`,
-    runId: runId ?? "",
-    kind: "thinking",
-    status: "running",
-    title,
-    detail: "",
-    target: "",
-    visibility: "user" as RunActivityVisibility,
-    timestamp: narration?.timestamp,
-  }];
+  return operations;
 }
 
 function localizedRunActivityTitle(payload: Partial<RunActivityPayload>) {
@@ -638,7 +636,8 @@ function liveTerminalStatus(events: RuntimeEvent[]): LiveRunView["terminalStatus
 
 function hasOpenLiveActivity(activities: LiveRunActivity[]) {
   return activities.some((activity) =>
-    activity.status === "running" || activity.status === "blocked" || activity.status === "queued"
+    isOperationalLiveActivity(activity) &&
+    (activity.status === "running" || activity.status === "blocked" || activity.status === "queued")
   );
 }
 
@@ -656,19 +655,20 @@ function liveRunSummary(
   }
   if (terminalStatus === "cancelled") return t("agentStopped");
   if (terminalStatus === "succeeded") {
-    const completed = visible.filter((activity) => activity.status === "succeeded").length;
+    const completed = visible.filter((activity) =>
+      isOperationalLiveActivity(activity) && activity.status === "succeeded"
+    ).length;
     return completed > 0 ? `${t("runComplete")} - ${completed} ${t("actions")}` : t("runComplete");
   }
-  const current = [...visible].reverse().find((activity) =>
-    activity.status === "running" || activity.status === "blocked"
-  );
+  const operationalVisible = visible.filter(isOperationalLiveActivity);
+  const current = primaryLiveActivity(operationalVisible);
   if (current) {
     return [
       [current.title, current.target || current.detail].filter(Boolean).join(" - "),
       countLabel,
     ].filter(Boolean).join(" - ");
   }
-  const latest = [...visible].reverse().find((activity) => activity.status === "succeeded");
+  const latest = [...operationalVisible].reverse().find((activity) => activity.status === "succeeded");
   if (latest) {
     return [
       [latest.title, latest.target || latest.detail].filter(Boolean).join(" - "),
@@ -676,6 +676,49 @@ function liveRunSummary(
     ].filter(Boolean).join(" - ");
   }
   return active ? t("agentWorking") : "";
+}
+
+function primaryLiveActivity(
+  activities: LiveRunActivity[],
+): LiveRunActivity | undefined {
+  const visible = activities.filter((activity) => activity.visibility !== "debug");
+  const newestFirst = visible.slice().reverse();
+  const blocking = newestFirst.find((activity) =>
+    activity.status === "failed" ||
+    activity.status === "cancelled" ||
+    activity.status === "blocked"
+  );
+  if (blocking) return blocking;
+
+  const operational = newestFirst.filter(isOperationalLiveActivity);
+  return operational.find((activity) =>
+    activity.status === "running" || activity.status === "queued"
+  ) ?? operational[0] ?? newestFirst.find((activity) =>
+    activity.status === "running" || activity.status === "queued"
+  ) ?? newestFirst[0];
+}
+
+function primaryOpenLiveActivity(
+  activities: LiveRunActivity[],
+): LiveRunActivity | undefined {
+  const open = activities.filter((activity) =>
+    activity.status === "running" ||
+    activity.status === "queued" ||
+    activity.status === "blocked" ||
+    activity.status === "failed" ||
+    activity.status === "cancelled"
+  );
+  return primaryLiveActivity(open);
+}
+
+function isOperationalLiveActivity(activity: LiveRunActivity) {
+  return activity.kind !== "request" &&
+    activity.kind !== "thinking" &&
+    activity.kind !== "final_response";
+}
+
+function liveActivityText(activity: LiveRunActivity) {
+  return activity.target.trim() || activity.detail.trim();
 }
 
 function latestRunId(events: RuntimeEvent[]) {

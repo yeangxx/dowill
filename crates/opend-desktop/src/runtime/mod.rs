@@ -6,5 +6,5 @@ pub use event_pipeline::{RuntimeEventPipeline, RuntimeEventSink};
 pub use orchestrator::{DesktopRunOrchestrator, DesktopRunOrchestratorDeps};
 pub use types::{
     OrchestratorCommand, OrchestratorContext, OrchestratorOutcome, OrchestratorStage,
-    PreparedRun, PreflightServices,
+    PreflightServices, PreparedRun,
 };

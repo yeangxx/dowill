@@ -368,6 +368,7 @@ export function App({ api = defaultApi, listenRuntimeEvent }: AppProps) {
               onChatScroll={handleChatScroll}
               streamingText={streamingText}
               runtimeProjection={runtimeProjection}
+              authorizationLevel={authorizationDraft}
             />
           ) : (
             <div className="cockpit-workspace">{workspaceContent}</div>

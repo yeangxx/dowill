@@ -10,7 +10,7 @@ use opend_context::{
 };
 use opend_core::{
     CapabilityRuntimeConfig, CapabilityRuntimeMode as CoreCapabilityRuntimeMode, CostLedger,
-    DynamicToolPolicyInput, ModelPricing,
+    DynamicToolPolicyInput, ModelPricing, RuntimeHookConfig,
 };
 use opend_credentials::{resolve_credential, CredentialScope};
 use opend_model::{
@@ -361,6 +361,15 @@ pub fn capability_runtime_config(config: &AppConfig) -> CapabilityRuntimeConfig 
         max_generated_skills_per_run: config.capabilities.max_generated_skills_per_run,
         max_generated_agents_per_run: config.capabilities.max_generated_agents_per_run,
         max_tool_drafts_per_run: config.capabilities.max_tool_drafts_per_run,
+    }
+}
+
+pub fn runtime_hook_config(config: &AppConfig) -> RuntimeHookConfig {
+    RuntimeHookConfig {
+        pre_tool_call: config.hooks.pre_tool_call.clone(),
+        post_tool_call: config.hooks.post_tool_call.clone(),
+        pre_response: config.hooks.pre_response.clone(),
+        post_response: config.hooks.post_response.clone(),
     }
 }
 
