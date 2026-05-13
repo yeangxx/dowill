@@ -25,11 +25,65 @@ export interface RunTraceViewInput {
   runActive?: boolean;
 }
 
+export interface RunTraceViewEntry {
+  runId: string;
+  input: string;
+  firstSequence: number;
+  startedAt?: string;
+  lastEventAt?: string;
+  terminalAt?: string;
+  finalText: string;
+  trace: RunTraceView;
+}
+
 export function selectRunTraceView(
   state: RuntimeProjectionState,
   input: RunTraceViewInput = {},
 ): RunTraceView {
+  const groups = groupedRunEvents(state.orderedEvents);
+  const group = input.activeRunId
+    ? groups.find((item) => item.runId === input.activeRunId) ?? groups.at(-1)
+    : groups.at(-1);
+  if (group) {
+    return buildRunTraceView(group.events, {
+      ...input,
+      activeRunId: group.runId,
+    });
+  }
   const events = latestRunEvents(state.orderedEvents, input.activeRunId);
+  return buildRunTraceView(events, input);
+}
+
+export function selectRunTraceViews(
+  state: RuntimeProjectionState,
+  input: RunTraceViewInput = {},
+): RunTraceViewEntry[] {
+  return groupedRunEvents(state.orderedEvents)
+    .map((group) => {
+      const trace = buildRunTraceView(group.events, {
+        authorizationLevel: input.authorizationLevel,
+        activeRunId: group.runId,
+        runActive: Boolean(input.runActive && input.activeRunId === group.runId),
+      });
+      return {
+        runId: group.runId,
+        input: group.input,
+        firstSequence: group.firstSequence,
+        startedAt: group.startedAt,
+        lastEventAt: lastEventTimestamp(group.events),
+        terminalAt: terminalEventTimestamp(group.events),
+        finalText: finalTextFromEvents(group.events),
+        trace,
+      };
+    })
+    .filter(({ trace }) => trace.retained || trace.active);
+}
+
+function buildRunTraceView(
+  events: RuntimeEvent[],
+  input: RunTraceViewInput = {},
+): RunTraceView {
+  const runId = traceRunId(events, input.activeRunId);
   const active = Boolean(input.runActive) && !hasTerminalEvent(events);
   const steps: RunTraceStep[] = [];
   const stepIndex = new Map<string, number>();
@@ -124,6 +178,7 @@ export function selectRunTraceView(
   );
 
   return {
+    runId,
     summary: traceSummary({ steps: mainSteps, permissions, finalStep, active }),
     steps: mainSteps,
     permissions,
@@ -458,23 +513,11 @@ function traceSummary(input: {
   const blockedPermission = [...input.permissions].reverse().find(
     (step) => step.status === "blocked",
   );
-  if (blockedPermission) {
+  if (blockedPermission && !input.finalStep) {
     return {
       title: t("agentWaitingPermission"),
       detail: blockedPermission.target,
       status: "blocked",
-      count: visibleStepCount(input.steps),
-    };
-  }
-  const failed = [...input.steps, ...input.permissions, input.finalStep]
-    .filter((step): step is RunTraceStep => Boolean(step))
-    .reverse()
-    .find((step) => step.status === "failed" || step.status === "cancelled");
-  if (failed) {
-    return {
-      title: failed.status === "cancelled" ? t("agentStopped") : t("agentNeedsAttention"),
-      detail: stepSummaryDetail(failed),
-      status: failed.status,
       count: visibleStepCount(input.steps),
     };
   }
@@ -504,6 +547,17 @@ function traceSummary(input: {
       detail: completed > 0 ? `${completed} ${t("actions")}` : input.finalStep.detail,
       status: input.finalStep.status,
       count: completed,
+    };
+  }
+  const failed = [...input.steps, ...input.permissions]
+    .reverse()
+    .find((step) => step.status === "failed" || step.status === "cancelled");
+  if (failed) {
+    return {
+      title: failed.status === "cancelled" ? t("agentStopped") : t("agentNeedsAttention"),
+      detail: stepSummaryDetail(failed),
+      status: failed.status,
+      count: visibleStepCount(input.steps),
     };
   }
   return {
@@ -631,8 +685,106 @@ function latestRunEvents(events: RuntimeEvent[], activeRunId?: string): RuntimeE
   return events.slice(start);
 }
 
+interface RunEventGroup {
+  runId: string;
+  input: string;
+  firstSequence: number;
+  startedAt?: string;
+  events: RuntimeEvent[];
+}
+
+function groupedRunEvents(events: RuntimeEvent[]): RunEventGroup[] {
+  const groups: RunEventGroup[] = [];
+  const byRunId = new Map<string, RunEventGroup>();
+  let currentGroup: RunEventGroup | undefined;
+  let legacyGroupCount = 0;
+
+  for (const event of events) {
+    const runId = explicitEventRunId(event);
+    const shouldAdoptLegacyPrelude =
+      Boolean(runId) &&
+      currentGroup !== undefined &&
+      canAdoptPreludeGroup(currentGroup) &&
+      !hasTerminalEvent(currentGroup.events) &&
+      !byRunId.has(runId!);
+    const groupId = runId
+      ? (shouldAdoptLegacyPrelude ? adoptLegacyRunGroup(currentGroup!, runId, byRunId) : runId)
+      : (
+          event.type === "run_started" || !currentGroup
+            ? `__legacy:${legacyGroupCount += 1}`
+            : currentGroup.runId
+        );
+    let group = byRunId.get(groupId);
+    if (!group) {
+      group = {
+        runId: groupId,
+        input: "",
+        firstSequence: event.sequence ?? Number.MAX_SAFE_INTEGER,
+        startedAt: event.timestamp,
+        events: [],
+      };
+      groups.push(group);
+      byRunId.set(groupId, group);
+    }
+    currentGroup = group;
+    group.events.push(event);
+    group.firstSequence = Math.min(
+      group.firstSequence,
+      event.sequence ?? Number.MAX_SAFE_INTEGER,
+    );
+    if (event.type === "run_started") {
+      group.input = firstNonEmptyString(group.input, stringAt(event.payload, "input"), "") ?? "";
+      group.startedAt = group.startedAt ?? event.timestamp;
+    }
+  }
+
+  return groups;
+}
+
+function canAdoptPreludeGroup(group: RunEventGroup): boolean {
+  return (
+    group.runId.startsWith("__legacy:") ||
+    !group.events.some((event) => event.type === "run_started")
+  );
+}
+
+function adoptLegacyRunGroup(
+  group: RunEventGroup,
+  runId: string,
+  byRunId: Map<string, RunEventGroup>,
+): string {
+  byRunId.delete(group.runId);
+  group.runId = runId;
+  byRunId.set(runId, group);
+  return runId;
+}
+
 function hasTerminalEvent(events: RuntimeEvent[]): boolean {
   return events.some((event) => isTerminalRuntimeEvent(event) || isTerminalRunActivity(event));
+}
+
+function lastEventTimestamp(events: RuntimeEvent[]): string | undefined {
+  return [...events].reverse().find((event) => event.timestamp)?.timestamp;
+}
+
+function terminalEventTimestamp(events: RuntimeEvent[]): string | undefined {
+  return [...events]
+    .reverse()
+    .find((event) => isTerminalRuntimeEvent(event) || isTerminalRunActivity(event))
+    ?.timestamp;
+}
+
+function finalTextFromEvents(events: RuntimeEvent[]): string {
+  for (const event of [...events].reverse()) {
+    if (event.type !== "done" && event.type !== "assistant_message_completed") {
+      continue;
+    }
+    const content = stringAt(event.payload, "message.content");
+    if (content) {
+      return content;
+    }
+  }
+  return "";
 }
 
 function isTerminalRunActivity(event: RuntimeEvent): boolean {
@@ -647,7 +799,7 @@ function isTerminalRunActivity(event: RuntimeEvent): boolean {
 }
 
 function terminalStatus(event: RuntimeEvent): RunTraceStepStatus {
-  if (event.type === "done") return "done";
+  if (event.type === "done" || event.type === "assistant_message_completed") return "done";
   if (event.type === "cancelled") return "cancelled";
   if (event.type === "interrupted") return "failed";
   return "failed";
@@ -661,6 +813,9 @@ function terminalTitle(event: RuntimeEvent): string {
 
 function terminalDetail(event: RuntimeEvent): string {
   if (event.type === "done") {
+    return "";
+  }
+  if (event.type === "assistant_message_completed") {
     return "";
   }
   return firstNonEmptyString(
@@ -681,6 +836,22 @@ function evidenceIds(event: RuntimeEvent, payloadIds?: string[]): string[] {
     event.id,
     ...(Array.isArray(payloadIds) ? payloadIds : []),
   ].filter((id): id is string => typeof id === "string" && id.trim().length > 0));
+}
+
+function traceRunId(events: RuntimeEvent[], activeRunId?: string): string {
+  return firstNonEmptyString(
+    activeRunId,
+    ...events.map(explicitEventRunId),
+    "__pending__",
+  )!;
+}
+
+function explicitEventRunId(event: RuntimeEvent): string | undefined {
+  return firstNonEmptyString(
+    event.run_id,
+    stringAt(event.payload, "run_id"),
+    stringAt(event.payload, "runId"),
+  );
 }
 
 function eventRunId(event: RuntimeEvent): string {

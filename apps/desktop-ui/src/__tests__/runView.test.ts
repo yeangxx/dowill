@@ -601,6 +601,45 @@ describe("run view derivation", () => {
     expect(model.finalConclusion?.type).toBe("success");
   });
 
+  it("lets a successful terminal status drive the presentation summary after recovered failures", () => {
+    const model = deriveRunPresentationModel({
+      terminalStatus: "succeeded",
+      events: [sequencedEvent(3, "done", { message: { content: "Done." } })],
+      finalText: "Done.",
+      activities: [
+        {
+          id: "tool:edit-failed",
+          runId: "run-1",
+          kind: "file_edit",
+          status: "failed",
+          title: "File edit failed",
+          detail: "hash mismatch",
+          target: "backend/pom.xml",
+          visibility: "user",
+        },
+        {
+          id: "tool:edit-retry",
+          runId: "run-1",
+          kind: "file_edit",
+          status: "succeeded",
+          title: "Edited file",
+          detail: "1 file changed",
+          target: "backend/pom.xml",
+          visibility: "user",
+        },
+      ],
+    });
+
+    expect(model.operationItems).toMatchObject([
+      { id: "tool:edit-failed", status: "failed" },
+      { id: "tool:edit-retry", status: "done" },
+    ]);
+    expect(model.summaryBar).toMatchObject({
+      status: "done",
+      title: "Edited file",
+    });
+  });
+
   it("resolves permission blocked state only after permission_resolved", () => {
     const request = sequencedEvent(1, "permission_request", {
       id: "perm-1",

@@ -6,13 +6,17 @@ import { Button } from "../ui";
 
 export function ChatMessage({
   message,
+  messageKey,
   onRegenerate,
   onContinue,
+  beforeContent,
   children,
 }: {
   message: SessionMessage;
+  messageKey?: string;
   onRegenerate?: () => void;
   onContinue?: () => void;
+  beforeContent?: React.ReactNode;
   children?: React.ReactNode;
 }) {
   const isUser = message.role === "user";
@@ -27,7 +31,7 @@ export function ChatMessage({
     const attachments = message.attachments ?? [];
     return (
       <article
-        id={`msg-${message.timestamp}`}
+        id={messageDomId(message, messageKey)}
         className="content-card content-card-user"
       >
         <div className="content-card-user-inner">
@@ -58,7 +62,7 @@ export function ChatMessage({
 
   return (
     <article
-      id={`msg-${message.timestamp}`}
+      id={messageDomId(message, messageKey)}
       className={`content-card content-card-${message.role}`}
     >
       <div className="content-card-header">
@@ -74,6 +78,7 @@ export function ChatMessage({
         />
       </div>
       <div className="content-card-body">
+        {beforeContent}
         <MarkdownMessage text={content} />
         {(message.attachments ?? []).length > 0 ? (
           <AttachmentList attachments={message.attachments ?? []} />
@@ -82,6 +87,13 @@ export function ChatMessage({
       </div>
     </article>
   );
+}
+
+export function messageDomId(
+  message: SessionMessage,
+  messageKey = `${message.role}:${message.timestamp}`,
+) {
+  return `msg-${safeDomId(messageKey)}`;
 }
 
 export function isConversationMessage(message: SessionMessage) {
@@ -93,6 +105,23 @@ export function isConversationMessage(message: SessionMessage) {
 
 function normalizeMessageText(text: string) {
   return text.replaceAll("\\u2022", "\u2022");
+}
+
+function safeDomId(value: string) {
+  const readable = value
+    .replace(/[^a-zA-Z0-9_-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 80);
+  return `${readable || "message"}-${hashString(value)}`;
+}
+
+function hashString(value: string): string {
+  let hash = 0;
+  for (let index = 0; index < value.length; index += 1) {
+    hash = Math.imul(31, hash) + value.charCodeAt(index);
+    hash |= 0;
+  }
+  return Math.abs(hash).toString(36);
 }
 
 function copyText(text: string) {

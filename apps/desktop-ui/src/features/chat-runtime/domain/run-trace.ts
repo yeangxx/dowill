@@ -60,6 +60,7 @@ export interface RunTraceSummary {
 }
 
 export interface RunTraceView {
+  runId: string;
   summary: RunTraceSummary;
   steps: RunTraceStep[];
   permissions: RunTraceStep[];

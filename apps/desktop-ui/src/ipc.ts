@@ -56,6 +56,11 @@ function invokeTauri<T>(cmd: string, args?: Record<string, unknown>) {
   return invoke<T>(cmd, args);
 }
 
+function normalizedExpectedHash(hash?: string) {
+  const trimmed = hash?.trim();
+  return trimmed ? trimmed : undefined;
+}
+
 export const api = {
   getAppState: (sessionId?: string) =>
     invokeTauri<DesktopAppState>("get_app_state", { session_id: sessionId }),
@@ -75,10 +80,15 @@ export const api = {
     invokeTauri<SessionSnapshot>("get_session_snapshot", {
       session_id: sessionId,
     }),
-  getSessionHistory: (sessionId?: string, eventTail = 200) =>
+  getSessionHistory: (
+    sessionId?: string,
+    eventTail?: number,
+    includeAllEvents = false,
+  ) =>
     invokeTauri<SessionSnapshot>("get_session_history", {
       session_id: sessionId,
       event_tail: eventTail,
+      include_all_events: includeAllEvents,
     }),
   listLogs: () => invokeTauri<LogEntry[]>("list_logs"),
   sendMessage: (
@@ -150,7 +160,7 @@ export const api = {
       input: {
         path,
         content,
-        expected_hash: expectedHash,
+        expected_hash: normalizedExpectedHash(expectedHash),
         session_id: sessionId,
       },
     }),
@@ -164,7 +174,7 @@ export const api = {
       input: {
         path,
         content,
-        expected_hash: expectedHash,
+        expected_hash: normalizedExpectedHash(expectedHash),
         session_id: sessionId,
       },
     }),

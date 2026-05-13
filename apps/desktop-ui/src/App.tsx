@@ -46,8 +46,12 @@ function bindSessionApi(
     searchProjectFiles: (query: string) => api.searchProjectFiles(query, sessionId),
     getSessionSnapshot: (requestedSessionId?: string) =>
       api.getSessionSnapshot(requestedSessionId ?? sessionId),
-    getSessionHistory: (requestedSessionId?: string, eventTail = 200) =>
-      api.getSessionHistory(requestedSessionId ?? sessionId, eventTail),
+    getSessionHistory: (
+      requestedSessionId?: string,
+      eventTail?: number,
+      includeAllEvents?: boolean,
+    ) =>
+      api.getSessionHistory(requestedSessionId ?? sessionId, eventTail, includeAllEvents),
     sendMessage: (message: string, attachments = [], requestedSessionId?: string) =>
       api.sendMessage(message, attachments, requestedSessionId ?? sessionId),
     listCapabilities: (requestedSessionId?: string) =>
@@ -74,9 +78,9 @@ function bindSessionApi(
     previewDiff: (path: string, content: string) =>
       api.previewDiff(path, content, sessionId),
     saveFile: (path: string, content: string, expectedHash?: string) =>
-      api.saveFile(path, content, expectedHash, sessionId),
+      api.saveFile(path, content, normalizedExpectedHash(expectedHash), sessionId),
     directSaveFile: (path: string, content: string, expectedHash?: string) =>
-      api.directSaveFile(path, content, expectedHash, sessionId),
+      api.directSaveFile(path, content, normalizedExpectedHash(expectedHash), sessionId),
     getTaskPlan: (requestedSessionId?: string) =>
       api.getTaskPlan(requestedSessionId ?? sessionId),
     createTaskPlan: (goal: string, requestedSessionId?: string) =>
@@ -113,6 +117,11 @@ function bindSessionApi(
     generateCommitMessage: (requestedSessionId?: string) =>
       api.generateCommitMessage(requestedSessionId ?? sessionId),
   };
+}
+
+function normalizedExpectedHash(hash?: string) {
+  const trimmed = hash?.trim();
+  return trimmed ? trimmed : undefined;
 }
 
 export function App({ api = defaultApi, listenRuntimeEvent }: AppProps) {
@@ -156,6 +165,7 @@ export function App({ api = defaultApi, listenRuntimeEvent }: AppProps) {
     visibleTimelineItems,
     visibleUserActivityView,
     visibleRunTraceView,
+    visibleRunTraceViews,
     visibleRuntimeDiagnostics,
     currentRunInProgress,
     visiblePendingPermission,
@@ -350,6 +360,7 @@ export function App({ api = defaultApi, listenRuntimeEvent }: AppProps) {
               timelineItems={visibleTimelineItems}
               userActivityView={visibleUserActivityView}
               runTraceView={visibleRunTraceView}
+              runTraceViews={visibleRunTraceViews}
               runInProgress={currentRunInProgress}
               composerValue={composerValue}
               busy={interactionBusy}

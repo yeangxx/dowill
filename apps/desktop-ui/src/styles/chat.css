@@ -995,12 +995,25 @@
 }
 
 .running-progress-inline {
+    --run-summary-bg: linear-gradient(180deg, color-mix(in srgb, var(--panel) 95%, transparent) 0%, color-mix(in srgb, var(--panel) 91%, var(--panel-muted) 9%) 100%);
+    --run-summary-border: color-mix(in srgb, var(--border-strong) 30%, var(--border));
+    --run-summary-shadow: none;
+    --run-sheen-edge: color-mix(in srgb, white 88%, transparent);
+    --run-sheen-core: color-mix(in srgb, white 68%, transparent);
     display: grid;
     gap: 0;
     margin-top: 10px;
     position: relative;
     overflow: visible;
     padding: 0;
+}
+
+:root[data-theme="light"] .running-progress-inline {
+    --run-summary-bg: linear-gradient(180deg, color-mix(in srgb, var(--accent) 6%, var(--panel)) 0%, color-mix(in srgb, var(--info) 3%, var(--panel-muted)) 100%);
+    --run-summary-border: color-mix(in srgb, var(--accent) 34%, var(--border-strong));
+    --run-summary-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 8%, transparent), 0 8px 22px color-mix(in srgb, var(--accent) 8%, transparent);
+    --run-sheen-edge: color-mix(in srgb, var(--accent) 14%, transparent);
+    --run-sheen-core: color-mix(in srgb, var(--info) 22%, transparent);
 }
 
 .run-streaming-answer {
@@ -1073,9 +1086,10 @@
     max-width: 100%;
     min-height: 38px;
     padding: 6px 10px;
-    border: 1px solid color-mix(in srgb, var(--border-strong) 30%, var(--border));
+    border: 1px solid var(--run-summary-border);
     border-radius: 10px;
-    background: linear-gradient(180deg, color-mix(in srgb, var(--panel) 95%, transparent) 0%, color-mix(in srgb, var(--panel) 91%, var(--panel-muted) 9%) 100%);
+    background: var(--run-summary-bg);
+    box-shadow: var(--run-summary-shadow);
     color: var(--text);
     line-height: 1.28;
     list-style: none;
@@ -1095,9 +1109,9 @@
         108deg,
         transparent 0%,
         transparent 30%,
-        color-mix(in srgb, white 88%, transparent) 46%,
-        color-mix(in srgb, white 68%, transparent) 50%,
-        color-mix(in srgb, white 88%, transparent) 54%,
+        var(--run-sheen-edge) 46%,
+        var(--run-sheen-core) 50%,
+        var(--run-sheen-edge) 54%,
         transparent 66%,
         transparent 100%
     );
@@ -1141,9 +1155,10 @@
     max-width: 100%;
     min-height: 38px;
     padding: 6px 10px;
-    border: 1px solid color-mix(in srgb, var(--border-strong) 30%, var(--border));
+    border: 1px solid var(--run-summary-border);
     border-radius: 10px;
-    background: linear-gradient(180deg, color-mix(in srgb, var(--panel) 95%, transparent) 0%, color-mix(in srgb, var(--panel) 91%, var(--panel-muted) 9%) 100%);
+    background: var(--run-summary-bg);
+    box-shadow: var(--run-summary-shadow);
     overflow: hidden;
 }
 

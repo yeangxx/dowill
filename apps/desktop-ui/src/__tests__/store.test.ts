@@ -485,6 +485,279 @@ describe("workbench state", () => {
     ).toEqual(["next question"]);
   });
 
+  it("retains completed run trace activity when the final snapshot only contains terminal events", () => {
+    const initial = workbenchReducer(createInitialState("light"), {
+      type: "set_selected_session",
+      sessionId: "session-1",
+    });
+    const started = workbenchReducer(initial, {
+      type: "runtime_event",
+      event: {
+        id: "event-started",
+        type: "run_started",
+        run_id: "run-1",
+        session_id: "session-1",
+        sequence: 1,
+        timestamp: "2026-05-01T00:00:01Z",
+        payload: { input: "inspect README" },
+      },
+    });
+    const read = workbenchReducer(started, {
+      type: "runtime_event",
+      event: {
+        id: "event-read",
+        type: "run_activity",
+        run_id: "run-1",
+        session_id: "session-1",
+        sequence: 2,
+        timestamp: "2026-05-01T00:00:02Z",
+        payload: {
+          activity_id: "tool:read-1",
+          kind: "file_read",
+          status: "succeeded",
+          title: "Read file",
+          target: "README.md",
+          visibility: "user",
+          tool_call_id: "read-1",
+        },
+      },
+    });
+    const refreshed = workbenchReducer(read, {
+      type: "set_snapshot",
+      snapshot: {
+        session_id: "session-1",
+        messages: [
+          {
+            role: "user",
+            content: "inspect README",
+            timestamp: "2026-05-01T00:00:00Z",
+            tool_calls: 0,
+          },
+          {
+            role: "assistant",
+            content: "final answer",
+            timestamp: "2026-05-01T00:00:04Z",
+            tool_calls: 0,
+          },
+        ],
+        checkpoints: [],
+        events: [
+          {
+            id: "event-done",
+            type: "done",
+            run_id: "run-1",
+            session_id: "session-1",
+            sequence: 3,
+            timestamp: "2026-05-01T00:00:03Z",
+            payload: { message: { content: "final answer" } },
+          },
+          {
+            id: "event-final",
+            type: "run_activity",
+            run_id: "run-1",
+            session_id: "session-1",
+            sequence: 4,
+            timestamp: "2026-05-01T00:00:04Z",
+            payload: {
+              activity_id: "run:run-1:final",
+              kind: "final_response",
+              status: "succeeded",
+              title: "Final response ready",
+              visibility: "summary",
+            },
+          },
+        ],
+      },
+    });
+
+    const timeline = refreshed.sessionWorkspaces["session-1"]?.timeline ?? [];
+    expect(
+      timeline.some(
+        (event) =>
+          event.type === "run_activity" &&
+          (event.payload as { activity_id?: string }).activity_id === "tool:read-1",
+      ),
+    ).toBe(true);
+    expect(
+      timeline.some(
+        (event) =>
+          event.type === "run_activity" &&
+          (event.payload as { activity_id?: string }).activity_id === "run:run-1:final",
+      ),
+    ).toBe(true);
+  });
+
+  it("does not drop old local run traces when a later run snapshot arrives", () => {
+    const initial = workbenchReducer(createInitialState("light"), {
+      type: "set_selected_session",
+      sessionId: "session-1",
+    });
+    const oldStarted = workbenchReducer(initial, {
+      type: "runtime_event",
+      event: {
+        id: "run-1-start",
+        type: "run_started",
+        run_id: "run-1",
+        session_id: "session-1",
+        sequence: 1,
+        timestamp: "2026-05-01T00:00:00Z",
+        payload: { input: "1111" },
+      },
+    });
+    const oldCompleted = workbenchReducer(oldStarted, {
+      type: "runtime_event",
+      event: {
+        id: "run-1-completed",
+        type: "assistant_message_completed",
+        run_id: "run-1",
+        session_id: "session-1",
+        sequence: 2,
+        timestamp: "2026-05-01T00:00:02Z",
+        payload: { message: { content: "answer 1111" } },
+      },
+    });
+    const refreshed = workbenchReducer(oldCompleted, {
+      type: "set_snapshot",
+      snapshot: {
+        session_id: "session-1",
+        messages: [
+          {
+            role: "user",
+            content: "1111",
+            timestamp: "2026-05-01T00:00:00Z",
+            tool_calls: 0,
+          },
+          {
+            role: "assistant",
+            content: "answer 1111",
+            timestamp: "2026-05-01T00:00:02Z",
+            tool_calls: 0,
+          },
+          {
+            role: "user",
+            content: "openai有什么产品",
+            timestamp: "2026-05-01T00:01:00Z",
+            tool_calls: 0,
+          },
+          {
+            role: "assistant",
+            content: "OpenAI products",
+            timestamp: "2026-05-01T00:01:04Z",
+            tool_calls: 0,
+          },
+        ],
+        checkpoints: [],
+        events: [
+          {
+            id: "run-2-start",
+            type: "run_started",
+            run_id: "run-2",
+            session_id: "session-1",
+            sequence: 1,
+            timestamp: "2026-05-01T00:01:00Z",
+            payload: { input: "openai有什么产品" },
+          },
+          {
+            id: "run-2-done",
+            type: "done",
+            run_id: "run-2",
+            session_id: "session-1",
+            sequence: 2,
+            timestamp: "2026-05-01T00:01:04Z",
+            payload: { message: { content: "OpenAI products" } },
+          },
+        ],
+      },
+    });
+
+    const timeline = refreshed.sessionWorkspaces["session-1"]?.timeline ?? [];
+    expect(timeline.some((event) => event.id === "run-1-start")).toBe(true);
+    expect(timeline.some((event) => event.id === "run-1-completed")).toBe(true);
+    expect(timeline.some((event) => event.id === "run-2-done")).toBe(true);
+  });
+
+  it("keeps full historical runtime events instead of trimming old run traces", () => {
+    const events: RuntimeEvent[] = [];
+    for (let run = 1; run <= 180; run += 1) {
+      const timestampPrefix = `2026-05-01T${String(Math.floor(run / 60)).padStart(2, "0")}:${String(run % 60).padStart(2, "0")}`;
+      events.push(
+        {
+          id: `run-${run}-start`,
+          type: "run_started",
+          run_id: `run-${run}`,
+          session_id: "session-1",
+          sequence: 1,
+          timestamp: `${timestampPrefix}:00Z`,
+          payload: { input: `question ${run}` },
+        },
+        {
+          id: `run-${run}-done`,
+          type: "done",
+          run_id: `run-${run}`,
+          session_id: "session-1",
+          sequence: 2,
+          timestamp: `${timestampPrefix}:01Z`,
+          payload: { message: { content: `answer ${run}` } },
+        },
+        {
+          id: `run-${run}-final`,
+          type: "run_activity",
+          run_id: `run-${run}`,
+          session_id: "session-1",
+          sequence: 3,
+          timestamp: `${timestampPrefix}:02Z`,
+          payload: {
+            activity_id: `run:run-${run}:final`,
+            kind: "final_response",
+            status: "succeeded",
+            title: "Final response ready",
+            visibility: "summary",
+          },
+        },
+      );
+    }
+
+    const state = workbenchReducer(createInitialState("light"), {
+      type: "set_snapshot",
+      snapshot: {
+        session_id: "session-1",
+        messages: [
+          {
+            role: "user",
+            content: "question 1",
+            timestamp: "2026-05-01T00:01:00Z",
+            tool_calls: 0,
+          },
+          {
+            role: "assistant",
+            content: "answer 1",
+            timestamp: "2026-05-01T00:01:01Z",
+            tool_calls: 0,
+          },
+          {
+            role: "user",
+            content: "question 180",
+            timestamp: "2026-05-01T03:00:00Z",
+            tool_calls: 0,
+          },
+          {
+            role: "assistant",
+            content: "answer 180",
+            timestamp: "2026-05-01T03:00:01Z",
+            tool_calls: 0,
+          },
+        ],
+        checkpoints: [],
+        events,
+      },
+    });
+
+    const timeline = state.sessionWorkspaces["session-1"]?.timeline ?? [];
+    expect(timeline).toHaveLength(events.length);
+    expect(timeline.some((event) => event.id === "run-1-start")).toBe(true);
+    expect(timeline.some((event) => event.id === "run-180-final")).toBe(true);
+  });
+
   it("does not restore stale permission prompts when authorization_level is full", () => {
     const request: RuntimeEvent = {
       type: "permission_request",
@@ -801,6 +1074,84 @@ describe("workbench state", () => {
       phase: "submitted",
       source: "frontend",
     });
+  });
+
+  it("keeps a locally submitted repeated user message until the snapshot includes the new turn", () => {
+    const initial = workbenchReducer(createInitialState("light"), {
+      type: "bootstrap",
+      app: {
+        app_name: "OpenD",
+        app_version: "0.1.0",
+        app_identifier: "dev.opend",
+        project_path: "/tmp/project",
+        current_session_id: "session-1",
+        active_run: false,
+        model: "test",
+        permission_mode: "ask",
+        authorization_level: "auto",
+        logs_dir: "/tmp/logs",
+        crash_dir: "/tmp/crash",
+      } as DesktopAppState,
+      snapshot: {
+        session_id: "session-1",
+        messages: [
+          {
+            role: "user",
+            content: "你知道openAI吗",
+            timestamp: "2026-05-01T00:00:00Z",
+            tool_calls: 0,
+          },
+          {
+            role: "assistant",
+            content: "知道。",
+            timestamp: "2026-05-01T00:00:01Z",
+            tool_calls: 0,
+          },
+        ],
+        checkpoints: [],
+        events: [],
+      },
+      sessions: [],
+      files: [],
+    });
+
+    const submitted = workbenchReducer(initial, {
+      type: "local_run_submitted",
+      sessionId: "session-1",
+      message: "你知道openAI吗",
+    });
+    const refreshed = workbenchReducer(submitted, {
+      type: "set_snapshot",
+      snapshot: {
+        session_id: "session-1",
+        messages: [
+          {
+            role: "user",
+            content: "你知道openAI吗",
+            timestamp: "2026-05-01T00:00:00Z",
+            tool_calls: 0,
+          },
+          {
+            role: "assistant",
+            content: "知道。",
+            timestamp: "2026-05-01T00:00:01Z",
+            tool_calls: 0,
+          },
+        ],
+        checkpoints: [],
+        events: [],
+      },
+    });
+
+    const workspace = refreshed.sessionWorkspaces["session-1"];
+    expect(
+      workspace?.messages.filter(
+        (message) =>
+          message.role === "user" &&
+          message.content.trim() === "你知道openAI吗",
+      ),
+    ).toHaveLength(2);
+    expect(workspace?.submittedMessage?.content).toBe("你知道openAI吗");
   });
 
   it("drops optimistic submitted status after a newer terminal snapshot event", () => {

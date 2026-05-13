@@ -454,7 +454,6 @@ function appRunMatchesSession(
 const PROJECT_SESSION_REFRESH_TIMEOUT_MS = 12_000;
 const BOOTSTRAP_TIMEOUT_MS = 12_000;
 const SNAPSHOT_TIMEOUT_MS = 12_000;
-const SESSION_HISTORY_EVENT_TAIL = 500;
 const PROJECT_WORKSPACE_ID = "__project__";
 const PROVIDER_SETTINGS_TIMEOUT_MS = 8_000;
 const GIT_STATUS_TIMEOUT_MS = 8_000;
@@ -697,6 +696,9 @@ export function useWorkbenchController({
   const visibleRunTraceView = draftTask
     ? emptyRuntimeProjectionView.runTraceView
     : runtimeProjectionView.runTraceView;
+  const visibleRunTraceViews = draftTask
+    ? emptyRuntimeProjectionView.runTraceViews
+    : runtimeProjectionView.runTraceViews;
   const visiblePendingPermission = draftTask
     ? undefined
     : runtimeProjectionView.pendingPermission;
@@ -1205,7 +1207,7 @@ export function useWorkbenchController({
     snapshotRequestSeq.current[sessionId] = requestId;
     try {
       const snapshot = await withTimeout(
-        api.getSessionHistory(sessionId, SESSION_HISTORY_EVENT_TAIL),
+        api.getSessionHistory(sessionId, undefined, true),
         SNAPSHOT_TIMEOUT_MS,
       );
       if (snapshotRequestSeq.current[sessionId] !== requestId) {
@@ -2524,6 +2526,7 @@ export function useWorkbenchController({
     visibleUserActivityView,
     visibleLiveRunView,
     visibleRunTraceView,
+    visibleRunTraceViews,
     runtimeProjection,
     visibleRuntimeDiagnostics,
     currentRunInProgress,

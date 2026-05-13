@@ -1143,7 +1143,8 @@ impl BuiltInToolRegistry {
             mutation: MutationOperation::Write {
                 content: content.to_owned(),
             },
-            expected_hash: optional_str(arguments, "expected_hash").map(ToOwned::to_owned),
+            expected_hash: optional_non_empty_str(arguments, "expected_hash")
+                .map(ToOwned::to_owned),
             context_lines: Some(3),
         };
         self.apply_mutation_tool_result(&request)
@@ -1170,7 +1171,8 @@ impl BuiltInToolRegistry {
                 new_text: new_text.to_owned(),
                 replace_all,
             },
-            expected_hash: optional_str(arguments, "expected_hash").map(ToOwned::to_owned),
+            expected_hash: optional_non_empty_str(arguments, "expected_hash")
+                .map(ToOwned::to_owned),
             context_lines: Some(3),
         };
         self.apply_mutation_tool_result(&request)
@@ -1186,8 +1188,8 @@ impl BuiltInToolRegistry {
             Err(result) => return *result,
         };
         let dry_run = optional_bool(arguments, "dry_run").unwrap_or(false);
-        let expected_hash = optional_str(arguments, "expected_hash")
-            .or_else(|| optional_str(arguments, "before_hash"));
+        let expected_hash = optional_non_empty_str(arguments, "expected_hash")
+            .or_else(|| optional_non_empty_str(arguments, "before_hash"));
         let request = MutationApplyRequest {
             path: path_arg.to_owned(),
             mutation: MutationOperation::Patch {
@@ -2027,6 +2029,12 @@ fn optional_str<'a>(arguments: &'a Value, key: &str) -> Option<&'a str> {
     arguments.get(key).and_then(Value::as_str)
 }
 
+fn optional_non_empty_str<'a>(arguments: &'a Value, key: &str) -> Option<&'a str> {
+    optional_str(arguments, key)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+}
+
 fn optional_bool(arguments: &Value, key: &str) -> Option<bool> {
     arguments.get(key).and_then(Value::as_bool)
 }
@@ -2040,11 +2048,19 @@ fn optional_usize(arguments: &Value, key: &str) -> Option<usize> {
 }
 
 fn mutation_request_from_value(arguments: &Value) -> Result<MutationApplyRequest, Box<ToolResult>> {
-    serde_json::from_value(arguments.clone()).map_err(|error| {
-        Box::new(ToolResult::fail(format!(
-            "invalid mutation request: {error}"
-        )))
-    })
+    let mut request: MutationApplyRequest =
+        serde_json::from_value(arguments.clone()).map_err(|error| {
+            Box::new(ToolResult::fail(format!(
+                "invalid mutation request: {error}"
+            )))
+        })?;
+    request.expected_hash = request
+        .expected_hash
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(ToOwned::to_owned);
+    Ok(request)
 }
 
 fn ok_with_metadata(output: String, metadata: Value) -> ToolResult {
@@ -3970,6 +3986,26 @@ mod tests {
         assert_eq!(
             fs::read_to_string(dir.path().join("a.txt")).unwrap(),
             "hello\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn write_file_ignores_blank_expected_hash() {
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join("a.txt"), "").unwrap();
+        let registry = registry(dir.path());
+
+        let result = registry
+            .execute_named(
+                "write_file",
+                json!({"path": "a.txt", "content": "updated", "expected_hash": ""}),
+            )
+            .await;
+
+        assert!(result.success, "{result:?}");
+        assert_eq!(
+            fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+            "updated"
         );
     }
 

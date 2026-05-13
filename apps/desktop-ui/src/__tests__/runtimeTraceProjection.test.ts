@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   buildRuntimeProjection,
+  selectRunTraceViews,
   selectRunTraceView,
 } from "../features/chat-runtime";
 import { persistLocale, t } from "../i18n";
@@ -31,6 +32,74 @@ function trace(events: RuntimeEvent[], runActive = false) {
 }
 
 describe("runtime trace projection", () => {
+  it("keeps repeated per-run sequences in chronological input order", () => {
+    const events: RuntimeEvent[] = [
+      {
+        ...event(1, "run_started", { input: "first" }),
+        id: "run-1-start",
+        run_id: "run-1",
+        timestamp: "2026-05-01T00:00:00Z",
+      },
+      {
+        ...event(2, "done", { message: { content: "first answer" } }),
+        id: "run-1-done",
+        run_id: "run-1",
+        timestamp: "2026-05-01T00:00:01Z",
+      },
+      {
+        ...event(1, "run_started", { input: "second" }),
+        id: "run-2-start",
+        run_id: "run-2",
+        timestamp: "2026-05-01T00:01:00Z",
+      },
+      {
+        ...event(2, "done", { message: { content: "second answer" } }),
+        id: "run-2-done",
+        run_id: "run-2",
+        timestamp: "2026-05-01T00:01:01Z",
+      },
+    ];
+
+    const projection = buildRuntimeProjection(events);
+    const traces = selectRunTraceViews(projection);
+    expect(traces.map((trace) => trace.input)).toEqual(["first", "second"]);
+    expect(traces.map((trace) => trace.runId)).toEqual(["run-1", "run-2"]);
+  });
+
+  it("uses chronological group order instead of per-run sequence order", () => {
+    const events: RuntimeEvent[] = [
+      {
+        ...event(50, "run_started", { input: "older long run" }),
+        id: "run-old-start",
+        run_id: "run-old",
+        timestamp: "2026-05-01T00:00:00Z",
+      },
+      {
+        ...event(51, "done", { message: { content: "older answer" } }),
+        id: "run-old-done",
+        run_id: "run-old",
+        timestamp: "2026-05-01T00:00:02Z",
+      },
+      {
+        ...event(1, "run_started", { input: "new short run" }),
+        id: "run-new-start",
+        run_id: "run-new",
+        timestamp: "2026-05-01T00:01:00Z",
+      },
+      {
+        ...event(2, "done", { message: { content: "new answer" } }),
+        id: "run-new-done",
+        run_id: "run-new",
+        timestamp: "2026-05-01T00:01:02Z",
+      },
+    ];
+
+    const projection = buildRuntimeProjection(events);
+    const traces = selectRunTraceViews(projection);
+    expect(traces.map((trace) => trace.runId)).toEqual(["run-old", "run-new"]);
+    expect(selectRunTraceView(projection).runId).toBe("run-new");
+  });
+
   it("projects plain text completion without treating text_delta as a step", () => {
     const view = trace([
       event(1, "run_started", { input: "hello" }),
@@ -52,6 +121,23 @@ describe("runtime trace projection", () => {
     expect(view.steps.map((step) => step.kind)).toEqual([]);
     expect(view.finalStep).toMatchObject({ kind: "final", status: "done" });
     expect(view.debugEvents.map((debug) => debug.type)).not.toContain("text_delta");
+  });
+
+  it("retains a completed plain-text trace when only assistant_message_completed is present", () => {
+    const projection = buildRuntimeProjection([
+      event(1, "run_started", { input: "hello" }),
+      event(2, "assistant_message_completed", {
+        message: { content: "final answer" },
+      }),
+    ]);
+
+    const traces = selectRunTraceViews(projection);
+    expect(traces).toHaveLength(1);
+    expect(traces[0].finalText).toBe("final answer");
+    expect(traces[0].trace.finalStep).toMatchObject({
+      kind: "final",
+      status: "done",
+    });
   });
 
   it("projects read_file from run_activity and keeps tool lifecycle as evidence", () => {
@@ -285,6 +371,48 @@ describe("runtime trace projection", () => {
       event(2, "done", { message: { content: "done" } }),
     ], true);
     expect(done.steps.some((step) => step.kind === "thinking")).toBe(false);
+  });
+
+  it("lets a successful final response override recovered failed activity in the summary", () => {
+    const view = trace([
+      event(1, "run_started", { input: "fix then retry" }),
+      event(2, "run_activity", {
+        activity_id: "tool:edit-failed",
+        kind: "file_edit",
+        status: "failed",
+        title: "File edit failed",
+        target: "backend/pom.xml",
+        detail: "hash mismatch",
+        visibility: "user",
+        tool_call_id: "edit-failed",
+      }),
+      event(3, "run_activity", {
+        activity_id: "tool:edit-retry",
+        kind: "file_edit",
+        status: "succeeded",
+        title: "Edited file",
+        target: "backend/pom.xml",
+        detail: "1 file changed",
+        visibility: "user",
+        tool_call_id: "edit-retry",
+      }),
+      event(4, "done", { message: { content: "fixed" } }),
+      event(5, "run_activity", {
+        activity_id: "run:run-1:final",
+        kind: "final_response",
+        status: "succeeded",
+        title: "Final response ready",
+        visibility: "summary",
+        evidence_event_ids: ["event-4"],
+      }),
+    ]);
+
+    expect(view.steps.some((step) => step.id === "tool:edit-failed" && step.status === "failed")).toBe(true);
+    expect(view.finalStep).toMatchObject({ kind: "final", status: "done" });
+    expect(view.summary).toMatchObject({
+      status: "done",
+      title: t("activityFinalResponseReady"),
+    });
   });
 
   it("shows public progress narration as a thinking step without using assistant text deltas", () => {

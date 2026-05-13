@@ -25,6 +25,7 @@ import type {
 
 const themeStorageKey = "opend.theme";
 const projectWorkspaceId = "__project__";
+const liveRunDebugEventLimit = 500;
 
 export interface GlobalPermissionInboxItem {
   requestId: string;
@@ -337,10 +338,10 @@ function workspaceFromSnapshot(
       authorizationLevel,
     ),
     submittedMessage: existing.submittedMessage &&
-      snapshot.messages.some(
-        (message) =>
-          message.role === "user" &&
-          message.content.trim() === existing.submittedMessage?.content.trim(),
+      snapshotHasMaterializedLocalMessage(
+        existing.messages,
+        snapshot.messages,
+        existing.submittedMessage,
       )
       ? undefined
       : existing.submittedMessage,
@@ -357,7 +358,7 @@ function mergeLocalRunEvents(
   const localEvents = existing.filter(
     (event) => shouldKeepLocalRunEvent(event, snapshotEvents, runActive),
   );
-  return mergeTimelineEvents([...snapshotEvents, ...localEvents]).slice(-200);
+  return mergeTimelineEvents([...snapshotEvents, ...localEvents]);
 }
 
 function shouldKeepLocalRunEvent(
@@ -378,7 +379,46 @@ function shouldKeepLocalRunEvent(
   if (isFrontendSubmitted) {
     return runActive && !snapshotHasBackendRunEventAfter(event, snapshotEvents);
   }
+  if (shouldRetainCompletedRunTraceEvent(event, snapshotEvents)) {
+    return true;
+  }
   return !snapshotHasTerminalEventAfter(event, snapshotEvents);
+}
+
+function shouldRetainCompletedRunTraceEvent(
+  event: RuntimeEvent,
+  snapshotEvents: RuntimeEvent[],
+) {
+  if (!isRetainableRunTraceEvent(event)) {
+    return false;
+  }
+  const eventRunId = runtimeEventRunId(event);
+  return snapshotEvents.some((snapshotEvent) => {
+    if (!isTerminalEvent(snapshotEvent) || !eventHappenedAfter(snapshotEvent, event)) {
+      return false;
+    }
+    const snapshotRunId = runtimeEventRunId(snapshotEvent);
+    return !eventRunId || !snapshotRunId || eventRunId === snapshotRunId;
+  });
+}
+
+function isRetainableRunTraceEvent(event: RuntimeEvent) {
+  if (eventEndsRun(event)) {
+    return false;
+  }
+  return [
+    "run_started",
+    "agent_status",
+    "run_activity",
+    "tool_call_start",
+    "tool_call_completed",
+    "tool_result",
+    "permission_request",
+    "permission_resolved",
+    "file_change",
+    "checkpoint_created",
+    "context_compacted",
+  ].includes(event.type);
 }
 
 function snapshotHasBackendRunEventAfter(
@@ -387,6 +427,7 @@ function snapshotHasBackendRunEventAfter(
 ) {
   return snapshotEvents.some(
     (snapshotEvent) =>
+      eventsBelongToSameRun(event, snapshotEvent) &&
       isBackendRunLifecycleEvent(snapshotEvent) &&
       eventHappenedAfter(snapshotEvent, event),
   );
@@ -398,8 +439,18 @@ function snapshotHasTerminalEventAfter(
 ) {
   return snapshotEvents.some(
     (snapshotEvent) =>
+      eventsBelongToSameRun(event, snapshotEvent) &&
       isTerminalEvent(snapshotEvent) && eventHappenedAfter(snapshotEvent, event),
   );
+}
+
+function eventsBelongToSameRun(left: RuntimeEvent, right: RuntimeEvent) {
+  const leftRunId = runtimeEventRunId(left);
+  const rightRunId = runtimeEventRunId(right);
+  if (!leftRunId || !rightRunId) {
+    return true;
+  }
+  return leftRunId === rightRunId;
 }
 
 function eventHappenedAfter(candidate: RuntimeEvent, reference: RuntimeEvent) {
@@ -441,14 +492,30 @@ function isBackendRunLifecycleEvent(event: RuntimeEvent): boolean {
 
 function mergeTimelineEvents(events: RuntimeEvent[]): RuntimeEvent[] {
   const seen = new Set<string>();
-  const merged: RuntimeEvent[] = [];
-  for (const event of events) {
+  const merged: Array<{ event: RuntimeEvent; index: number }> = [];
+  events.forEach((event, index) => {
     const key = eventIdentity(event);
-    if (seen.has(key)) continue;
+    if (seen.has(key)) return;
     seen.add(key);
-    merged.push(event);
+    merged.push({ event, index });
+  });
+  return merged
+    .sort((left, right) => compareRuntimeEvents(left, right))
+    .map(({ event }) => event);
+}
+
+function compareRuntimeEvents(
+  left: { event: RuntimeEvent; index: number },
+  right: { event: RuntimeEvent; index: number },
+) {
+  const leftTime = eventTime(left.event);
+  const rightTime = eventTime(right.event);
+  if (leftTime !== undefined && rightTime !== undefined && leftTime !== rightTime) {
+    return leftTime - rightTime;
   }
-  return merged;
+  if (leftTime !== undefined && rightTime === undefined) return -1;
+  if (leftTime === undefined && rightTime !== undefined) return 1;
+  return left.index - right.index;
 }
 
 function eventIdentity(event: RuntimeEvent): string {
@@ -747,7 +814,7 @@ export function workbenchReducer(
               ),
           ),
           submitted,
-        ].slice(-200),
+        ],
         streamingText: "",
         pendingAssistantDraft: "",
         runActive: true,
@@ -803,7 +870,7 @@ function upsertLiveRunFromEvent(
     ...existing,
     runId,
     sessionId: event.session_id ?? existing.sessionId,
-    debugEvents: mergeTimelineEvents([...existing.debugEvents, event]).slice(-200),
+    debugEvents: mergeTimelineEvents([...existing.debugEvents, event]).slice(-liveRunDebugEventLimit),
   };
   if (event.type === "run_started") {
     next = { ...next, active: true };
@@ -1161,10 +1228,10 @@ function mergeSnapshotMessages(
 ): SessionMessage[] {
   const merged = [...snapshot];
   existing.forEach((message, index) => {
-    if (!isLocalPartialAssistantMessage(message)) {
+    if (!isLocalRetainedMessage(message)) {
       return;
     }
-    if (!merged.some((item) => messagesAreEquivalent(item, message))) {
+    if (!snapshotHasMaterializedLocalMessage(existing, snapshot, message, index)) {
       const nextSnapshotMessage = existing
         .slice(index + 1)
         .find((item) =>
@@ -1191,10 +1258,47 @@ function isLocalPartialAssistantMessage(message: SessionMessage) {
   return message.tool_call_id === localPartialAssistantToolCallId;
 }
 
+function isLocalSubmittedUserMessage(message: SessionMessage) {
+  return (
+    message.role === "user" &&
+    message.timestamp.startsWith("local-submitted-message-")
+  );
+}
+
+function isLocalRetainedMessage(message: SessionMessage) {
+  return isLocalPartialAssistantMessage(message) || isLocalSubmittedUserMessage(message);
+}
+
+function snapshotHasMaterializedLocalMessage(
+  existing: SessionMessage[],
+  snapshot: SessionMessage[],
+  message: SessionMessage,
+  messageIndex = existing.indexOf(message),
+) {
+  if (snapshot.some((item) => messagesAreSameTurn(item, message))) {
+    return true;
+  }
+  const existingBeforeCount = existing
+    .slice(0, Math.max(0, messageIndex))
+    .filter((item) => messagesAreEquivalent(item, message)).length;
+  const snapshotCount = snapshot
+    .filter((item) => messagesAreEquivalent(item, message)).length;
+  return snapshotCount > existingBeforeCount;
+}
+
 function messagesAreEquivalent(left: SessionMessage, right: SessionMessage) {
   return (
     left.role === right.role &&
     left.content.trim() === right.content.trim()
+  );
+}
+
+function messagesAreSameTurn(left: SessionMessage, right: SessionMessage) {
+  return (
+    left.role === right.role &&
+    left.timestamp === right.timestamp &&
+    left.content.trim() === right.content.trim() &&
+    (left.tool_call_id ?? "") === (right.tool_call_id ?? "")
   );
 }
 
@@ -1214,7 +1318,7 @@ export function applyRuntimeEvent(
     : state.timeline;
   const next: SessionWorkspaceState = {
     ...state,
-    timeline: mergeTimelineEvents([...timelineBase, event]).slice(-200),
+    timeline: mergeTimelineEvents([...timelineBase, event]),
   };
   const runId = event.run_id ?? runtimeEventRunId(event);
   if (runId) {
@@ -1380,13 +1484,7 @@ function upsertSubmittedUserMessage(
   submitted: SessionMessage | undefined,
 ): SessionMessage[] {
   if (!submitted) return messages;
-  if (
-    messages.some(
-      (message) =>
-        message.role === "user" &&
-        message.content.trim() === submitted.content.trim(),
-    )
-  ) {
+  if (messages.some((message) => messagesAreSameTurn(message, submitted))) {
     return messages;
   }
   return [...messages, submitted];

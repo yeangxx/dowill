@@ -651,12 +651,12 @@ function buildSummaryBar({
   active?: boolean;
   assistantDraft?: string;
 }): RunSummaryBar {
-  const failed =
-    [...operationItems, ...approvalItems]
-      .slice()
-      .reverse()
-      .find((item) => item.status === "failed" || item.status === "blocked") ??
-    undefined;
+  const failed = terminalStatus === "succeeded"
+    ? undefined
+    : [...operationItems, ...approvalItems]
+        .slice()
+        .reverse()
+        .find((item) => item.status === "failed" || item.status === "blocked");
   const running = terminalStatus ? undefined : operationItems
     .slice()
     .reverse()

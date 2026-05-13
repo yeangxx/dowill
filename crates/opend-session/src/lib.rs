@@ -1779,6 +1779,8 @@ impl SqliteSessionStore {
             );
             CREATE INDEX IF NOT EXISTS events_session_sequence_idx
                 ON events(session_id, sequence);
+            CREATE INDEX IF NOT EXISTS events_session_timestamp_idx
+                ON events(session_id, timestamp);
             CREATE TABLE IF NOT EXISTS checkpoints (
                 id TEXT NOT NULL,
                 session_id TEXT NOT NULL,
@@ -1963,7 +1965,7 @@ impl SqliteSessionStore {
         let conn = self.connection()?;
         let mut stmt = conn
             .prepare(
-                "SELECT json FROM events WHERE session_id = ?1 ORDER BY timestamp ASC, sequence ASC",
+                "SELECT json FROM events WHERE session_id = ?1 ORDER BY timestamp ASC, rowid ASC",
             )
             .map_err(|source| self.sqlite_error(source))?;
         let rows = stmt
@@ -1997,7 +1999,7 @@ impl SqliteSessionStore {
         let conn = self.connection()?;
         let mut stmt = conn
             .prepare(
-                "SELECT json FROM events WHERE session_id = ?1 ORDER BY sequence DESC LIMIT ?2",
+                "SELECT json FROM events WHERE session_id = ?1 ORDER BY timestamp DESC, rowid DESC LIMIT ?2",
             )
             .map_err(|source| self.sqlite_error(source))?;
         let limit = i64::try_from(tail).unwrap_or(i64::MAX);
@@ -3946,6 +3948,57 @@ mod tests {
         );
         assert!(page.diagnostics.is_empty());
         assert!(page.repair.is_none());
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn sqlite_store_reads_event_tail_by_session_chronology_across_runs() {
+        let dir = tempdir().unwrap();
+        let store = ConfiguredSessionStore::new(dir.path(), SessionStorageBackend::Sqlite).unwrap();
+        let session = store
+            .create_session(CreateSession {
+                project_path: "project-a".to_owned(),
+                model_name: "gpt-test".to_owned(),
+            })
+            .await
+            .unwrap();
+
+        let mut first = RuntimeEvent::new(
+            RunId::from("run-1"),
+            session.id.clone(),
+            99,
+            EventPayload::TextDelta(TextDeltaPayload {
+                text: "old high sequence".to_owned(),
+            }),
+        );
+        first.timestamp = chrono::DateTime::parse_from_rfc3339("2026-05-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        store.append_event(first).await.unwrap();
+
+        let mut second = RuntimeEvent::new(
+            RunId::from("run-2"),
+            session.id.clone(),
+            1,
+            EventPayload::TextDelta(TextDeltaPayload {
+                text: "new low sequence".to_owned(),
+            }),
+        );
+        second.timestamp = chrono::DateTime::parse_from_rfc3339("2026-05-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        store.append_event(second).await.unwrap();
+
+        let page = store
+            .session_events(SessionEventQuery {
+                session_id: session.id,
+                tail: Some(1),
+            })
+            .unwrap();
+
+        assert_eq!(page.events.len(), 1);
+        assert_eq!(page.events[0].run_id, RunId::from("run-2"));
+        assert_eq!(page.events[0].sequence, 1);
     }
 
     #[cfg(feature = "sqlite")]

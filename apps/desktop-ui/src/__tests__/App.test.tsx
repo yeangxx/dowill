@@ -789,7 +789,7 @@ describe("App", () => {
     );
 
     await waitFor(() => expect(api.newSession).toHaveBeenCalledTimes(1));
-    expect(api.getSessionHistory).toHaveBeenCalledWith("session-2", 500);
+    expect(api.getSessionHistory).toHaveBeenCalledWith("session-2", undefined, true);
     expect(
       screen.getByRole("button", { name: /New task home\/doWill/ }),
     ).toBeInTheDocument();
@@ -857,7 +857,7 @@ describe("App", () => {
 
     await waitFor(() => expect(api.newSession).toHaveBeenCalledTimes(1));
     await waitFor(() => expect(api.getAppState).toHaveBeenCalledWith("session-2"));
-    expect(api.getSessionHistory).toHaveBeenCalledWith("session-2", 500);
+    expect(api.getSessionHistory).toHaveBeenCalledWith("session-2", undefined, true);
 
     const composer = await screen.findByRole("textbox", { name: /Ask DoWill/ });
     fireEvent.change(composer, { target: { value: "still works" } });
@@ -2083,6 +2083,988 @@ describe("App", () => {
       "Final answer is streaming",
     );
     expect(document.querySelectorAll(".msg-thread-content > .content-card-assistant")).toHaveLength(1);
+  });
+
+  it("keeps retained run progress above the final assistant answer", async () => {
+    const api = createApi({
+      getAppState: vi.fn().mockResolvedValue({
+        ...appState,
+        active_run: false,
+        active_run_session_id: undefined,
+        active_run_id: undefined,
+      }),
+      getSessionSnapshot: vi.fn().mockResolvedValue({
+        session_id: "session-1",
+        messages: [
+          {
+            role: "user",
+            content: "inspect README",
+            timestamp: "2026-05-01T00:00:00Z",
+            tool_calls: 0,
+          },
+          {
+            role: "assistant",
+            content: "final answer",
+            timestamp: "2026-05-01T00:00:03Z",
+            tool_calls: 0,
+          },
+        ],
+        checkpoints: [],
+        events: [
+          {
+            ...sequencedRuntimeEvent(1, "run_started", { input: "inspect README" }),
+            run_id: "run-1",
+          },
+          {
+            ...sequencedRuntimeEvent(2, "run_activity", {
+              activity_id: "tool:read-1",
+              kind: "file_read",
+              status: "succeeded",
+              title: "Read file",
+              target: "README.md",
+              visibility: "user",
+              tool_call_id: "read-1",
+            }),
+            run_id: "run-1",
+          },
+          {
+            ...sequencedRuntimeEvent(3, "done", {
+              message: { content: "final answer" },
+            }),
+            run_id: "run-1",
+          },
+          {
+            ...sequencedRuntimeEvent(4, "run_activity", {
+              activity_id: "run:run-1:final",
+              kind: "final_response",
+              status: "succeeded",
+              title: "Final response ready",
+              visibility: "summary",
+            }),
+            run_id: "run-1",
+          },
+        ],
+      }),
+    });
+
+    render(<App api={api} listenRuntimeEvent={async () => () => undefined} />);
+
+    expect(await screen.findByText("final answer")).toBeInTheDocument();
+    const assistantCard = [...document.querySelectorAll(".content-card-assistant")]
+      .find((node) => node.textContent?.includes("final answer"));
+    expect(assistantCard?.textContent).toContain("README.md");
+    const progress = assistantCard?.querySelector(".running-progress-inline");
+    const answer = assistantCard?.querySelector(".markdown-message");
+    expect(progress).toBeTruthy();
+    expect(answer).toBeTruthy();
+    expect(
+      progress!.compareDocumentPosition(answer!) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+  });
+
+  it("keeps completed run progress attached after a later user message is added", async () => {
+    const api = createApi({
+      getAppState: vi.fn().mockResolvedValue({
+        ...appState,
+        active_run: false,
+        active_run_session_id: undefined,
+        active_run_id: undefined,
+      }),
+      getSessionSnapshot: vi.fn().mockResolvedValue({
+        session_id: "session-1",
+        messages: [
+          {
+            role: "user",
+            content: "inspect README",
+            timestamp: "2026-05-01T00:00:00Z",
+            tool_calls: 0,
+          },
+          {
+            role: "assistant",
+            content: "final answer",
+            timestamp: "2026-05-01T00:00:03Z",
+            tool_calls: 0,
+          },
+          {
+            role: "user",
+            content: "next question",
+            timestamp: "2026-05-01T00:01:00Z",
+            tool_calls: 0,
+          },
+        ],
+        checkpoints: [],
+        events: [
+          {
+            ...sequencedRuntimeEvent(1, "run_started", { input: "inspect README" }),
+            run_id: "run-1",
+          },
+          {
+            ...sequencedRuntimeEvent(2, "run_activity", {
+              activity_id: "tool:read-1",
+              kind: "file_read",
+              status: "succeeded",
+              title: "Read file",
+              target: "README.md",
+              visibility: "user",
+              tool_call_id: "read-1",
+            }),
+            run_id: "run-1",
+          },
+          {
+            ...sequencedRuntimeEvent(3, "done", {
+              message: { content: "final answer" },
+            }),
+            run_id: "run-1",
+          },
+          {
+            ...sequencedRuntimeEvent(4, "run_activity", {
+              activity_id: "run:run-1:final",
+              kind: "final_response",
+              status: "succeeded",
+              title: "Final response ready",
+              visibility: "summary",
+            }),
+            run_id: "run-1",
+          },
+        ],
+      }),
+    });
+
+    render(<App api={api} listenRuntimeEvent={async () => () => undefined} />);
+
+    expect(await screen.findByText("final answer")).toBeInTheDocument();
+    expect(screen.getAllByText("next question").length).toBeGreaterThan(0);
+    const assistantCard = [...document.querySelectorAll(".content-card-assistant")]
+      .find((node) => node.textContent?.includes("final answer"));
+    expect(assistantCard?.textContent).toContain("README.md");
+    expect(document.querySelector(".content-card-running")).toBeNull();
+  });
+
+  it("keeps run progress for every completed plain-text turn", async () => {
+    const api = createApi({
+      getAppState: vi.fn().mockResolvedValue({
+        ...appState,
+        active_run: false,
+        active_run_session_id: undefined,
+        active_run_id: undefined,
+      }),
+      getSessionSnapshot: vi.fn().mockResolvedValue({
+        session_id: "session-1",
+        messages: [
+          {
+            role: "user",
+            content: "nihao",
+            timestamp: "2026-05-01T00:00:00Z",
+            tool_calls: 0,
+          },
+          {
+            role: "assistant",
+            content: "Nihao! How can I help you today?",
+            timestamp: "2026-05-01T00:00:02Z",
+            tool_calls: 0,
+          },
+          {
+            role: "user",
+            content: "niduoal",
+            timestamp: "2026-05-01T00:01:00Z",
+            tool_calls: 0,
+          },
+          {
+            role: "assistant",
+            content: "我不太确定你说的是什么意思。",
+            timestamp: "2026-05-01T00:01:02Z",
+            tool_calls: 0,
+          },
+          {
+            role: "user",
+            content: "springAI是什么",
+            timestamp: "2026-05-01T00:02:00Z",
+            tool_calls: 0,
+          },
+          {
+            role: "assistant",
+            content: "Spring AI 是 Spring 生态里的 AI 应用框架。",
+            timestamp: "2026-05-01T00:02:02Z",
+            tool_calls: 0,
+          },
+        ],
+        checkpoints: [],
+        events: [
+          {
+            ...sequencedRuntimeEvent(1, "run_started", { input: "nihao" }),
+            run_id: "run-1",
+            timestamp: "2026-05-01T00:00:00Z",
+          },
+          {
+            ...sequencedRuntimeEvent(2, "done", {
+              message: { content: "Nihao! How can I help you today?" },
+            }),
+            run_id: "run-1",
+            timestamp: "2026-05-01T00:00:02Z",
+          },
+          {
+            ...sequencedRuntimeEvent(3, "run_activity", {
+              activity_id: "run:run-1:final",
+              kind: "final_response",
+              status: "succeeded",
+              title: "Final response ready",
+              visibility: "summary",
+            }),
+            run_id: "run-1",
+            timestamp: "2026-05-01T00:00:03Z",
+          },
+          {
+            ...sequencedRuntimeEvent(1, "run_started", { input: "niduoal" }),
+            run_id: "run-2",
+            timestamp: "2026-05-01T00:01:00Z",
+          },
+          {
+            ...sequencedRuntimeEvent(2, "done", {
+              message: { content: "我不太确定你说的是什么意思。" },
+            }),
+            run_id: "run-2",
+            timestamp: "2026-05-01T00:01:02Z",
+          },
+          {
+            ...sequencedRuntimeEvent(3, "run_activity", {
+              activity_id: "run:run-2:final",
+              kind: "final_response",
+              status: "succeeded",
+              title: "Final response ready",
+              visibility: "summary",
+            }),
+            run_id: "run-2",
+            timestamp: "2026-05-01T00:01:03Z",
+          },
+          {
+            ...sequencedRuntimeEvent(1, "run_started", { input: "springAI是什么" }),
+            run_id: "run-3",
+            timestamp: "2026-05-01T00:02:00Z",
+          },
+          {
+            ...sequencedRuntimeEvent(2, "done", {
+              message: { content: "Spring AI 是 Spring 生态里的 AI 应用框架。" },
+            }),
+            run_id: "run-3",
+            timestamp: "2026-05-01T00:02:02Z",
+          },
+          {
+            ...sequencedRuntimeEvent(3, "run_activity", {
+              activity_id: "run:run-3:final",
+              kind: "final_response",
+              status: "succeeded",
+              title: "Final response ready",
+              visibility: "summary",
+            }),
+            run_id: "run-3",
+            timestamp: "2026-05-01T00:02:03Z",
+          },
+          {
+            ...sequencedRuntimeEvent(1, "run_started", { input: "start" }),
+            id: "run-1-duplicate-start",
+            run_id: "run-1-duplicate",
+            timestamp: "2026-05-01T00:03:00Z",
+          },
+          {
+            ...sequencedRuntimeEvent(2, "run_activity", {
+              activity_id: "run:run-1-duplicate:final",
+              kind: "final_response",
+              status: "succeeded",
+              title: "Final response ready",
+              visibility: "summary",
+            }),
+            id: "run-1-duplicate-final",
+            run_id: "run-1-duplicate",
+            timestamp: "2026-05-01T00:03:01Z",
+          },
+        ],
+      }),
+    });
+
+    render(<App api={api} listenRuntimeEvent={async () => () => undefined} />);
+
+    expect(await screen.findByText("Nihao! How can I help you today?")).toBeInTheDocument();
+    expect(document.querySelector(".content-card-running")).toBeNull();
+    const assistantCards = [...document.querySelectorAll(".content-card-assistant")];
+    expect(assistantCards).toHaveLength(3);
+    const answers = [
+      "Nihao! How can I help you today?",
+      "我不太确定你说的是什么意思。",
+      "Spring AI 是 Spring 生态里的 AI 应用框架。",
+    ];
+    for (const answer of answers) {
+      const card = assistantCards.find((node) => node.textContent?.includes(answer));
+      expect(card?.querySelector(".running-progress-inline")).toBeTruthy();
+      expect(card?.textContent).toContain("Final response ready");
+    }
+  });
+
+  it("keeps run progress for plain-text history without explicit done events", async () => {
+    const api = createApi({
+      getAppState: vi.fn().mockResolvedValue({
+        ...appState,
+        active_run: false,
+        active_run_session_id: undefined,
+        active_run_id: undefined,
+      }),
+      getSessionSnapshot: vi.fn().mockResolvedValue({
+        session_id: "session-1",
+        messages: [
+          {
+            role: "user",
+            content: "hjkl",
+            timestamp: "2026-05-01T00:00:00Z",
+            tool_calls: 0,
+          },
+          {
+            role: "assistant",
+            content:
+              "Please clarify what you’d like me to do with the workspace.",
+            timestamp: "2026-05-01T00:00:02Z",
+            tool_calls: 0,
+          },
+          {
+            role: "user",
+            content: "openai",
+            timestamp: "2026-05-01T00:01:00Z",
+            tool_calls: 0,
+          },
+          {
+            role: "assistant",
+            content:
+              "Do you want help with the OpenAI API, or should I inspect this workspace?",
+            timestamp: "2026-05-01T00:01:02Z",
+            tool_calls: 0,
+          },
+          {
+            role: "user",
+            content: "openai有什么产品",
+            timestamp: "2026-05-01T00:02:00Z",
+            tool_calls: 0,
+          },
+          {
+            role: "assistant",
+            content: "OpenAI 的产品大致可以分为以下几类：",
+            timestamp: "2026-05-01T00:02:02Z",
+            tool_calls: 0,
+          },
+        ],
+        checkpoints: [],
+        events: [
+          {
+            ...sequencedRuntimeEvent(1, "run_started", { input: "hjkl" }),
+            id: "run-1-start",
+            run_id: "run-1",
+            timestamp: "2026-05-01T00:00:00Z",
+          },
+          {
+            ...sequencedRuntimeEvent(2, "assistant_message_completed", {
+              message: {
+                content:
+                  "Please clarify what you’d like me to do with the workspace.",
+              },
+            }),
+            id: "run-1-assistant-completed",
+            run_id: "run-1",
+            timestamp: "2026-05-01T00:00:02Z",
+          },
+          {
+            ...sequencedRuntimeEvent(1, "run_started", { input: "openai" }),
+            id: "run-2-start",
+            run_id: "run-2",
+            timestamp: "2026-05-01T00:01:00Z",
+          },
+          {
+            ...sequencedRuntimeEvent(2, "assistant_message_completed", {
+              message: {
+                content:
+                  "Do you want help with the OpenAI API, or should I inspect this workspace?",
+              },
+            }),
+            id: "run-2-assistant-completed",
+            run_id: "run-2",
+            timestamp: "2026-05-01T00:01:02Z",
+          },
+          {
+            ...sequencedRuntimeEvent(1, "run_started", {
+              input: "openai有什么产品",
+            }),
+            id: "run-3-start",
+            run_id: "run-3",
+            timestamp: "2026-05-01T00:02:00Z",
+          },
+          {
+            ...sequencedRuntimeEvent(2, "assistant_message_completed", {
+              message: {
+                content: "OpenAI 的产品大致可以分为以下几类：",
+              },
+            }),
+            id: "run-3-assistant-completed",
+            run_id: "run-3",
+            timestamp: "2026-05-01T00:02:02Z",
+          },
+        ],
+      }),
+    });
+
+    render(<App api={api} listenRuntimeEvent={async () => () => undefined} />);
+
+    expect(
+      await screen.findByText(
+        "Please clarify what you’d like me to do with the workspace.",
+      ),
+    ).toBeInTheDocument();
+    expect(document.querySelector(".content-card-running")).toBeNull();
+    const assistantCards = [...document.querySelectorAll(".content-card-assistant")];
+    expect(assistantCards).toHaveLength(3);
+    for (const card of assistantCards) {
+      expect(card.querySelector(".running-progress-inline")).toBeTruthy();
+      expect(card.textContent).toMatch(/Run complete|运行完成|最终回复已生成|completed/i);
+    }
+  });
+
+  it("keeps earlier local run traces after a later longer answer refreshes the snapshot", async () => {
+    const api = createApi({
+      getAppState: vi.fn().mockResolvedValue({
+        ...appState,
+        active_run: false,
+        active_run_session_id: undefined,
+        active_run_id: undefined,
+      }),
+      getSessionSnapshot: vi.fn().mockResolvedValue({
+        session_id: "session-1",
+        messages: [
+          {
+            role: "user",
+            content: "1111",
+            timestamp: "2026-05-01T00:00:00Z",
+            tool_calls: 0,
+          },
+          {
+            role: "assistant",
+            content: "I’m not sure what you’d like me to do with “1111”.",
+            timestamp: "2026-05-01T00:00:02Z",
+            tool_calls: 0,
+          },
+          {
+            role: "user",
+            content: "2222",
+            timestamp: "2026-05-01T00:01:00Z",
+            tool_calls: 0,
+          },
+          {
+            role: "assistant",
+            content: "I’m not sure what you’d like me to do with “2222”.",
+            timestamp: "2026-05-01T00:01:02Z",
+            tool_calls: 0,
+          },
+          {
+            role: "user",
+            content: "3333",
+            timestamp: "2026-05-01T00:02:00Z",
+            tool_calls: 0,
+          },
+          {
+            role: "assistant",
+            content: "Could you clarify what you want me to do with “3333”?",
+            timestamp: "2026-05-01T00:02:02Z",
+            tool_calls: 0,
+          },
+        ],
+        checkpoints: [],
+        events: [],
+      }),
+      getSessionHistory: vi.fn().mockResolvedValue({
+        session_id: "session-1",
+        messages: [
+          {
+            role: "user",
+            content: "1111",
+            timestamp: "2026-05-01T00:00:00Z",
+            tool_calls: 0,
+          },
+          {
+            role: "assistant",
+            content: "I’m not sure what you’d like me to do with “1111”.",
+            timestamp: "2026-05-01T00:00:02Z",
+            tool_calls: 0,
+          },
+          {
+            role: "user",
+            content: "2222",
+            timestamp: "2026-05-01T00:01:00Z",
+            tool_calls: 0,
+          },
+          {
+            role: "assistant",
+            content: "I’m not sure what you’d like me to do with “2222”.",
+            timestamp: "2026-05-01T00:01:02Z",
+            tool_calls: 0,
+          },
+          {
+            role: "user",
+            content: "3333",
+            timestamp: "2026-05-01T00:02:00Z",
+            tool_calls: 0,
+          },
+          {
+            role: "assistant",
+            content: "Could you clarify what you want me to do with “3333”?",
+            timestamp: "2026-05-01T00:02:02Z",
+            tool_calls: 0,
+          },
+          {
+            role: "user",
+            content: "openai有什么产品",
+            timestamp: "2026-05-01T00:03:00Z",
+            tool_calls: 0,
+          },
+          {
+            role: "assistant",
+            content: "OpenAI 的产品大致可以分为以下几类：",
+            timestamp: "2026-05-01T00:03:04Z",
+            tool_calls: 0,
+          },
+        ],
+        checkpoints: [],
+        events: [
+          {
+            ...sequencedRuntimeEvent(1, "run_started", {
+              input: "openai有什么产品",
+            }),
+            id: "run-4-start",
+            run_id: "run-4",
+            session_id: "session-1",
+            timestamp: "2026-05-01T00:03:00Z",
+          },
+          {
+            ...sequencedRuntimeEvent(2, "done", {
+              message: { content: "OpenAI 的产品大致可以分为以下几类：" },
+            }),
+            id: "run-4-done",
+            run_id: "run-4",
+            session_id: "session-1",
+            timestamp: "2026-05-01T00:03:04Z",
+          },
+        ],
+      }),
+    });
+    let listener: ((event: { payload: RuntimeEvent }) => void) | undefined;
+    render(
+      <App
+        api={api}
+        listenRuntimeEvent={async (handler) => {
+          listener = handler as (event: { payload: RuntimeEvent }) => void;
+          return () => undefined;
+        }}
+      />,
+    );
+
+    await waitFor(() =>
+      expect(screen.getAllByText(/1111/).length).toBeGreaterThan(0),
+    );
+    await act(async () => {
+      for (const run of [1, 2, 3]) {
+        const input = `${run}${run}${run}${run}`;
+        const answer =
+          run === 3
+            ? "Could you clarify what you want me to do with “3333”?"
+            : `I’m not sure what you’d like me to do with “${input}”.`;
+        listener?.({
+          payload: {
+            ...sequencedRuntimeEvent(1, "run_started", { input }),
+            id: `run-${run}-start`,
+            run_id: `run-${run}`,
+            session_id: "session-1",
+            timestamp: `2026-05-01T00:0${run - 1}:00Z`,
+          },
+        });
+        listener?.({
+          payload: {
+            ...sequencedRuntimeEvent(2, "assistant_message_completed", {
+              message: { content: answer },
+            }),
+            id: `run-${run}-completed`,
+            run_id: `run-${run}`,
+            session_id: "session-1",
+            timestamp: `2026-05-01T00:0${run - 1}:02Z`,
+          },
+        });
+      }
+    });
+
+    await act(async () => {
+      listener?.({
+        payload: {
+          ...sequencedRuntimeEvent(2, "done", {
+            message: { content: "OpenAI 的产品大致可以分为以下几类：" },
+          }),
+          id: "run-4-done",
+          run_id: "run-4",
+          session_id: "session-1",
+          timestamp: "2026-05-01T00:03:04Z",
+        },
+      });
+    });
+
+    await waitFor(() =>
+      expect(
+        screen.getAllByText("OpenAI 的产品大致可以分为以下几类：").length,
+      ).toBeGreaterThan(0),
+    );
+    expect(document.querySelector(".content-card-running")).toBeNull();
+    const assistantCards = [...document.querySelectorAll(".content-card-assistant")];
+    const oldAnswers = [
+      "I’m not sure what you’d like me to do with “1111”.",
+      "I’m not sure what you’d like me to do with “2222”.",
+      "Could you clarify what you want me to do with “3333”?",
+    ];
+    for (const answer of oldAnswers) {
+      const card = assistantCards.find((node) => node.textContent?.includes(answer));
+      expect(card?.querySelector(".running-progress-inline")).toBeTruthy();
+    }
+  });
+
+  it("keeps old assistant run progress when the session has more than 500 events", async () => {
+    const messages = [];
+    const events: RuntimeEvent[] = [];
+    for (let run = 1; run <= 180; run += 1) {
+      const minute = String(run % 60).padStart(2, "0");
+      const hour = String(Math.floor(run / 60)).padStart(2, "0");
+      messages.push(
+        {
+          role: "user",
+          content: `question ${run}`,
+          timestamp: `2026-05-01T${hour}:${minute}:00Z`,
+          tool_calls: 0,
+        },
+        {
+          role: "assistant",
+          content: `answer ${run}`,
+          timestamp: `2026-05-01T${hour}:${minute}:02Z`,
+          tool_calls: 0,
+        },
+      );
+      events.push(
+        {
+          ...sequencedRuntimeEvent(1, "run_started", { input: `question ${run}` }),
+          id: `run-${run}-start`,
+          run_id: `run-${run}`,
+          timestamp: `2026-05-01T${hour}:${minute}:00Z`,
+        },
+        {
+          ...sequencedRuntimeEvent(2, "done", {
+            message: { content: `answer ${run}` },
+          }),
+          id: `run-${run}-done`,
+          run_id: `run-${run}`,
+          timestamp: `2026-05-01T${hour}:${minute}:02Z`,
+        },
+        {
+          ...sequencedRuntimeEvent(3, "run_activity", {
+            activity_id: `run:run-${run}:final`,
+            kind: "final_response",
+            status: "succeeded",
+            title: "Final response ready",
+            visibility: "summary",
+          }),
+          id: `run-${run}-final`,
+          run_id: `run-${run}`,
+          timestamp: `2026-05-01T${hour}:${minute}:03Z`,
+        },
+      );
+    }
+    const api = createApi({
+      getAppState: vi.fn().mockResolvedValue({
+        ...appState,
+        active_run: false,
+        active_run_session_id: undefined,
+        active_run_id: undefined,
+      }),
+      getSessionSnapshot: vi.fn().mockResolvedValue({
+        session_id: "session-1",
+        messages,
+        checkpoints: [],
+        events,
+      }),
+    });
+
+    render(<App api={api} listenRuntimeEvent={async () => () => undefined} />);
+
+    expect(await screen.findByText("answer 1")).toBeInTheDocument();
+    expect(screen.getByText("answer 180")).toBeInTheDocument();
+    const assistantCards = [...document.querySelectorAll(".content-card-assistant")];
+    const firstCard = assistantCards.find((node) =>
+      node.textContent?.includes("answer 1"),
+    );
+    const lastCard = assistantCards.find((node) =>
+      node.textContent?.includes("answer 180"),
+    );
+    expect(firstCard?.querySelector(".running-progress-inline")).toBeTruthy();
+    expect(firstCard?.textContent).toContain("Final response ready");
+    expect(lastCard?.querySelector(".running-progress-inline")).toBeTruthy();
+  });
+
+  it("does not render an extra standalone trace card for completed history", async () => {
+    const api = createApi({
+      getAppState: vi.fn().mockResolvedValue({
+        ...appState,
+        active_run: false,
+        active_run_session_id: undefined,
+        active_run_id: undefined,
+      }),
+      getSessionSnapshot: vi.fn().mockResolvedValue({
+        session_id: "session-1",
+        messages: [
+          {
+            role: "user",
+            content: "start",
+            timestamp: "2026-05-01T00:00:00Z",
+            tool_calls: 0,
+          },
+          {
+            role: "assistant",
+            content: "I’m ready—please provide the task or question you want help with.",
+            timestamp: "2026-05-01T00:00:02Z",
+            tool_calls: 0,
+          },
+          {
+            role: "user",
+            content: "3",
+            timestamp: "2026-05-01T00:01:00Z",
+            tool_calls: 0,
+          },
+          {
+            role: "assistant",
+            content: "I’m here and ready to help. What would you like me to do?",
+            timestamp: "2026-05-01T00:01:02Z",
+            tool_calls: 0,
+          },
+          {
+            role: "user",
+            content: "4",
+            timestamp: "2026-05-01T00:02:00Z",
+            tool_calls: 0,
+          },
+          {
+            role: "assistant",
+            content: "Please share the task or instructions you want me to work on.",
+            timestamp: "2026-05-01T00:02:02Z",
+            tool_calls: 0,
+          },
+        ],
+        checkpoints: [],
+        events: [
+          {
+            ...sequencedRuntimeEvent(1, "run_started", { input: "start" }),
+            id: "run-1-start",
+            run_id: "run-1",
+            timestamp: "2026-05-01T00:00:00Z",
+          },
+          {
+            ...sequencedRuntimeEvent(2, "done", {
+              message: {
+                content:
+                  "I’m ready—please provide the task or question you want help with.",
+              },
+            }),
+            id: "run-1-done",
+            run_id: "run-1",
+            timestamp: "2026-05-01T00:00:02Z",
+          },
+          {
+            ...sequencedRuntimeEvent(3, "run_activity", {
+              activity_id: "run:run-1:final",
+              kind: "final_response",
+              status: "succeeded",
+              title: "Final response ready",
+              visibility: "summary",
+            }),
+            id: "run-1-final",
+            run_id: "run-1",
+            timestamp: "2026-05-01T00:00:03Z",
+          },
+          {
+            ...sequencedRuntimeEvent(1, "run_started", { input: "3" }),
+            id: "run-2-start",
+            run_id: "run-2",
+            timestamp: "2026-05-01T00:01:00Z",
+          },
+          {
+            ...sequencedRuntimeEvent(2, "done", {
+              message: {
+                content: "I’m here and ready to help. What would you like me to do?",
+              },
+            }),
+            id: "run-2-done",
+            run_id: "run-2",
+            timestamp: "2026-05-01T00:01:02Z",
+          },
+          {
+            ...sequencedRuntimeEvent(3, "run_activity", {
+              activity_id: "run:run-2:final",
+              kind: "final_response",
+              status: "succeeded",
+              title: "Final response ready",
+              visibility: "summary",
+            }),
+            id: "run-2-final",
+            run_id: "run-2",
+            timestamp: "2026-05-01T00:01:03Z",
+          },
+          {
+            ...sequencedRuntimeEvent(1, "run_started", { input: "4" }),
+            id: "run-3-start",
+            run_id: "run-3",
+            timestamp: "2026-05-01T00:02:00Z",
+          },
+          {
+            ...sequencedRuntimeEvent(2, "done", {
+              message: {
+                content: "Please share the task or instructions you want me to work on.",
+              },
+            }),
+            id: "run-3-done",
+            run_id: "run-3",
+            timestamp: "2026-05-01T00:02:02Z",
+          },
+          {
+            ...sequencedRuntimeEvent(3, "run_activity", {
+              activity_id: "run:run-3:final",
+              kind: "final_response",
+              status: "succeeded",
+              title: "Final response ready",
+              visibility: "summary",
+            }),
+            id: "run-3-final",
+            run_id: "run-3",
+            timestamp: "2026-05-01T00:02:03Z",
+          },
+        ],
+      }),
+    });
+
+    render(<App api={api} listenRuntimeEvent={async () => () => undefined} />);
+
+    expect(
+      await screen.findByText(
+        "I’m ready—please provide the task or question you want help with.",
+      ),
+    ).toBeInTheDocument();
+    expect(document.querySelector(".content-card-running")).toBeNull();
+    const assistantCards = [...document.querySelectorAll(".content-card-assistant")];
+    expect(assistantCards).toHaveLength(3);
+    expect(
+      assistantCards.every((card) =>
+        Boolean(card.querySelector(".running-progress-inline")),
+      ),
+    ).toBe(true);
+  });
+
+  it("keeps the latest completed run trace attached to its assistant answer", async () => {
+    const api = createApi({
+      getAppState: vi.fn().mockResolvedValue({
+        ...appState,
+        active_run: false,
+        active_run_session_id: undefined,
+        active_run_id: undefined,
+      }),
+      getSessionSnapshot: vi.fn().mockResolvedValue({
+        session_id: "session-1",
+        messages: [
+          {
+            role: "user",
+            content: "older long run",
+            timestamp: "2026-05-01T00:00:00Z",
+            tool_calls: 0,
+          },
+          {
+            role: "assistant",
+            content: "older answer",
+            timestamp: "2026-05-01T00:00:02Z",
+            tool_calls: 0,
+          },
+          {
+            role: "user",
+            content: "new short run",
+            timestamp: "2026-05-01T00:01:00Z",
+            tool_calls: 0,
+          },
+          {
+            role: "assistant",
+            content: "new answer",
+            timestamp: "2026-05-01T00:01:02Z",
+            tool_calls: 0,
+          },
+        ],
+        checkpoints: [],
+        events: [
+          {
+            ...sequencedRuntimeEvent(50, "run_started", { input: "older long run" }),
+            id: "run-old-start",
+            run_id: "run-old",
+            timestamp: "2026-05-01T00:00:00Z",
+          },
+          {
+            ...sequencedRuntimeEvent(51, "done", {
+              message: { content: "older answer" },
+            }),
+            id: "run-old-done",
+            run_id: "run-old",
+            timestamp: "2026-05-01T00:00:02Z",
+          },
+          {
+            ...sequencedRuntimeEvent(52, "run_activity", {
+              activity_id: "run:run-old:final",
+              kind: "final_response",
+              status: "succeeded",
+              title: "Final response ready",
+              visibility: "summary",
+            }),
+            id: "run-old-final",
+            run_id: "run-old",
+            timestamp: "2026-05-01T00:00:03Z",
+          },
+          {
+            ...sequencedRuntimeEvent(1, "run_started", { input: "new short run" }),
+            id: "run-new-start",
+            run_id: "run-new",
+            timestamp: "2026-05-01T00:01:00Z",
+          },
+          {
+            ...sequencedRuntimeEvent(2, "done", {
+              message: { content: "new answer" },
+            }),
+            id: "run-new-done",
+            run_id: "run-new",
+            timestamp: "2026-05-01T00:01:02Z",
+          },
+          {
+            ...sequencedRuntimeEvent(3, "run_activity", {
+              activity_id: "run:run-new:final",
+              kind: "final_response",
+              status: "succeeded",
+              title: "Final response ready",
+              visibility: "summary",
+            }),
+            id: "run-new-final",
+            run_id: "run-new",
+            timestamp: "2026-05-01T00:01:03Z",
+          },
+        ],
+      }),
+    });
+
+    render(<App api={api} listenRuntimeEvent={async () => () => undefined} />);
+
+    expect(await screen.findByText("new answer")).toBeInTheDocument();
+    expect(document.querySelector(".content-card-running")).toBeNull();
+    const assistantCards = [...document.querySelectorAll(".content-card-assistant")];
+    const latestCard = assistantCards.find((node) =>
+      node.textContent?.includes("new answer"),
+    );
+    expect(latestCard?.querySelector(".running-progress-inline")).toBeTruthy();
+    expect(latestCard?.textContent).toContain("Final response ready");
   });
 
   it("keeps streamed tool-call drafts inside the run trace details", async () => {
@@ -3462,6 +4444,47 @@ describe("App", () => {
         "src/App.tsx",
         "new",
         "hash-1",
+        "session-1",
+      ),
+    );
+  });
+
+  it("omits blank expected hashes when saving a reviewed file", async () => {
+    const api = createApi({
+      listFiles: vi
+        .fn()
+        .mockResolvedValue([
+          { path: "src/Empty.tsx", name: "Empty.tsx", directory: false },
+        ]),
+      readFile: vi.fn().mockResolvedValue({
+        path: "src/Empty.tsx",
+        content: "",
+        hash: "",
+      }),
+      directSaveFile: vi.fn().mockResolvedValue({
+        path: "src/Empty.tsx",
+        content: "new",
+        hash: "hash-2",
+      }),
+    });
+    render(<App api={api} listenRuntimeEvent={async () => () => undefined} />);
+
+    fireEvent.click(await screen.findByRole("button", { name: /^Files$/ }));
+    fireEvent.click(await screen.findByRole("button", { name: /Empty.tsx/ }));
+    const editor = await waitFor(() => {
+      const node = document.querySelector(".ft-editor-textarea");
+      expect(node).toBeTruthy();
+      return node as HTMLTextAreaElement;
+    });
+    fireEvent.change(editor, { target: { value: "new" } });
+    const saveButtons = screen.getAllByRole("button", { name: /Save|淇濆瓨/ });
+    fireEvent.click(saveButtons.at(-1)!);
+
+    await waitFor(() =>
+      expect(api.directSaveFile).toHaveBeenCalledWith(
+        "src/Empty.tsx",
+        "new",
+        undefined,
         "session-1",
       ),
     );

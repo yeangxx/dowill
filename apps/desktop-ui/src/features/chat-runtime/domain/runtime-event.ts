@@ -3,14 +3,24 @@ import type { RuntimeEvent } from "../../../types";
 export type RuntimeEventRecord = RuntimeEvent;
 
 export function eventKey(event: RuntimeEventRecord): string {
+  const runId =
+    event.run_id ??
+    (typeof event.payload.run_id === "string" ? event.payload.run_id : undefined) ??
+    (typeof event.payload.runId === "string" ? event.payload.runId : undefined);
   return [
     event.session_id ?? "session",
-    event.run_id ?? "run",
+    runId ?? "run",
     event.sequence ?? "seq",
     event.id ?? event.timestamp ?? event.type,
   ].join(":");
 }
 
 export function isTerminalRuntimeEvent(event: RuntimeEventRecord): boolean {
-  return ["done", "cancelled", "interrupted", "error"].includes(event.type);
+  return [
+    "done",
+    "assistant_message_completed",
+    "cancelled",
+    "interrupted",
+    "error",
+  ].includes(event.type);
 }

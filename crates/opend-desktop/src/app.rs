@@ -1279,19 +1279,34 @@ async fn get_session_snapshot(
 async fn get_session_history(
     session_id: Option<String>,
     event_tail: Option<usize>,
+    include_all_events: Option<bool>,
     state: State<'_, DesktopState>,
 ) -> Result<SessionSnapshotDto, String> {
     let mut trace = SnapshotTrace::start("get_session_history");
+    let effective_tail = session_history_event_tail(event_tail, include_all_events);
     eprintln!(
         "[opend-desktop] cmd=get_session_history input session_id={} tail={}",
         session_id.as_deref().unwrap_or("<none>"),
-        event_tail.unwrap_or(200)
+        effective_tail
+            .map(|tail| tail.to_string())
+            .unwrap_or_else(|| "all".to_owned())
     );
     let result = state
-        .session_history_traced(session_id.as_deref(), event_tail.unwrap_or(200), &mut trace)
+        .session_history_traced(session_id.as_deref(), effective_tail, &mut trace)
         .map_err(to_error);
     trace.stage("end");
     result
+}
+
+fn session_history_event_tail(
+    event_tail: Option<usize>,
+    include_all_events: Option<bool>,
+) -> Option<usize> {
+    if include_all_events.unwrap_or(false) {
+        None
+    } else {
+        Some(event_tail.unwrap_or(200))
+    }
 }
 
 #[tauri::command]
@@ -2052,13 +2067,13 @@ impl DesktopState {
                 event_log_repair: None,
             });
         };
-        self.session_history_with_trace(Some(session_id.as_str()), 200, trace)
+        self.session_history_with_trace(Some(session_id.as_str()), Some(200), trace)
     }
 
     fn session_history_traced(
         &self,
         session_query: Option<&str>,
-        event_tail: usize,
+        event_tail: Option<usize>,
         trace: &mut SnapshotTrace,
     ) -> Result<SessionSnapshotDto> {
         self.session_history_with_trace(session_query, event_tail, Some(trace))
@@ -2067,7 +2082,7 @@ impl DesktopState {
     fn session_history_with_trace(
         &self,
         session_query: Option<&str>,
-        event_tail: usize,
+        event_tail: Option<usize>,
         trace: Option<&mut SnapshotTrace>,
     ) -> Result<SessionSnapshotDto> {
         let mut trace = trace;
@@ -2098,10 +2113,14 @@ impl DesktopState {
         }
         let event_page = binding.session_store.session_events(SessionEventQuery {
             session_id: session_id.clone(),
-            tail: Some(event_tail),
+            tail: event_tail,
         })?;
         if let Some(trace) = trace.as_mut() {
-            trace.stage("read_event_tail");
+            if event_tail.is_some() {
+                trace.stage("read_event_tail");
+            } else {
+                trace.stage("read_events");
+            }
         }
         let plan = session.plan.as_ref().map(task_plan_dto);
         let snapshot = SessionSnapshotDto {
@@ -2978,7 +2997,7 @@ impl DesktopState {
             mutation: MutationOperation::Write {
                 content: content.to_owned(),
             },
-            expected_hash: expected_hash.map(ToOwned::to_owned),
+            expected_hash: non_empty_expected_hash(expected_hash),
             context_lines: Some(3),
         };
         self.apply_mutation(session_query, &request)
@@ -3011,7 +3030,7 @@ impl DesktopState {
             String::new()
         };
         let before_hash = sha256_hex(original.as_bytes());
-        if let Some(expected) = expected_hash {
+        if let Some(expected) = non_empty_expected_hash(expected_hash) {
             if expected != before_hash {
                 anyhow::bail!("hash mismatch: expected {expected}, actual {before_hash}");
             }
@@ -3556,6 +3575,13 @@ impl DesktopState {
         }
         Ok(false)
     }
+}
+
+fn non_empty_expected_hash(expected_hash: Option<&str>) -> Option<String> {
+    expected_hash
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(ToOwned::to_owned)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -6043,6 +6069,39 @@ mod tests {
         assert_eq!(
             to_error_envelope("hash mismatch while saving a.txt").code,
             ErrorCode::InvalidInput
+        );
+    }
+
+    #[tokio::test]
+    async fn direct_save_file_ignores_blank_expected_hash() {
+        let project = tempdir().unwrap();
+        let sessions = tempdir().unwrap();
+        let runtime = tempdir().unwrap();
+        fs::write(project.path().join("a.txt"), "").unwrap();
+        let mut config = AppConfig::default();
+        config.session.save_dir = sessions.path().display().to_string();
+        let session_store = ConfiguredSessionStore::json(&config.session.save_dir).unwrap();
+        let session = session_store
+            .create_session(CreateSession {
+                project_path: project.path().display().to_string(),
+                model_name: "gpt-test".to_owned(),
+            })
+            .await
+            .unwrap();
+        let state = test_state(
+            config,
+            project.path().canonicalize().unwrap(),
+            session_store,
+            Some(session.id),
+            runtime.path(),
+        );
+
+        let result = state.direct_save_file(None, "a.txt", "updated", Some(""));
+
+        assert!(result.is_ok());
+        assert_eq!(
+            std::fs::read_to_string(project.path().join("a.txt")).unwrap(),
+            "updated"
         );
     }
 

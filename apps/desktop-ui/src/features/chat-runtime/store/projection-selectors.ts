@@ -22,7 +22,11 @@ import type {
 import { isTerminalRuntimeEvent } from "../domain/runtime-event";
 import type { RuntimeProjectionState } from "../domain/run-state";
 import type { RunTraceView } from "../domain/run-trace";
-import { selectRunTraceView } from "./run-trace-selectors";
+import {
+  selectRunTraceView,
+  selectRunTraceViews,
+  type RunTraceViewEntry,
+} from "./run-trace-selectors";
 
 export interface RuntimeProjectionViewInput {
   messages: SessionMessage[];
@@ -42,6 +46,7 @@ export interface RuntimeProjectionView {
   userActivityView: UserActivityView;
   liveRunView: LiveRunView;
   runTraceView: RunTraceView;
+  runTraceViews: RunTraceViewEntry[];
   diagnostics?: RuntimeRunDiagnostics;
 }
 
@@ -140,6 +145,11 @@ export function selectRuntimeProjectionView(
     activeRunId: input.activeRunId ?? state.draft.activeRunId,
     runActive: input.runActive ?? state.draft.streaming,
   });
+  const runTraceViews = selectRunTraceViews(state, {
+    authorizationLevel: input.authorizationLevel,
+    activeRunId: input.activeRunId ?? state.draft.activeRunId,
+    runActive: input.runActive ?? state.draft.streaming,
+  });
 
   return {
     pendingPermission,
@@ -149,6 +159,7 @@ export function selectRuntimeProjectionView(
     userActivityView,
     liveRunView,
     runTraceView,
+    runTraceViews,
     diagnostics: selectRunDiagnostics(state, {
       pendingPermission,
       liveRunView,
@@ -214,8 +225,9 @@ export function selectRunDiagnostics(
 
   const terminal = [...events].reverse().find(isProjectionTerminalEvent);
   const failedEvent = [...events].reverse().find(isFailureEvidence);
+  const failureForRunStatus = terminalSucceeded(terminal) ? undefined : failedEvent;
   const protocolDiagnostics = latestProtocolDiagnostics(events);
-  const errorInfo = extractErrorInfo(failedEvent ?? terminal);
+  const errorInfo = extractErrorInfo(failureForRunStatus ?? terminal);
   const runId = [...events].reverse().map(eventRunId).find(Boolean);
   const sessionId = [...events].reverse().map((event) => event.session_id).find(Boolean);
   const traceId =
@@ -227,7 +239,7 @@ export function selectRunDiagnostics(
     ) ?? undefined;
   const status = diagnosticStatus({
     terminal,
-    failedEvent,
+    failedEvent: failureForRunStatus,
     pendingPermission: input.pendingPermission,
     liveRunView: input.liveRunView,
     events,
@@ -238,11 +250,11 @@ export function selectRunDiagnostics(
     runId,
     sessionId,
     status,
-    failureStage: protocolDiagnostics.stage ?? failureStage(failedEvent ?? terminal),
-    errorCode: errorInfo.code ?? fallbackErrorCode(failedEvent ?? terminal),
+    failureStage: protocolDiagnostics.stage ?? failureStage(failureForRunStatus ?? terminal),
+    errorCode: errorInfo.code ?? fallbackErrorCode(failureForRunStatus ?? terminal),
     errorMessage: errorInfo.message,
     errorSource: errorInfo.source,
-    recoverable: protocolDiagnostics.recoverable ?? isRecoverable(events, failedEvent ?? terminal),
+    recoverable: protocolDiagnostics.recoverable ?? isRecoverable(events, failureForRunStatus ?? terminal),
     lastFailure: failedEvent ? evidenceFromEvent(failedEvent) : undefined,
     lastTool: selectLastTool(events),
     lastPermission: selectLastPermission(events, input.pendingPermission),
@@ -579,6 +591,20 @@ function isProjectionTerminalEvent(event: RuntimeEvent): boolean {
       payload.status === "blocked" ||
       payload.status === "cancelled")
   );
+}
+
+function terminalSucceeded(event: RuntimeEvent | undefined): boolean {
+  if (!event) {
+    return false;
+  }
+  if (event.type === "done") {
+    return true;
+  }
+  if (event.type !== "run_activity") {
+    return false;
+  }
+  const payload = event.payload as Partial<RunActivityPayload>;
+  return payload.kind === "final_response" && payload.status === "succeeded";
 }
 
 function isDiagnosticEvidenceEvent(event: RuntimeEvent): boolean {

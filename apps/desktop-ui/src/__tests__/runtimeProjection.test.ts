@@ -148,4 +148,31 @@ describe("runtime projection selectors", () => {
     });
     expect(diagnostics.recentEvidence.map((item) => item.type)).toContain("tool_result");
   });
+
+  it("lets a later successful terminal event settle diagnostics after recovered errors", () => {
+    const projection = buildRuntimeProjection([
+      event(1, "run_started", { input: "recover and finish" }),
+      event(2, "run_activity", {
+        activity_id: "run:run-1:error",
+        kind: "error",
+        status: "blocked",
+        title: "Recoverable interruption",
+        detail: "waiting for retry",
+        visibility: "summary",
+      }),
+      event(3, "done", { message: { content: "finished" } }),
+      event(4, "run_activity", {
+        activity_id: "run:run-1:final",
+        kind: "final_response",
+        status: "succeeded",
+        title: "Final response ready",
+        visibility: "summary",
+      }),
+    ]);
+
+    const diagnostics = selectRunDiagnostics(projection)!;
+
+    expect(diagnostics.status).toBe("succeeded");
+    expect(diagnostics.lastFailure?.title).toBe("Recoverable interruption");
+  });
 });

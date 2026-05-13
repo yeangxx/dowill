@@ -12,11 +12,7 @@ export function reduceRuntimeEvent(
   const existing = new Set(state.orderedEvents.map(eventKey));
   const orderedEvents = existing.has(eventKey(event))
     ? state.orderedEvents
-    : [...state.orderedEvents, event].sort((a, b) => {
-        const seqA = a.sequence ?? 0;
-        const seqB = b.sequence ?? 0;
-        return seqA - seqB;
-      });
+    : [...state.orderedEvents, event];
 
   const next: RuntimeProjectionState = {
     ...state,

@@ -1,5 +1,5 @@
 import type React from "react";
-import { Fragment, useState } from "react";
+import { Fragment, useMemo, useState } from "react";
 import { FileText, Paperclip, Send, X } from "lucide-react";
 import { t } from "../../i18n";
 import { Panel } from "../common/Panel";
@@ -15,6 +15,7 @@ import {
 } from "../../streamingText";
 import type {
   RuntimeRunDiagnostics,
+  RunTraceViewEntry,
   RunTraceView,
 } from "../../features/chat-runtime";
 import type {
@@ -35,6 +36,7 @@ export function OverviewView({
   timelineItems,
   userActivityView,
   runTraceView,
+  runTraceViews,
   runInProgress,
   composerValue,
   busy,
@@ -62,6 +64,7 @@ export function OverviewView({
   timelineItems: RunTimelineItem[];
   userActivityView: UserActivityView;
   runTraceView: RunTraceView;
+  runTraceViews: RunTraceViewEntry[];
   runInProgress: boolean;
   composerValue: string;
   busy: boolean;
@@ -130,11 +133,23 @@ export function OverviewView({
       runTraceView.permissions.length > 0 ||
       runInProgress
     );
-  const runningProgressMessageIndex = showLiveRunCard
-    ? lastAssistantMessageIndexAfterLatestUser(messages)
-    : -1;
+  const traceBindings = bindRunTracesToAssistantMessages(messages, runTraceViews);
+  const currentRunTraceBound = traceBindingsContainsRun(
+    traceBindings,
+    runTraceView.runId,
+  );
+  const currentRunTraceEntry = runTraceViews.find(
+    (trace) => trace.runId === runTraceView.runId,
+  );
   const showStandaloneRunningProgress =
-    showLiveRunCard && runningProgressMessageIndex < 0;
+    showLiveRunCard &&
+    !currentRunTraceBound &&
+    canRenderRunTraceAsStandalone(
+      messages,
+      currentRunTraceEntry,
+      runTraceView,
+      runInProgress,
+    );
   const progressStreamingText = streamingTextLooksLikeRunProgress(streamingText)
     ? streamingText
     : "";
@@ -149,6 +164,7 @@ export function OverviewView({
     Boolean(error) ||
     runView.status === "idle" ||
     runView.status === "cancelled";
+  const messageKeys = useMemo(() => stableMessageKeys(messages), [messages]);
 
   async function submitPlan(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -359,22 +375,38 @@ export function OverviewView({
             >
               <div className="msg-thread-content">
                 {threadStatus}
-                {messages.map((message, index) => (
-                  <Fragment key={message.timestamp}>
-                    <ChatMessage message={message}>
-                      {index === runningProgressMessageIndex ? (
-                        <>
-                          <RunTraceInline
-                            trace={runTraceView}
-                            progressStreamingText={progressStreamingText}
-                            onPermissionAction={onRunTracePermissionAction}
-                          />
+                {messages.map((message, index) => {
+                  const boundTrace = traceBindings.get(index);
+                  const isCurrentRunTrace =
+                    Boolean(boundTrace) &&
+                    boundTrace?.runId === runTraceView.runId;
+                  const trace = isCurrentRunTrace ? runTraceView : boundTrace?.trace;
+                  return (
+                    <Fragment key={messageKeys[index]}>
+                      <ChatMessage
+                        message={message}
+                        messageKey={messageKeys[index]}
+                        beforeContent={
+                          trace ? (
+                            <RunTraceInline
+                              trace={trace}
+                              progressStreamingText={
+                                isCurrentRunTrace ? progressStreamingText : ""
+                              }
+                              onPermissionAction={
+                                trace.active ? onRunTracePermissionAction : undefined
+                              }
+                            />
+                          ) : null
+                        }
+                      >
+                        {isCurrentRunTrace ? (
                           <RunStreamingAnswer text={answerStreamingText} />
-                        </>
-                      ) : null}
-                    </ChatMessage>
-                  </Fragment>
-                ))}
+                        ) : null}
+                      </ChatMessage>
+                    </Fragment>
+                  );
+                })}
                 {showStandaloneRunningProgress && (
                   <RunLiveCard
                     trace={runTraceView}
@@ -713,18 +745,269 @@ function RunStreamingAnswer({ text }: { text: string }) {
   );
 }
 
-function lastAssistantMessageIndexAfterLatestUser(messages: SessionMessage[]) {
-  let latestUserIndex = -1;
-  for (let index = messages.length - 1; index >= 0; index -= 1) {
-    if (messages[index].role === "user") {
-      latestUserIndex = index;
-      break;
+function bindRunTracesToAssistantMessages(
+  messages: SessionMessage[],
+  traces: RunTraceViewEntry[],
+): Map<number, RunTraceViewEntry> {
+  const bindings = new Map<number, RunTraceViewEntry>();
+  const usedAssistantIndexes = new Set<number>();
+  const orderedTraces = [...traces].sort(compareRunTraceEntries);
+
+  for (const trace of orderedTraces) {
+    const directIndex = findAssistantMessageIndexForTrace(
+      messages,
+      trace,
+      usedAssistantIndexes,
+    );
+    if (directIndex >= 0) {
+      bindings.set(directIndex, trace);
+      usedAssistantIndexes.add(directIndex);
+      continue;
+    }
+
+    const assistantIndex = findAssistantMessageIndexAfterUser(
+      messages,
+      trace,
+      usedAssistantIndexes,
+    );
+    if (assistantIndex >= 0) {
+      bindings.set(assistantIndex, trace);
+      usedAssistantIndexes.add(assistantIndex);
     }
   }
-  for (let index = messages.length - 1; index > latestUserIndex; index -= 1) {
-    if (messages[index].role === "assistant") return index;
+
+  return bindings;
+}
+
+function traceBindingsContainsRun(
+  bindings: Map<number, RunTraceViewEntry>,
+  runId: string,
+): boolean {
+  for (const trace of bindings.values()) {
+    if (trace.runId === runId) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function canRenderRunTraceAsStandalone(
+  messages: SessionMessage[],
+  traceEntry: RunTraceViewEntry | undefined,
+  trace: RunTraceView,
+  runInProgress: boolean,
+): boolean {
+  if (trace.active || runInProgress) {
+    return true;
+  }
+  if (messages.length === 0) {
+    return trace.retained;
+  }
+
+  const latestUserIndex = findLatestUserMessageIndex(messages);
+  if (latestUserIndex < 0 || hasAssistantMessageAfter(messages, latestUserIndex)) {
+    return false;
+  }
+  if (!traceEntry) {
+    return false;
+  }
+  return traceEntryMatchesUserTurn(traceEntry, messages[latestUserIndex]);
+}
+
+function traceEntryMatchesUserTurn(
+  trace: RunTraceViewEntry,
+  userMessage: SessionMessage,
+): boolean {
+  const normalizedInput = normalizeTraceInput(trace.input);
+  if (normalizedInput) {
+    return normalizeTraceInput(userMessage.content) === normalizedInput;
+  }
+
+  const userTime = parseTime(userMessage.timestamp);
+  const traceStart = parseTime(trace.startedAt ?? trace.lastEventAt);
+  if (userTime === undefined || traceStart === undefined) {
+    return false;
+  }
+  return traceStart >= userTime - 30_000;
+}
+
+function findLatestUserMessageIndex(messages: SessionMessage[]): number {
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    if (messages[index].role === "user") {
+      return index;
+    }
   }
   return -1;
+}
+
+function hasAssistantMessageAfter(
+  messages: SessionMessage[],
+  userIndex: number,
+): boolean {
+  for (let index = userIndex + 1; index < messages.length; index += 1) {
+    if (messages[index].role === "assistant") {
+      return true;
+    }
+  }
+  return false;
+}
+
+function findAssistantMessageIndexAfterUser(
+  messages: SessionMessage[],
+  trace: RunTraceViewEntry,
+  usedAssistantIndexes: Set<number>,
+): number {
+  const normalizedInput = normalizeTraceInput(trace.input);
+  let fallbackAssistantIndex = -1;
+  for (let index = 0; index < messages.length; index += 1) {
+    const message = messages[index];
+    if (message.role !== "user") {
+      continue;
+    }
+    const inputMatches =
+      normalizedInput &&
+      normalizeTraceInput(message.content) === normalizedInput;
+    const nextUserIndex = findNextUserMessageIndex(messages, index + 1);
+    const assistantIndex = findAssistantMessageIndex(
+      messages,
+      index + 1,
+      nextUserIndex,
+      usedAssistantIndexes,
+    );
+    if (assistantIndex < 0) {
+      continue;
+    }
+    if (!assistantMessageCanOwnTrace(messages[assistantIndex], trace)) {
+      continue;
+    }
+    if (inputMatches) {
+      return assistantIndex;
+    }
+    if (fallbackAssistantIndex < 0) {
+      fallbackAssistantIndex = assistantIndex;
+    }
+  }
+  return normalizedInput ? -1 : fallbackAssistantIndex;
+}
+
+function findNextUserMessageIndex(
+  messages: SessionMessage[],
+  start: number,
+): number {
+  for (let index = start; index < messages.length; index += 1) {
+    if (messages[index].role === "user") {
+      return index;
+    }
+  }
+  return messages.length;
+}
+
+function findAssistantMessageIndex(
+  messages: SessionMessage[],
+  start: number,
+  end: number,
+  usedAssistantIndexes: Set<number>,
+): number {
+  for (let index = end - 1; index >= start; index -= 1) {
+    if (messages[index].role === "assistant" && !usedAssistantIndexes.has(index)) {
+      return index;
+    }
+  }
+  return -1;
+}
+
+function findAssistantMessageIndexForTrace(
+  messages: SessionMessage[],
+  trace: RunTraceViewEntry,
+  usedAssistantIndexes: Set<number>,
+): number {
+  const finalText = normalizeTraceInput(trace.finalText);
+  if (finalText) {
+    for (let index = 0; index < messages.length; index += 1) {
+      const message = messages[index];
+      if (
+        message.role === "assistant" &&
+        !usedAssistantIndexes.has(index) &&
+        normalizeTraceInput(message.content) === finalText
+      ) {
+        return index;
+      }
+    }
+  }
+
+  const terminalTime = parseTime(trace.terminalAt ?? trace.lastEventAt);
+  if (terminalTime === undefined) {
+    return -1;
+  }
+  let bestIndex = -1;
+  let bestDistance = Number.POSITIVE_INFINITY;
+  for (let index = 0; index < messages.length; index += 1) {
+    const message = messages[index];
+    if (message.role !== "assistant" || usedAssistantIndexes.has(index)) {
+      continue;
+    }
+    const messageTime = parseTime(message.timestamp);
+    if (messageTime === undefined) {
+      continue;
+    }
+    const distance = Math.abs(messageTime - terminalTime);
+    if (distance < bestDistance) {
+      bestDistance = distance;
+      bestIndex = index;
+    }
+  }
+  return bestDistance <= 30_000 ? bestIndex : -1;
+}
+
+function assistantMessageCanOwnTrace(
+  assistantMessage: SessionMessage,
+  trace: RunTraceViewEntry,
+): boolean {
+  const traceStart = parseTime(trace.startedAt);
+  const assistantTime = parseTime(assistantMessage.timestamp);
+  if (traceStart === undefined || assistantTime === undefined) {
+    return true;
+  }
+  return traceStart <= assistantTime + 30_000;
+}
+
+function compareRunTraceEntries(
+  left: RunTraceViewEntry,
+  right: RunTraceViewEntry,
+): number {
+  const leftTime = parseTime(left.startedAt ?? left.lastEventAt);
+  const rightTime = parseTime(right.startedAt ?? right.lastEventAt);
+  if (leftTime !== undefined && rightTime !== undefined && leftTime !== rightTime) {
+    return leftTime - rightTime;
+  }
+  if (leftTime !== undefined && rightTime === undefined) return -1;
+  if (leftTime === undefined && rightTime !== undefined) return 1;
+  return left.firstSequence - right.firstSequence;
+}
+
+function parseTime(value: string | undefined): number | undefined {
+  if (!value) return undefined;
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) ? parsed : undefined;
+}
+
+function normalizeTraceInput(value: string): string {
+  return value.trim().replace(/\s+/g, " ");
+}
+
+function stableMessageKeys(messages: SessionMessage[]): string[] {
+  const seen = new Map<string, number>();
+  return messages.map((message, index) => {
+    const base = [
+      message.role,
+      message.timestamp,
+      message.tool_call_id ?? "",
+      normalizeTraceInput(message.content).slice(0, 80),
+    ].join(":");
+    const count = seen.get(base) ?? 0;
+    seen.set(base, count + 1);
+    return count === 0 ? base : `${base}:${count}:${index}`;
+  });
 }
 
 function safeRuntimeEventDetail(event: { payload: Record<string, unknown>; type: string }) {
