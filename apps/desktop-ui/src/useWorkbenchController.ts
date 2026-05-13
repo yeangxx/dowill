@@ -694,6 +694,9 @@ export function useWorkbenchController({
   const visibleLiveRunView = draftTask
     ? emptyRuntimeProjectionView.liveRunView
     : runtimeProjectionView.liveRunView;
+  const visibleRunTraceView = draftTask
+    ? emptyRuntimeProjectionView.runTraceView
+    : runtimeProjectionView.runTraceView;
   const visiblePendingPermission = draftTask
     ? undefined
     : runtimeProjectionView.pendingPermission;
@@ -1044,7 +1047,13 @@ export function useWorkbenchController({
     if (!el) return;
     if (!chatStickToBottomRef.current) return;
     el.scrollTop = el.scrollHeight;
-  }, [visibleMessages, streamingText, visibleLiveRunView]);
+  }, [
+    visibleMessages,
+    streamingText,
+    visibleRunTraceView.active,
+    visibleRunTraceView.summary.title,
+    visibleRunTraceView.summary.detail,
+  ]);
 
   async function handleRuntimeEvent(event: RuntimeEvent) {
     const currentSessionId =
@@ -1116,7 +1125,11 @@ export function useWorkbenchController({
       await refreshFiles(workspace.currentDirectory, targetSessionId);
     }
     if (["error", "interrupted", "cancelled", "done"].includes(event.type)) {
-      dispatch({ type: "clear_transient_run_state", sessionId: targetSessionId });
+    dispatch({
+      type: "clear_transient_run_state",
+      sessionId: targetSessionId,
+      preserveStreamingText: ["cancelled", "interrupted", "error"].includes(event.type),
+    });
       if (["error", "interrupted"].includes(event.type)) {
         await explainErrorFromEvent(event);
       }
@@ -1954,6 +1967,7 @@ export function useWorkbenchController({
     dispatch({
       type: "clear_transient_run_state",
       sessionId: selectedSessionId,
+      commitStreamingText: true,
     });
     dispatch({ type: "clear_error" });
     setSubmittingMessage(true);
@@ -2184,6 +2198,7 @@ export function useWorkbenchController({
     dispatch({
       type: "clear_transient_run_state",
       sessionId: currentSessionId,
+      preserveStreamingText: true,
     });
     dispatch({ type: "clear_permission", sessionId: currentSessionId });
     if (shouldMarkCancelled) {
@@ -2508,6 +2523,7 @@ export function useWorkbenchController({
     visibleTimelineItems,
     visibleUserActivityView,
     visibleLiveRunView,
+    visibleRunTraceView,
     runtimeProjection,
     visibleRuntimeDiagnostics,
     currentRunInProgress,

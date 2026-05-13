@@ -1,0 +1,757 @@
+import { getCurrentLocale, t } from "../../../i18n";
+import type {
+  AuthorizationLevel,
+  RuntimeEvent,
+  RunActivityPayload,
+} from "../../../types";
+import { isTerminalRuntimeEvent } from "../domain/runtime-event";
+import type { RuntimeProjectionState } from "../domain/run-state";
+import type {
+  RunTraceAction,
+  RunTraceStep,
+  RunTraceStepKind,
+  RunTraceStepStatus,
+  RunTraceSummary,
+  RunTraceView,
+} from "../domain/run-trace";
+import {
+  runTraceKindFromActivity,
+  runTraceStatusFromActivity,
+} from "../domain/run-trace";
+
+export interface RunTraceViewInput {
+  authorizationLevel?: AuthorizationLevel;
+  activeRunId?: string;
+  runActive?: boolean;
+}
+
+export function selectRunTraceView(
+  state: RuntimeProjectionState,
+  input: RunTraceViewInput = {},
+): RunTraceView {
+  const events = latestRunEvents(state.orderedEvents, input.activeRunId);
+  const active = Boolean(input.runActive) && !hasTerminalEvent(events);
+  const steps: RunTraceStep[] = [];
+  const stepIndex = new Map<string, number>();
+  const debugEvents: RuntimeEvent[] = [];
+  const permissionRequests = new Map<string, RuntimeEvent>();
+  const generatedNarrationIds = new Set<string>();
+  let pendingModelNarration = false;
+
+  for (const event of events) {
+    if (event.type !== "text_delta") {
+      debugEvents.push(event);
+    }
+    if (event.type === "agent_status") {
+      const thinking = thinkingStepFromAgentStatus(event);
+      if (thinking) {
+        upsertStep(steps, stepIndex, thinking);
+        pendingModelNarration = true;
+      }
+      continue;
+    }
+    if (event.type === "permission_request") {
+      const requestId = permissionEventId(event);
+      if (requestId) {
+        permissionRequests.set(requestId, event);
+      }
+      const permissionStep = permissionStepFromRequest(event, input.authorizationLevel);
+      if (permissionStep) {
+        upsertStep(steps, stepIndex, permissionStep);
+      }
+      continue;
+    }
+    if (event.type === "permission_resolved") {
+      const requestId = permissionEventId(event);
+      if (!requestId) {
+        continue;
+      }
+      const request = permissionRequests.get(requestId);
+      const resolved = permissionStepFromResolution(event, request, input.authorizationLevel);
+      if (resolved) {
+        upsertStep(steps, stepIndex, resolved);
+      }
+      continue;
+    }
+    if (event.type === "run_activity") {
+      const step = stepFromRunActivity(event);
+      if (step && shouldShowActivityStep(step)) {
+        const narration = activityNarrationStepFromRunActivity(
+          event,
+          step,
+          active,
+          pendingModelNarration,
+          generatedNarrationIds,
+        );
+        if (narration) {
+          upsertStep(steps, stepIndex, narration);
+        }
+        upsertStep(steps, stepIndex, step);
+      }
+      pendingModelNarration = false;
+      continue;
+    }
+    const terminal = terminalStepFromEvent(event);
+    if (terminal) {
+      upsertStep(steps, stepIndex, terminal);
+    }
+  }
+
+  const hasOpenUserActivity = steps.some(
+    (step) =>
+      step.kind !== "thinking" &&
+      step.kind !== "permission" &&
+      step.kind !== "final" &&
+      step.kind !== "error" &&
+      (step.status === "running" || step.status === "queued" || step.status === "blocked"),
+  );
+  const hasRunningThinkingStep = steps.some(
+    (step) => step.kind === "thinking" && step.status === "running",
+  );
+  if (active && !hasOpenUserActivity && !hasRunningThinkingStep) {
+    upsertStep(steps, stepIndex, thinkingStep(events, input.activeRunId));
+  }
+  settleCompletedThinkingSteps(steps, active);
+
+  const permissions = input.authorizationLevel === "full"
+    ? []
+    : steps.filter((step) => step.kind === "permission");
+  const finalStep = [...steps].reverse().find(
+    (step) => step.kind === "final" || step.kind === "error",
+  );
+  const mainSteps = steps.filter(
+    (step) => step.kind !== "permission" && step.kind !== "final" && step.kind !== "error",
+  );
+
+  return {
+    summary: traceSummary({ steps: mainSteps, permissions, finalStep, active }),
+    steps: mainSteps,
+    permissions,
+    finalStep,
+    debugEvents,
+    active,
+    retained: Boolean(finalStep || steps.length > 0),
+  };
+}
+
+function upsertStep(
+  steps: RunTraceStep[],
+  stepIndex: Map<string, number>,
+  step: RunTraceStep,
+) {
+  const index = stepIndex.get(step.id);
+  if (index === undefined) {
+    stepIndex.set(step.id, steps.length);
+    steps.push(step);
+    return;
+  }
+  const previous = steps[index];
+  steps[index] = {
+    ...previous,
+    ...step,
+    eventIds: uniqueStrings([...previous.eventIds, ...step.eventIds]),
+    actions: step.actions.length > 0 ? step.actions : previous.actions,
+  };
+}
+
+function stepFromRunActivity(event: RuntimeEvent): RunTraceStep | undefined {
+  const payload = event.payload as Partial<RunActivityPayload>;
+  const kind = runTraceKindFromActivity(payload.kind);
+  if (!payload.activity_id || !kind || payload.visibility === "debug") {
+    return undefined;
+  }
+  return {
+    id: payload.activity_id,
+    runId: eventRunId(event),
+    kind,
+    status: runTraceStatusFromActivity(payload.status),
+    title: titleForStep(kind, payload.title, payload.status, payload.kind),
+    target: normalizeText(payload.target),
+    detail: normalizeText(payload.detail),
+    timestamp: event.timestamp,
+    durationMs: payload.duration_ms,
+    eventIds: evidenceIds(event, payload.evidence_event_ids),
+    toolCallId: payload.tool_call_id,
+    permissionRequestId: payload.permission_request_id,
+    canAct: false,
+    actions: actionsForStep(kind, payload.permission_request_id),
+    debugPayload: event.payload,
+  };
+}
+
+function thinkingStepFromAgentStatus(event: RuntimeEvent): RunTraceStep | undefined {
+  if (stringAt(event.payload, "phase") !== "progress_narration") {
+    return undefined;
+  }
+  const detail = publicStatusSummary(event);
+  if (!detail) {
+    return undefined;
+  }
+  const runId = eventRunId(event);
+  return {
+    id: `run:${runId}:narration:${event.id ?? event.sequence ?? event.timestamp ?? "latest"}`,
+    runId,
+    kind: "thinking",
+    status: "running",
+    title: detail,
+    target: "",
+    detail: "",
+    timestamp: event.timestamp,
+    eventIds: event.id ? [event.id] : [],
+    canAct: false,
+    actions: [],
+    debugPayload: event.payload,
+  };
+}
+
+function activityNarrationStepFromRunActivity(
+  event: RuntimeEvent,
+  step: RunTraceStep,
+  active: boolean,
+  hasPendingModelNarration: boolean,
+  generatedNarrationIds: Set<string>,
+): RunTraceStep | undefined {
+  if (!active || hasPendingModelNarration || !shouldNarrateActivityStep(step)) {
+    return undefined;
+  }
+  const id = `narration:${step.id}`;
+  if (step.status !== "running" && step.status !== "queued") {
+    return undefined;
+  }
+  if (generatedNarrationIds.has(id)) {
+    return undefined;
+  }
+  generatedNarrationIds.add(id);
+  return {
+    id,
+    runId: step.runId,
+    kind: "thinking",
+    status: "running",
+    title: runningActivityNarration(
+      step.kind,
+      trimNarrationTarget(step.target),
+      getCurrentLocale() === "zh-CN",
+    ),
+    target: "",
+    detail: "",
+    timestamp: step.timestamp,
+    eventIds: event.id ? [event.id] : [],
+    canAct: false,
+    actions: [],
+    debugPayload: event.payload,
+  };
+}
+
+function shouldNarrateActivityStep(step: RunTraceStep): boolean {
+  if (!step.target.trim()) {
+    return false;
+  }
+  return (
+    step.kind === "read" ||
+    step.kind === "search" ||
+    step.kind === "web" ||
+    step.kind === "edit" ||
+    step.kind === "write" ||
+    step.kind === "command" ||
+    step.kind === "verify"
+  );
+}
+
+function runningActivityNarration(
+  kind: RunTraceStepKind,
+  target: string,
+  zh: boolean,
+): string {
+  if (zh) {
+    switch (kind) {
+      case "read":
+        return `我正在查看 ${target}，接下来会根据内容继续定位相关实现。`;
+      case "search":
+        return `我正在搜索 ${target}，接下来会根据匹配结果继续分析。`;
+      case "web":
+        return `我正在读取网络信息 ${target}，接下来会提取和任务相关的结论。`;
+      case "edit":
+      case "write":
+        return `我正在修改 ${target}，接下来会检查改动并做必要验证。`;
+      case "command":
+        return `我正在运行 ${target}，接下来会根据输出判断下一步处理。`;
+      case "verify":
+        return `我正在验证 ${target}，接下来会根据结果决定是否继续调整。`;
+      default:
+        return `我正在处理 ${target}，接下来会继续推进任务。`;
+    }
+  }
+  switch (kind) {
+    case "read":
+      return `I am inspecting ${target}, then I will use the result to locate the relevant implementation.`;
+    case "search":
+      return `I am searching ${target}, then I will analyze the matching results.`;
+    case "web":
+      return `I am reading web context for ${target}, then I will extract the task-relevant findings.`;
+    case "edit":
+    case "write":
+      return `I am updating ${target}, then I will review the change and verify it if needed.`;
+    case "command":
+      return `I am running ${target}, then I will use the output to decide the next step.`;
+    case "verify":
+      return `I am verifying ${target}, then I will decide whether more changes are needed.`;
+    default:
+      return `I am working on ${target}, then I will continue with the next step.`;
+  }
+}
+
+function trimNarrationTarget(target: string): string {
+  const trimmed = target.trim().replace(/\s+/g, " ");
+  return trimmed.length > 120 ? `${trimmed.slice(0, 117)}...` : trimmed;
+}
+
+function settleCompletedThinkingSteps(steps: RunTraceStep[], active: boolean) {
+  const thinkingSteps = steps.filter((step) => step.kind === "thinking");
+  const hasLaterWork = steps.some((step) => step.kind !== "thinking");
+  if (active && !hasLaterWork) {
+    const latestThinking = thinkingSteps.at(-1);
+    for (const step of thinkingSteps) {
+      if (step !== latestThinking && step.status === "running") {
+        step.status = "done";
+      }
+    }
+    return;
+  }
+  for (const step of thinkingSteps) {
+    if (step.status === "running") {
+      step.status = "done";
+    }
+  }
+}
+
+function shouldShowActivityStep(step: RunTraceStep): boolean {
+  if (step.kind === "thinking" || step.kind === "final" || step.kind === "error") {
+    return true;
+  }
+  if (step.kind === "permission") {
+    return step.status === "blocked" || step.status === "failed" || step.status === "done";
+  }
+  return Boolean(step.target.trim());
+}
+
+function permissionStepFromRequest(
+  event: RuntimeEvent,
+  authorizationLevel?: AuthorizationLevel,
+): RunTraceStep | undefined {
+  if (authorizationLevel === "full") {
+    return undefined;
+  }
+  const mode = stringAt(event.payload, "mode");
+  if (mode === "auto" || mode === "plan") {
+    return undefined;
+  }
+  const requestId = permissionEventId(event);
+  if (!requestId) {
+    return undefined;
+  }
+  return {
+    id: `permission:${requestId}`,
+    runId: eventRunId(event),
+    kind: "permission",
+    status: "blocked",
+    title: t("activityWaitingPermission"),
+    target: permissionTarget(event),
+    detail: firstNonEmptyString(
+      stringAt(event.payload, "reason"),
+      stringAt(event.payload, "risk"),
+      "",
+    )!,
+    timestamp: event.timestamp,
+    eventIds: event.id ? [event.id] : [],
+    permissionRequestId: requestId,
+    canAct: true,
+    actions: actionsForStep("permission", requestId),
+    debugPayload: event.payload,
+  };
+}
+
+function permissionStepFromResolution(
+  event: RuntimeEvent,
+  request: RuntimeEvent | undefined,
+  authorizationLevel?: AuthorizationLevel,
+): RunTraceStep | undefined {
+  if (authorizationLevel === "full" || !request) {
+    return undefined;
+  }
+  const requestId = permissionEventId(event);
+  if (!requestId) {
+    return undefined;
+  }
+  const decision = firstNonEmptyString(
+    stringAt(event.payload, "decision"),
+    stringAt(event.payload, "record.decision"),
+  )?.toLowerCase();
+  return {
+    id: `permission:${requestId}`,
+    runId: eventRunId(event),
+    kind: "permission",
+    status: decision === "deny" ? "failed" : "done",
+    title: decision === "deny" ? t("activityPermissionDenied") : t("activityPermissionApproved"),
+    target: permissionTarget(request),
+    detail:
+      firstNonEmptyString(
+        stringAt(event.payload, "record.reason"),
+        stringAt(event.payload, "reason"),
+        stringAt(request.payload, "reason"),
+        "",
+      ) ?? "",
+    timestamp: event.timestamp,
+    eventIds: event.id ? [event.id] : [],
+    permissionRequestId: requestId,
+    canAct: false,
+    actions: [],
+    debugPayload: event.payload,
+  };
+}
+
+function terminalStepFromEvent(event: RuntimeEvent): RunTraceStep | undefined {
+  if (!isTerminalRuntimeEvent(event)) {
+    return undefined;
+  }
+  const status = terminalStatus(event);
+  const kind: RunTraceStepKind = status === "done" ? "final" : "error";
+  return {
+    id: `run:${eventRunId(event)}:terminal`,
+    runId: eventRunId(event),
+    kind,
+    status,
+    title: kind === "final" ? t("runComplete") : terminalTitle(event),
+    target: "",
+    detail: terminalDetail(event),
+    timestamp: event.timestamp,
+    eventIds: event.id ? [event.id] : [],
+    canAct: false,
+    actions: [],
+    debugPayload: event.payload,
+  };
+}
+
+function thinkingStep(events: RuntimeEvent[], activeRunId?: string): RunTraceStep {
+  const last = events.at(-1);
+  const runId = activeRunId ?? (last ? eventRunId(last) : "__pending__");
+  return {
+    id: `run:${runId}:thinking`,
+    runId,
+    kind: "thinking",
+    status: "running",
+    title: t("runTraceThinking"),
+    target: "",
+    detail: "",
+    timestamp: last?.timestamp,
+    eventIds: last?.id ? [last.id] : [],
+    canAct: false,
+    actions: [],
+  };
+}
+
+function traceSummary(input: {
+  steps: RunTraceStep[];
+  permissions: RunTraceStep[];
+  finalStep?: RunTraceStep;
+  active: boolean;
+}): RunTraceSummary {
+  const blockedPermission = [...input.permissions].reverse().find(
+    (step) => step.status === "blocked",
+  );
+  if (blockedPermission) {
+    return {
+      title: t("agentWaitingPermission"),
+      detail: blockedPermission.target,
+      status: "blocked",
+      count: visibleStepCount(input.steps),
+    };
+  }
+  const failed = [...input.steps, ...input.permissions, input.finalStep]
+    .filter((step): step is RunTraceStep => Boolean(step))
+    .reverse()
+    .find((step) => step.status === "failed" || step.status === "cancelled");
+  if (failed) {
+    return {
+      title: failed.status === "cancelled" ? t("agentStopped") : t("agentNeedsAttention"),
+      detail: stepSummaryDetail(failed),
+      status: failed.status,
+      count: visibleStepCount(input.steps),
+    };
+  }
+  if (input.active) {
+    const running = [...input.steps].reverse().find(
+      (step) => step.status === "running" || step.status === "queued",
+    );
+    if (running) {
+      return {
+        title: running.title,
+        detail: stepSummaryDetail(running),
+        status: running.status,
+        count: visibleStepCount(input.steps),
+      };
+    }
+    return {
+      title: t("runTraceThinking"),
+      detail: "",
+      status: "running",
+      count: visibleStepCount(input.steps),
+    };
+  }
+  if (input.finalStep) {
+    const completed = input.steps.filter((step) => step.status === "done").length;
+    return {
+      title: input.finalStep.title,
+      detail: completed > 0 ? `${completed} ${t("actions")}` : input.finalStep.detail,
+      status: input.finalStep.status,
+      count: completed,
+    };
+  }
+  return {
+    title: t("agentWorking"),
+    detail: "",
+    status: "running",
+    count: visibleStepCount(input.steps),
+  };
+}
+
+function visibleStepCount(steps: RunTraceStep[]): number {
+  return steps.filter((step) => step.kind !== "thinking").length;
+}
+
+function titleForStep(
+  kind: RunTraceStepKind,
+  fallback?: string,
+  activityStatus?: RunActivityPayload["status"],
+  activityKind?: RunActivityPayload["kind"],
+): string {
+  const fallbackText = normalizeText(fallback);
+  switch (kind) {
+    case "thinking":
+      return t("runTraceThinking");
+    case "read":
+      if (activityKind === "project_scan") {
+        return activityStatus === "succeeded" ? t("activityInspectedProject") : t("activityInspectingProject");
+      }
+      return activityStatus === "succeeded" ? t("activityReadFiles") : t("activityReadingFiles");
+    case "search":
+      return activityStatus === "succeeded" ? t("activitySearchedCode") : t("activitySearchingCode");
+    case "web":
+      return webTitle(fallbackText, activityStatus, activityKind);
+    case "edit":
+    case "write":
+      if (activityStatus === "failed") return t("activityFileEditFailed");
+      return activityStatus === "succeeded" ? t("activityEditedFiles") : t("activityEditingFiles");
+    case "command":
+      if (activityStatus === "failed") return t("activityCommandFailed");
+      return activityStatus === "succeeded" ? t("activityCommandCompleted") : t("activityRunningCommand");
+    case "verify":
+      return activityStatus === "failed"
+        ? t("failedVerification")
+        : activityStatus === "succeeded"
+          ? t("passedVerification")
+          : t("activityVerifying");
+    case "permission":
+      if (activityStatus === "succeeded") return t("activityPermissionApproved");
+      if (activityStatus === "failed") return t("activityPermissionDenied");
+      return t("activityWaitingPermission");
+    case "checkpoint":
+      return t("activityCheckpointCreated");
+    case "final":
+      return t("activityFinalResponseReady");
+    case "error":
+      return t("runtimeError");
+  }
+}
+
+function webTitle(
+  fallbackText: string,
+  activityStatus?: RunActivityPayload["status"],
+  activityKind?: RunActivityPayload["kind"],
+): string {
+  const lowered = fallbackText.toLowerCase();
+  if (activityKind === "web_read" || lowered.includes("page") || lowered.includes("url")) {
+    return activityStatus === "succeeded" ? t("activityReadWebPage") : t("activityReadingWebPage");
+  }
+  return activityStatus === "succeeded" ? t("activitySearchedWeb") : t("activitySearchingWeb");
+}
+
+function actionsForStep(
+  kind: RunTraceStepKind,
+  permissionRequestId?: string,
+): RunTraceAction[] {
+  if (kind !== "permission" || !permissionRequestId) {
+    return [];
+  }
+  return [
+    { kind: "allow_once", label: t("allow") },
+    { kind: "allow_session", label: t("sessionAllow") },
+    { kind: "deny", label: t("deny") },
+  ];
+}
+
+function permissionTarget(event: RuntimeEvent): string {
+  const action = objectAt(event.payload, "action");
+  if (action) {
+    const command = valueAt(action, "command");
+    if (Array.isArray(command)) {
+      return command.filter((part): part is string => typeof part === "string").join(" ");
+    }
+    return firstNonEmptyString(
+      typeof command === "string" ? command : undefined,
+      stringAt(action, "path"),
+      stringAt(action, "target"),
+      stringAt(action, "kind"),
+      "",
+    )!;
+  }
+  return firstNonEmptyString(
+    stringAt(event.payload, "context.summary"),
+    stringAt(event.payload, "reason"),
+    "",
+  )!;
+}
+
+function latestRunEvents(events: RuntimeEvent[], activeRunId?: string): RuntimeEvent[] {
+  if (activeRunId) {
+    const scoped = events.filter((event) => {
+      const runId = eventRunId(event);
+      return runId === "__pending__" || runId === activeRunId;
+    });
+    if (scoped.length > 0) {
+      return scoped;
+    }
+  }
+  let start = 0;
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    if (events[index].type === "run_started") {
+      start = index;
+      break;
+    }
+  }
+  return events.slice(start);
+}
+
+function hasTerminalEvent(events: RuntimeEvent[]): boolean {
+  return events.some((event) => isTerminalRuntimeEvent(event) || isTerminalRunActivity(event));
+}
+
+function isTerminalRunActivity(event: RuntimeEvent): boolean {
+  if (event.type !== "run_activity") {
+    return false;
+  }
+  const payload = event.payload as Partial<RunActivityPayload>;
+  return (
+    (payload.kind === "final_response" || payload.kind === "error") &&
+    ["succeeded", "failed", "blocked", "cancelled"].includes(String(payload.status))
+  );
+}
+
+function terminalStatus(event: RuntimeEvent): RunTraceStepStatus {
+  if (event.type === "done") return "done";
+  if (event.type === "cancelled") return "cancelled";
+  if (event.type === "interrupted") return "failed";
+  return "failed";
+}
+
+function terminalTitle(event: RuntimeEvent): string {
+  if (event.type === "cancelled") return t("agentStopped");
+  if (event.type === "interrupted") return t("runtimeInterrupted");
+  return t("failed");
+}
+
+function terminalDetail(event: RuntimeEvent): string {
+  if (event.type === "done") {
+    return "";
+  }
+  return firstNonEmptyString(
+    stringAt(event.payload, "message.content"),
+    stringAt(event.payload, "message"),
+    stringAt(event.payload, "error"),
+    stringAt(event.payload, "envelope.message"),
+    "",
+  )!;
+}
+
+function stepSummaryDetail(step: RunTraceStep): string {
+  return firstNonEmptyString(step.target, step.detail, "")!;
+}
+
+function evidenceIds(event: RuntimeEvent, payloadIds?: string[]): string[] {
+  return uniqueStrings([
+    event.id,
+    ...(Array.isArray(payloadIds) ? payloadIds : []),
+  ].filter((id): id is string => typeof id === "string" && id.trim().length > 0));
+}
+
+function eventRunId(event: RuntimeEvent): string {
+  return firstNonEmptyString(
+    event.run_id,
+    stringAt(event.payload, "run_id"),
+    stringAt(event.payload, "runId"),
+    "__pending__",
+  )!;
+}
+
+function permissionEventId(event: RuntimeEvent): string | undefined {
+  return firstNonEmptyString(
+    stringAt(event.payload, "id"),
+    stringAt(event.payload, "request_id"),
+    stringAt(event.payload, "requestId"),
+    stringAt(event.payload, "permission_request_id"),
+  );
+}
+
+function normalizeText(value: unknown): string {
+  return typeof value === "string" ? value.trim() : "";
+}
+
+function publicStatusSummary(event: RuntimeEvent): string {
+  const detail = firstNonEmptyString(
+    stringAt(event.payload, "summary"),
+    stringAt(event.payload, "detail"),
+    stringAt(event.payload, "details.summary"),
+    "",
+  )!;
+  if (!detail || detail === "agent_status") {
+    return "";
+  }
+  if (/tool_call_id|stdout|stderr|payload|run id|sequence|reasoning_content/i.test(detail)) {
+    return "";
+  }
+  return detail.length > 600 ? `${detail.slice(0, 600)}...` : detail;
+}
+
+function uniqueStrings(values: string[]): string[] {
+  return [...new Set(values)];
+}
+
+function objectAt(source: unknown, path: string): Record<string, unknown> | undefined {
+  const value = valueAt(source, path);
+  return typeof value === "object" && value !== null
+    ? value as Record<string, unknown>
+    : undefined;
+}
+
+function stringAt(source: unknown, path: string): string | undefined {
+  const value = valueAt(source, path);
+  return typeof value === "string" && value.trim() ? value : undefined;
+}
+
+function valueAt(source: unknown, path: string): unknown {
+  return path.split(".").reduce<unknown>((value, key) => {
+    if (typeof value === "object" && value !== null && key in value) {
+      return (value as Record<string, unknown>)[key];
+    }
+    return undefined;
+  }, source);
+}
+
+function firstNonEmptyString(...values: Array<string | undefined>): string | undefined {
+  for (const value of values) {
+    const trimmed = value?.trim();
+    if (trimmed) {
+      return trimmed;
+    }
+  }
+  return undefined;
+}

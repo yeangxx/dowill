@@ -60,6 +60,21 @@ const catalog = {
     activityWaitingPermission: "等待权限确认",
     activityPermissionApproved: "已允许权限",
     activityPermissionDenied: "已拒绝权限",
+    runTraceThinking: "正在思考",
+    runTraceRead: "读取",
+    runTraceSearch: "搜索",
+    runTraceWeb: "网络",
+    runTraceEdit: "编辑",
+    runTraceWrite: "写入",
+    runTraceCommand: "命令",
+    runTraceVerify: "验证",
+    runTracePermission: "权限",
+    runTraceCheckpoint: "检查点",
+    runTraceFinal: "最终结果",
+    runTraceError: "错误",
+    runTraceApproveStep: "批准执行步骤",
+    runTraceApproveStepForSession: "批准本会话执行步骤",
+    runTraceRejectStep: "拒绝执行步骤",
     askOpenD: "询问 DoWill",
     auto: "自动",
     blocked: "等待审批",
@@ -570,6 +585,21 @@ const catalog = {
     activityWaitingPermission: "Waiting for approval",
     activityPermissionApproved: "Approval granted",
     activityPermissionDenied: "Approval denied",
+    runTraceThinking: "Thinking",
+    runTraceRead: "Read",
+    runTraceSearch: "Search",
+    runTraceWeb: "Web",
+    runTraceEdit: "Edit",
+    runTraceWrite: "Write",
+    runTraceCommand: "Command",
+    runTraceVerify: "Verify",
+    runTracePermission: "Permission",
+    runTraceCheckpoint: "Checkpoint",
+    runTraceFinal: "Final",
+    runTraceError: "Error",
+    runTraceApproveStep: "Approve trace step",
+    runTraceApproveStepForSession: "Approve trace step for session",
+    runTraceRejectStep: "Reject trace step",
     askOpenD: "Ask DoWill",
     auto: "Auto",
     blocked: "Blocked",
@@ -1063,8 +1093,7 @@ function resolveInitialLocale(): LocaleMode {
   if (stored === "zh-CN" || stored === "en-US") {
     return stored;
   }
-  const language = typeof navigator !== "undefined" ? navigator.language : "";
-  return language.toLowerCase().startsWith("zh") ? "zh-CN" : "en-US";
+  return "zh-CN";
 }
 
 export function persistLocale(locale: LocaleMode) {

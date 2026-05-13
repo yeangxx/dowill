@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it } from "vitest";
 import {
   deriveDebugTimeline,
   deriveAgentPhase,
@@ -14,6 +14,7 @@ import {
   mergeAssistantTurns,
   safeSummary,
 } from "../runView";
+import { persistLocale } from "../i18n";
 import type { LiveRunView, RuntimeEvent, SessionMessage } from "../types";
 
 function event(type: string, payload: Record<string, unknown>): RuntimeEvent {
@@ -23,6 +24,11 @@ function event(type: string, payload: Record<string, unknown>): RuntimeEvent {
 function sequencedEvent(sequence: number, type: string, payload: Record<string, unknown>): RuntimeEvent {
   return { type, sequence, timestamp: "2026-05-01T00:00:00Z", payload };
 }
+
+beforeEach(() => {
+  localStorage.clear();
+  persistLocale("en-US");
+});
 
 describe("run view derivation", () => {
   it("derives idle, running, blocked, failed, cancelled, complete, and unknown-event states", () => {

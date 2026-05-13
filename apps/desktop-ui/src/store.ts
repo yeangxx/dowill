@@ -1,4 +1,5 @@
 import { t } from "./i18n";
+import { streamingTextLooksLikeFinalAnswer } from "./streamingText";
 import { formatError } from "./views";
 import type {
   AuthorizationLevel,
@@ -130,7 +131,12 @@ export type WorkbenchAction =
     }
   | { type: "append_streaming_text"; sessionId?: string; runId?: string; text: string }
   | { type: "set_run_active"; sessionId?: string; active: boolean }
-  | { type: "clear_transient_run_state"; sessionId?: string }
+  | {
+      type: "clear_transient_run_state";
+      sessionId?: string;
+      preserveStreamingText?: boolean;
+      commitStreamingText?: boolean;
+    }
   | { type: "local_run_submitted"; sessionId: string; message: string };
 
 export function createInitialState(theme = getInitialTheme()): WorkbenchState {
@@ -321,9 +327,10 @@ function workspaceFromSnapshot(
   );
   return {
     ...existing,
-    messages: snapshot.messages,
+    messages: mergeSnapshotMessages(existing.messages, snapshot.messages),
     checkpoints: snapshot.checkpoints,
     timeline,
+    activeRunId: latestRuntimeRunId(timeline) ?? existing.activeRunId,
     plan: snapshot.plan,
     pendingPermission: findUnresolvedPermission(
       timeline,
@@ -702,9 +709,16 @@ export function workbenchReducer(
     }
     case "clear_transient_run_state": {
       const sessionId = normalizeSessionId(state, action.sessionId);
+      const workspace = ensureWorkspace(state, sessionId);
       return assignWorkspace(state, sessionId, {
-        ...ensureWorkspace(state, sessionId),
-        streamingText: "",
+        ...workspace,
+        messages: action.commitStreamingText
+          ? upsertLocalPartialAssistantMessage(
+              workspace.messages,
+              workspace.streamingText,
+            )
+          : workspace.messages,
+        streamingText: action.preserveStreamingText ? workspace.streamingText : "",
         pendingAssistantDraft: "",
         runActive: false,
         submittedMessage: undefined,
@@ -713,14 +727,19 @@ export function workbenchReducer(
     case "local_run_submitted": {
       const submitted = localAgentStatusEvent(action.sessionId, action.message);
       const submittedMessage = localSubmittedMessage(action.message);
-      return assignWorkspace(state, action.sessionId, {
-        ...ensureWorkspace(state, action.sessionId),
-        messages: upsertSubmittedUserMessage(
-          ensureWorkspace(state, action.sessionId).messages,
-          submittedMessage,
+      const workspace = ensureWorkspace(state, action.sessionId);
+      const messages = upsertSubmittedUserMessage(
+        upsertLocalPartialAssistantMessage(
+          workspace.messages,
+          workspace.streamingText,
         ),
+        submittedMessage,
+      );
+      return assignWorkspace(state, action.sessionId, {
+        ...workspace,
+        messages,
         timeline: [
-          ...ensureWorkspace(state, action.sessionId).timeline.filter(
+          ...workspace.timeline.filter(
             (event) =>
               !(
                 event.type === "agent_status" &&
@@ -1090,6 +1109,16 @@ function runActivityTerminalStatus(
   return undefined;
 }
 
+function latestRuntimeRunId(events: RuntimeEvent[]): string | undefined {
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const runId = runtimeEventRunId(events[index]);
+    if (runId) {
+      return runId;
+    }
+  }
+  return undefined;
+}
+
 function runtimeEventRunId(event: RuntimeEvent) {
   const payload = event.payload as { run_id?: string; runId?: string };
   return event.run_id ?? payload.run_id ?? payload.runId;
@@ -1098,6 +1127,75 @@ function runtimeEventRunId(event: RuntimeEvent) {
 function messageContentFromPayload(payload: RuntimeEvent["payload"]) {
   const message = (payload as { message?: { content?: unknown } }).message;
   return typeof message?.content === "string" ? message.content : "";
+}
+
+const localPartialAssistantToolCallId = "__opend_local_partial_assistant__";
+
+function localPartialAssistantMessage(text: string): SessionMessage | undefined {
+  const content = text.trim();
+  if (!content || !streamingTextLooksLikeFinalAnswer(content)) return undefined;
+  return {
+    role: "assistant",
+    content,
+    timestamp: new Date().toISOString(),
+    tool_calls: 0,
+    tool_call_id: localPartialAssistantToolCallId,
+  };
+}
+
+function upsertLocalPartialAssistantMessage(
+  messages: SessionMessage[],
+  text: string,
+): SessionMessage[] {
+  const message = localPartialAssistantMessage(text);
+  if (!message) return messages;
+  if (messages.some((item) => messagesAreEquivalent(item, message))) {
+    return messages;
+  }
+  return [...messages, message];
+}
+
+function mergeSnapshotMessages(
+  existing: SessionMessage[],
+  snapshot: SessionMessage[],
+): SessionMessage[] {
+  const merged = [...snapshot];
+  existing.forEach((message, index) => {
+    if (!isLocalPartialAssistantMessage(message)) {
+      return;
+    }
+    if (!merged.some((item) => messagesAreEquivalent(item, message))) {
+      const nextSnapshotMessage = existing
+        .slice(index + 1)
+        .find((item) =>
+          snapshot.some((snapshotMessage) =>
+            messagesAreEquivalent(snapshotMessage, item),
+          ),
+        );
+      const insertIndex = nextSnapshotMessage
+        ? merged.findIndex((item) =>
+            messagesAreEquivalent(item, nextSnapshotMessage),
+          )
+        : -1;
+      if (insertIndex >= 0) {
+        merged.splice(insertIndex, 0, message);
+      } else {
+        merged.push(message);
+      }
+    }
+  });
+  return merged;
+}
+
+function isLocalPartialAssistantMessage(message: SessionMessage) {
+  return message.tool_call_id === localPartialAssistantToolCallId;
+}
+
+function messagesAreEquivalent(left: SessionMessage, right: SessionMessage) {
+  return (
+    left.role === right.role &&
+    left.content.trim() === right.content.trim()
+  );
 }
 
 export function applyRuntimeEvent(
@@ -1150,7 +1248,6 @@ export function applyRuntimeEvent(
   }
   if (event.type === "interrupted") {
     next.pendingPermission = undefined;
-    next.streamingText = "";
     next.pendingAssistantDraft = "";
     next.runActive = false;
     next.submittedMessage = undefined;
@@ -1170,7 +1267,6 @@ export function applyRuntimeEvent(
     next.error = "";
     next.errorDiagnostic = undefined;
     next.pendingPermission = undefined;
-    next.streamingText = "";
     next.pendingAssistantDraft = "";
     next.runActive = false;
     next.submittedMessage = undefined;
@@ -1208,7 +1304,6 @@ export function applyRuntimeEvent(
   }
   if (event.type === "error") {
     next.pendingPermission = undefined;
-    next.streamingText = "";
     next.pendingAssistantDraft = "";
     next.runActive = false;
     next.submittedMessage = undefined;

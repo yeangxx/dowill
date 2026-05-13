@@ -1,0 +1,428 @@
+import { describe, expect, it } from "vitest";
+import {
+  buildRuntimeProjection,
+  selectRunTraceView,
+} from "../features/chat-runtime";
+import { persistLocale, t } from "../i18n";
+import type { RuntimeEvent } from "../types";
+
+function event(
+  sequence: number,
+  type: string,
+  payload: Record<string, unknown>,
+): RuntimeEvent {
+  return {
+    id: `event-${sequence}`,
+    run_id: "run-1",
+    session_id: "session-1",
+    sequence,
+    timestamp: `2026-05-01T00:00:${String(sequence).padStart(2, "0")}Z`,
+    type,
+    payload,
+  };
+}
+
+function trace(events: RuntimeEvent[], runActive = false) {
+  return selectRunTraceView(buildRuntimeProjection(events), {
+    runActive,
+    activeRunId: "run-1",
+    authorizationLevel: "strict",
+  });
+}
+
+describe("runtime trace projection", () => {
+  it("projects plain text completion without treating text_delta as a step", () => {
+    const view = trace([
+      event(1, "run_started", { input: "hello" }),
+      event(2, "text_delta", { text: "final answer" }),
+      event(3, "assistant_message_completed", {
+        message: { content: "final answer" },
+      }),
+      event(4, "done", { message: { content: "final answer" } }),
+      event(5, "run_activity", {
+        activity_id: "run:run-1:final",
+        kind: "final_response",
+        status: "succeeded",
+        title: "Final response ready",
+        visibility: "summary",
+        evidence_event_ids: ["event-4"],
+      }),
+    ]);
+
+    expect(view.steps.map((step) => step.kind)).toEqual([]);
+    expect(view.finalStep).toMatchObject({ kind: "final", status: "done" });
+    expect(view.debugEvents.map((debug) => debug.type)).not.toContain("text_delta");
+  });
+
+  it("projects read_file from run_activity and keeps tool lifecycle as evidence", () => {
+    const view = trace([
+      event(1, "run_started", { input: "inspect event protocol" }),
+      event(2, "run_activity", {
+        activity_id: "tool:read-1",
+        kind: "file_read",
+        status: "running",
+        title: "Reading file",
+        target: "crates/opend-protocol/src/event.rs",
+        visibility: "user",
+        evidence_event_ids: ["event-3"],
+        tool_call_id: "read-1",
+      }),
+      event(3, "tool_call_start", {
+        tool_call: {
+          id: "read-1",
+          name: "read_file",
+          arguments: { path: "crates/opend-protocol/src/event.rs" },
+        },
+      }),
+      event(4, "tool_result", {
+        tool_call_id: "read-1",
+        result: { success: true, output: "raw file contents" },
+      }),
+      event(5, "run_activity", {
+        activity_id: "tool:read-1",
+        kind: "file_read",
+        status: "succeeded",
+        title: "Read file",
+        target: "crates/opend-protocol/src/event.rs",
+        visibility: "user",
+        evidence_event_ids: ["event-4"],
+        tool_call_id: "read-1",
+      }),
+    ]);
+
+    expect(view.steps).toHaveLength(1);
+    expect(view.steps[0]).toMatchObject({
+      kind: "read",
+      status: "done",
+      target: "crates/opend-protocol/src/event.rs",
+      toolCallId: "read-1",
+    });
+    expect(view.steps[0].eventIds).toEqual(["event-2", "event-3", "event-5", "event-4"]);
+  });
+
+  it("projects file edit, file change, checkpoint, and final as stable rows", () => {
+    const view = trace([
+      event(1, "run_started", { input: "edit UI" }),
+      event(2, "run_activity", {
+        activity_id: "tool:edit-1",
+        kind: "file_edit",
+        status: "running",
+        title: "Editing file",
+        target: "apps/desktop-ui/src/App.tsx",
+        detail: "applying patch",
+        visibility: "user",
+        tool_call_id: "edit-1",
+      }),
+      event(3, "tool_result", {
+        tool_call_id: "edit-1",
+        result: {
+          success: true,
+          file_changes: [{ path: "apps/desktop-ui/src/App.tsx" }],
+        },
+      }),
+      event(4, "run_activity", {
+        activity_id: "tool:edit-1",
+        kind: "file_edit",
+        status: "succeeded",
+        title: "Edited file",
+        target: "apps/desktop-ui/src/App.tsx",
+        detail: "1 file changed",
+        visibility: "user",
+        tool_call_id: "edit-1",
+      }),
+      event(5, "file_change", {
+        change: { path: "apps/desktop-ui/src/App.tsx" },
+      }),
+      event(6, "run_activity", {
+        activity_id: "checkpoint:cp-1",
+        kind: "checkpoint",
+        status: "succeeded",
+        title: "Checkpoint created",
+        target: "mutation committed",
+        visibility: "summary",
+      }),
+      event(7, "done", { message: { content: "done" } }),
+    ]);
+
+    expect(view.steps.map((step) => step.kind)).toEqual(["edit", "checkpoint"]);
+    expect(view.steps[0]).toMatchObject({
+      status: "done",
+      target: "apps/desktop-ui/src/App.tsx",
+    });
+    expect(view.finalStep?.kind).toBe("final");
+  });
+
+  it("localizes run activity titles instead of reusing backend English labels", () => {
+    persistLocale("zh-CN");
+    const view = trace([
+      event(1, "run_started", { input: "inspect project" }),
+      event(2, "run_activity", {
+        activity_id: "tool:scan-1",
+        kind: "project_scan",
+        status: "running",
+        title: "Inspecting project",
+        target: "apps/desktop-ui/src",
+        visibility: "user",
+      }),
+      event(3, "run_activity", {
+        activity_id: "tool:cmd-1",
+        kind: "command",
+        status: "failed",
+        title: "Command failed",
+        target: "npm run test",
+        detail: "exit code 1",
+        visibility: "user",
+      }),
+      event(4, "run_activity", {
+        activity_id: "tool:perm-1",
+        kind: "permission",
+        status: "blocked",
+        title: "Waiting for permission",
+        target: "src/main.rs",
+        visibility: "user",
+        permission_request_id: "perm-1",
+      }),
+    ]);
+
+    expect(view.steps.find((step) => step.id === "tool:scan-1")?.title).toBe(t("activityInspectingProject"));
+    expect(view.steps.find((step) => step.id === "tool:cmd-1")?.title).toBe(t("activityCommandFailed"));
+    expect(view.permissions.find((step) => step.id === "tool:perm-1")?.title).toBe(t("activityWaitingPermission"));
+  });
+
+  it("projects failed commands onto the command row instead of tool_call_completed", () => {
+    const view = trace([
+      event(1, "run_started", { input: "run tests" }),
+      event(2, "tool_call_completed", {
+        tool_call_info: {
+          id: "cmd-1",
+          name: "run_command",
+          arguments: "{\"command\":\"cargo test\"}",
+        },
+      }),
+      event(3, "run_activity", {
+        activity_id: "tool:cmd-1",
+        kind: "command",
+        status: "running",
+        title: "Running command",
+        target: "cargo test",
+        visibility: "user",
+        tool_call_id: "cmd-1",
+      }),
+      event(4, "tool_result", {
+        tool_call_id: "cmd-1",
+        result: {
+          success: false,
+          command: { command: "cargo test", exit_code: 101 },
+          error: "tests failed",
+        },
+      }),
+      event(5, "run_activity", {
+        activity_id: "tool:cmd-1",
+        kind: "command",
+        status: "failed",
+        title: "Command failed",
+        target: "cargo test",
+        detail: "exit code 101",
+        visibility: "user",
+        tool_call_id: "cmd-1",
+      }),
+    ]);
+
+    expect(view.steps.map((step) => step.kind)).toEqual(["command"]);
+    expect(view.steps[0]).toMatchObject({
+      status: "failed",
+      target: "cargo test",
+    });
+  });
+
+  it("projects manual permission allow and deny without showing full-auth audit noise", () => {
+    const events = [
+      event(1, "run_started", { input: "write file" }),
+      event(2, "permission_request", {
+        id: "perm-1",
+        action: { kind: "write", path: "src/main.rs" },
+        risk: "write",
+        reason: "Apply generated patch",
+      }),
+      event(3, "permission_resolved", {
+        request_id: "perm-1",
+        decision: "allow",
+        record: { reason: "approved for this session" },
+      }),
+      event(4, "permission_request", {
+        id: "perm-2",
+        action: { kind: "command", command: ["cargo", "test"] },
+        risk: "execute",
+        reason: "Run verification",
+      }),
+      event(5, "permission_resolved", {
+        request_id: "perm-2",
+        decision: "deny",
+        record: { reason: "not now" },
+      }),
+    ];
+
+    const strict = trace(events);
+    expect(strict.permissions).toMatchObject([
+      { kind: "permission", status: "done", target: "src/main.rs" },
+      { kind: "permission", status: "failed", target: "cargo test" },
+    ]);
+
+    const full = selectRunTraceView(buildRuntimeProjection(events), {
+      runActive: false,
+      activeRunId: "run-1",
+      authorizationLevel: "full",
+    });
+    expect(full.permissions).toEqual([]);
+  });
+
+  it("adds a single thinking step only while the latest run is active and idle", () => {
+    const active = trace([event(1, "run_started", { input: "think" })], true);
+    expect(active.steps).toMatchObject([{ kind: "thinking", status: "running" }]);
+
+    const done = trace([
+      event(1, "run_started", { input: "think" }),
+      event(2, "done", { message: { content: "done" } }),
+    ], true);
+    expect(done.steps.some((step) => step.kind === "thinking")).toBe(false);
+  });
+
+  it("shows public progress narration as a thinking step without using assistant text deltas", () => {
+    const view = trace([
+      event(1, "run_started", { input: "analyze project" }),
+      event(2, "agent_status", {
+        phase: "progress_narration",
+        summary: "I will inspect the project structure before editing.",
+        recoverable: true,
+        source: "runtime",
+      }),
+      event(3, "text_delta", {
+        text: "I will inspect the project structure before editing.",
+      }),
+      event(4, "run_activity", {
+        activity_id: "tool:read-1",
+        kind: "file_read",
+        status: "succeeded",
+        title: "Read file",
+        target: "README.md",
+        visibility: "user",
+        tool_call_id: "read-1",
+      }),
+    ], true);
+
+    expect(view.steps.map((step) => step.kind)).toEqual(["thinking", "read"]);
+    expect(view.steps[0]).toMatchObject({
+      kind: "thinking",
+      status: "done",
+      title: "I will inspect the project structure before editing.",
+      detail: "",
+    });
+    expect(view.debugEvents.map((debug) => debug.type)).not.toContain("text_delta");
+  });
+
+  it("keeps public progress narrations as separate natural-language trace rows", () => {
+    const view = trace([
+      event(1, "run_started", { input: "update UI" }),
+      event(2, "agent_status", {
+        phase: "progress_narration",
+        summary: "I have confirmed the trace structure, next I will inspect the UI styles.",
+        recoverable: true,
+        source: "runtime",
+      }),
+      event(3, "run_activity", {
+        activity_id: "tool:read-1",
+        kind: "file_read",
+        status: "succeeded",
+        title: "Read file",
+        target: "apps/desktop-ui/src/styles/chat.css",
+        visibility: "user",
+        tool_call_id: "read-1",
+      }),
+      event(4, "agent_status", {
+        phase: "progress_narration",
+        summary: "I found the row layout issue, next I will patch the grid columns.",
+        recoverable: true,
+        source: "runtime",
+      }),
+      event(5, "run_activity", {
+        activity_id: "tool:edit-1",
+        kind: "file_edit",
+        status: "running",
+        title: "Editing file",
+        target: "apps/desktop-ui/src/styles/chat.css",
+        visibility: "user",
+        tool_call_id: "edit-1",
+      }),
+    ], true);
+
+    expect(view.steps.map((step) => step.kind)).toEqual(["thinking", "read", "thinking", "edit"]);
+    expect(view.steps[0]).toMatchObject({
+      status: "done",
+      title: "I have confirmed the trace structure, next I will inspect the UI styles.",
+    });
+    expect(view.steps[2]).toMatchObject({
+      status: "done",
+      title: "I found the row layout issue, next I will patch the grid columns.",
+    });
+  });
+
+  it("synthesizes a natural-language progress row for active tool work without model narration", () => {
+    persistLocale("zh-CN");
+    const view = trace([
+      event(1, "run_started", { input: "fix overlap" }),
+      event(2, "run_activity", {
+        activity_id: "tool:edit-1",
+        kind: "file_edit",
+        status: "running",
+        title: "Editing file",
+        target: "apps/desktop-ui/src/styles/chat.css",
+        visibility: "user",
+        tool_call_id: "edit-1",
+      }),
+    ], true);
+
+    expect(view.steps.map((step) => step.kind)).toEqual(["thinking", "edit"]);
+    expect(view.steps[0]).toMatchObject({
+      status: "done",
+      title: "我正在修改 apps/desktop-ui/src/styles/chat.css，接下来会检查改动并做必要验证。",
+    });
+    expect(view.steps[1]).toMatchObject({
+      kind: "edit",
+      target: "apps/desktop-ui/src/styles/chat.css",
+    });
+  });
+
+  it("keeps synthesized progress narration stable when the tool finishes", () => {
+    persistLocale("zh-CN");
+    const view = trace([
+      event(1, "run_started", { input: "read files" }),
+      event(2, "run_activity", {
+        activity_id: "tool:read-1",
+        kind: "file_read",
+        status: "running",
+        title: "Reading file",
+        target: "README.md",
+        visibility: "user",
+        tool_call_id: "read-1",
+      }),
+      event(3, "run_activity", {
+        activity_id: "tool:read-1",
+        kind: "file_read",
+        status: "succeeded",
+        title: "Read file",
+        target: "README.md",
+        visibility: "user",
+        tool_call_id: "read-1",
+      }),
+    ], true);
+
+    expect(view.steps.map((step) => step.kind)).toEqual(["thinking", "read"]);
+    expect(view.steps[0]).toMatchObject({
+      title: "我正在查看 README.md，接下来会根据内容继续定位相关实现。",
+    });
+    expect(view.steps[1]).toMatchObject({
+      status: "done",
+      title: t("activityReadFiles"),
+    });
+  });
+});

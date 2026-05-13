@@ -35,7 +35,8 @@ use opend_protocol::{
     MutationApplyRequest, MutationApplyResult, MutationOperation, MutationPreview,
     PermissionDecision, PermissionLevel, PermissionMode, PermissionRequest,
     PermissionResolvedPayload, PermissionRisk, PermissionRule, PermissionRuleScope, RequestId,
-    RunId, RuntimeEvent, RuntimeEventType, SessionId, SessionQuery, TaskPlan, TaskPlanStatus,
+    RunActivityKind, RunActivityPayload, RunActivityStatus, RunActivityVisibility, RunId,
+    RuntimeEvent, RuntimeEventType, SessionId, SessionQuery, TaskPlan, TaskPlanStatus,
     TaskPlanStep, ToolDefinition,
 };
 use opend_session::{
@@ -2612,15 +2613,30 @@ impl DesktopState {
                     Some(details.clone()),
                 )
                 .await?;
+                let error_event = self
+                    .emit_runtime_event(
+                        &binding.session_store,
+                        &run_id,
+                        &session_id,
+                        sequence,
+                        EventPayload::Error(ErrorPayload {
+                            error: details.clone(),
+                            envelope: Some(ErrorEnvelope::new(ErrorCode::Runtime, details.clone())),
+                        }),
+                    )
+                    .await?;
                 self.emit_runtime_event(
                     &binding.session_store,
                     &run_id,
                     &session_id,
                     sequence,
-                    EventPayload::Error(ErrorPayload {
-                        error: details.clone(),
-                        envelope: Some(ErrorEnvelope::new(ErrorCode::Runtime, details)),
-                    }),
+                    EventPayload::RunActivity(error_activity_payload(
+                        &run_id,
+                        RunActivityStatus::Failed,
+                        "Run failed",
+                        &details,
+                        vec![error_event.id.clone()],
+                    )),
                 )
                 .await?;
                 Err(error)
@@ -3026,14 +3042,13 @@ impl DesktopState {
         session_id: &SessionId,
         sequence: &mut u64,
         payload: EventPayload,
-    ) -> Result<()> {
+    ) -> Result<RuntimeEvent> {
         let pipeline = crate::runtime::RuntimeEventPipeline::new(
             session_store.clone(),
             self.inner.events.clone(),
             redacted_event,
         );
-        pipeline.emit(run_id, session_id, sequence, payload).await?;
-        Ok(())
+        pipeline.emit(run_id, session_id, sequence, payload).await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3068,7 +3083,8 @@ impl DesktopState {
                 details,
             }),
         )
-        .await
+        .await?;
+        Ok(())
     }
 
     fn set_active_run_phase(
@@ -3800,17 +3816,35 @@ async fn publish_runtime_error_fallback(
         })
         .unwrap_or_else(|_| (RunId::new(), 0));
     let message = error.to_string();
+    let mut sequence = sequence;
+    let run_id_for_activity = run_id.clone();
+    let session_id_for_activity = session_id.clone();
     let event = redacted_event(RuntimeEvent::new(
-        run_id,
-        session_id,
+        run_id.clone(),
+        session_id.clone(),
         sequence,
         EventPayload::Error(ErrorPayload {
             error: message.clone(),
             envelope: Some(ErrorEnvelope::new(runtime_error_code(&error), message)),
         }),
     ));
+    sequence += 1;
     session_store.append_event(event.clone()).await?;
-    events.publish(event).await
+    events.publish(event.clone()).await?;
+    let activity = redacted_event(RuntimeEvent::new(
+        run_id_for_activity.clone(),
+        session_id_for_activity.clone(),
+        sequence,
+        EventPayload::RunActivity(error_activity_payload(
+            &run_id_for_activity,
+            RunActivityStatus::Failed,
+            "Run failed",
+            &event_error_detail(&event),
+            vec![event.id.clone()],
+        )),
+    ));
+    session_store.append_event(activity.clone()).await?;
+    events.publish(activity).await
 }
 
 fn latest_run_state(
@@ -3992,9 +4026,11 @@ async fn publish_runtime_panic_fallback(
     session_store.append_event(status.clone()).await?;
     events.publish(status).await?;
     sequence += 1;
+    let run_id_for_activity = run_id.clone();
+    let session_id_for_activity = session_id.clone();
     let error = redacted_event(RuntimeEvent::new(
-        run_id,
-        session_id,
+        run_id.clone(),
+        session_id.clone(),
         sequence,
         EventPayload::Error(ErrorPayload {
             error: message.clone(),
@@ -4002,7 +4038,62 @@ async fn publish_runtime_panic_fallback(
         }),
     ));
     session_store.append_event(error.clone()).await?;
-    events.publish(error).await
+    events.publish(error.clone()).await?;
+    sequence += 1;
+    let activity = redacted_event(RuntimeEvent::new(
+        run_id_for_activity.clone(),
+        session_id_for_activity.clone(),
+        sequence,
+        EventPayload::RunActivity(error_activity_payload(
+            &run_id_for_activity,
+            RunActivityStatus::Failed,
+            "Run failed",
+            &event_error_detail(&error),
+            vec![error.id.clone()],
+        )),
+    ));
+    session_store.append_event(activity.clone()).await?;
+    events.publish(activity).await
+}
+
+fn error_activity_payload(
+    run_id: &RunId,
+    status: RunActivityStatus,
+    title: &str,
+    detail: &str,
+    evidence_event_ids: Vec<opend_protocol::EventId>,
+) -> RunActivityPayload {
+    RunActivityPayload {
+        activity_id: format!("run:{}:terminal", run_id.as_str()),
+        kind: RunActivityKind::Error,
+        status,
+        title: title.to_owned(),
+        detail: Some(trim_runtime_activity_detail(detail)),
+        target: None,
+        visibility: RunActivityVisibility::Summary,
+        evidence_event_ids,
+        tool_call_id: None,
+        permission_request_id: None,
+        duration_ms: None,
+        diagnostics: None,
+    }
+}
+
+fn event_error_detail(event: &RuntimeEvent) -> String {
+    match &event.payload {
+        EventPayload::Error(payload) => payload.error.clone(),
+        _ => "runtime failed".to_owned(),
+    }
+}
+
+fn trim_runtime_activity_detail(detail: &str) -> String {
+    const MAX_CHARS: usize = 120;
+    if detail.chars().count() <= MAX_CHARS {
+        return detail.to_owned();
+    }
+    let mut output = detail.chars().take(MAX_CHARS).collect::<String>();
+    output.push_str("...");
+    output
 }
 
 fn clear_completed_run_cancel(
@@ -6265,15 +6356,23 @@ mod tests {
             })
             .unwrap()
             .events;
-        let event = events.last().expect("fallback event");
-        assert!(matches!(event.payload, EventPayload::Error(_)));
-        if let EventPayload::Error(payload) = &event.payload {
+        assert_eq!(events.len(), 2);
+        let error_event = &events[0];
+        assert!(matches!(error_event.payload, EventPayload::Error(_)));
+        if let EventPayload::Error(payload) = &error_event.payload {
             assert_eq!(
                 payload.envelope.as_ref().map(|envelope| envelope.code),
                 Some(ErrorCode::Model)
             );
             assert!(payload.error.contains("provider unavailable"));
         }
+        assert!(matches!(
+            &events[1].payload,
+            EventPayload::RunActivity(payload)
+                if payload.kind == RunActivityKind::Error
+                    && payload.status == RunActivityStatus::Failed
+                    && payload.evidence_event_ids == vec![error_event.id.clone()]
+        ));
     }
 
     #[tokio::test]
@@ -6389,7 +6488,7 @@ mod tests {
             })
             .unwrap()
             .events;
-        assert_eq!(events.len(), 3);
+        assert_eq!(events.len(), 4);
         assert!(matches!(
             &events[1].payload,
             EventPayload::AgentStatus(payload)
@@ -6398,6 +6497,13 @@ mod tests {
                     && payload.recoverable
         ));
         assert!(matches!(&events[2].payload, EventPayload::Error(_)));
+        assert!(matches!(
+            &events[3].payload,
+            EventPayload::RunActivity(payload)
+                if payload.kind == RunActivityKind::Error
+                    && payload.status == RunActivityStatus::Failed
+                    && payload.evidence_event_ids == vec![events[2].id.clone()]
+        ));
     }
 
     #[tokio::test]

@@ -155,8 +155,7 @@ export function App({ api = defaultApi, listenRuntimeEvent }: AppProps) {
     visiblePlan,
     visibleTimelineItems,
     visibleUserActivityView,
-    visibleLiveRunView,
-    runtimeProjection,
+    visibleRunTraceView,
     visibleRuntimeDiagnostics,
     currentRunInProgress,
     visiblePendingPermission,
@@ -350,7 +349,7 @@ export function App({ api = defaultApi, listenRuntimeEvent }: AppProps) {
               verification={visibleRunView.verification}
               timelineItems={visibleTimelineItems}
               userActivityView={visibleUserActivityView}
-              liveRunView={visibleLiveRunView}
+              runTraceView={visibleRunTraceView}
               runInProgress={currentRunInProgress}
               composerValue={composerValue}
               busy={interactionBusy}
@@ -368,9 +367,10 @@ export function App({ api = defaultApi, listenRuntimeEvent }: AppProps) {
               chatScrollRef={chatScrollRef}
               onChatScroll={handleChatScroll}
               streamingText={streamingText}
-              runtimeProjection={runtimeProjection}
               runtimeDiagnostics={visibleRuntimeDiagnostics}
-              authorizationLevel={authorizationDraft}
+              onRunTracePermissionAction={(requestId, allow, alwaysAllowSession) =>
+                void respondPermission(allow, alwaysAllowSession, requestId)
+              }
             />
           ) : (
             <div className="cockpit-workspace">{workspaceContent}</div>

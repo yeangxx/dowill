@@ -1003,6 +1003,23 @@
     padding: 0;
 }
 
+.run-streaming-answer {
+    margin-top: 14px;
+    padding-top: 12px;
+    border-top: 1px solid color-mix(in srgb, var(--border) 68%, transparent);
+}
+
+.run-progress-streaming {
+    box-sizing: border-box;
+    min-width: 0;
+    padding: 8px 10px 8px 14px;
+    border-left: 2px solid color-mix(in srgb, var(--accent) 58%, var(--border));
+    color: var(--text);
+    font-size: 13px;
+    line-height: 1.55;
+    overflow-wrap: anywhere;
+}
+
 .running-progress-main,
 .running-operation-summary,
 .run-live-summary,
@@ -1165,8 +1182,10 @@
 .run-live-main-summary[open] > .running-operation-list,
 .run-live-main-summary[open] > .running-presentation-list {
     opacity: 1;
-    max-height: min(360px, 42vh);
+    scroll-behavior: smooth;
+    max-height: min(560px, 62vh);
     margin-top: 6px;
+    overflow-y: auto;
     transform: translateY(0);
 }
 
@@ -1175,9 +1194,14 @@
     gap: 10px;
 }
 
+.run-trace-list {
+    box-sizing: border-box;
+    padding-right: 8px;
+}
+
 .running-presentation-group {
     display: grid;
-    gap: 6px;
+    gap: 8px;
 }
 
 .running-presentation-group-label {
@@ -1251,6 +1275,7 @@
 @media (prefers-reduced-motion: reduce) {
     .running-progress-inline.is-active .run-live-main-summary > summary::after,
     .running-progress-inline.is-active .running-progress-main-streaming::after,
+    .running-progress-inline.is-active .running-operation-row,
     .run-summary-avatar.is-breathing {
         animation: none;
     }
@@ -1282,11 +1307,22 @@
     grid-template-columns: 8px minmax(0, 1fr) auto;
     align-items: start;
     column-gap: 9px;
-    min-height: 0;
-    padding: 6px 0;
+    row-gap: 4px;
+    min-height: 28px;
+    padding: 9px 0;
     color: var(--muted);
     font-size: 11px;
     line-height: 1.36;
+}
+
+.running-progress-inline.is-active .running-operation-row {
+    animation: running-operation-enter 180ms var(--ease-standard) both;
+}
+
+.run-trace-list .running-operation-list {
+    gap: 3px;
+    max-height: none;
+    overflow: visible;
 }
 
 .running-operation-row::before {
@@ -1337,33 +1373,42 @@
 .running-operation-text {
     display: grid;
     gap: 1px;
+    grid-column: 2;
+    grid-row: 1;
     min-width: 0;
+    max-width: 100%;
 }
 
 .running-operation-text strong {
+    display: block;
     min-width: 0;
-    overflow: hidden;
     color: var(--text);
     font-size: 11px;
     font-weight: 600;
     line-height: 1.3;
+    overflow: hidden;
+    overflow-wrap: anywhere;
     text-overflow: ellipsis;
-    white-space: nowrap;
 }
 
 .running-operation-text small {
+    display: block;
     min-width: 0;
-    overflow: hidden;
+    max-width: 100%;
     color: var(--muted);
     font-size: 10px;
-    line-height: 1.3;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+    line-height: 1.42;
+    white-space: normal;
+    word-break: break-word;
+    overflow-wrap: anywhere;
     opacity: 0.92;
 }
 
 .running-operation-badge {
     justify-self: end;
+    align-self: start;
+    grid-column: 3;
+    grid-row: 1;
     border-radius: var(--radius-full);
     background: var(--panel-muted);
     color: var(--muted);
@@ -1389,6 +1434,40 @@
 .running-operation-badge.cancelled {
     background: color-mix(in srgb, var(--danger) 12%, transparent);
     color: var(--danger);
+}
+
+.run-trace-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    grid-column: 2 / -1;
+    grid-row: 2;
+    justify-content: flex-start;
+    min-width: 0;
+}
+
+.run-trace-actions button {
+    min-height: 24px;
+    border: 1px solid color-mix(in srgb, var(--border-strong) 34%, var(--border));
+    border-radius: var(--radius-sm);
+    background: color-mix(in srgb, var(--panel) 86%, var(--panel-muted) 14%);
+    color: var(--text);
+    font-size: 10px;
+    font-weight: 600;
+    line-height: 1;
+    padding: 5px 8px;
+}
+
+@keyframes running-operation-enter {
+    from {
+        opacity: 0;
+        transform: translateY(5px);
+    }
+
+    to {
+        opacity: 1;
+        transform: translateY(0);
+    }
 }
 
 .chat-runtime-timeline {

@@ -21,6 +21,8 @@ import type {
 } from "../../../types";
 import { isTerminalRuntimeEvent } from "../domain/runtime-event";
 import type { RuntimeProjectionState } from "../domain/run-state";
+import type { RunTraceView } from "../domain/run-trace";
+import { selectRunTraceView } from "./run-trace-selectors";
 
 export interface RuntimeProjectionViewInput {
   messages: SessionMessage[];
@@ -39,6 +41,7 @@ export interface RuntimeProjectionView {
   debugTimeline: RunTimelineItem[];
   userActivityView: UserActivityView;
   liveRunView: LiveRunView;
+  runTraceView: RunTraceView;
   diagnostics?: RuntimeRunDiagnostics;
 }
 
@@ -132,6 +135,11 @@ export function selectRuntimeProjectionView(
     plan: input.plan,
     pendingPermission,
   });
+  const runTraceView = selectRunTraceView(state, {
+    authorizationLevel: input.authorizationLevel,
+    activeRunId: input.activeRunId ?? state.draft.activeRunId,
+    runActive: input.runActive ?? state.draft.streaming,
+  });
 
   return {
     pendingPermission,
@@ -140,6 +148,7 @@ export function selectRuntimeProjectionView(
     debugTimeline,
     userActivityView,
     liveRunView,
+    runTraceView,
     diagnostics: selectRunDiagnostics(state, {
       pendingPermission,
       liveRunView,

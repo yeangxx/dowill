@@ -15,6 +15,9 @@ import type {
   DynamicToolSettingsSnapshot,
   RunCapabilitySummary,
   ProviderSettingsSnapshot,
+  RunActivityKind,
+  RunActivityStatus,
+  RunActivityVisibility,
   RuntimeEvent,
 } from "../types";
 
@@ -317,9 +320,36 @@ function sequencedRuntimeEvent(
   };
 }
 
+function runActivity(
+  sequence: number,
+  payload: {
+    activity_id: string;
+    kind: RunActivityKind;
+    status: RunActivityStatus;
+    title: string;
+    target?: string;
+    detail?: string;
+    visibility?: RunActivityVisibility;
+    tool_call_id?: string;
+    permission_request_id?: string;
+    evidence_event_ids?: string[];
+  },
+): RuntimeEvent {
+  return {
+    ...sequencedRuntimeEvent(sequence, "run_activity", {
+      visibility: "user",
+      ...payload,
+    }),
+    id: `event-${sequence}`,
+    run_id: "run-1",
+    session_id: "session-1",
+  };
+}
+
 describe("App", () => {
   beforeEach(() => {
     localStorage.clear();
+    localStorage.setItem("opend.locale", "en-US");
     document.documentElement.lang = "en-US";
     document.documentElement.dataset.theme = "";
   });
@@ -1665,7 +1695,9 @@ describe("App", () => {
     expect(
       (await screen.findAllByText("final assistant answer")).length,
     ).toBeGreaterThan(0);
-    expect(screen.queryByText(/Final Result/)).not.toBeInTheDocument();
+    expect(
+      screen.queryByText("final assistant answer", { selector: "small" }),
+    ).not.toBeInTheDocument();
     expect(container.querySelector(".run-command-surface")).toBeNull();
     expect(container.querySelector(".run-grid")).toBeNull();
     expect(container.querySelector(".evidence-panel")).toBeNull();
@@ -1808,18 +1840,14 @@ describe("App", () => {
     expect((await screen.findAllByText("analyze project")).length).toBeGreaterThan(0);
     await act(async () => {
       listener?.({
-        payload: {
-          type: "tool_call_start",
-          session_id: "session-1",
-          sequence: 1,
-          payload: {
-            tool_call: {
-              id: "read-open",
-              name: "read_file",
-              arguments: { path: "src/App.tsx" },
-            },
-          },
-        },
+        payload: runActivity(1, {
+          activity_id: "tool:read-0",
+          kind: "file_read",
+          status: "running",
+          title: "Reading files",
+          target: "src/0.ts",
+          tool_call_id: "read-0",
+        }),
       });
     });
 
@@ -1830,29 +1858,15 @@ describe("App", () => {
     await act(async () => {
       for (let index = 0; index < 8; index += 1) {
         listener?.({
-          payload: {
-            type: "tool_call_start",
-            session_id: "session-1",
-            sequence: index * 2 + 2,
-            payload: {
-              tool_call: {
-                id: `read-${index}`,
-                name: "read_file",
-                arguments: { path: `src/${index}.ts` },
-              },
-            },
-          },
-        });
-        listener?.({
-          payload: {
-            type: "tool_result",
-            session_id: "session-1",
-            sequence: index * 2 + 3,
-            payload: {
-              tool_call_id: `read-${index}`,
-              result: { output: `file ${index}` },
-            },
-          },
+          payload: runActivity(index + 2, {
+            activity_id: `tool:read-${index}`,
+            kind: "file_read",
+            status: "succeeded",
+            title: "Read files",
+            target: `src/${index}.ts`,
+            tool_call_id: `read-${index}`,
+            evidence_event_ids: [`tool-result-${index}`],
+          }),
         });
       }
     });
@@ -1917,20 +1931,14 @@ describe("App", () => {
     expect((await screen.findAllByText("search the web")).length).toBeGreaterThan(0);
     await act(async () => {
       listener?.({
-        payload: {
-          type: "tool_call_start",
-          session_id: "session-1",
-          sequence: 1,
-          payload: {
-            tool_call: {
-              id: "web-search-1",
-              name: "web_search",
-              arguments: {
-                query: "OpenAI official coding programming Codex API code generation",
-              },
-            },
-          },
-        },
+        payload: runActivity(1, {
+          activity_id: "tool:web-search-1",
+          kind: "web_search",
+          status: "running",
+          title: "Searching web",
+          target: "OpenAI official coding programming Codex API code generation",
+          tool_call_id: "web-search-1",
+        }),
       });
     });
 
@@ -1950,7 +1958,12 @@ describe("App", () => {
 
   it("switches from streamed tool-call narration to progress instead of duplicating assistant cards", async () => {
     const api = createApi({
-      getAppState: vi.fn().mockResolvedValue({ ...appState, active_run: true }),
+      getAppState: vi.fn().mockResolvedValue({
+        ...appState,
+        active_run: true,
+        active_run_session_id: "session-1",
+        active_run_id: "run-1",
+      }),
       getSessionSnapshot: vi.fn().mockResolvedValue({
         session_id: "session-1",
         messages: [
@@ -1985,36 +1998,21 @@ describe("App", () => {
     expect((await screen.findAllByText("update the calendar page")).length).toBeGreaterThan(0);
     expect(screen.queryByText("I will find the existing calendar page first.")).not.toBeInTheDocument();
 
-    await act(async () => {
-      listener?.({
-        payload: {
-          type: "text_delta",
-          session_id: "session-1",
-          payload: { text: "I will find the existing calendar page first." },
-        },
-      });
-    });
-    expect(await screen.findByText("I will find the existing calendar page first.")).toBeInTheDocument();
+    expect(screen.queryByText("I will find the existing calendar page first.")).not.toBeInTheDocument();
 
     await act(async () => {
       listener?.({
-        payload: {
-          type: "tool_call_start",
-          session_id: "session-1",
-          payload: {
-            tool_call: {
-              id: "read-calendar",
-              name: "read_file",
-              arguments: { path: "src/pages/calendar.tsx" },
-            },
-          },
-        },
+        payload: runActivity(2, {
+          activity_id: "tool:read-calendar",
+          kind: "file_read",
+          status: "running",
+          title: "Reading files",
+          target: "src/pages/calendar.tsx",
+          tool_call_id: "read-calendar",
+        }),
       });
     });
 
-    await waitFor(() =>
-      expect(screen.queryByText("I will find the existing calendar page first.")).not.toBeInTheDocument(),
-    );
     await act(async () => {
       await new Promise((resolve) => window.setTimeout(resolve, 520));
     });
@@ -2024,7 +2022,224 @@ describe("App", () => {
     expect(document.querySelectorAll(".content-card-assistant")).toHaveLength(1);
   });
 
-  it("shows running assistant narration in the chat before the final result", async () => {
+  it("streams the final answer while the run progress card remains visible", async () => {
+    const api = createApi({
+      getAppState: vi.fn().mockResolvedValue({
+        ...appState,
+        active_run: true,
+        active_run_session_id: "session-1",
+        active_run_id: "run-1",
+      }),
+      getSessionSnapshot: vi.fn().mockResolvedValue({
+        session_id: "session-1",
+        messages: [
+          {
+            role: "user",
+            content: "summarize the change",
+            timestamp: "2026-05-01T00:00:00Z",
+            tool_calls: 0,
+          },
+        ],
+        checkpoints: [],
+        events: [],
+      }),
+    });
+    let listener: ((event: { payload: RuntimeEvent }) => void) | undefined;
+    render(
+      <App
+        api={api}
+        listenRuntimeEvent={async (handler) => {
+          listener = handler as (event: { payload: RuntimeEvent }) => void;
+          return () => undefined;
+        }}
+      />,
+    );
+
+    expect((await screen.findAllByText("summarize the change")).length).toBeGreaterThan(0);
+    await act(async () => {
+      listener?.({
+        payload: runActivity(2, {
+          activity_id: "tool:read-summary",
+          kind: "file_read",
+          status: "succeeded",
+          title: "Read file",
+          target: "README.md",
+          tool_call_id: "read-summary",
+        }),
+      });
+      listener?.({
+        payload: {
+          ...sequencedRuntimeEvent(3, "text_delta", {
+            text: "Final answer is streaming",
+          }),
+          run_id: "run-1",
+          session_id: "session-1",
+        },
+      });
+    });
+
+    expect(document.querySelector(".content-card-running")).toBeTruthy();
+    expect(document.querySelector(".content-card-running .content-card-streaming")?.textContent).toContain(
+      "Final answer is streaming",
+    );
+    expect(document.querySelectorAll(".msg-thread-content > .content-card-assistant")).toHaveLength(1);
+  });
+
+  it("keeps streamed tool-call drafts inside the run trace details", async () => {
+    const api = createApi({
+      getAppState: vi.fn().mockResolvedValue({
+        ...appState,
+        active_run: true,
+        active_run_session_id: "session-1",
+        active_run_id: "run-1",
+      }),
+      getSessionSnapshot: vi.fn().mockResolvedValue({
+        session_id: "session-1",
+        messages: [
+          {
+            role: "user",
+            content: "inspect java files",
+            timestamp: "2026-05-01T00:00:00Z",
+            tool_calls: 0,
+          },
+        ],
+        checkpoints: [],
+        events: [],
+      }),
+    });
+    let listener: ((event: { payload: RuntimeEvent }) => void) | undefined;
+    render(
+      <App
+        api={api}
+        listenRuntimeEvent={async (handler) => {
+          listener = handler as (event: { payload: RuntimeEvent }) => void;
+          return () => undefined;
+        }}
+      />,
+    );
+
+    expect((await screen.findAllByText("inspect java files")).length).toBeGreaterThan(0);
+    const toolDraft =
+      'I found the Java files and will inspect them now. [{"name":"read_file","arguments":{"path":"medical-bpm/pom.xml"}}]';
+    await act(async () => {
+      listener?.({
+        payload: {
+          ...sequencedRuntimeEvent(3, "text_delta", {
+            text: toolDraft,
+          }),
+          run_id: "run-1",
+          session_id: "session-1",
+        },
+      });
+    });
+
+    const runningCard = document.querySelector(".content-card-running");
+    expect(runningCard).toBeTruthy();
+    expect(runningCard?.querySelector(".run-progress-streaming")?.textContent).toContain(
+      '"name":"read_file"',
+    );
+    expect(runningCard?.querySelector(".run-streaming-answer")?.textContent ?? "").not.toContain(
+      '"name":"read_file"',
+    );
+    expect(
+      document.querySelector(".msg-thread-content > .content-card-assistant:not(.content-card-running)")?.textContent ?? "",
+    ).not.toContain('"name":"read_file"');
+    expect(document.querySelectorAll(".msg-thread-content > .content-card-assistant")).toHaveLength(1);
+  });
+
+  it("keeps streamed answer text visible after cancelling generation", async () => {
+    const getAppState = vi
+      .fn()
+      .mockResolvedValueOnce({
+        ...appState,
+        active_run: true,
+        active_run_session_id: "session-1",
+        active_run_id: "run-1",
+      })
+      .mockResolvedValue({
+        ...appState,
+        active_run: false,
+        active_run_session_id: undefined,
+        active_run_id: undefined,
+      });
+    const api = createApi({
+      getAppState,
+      getSessionSnapshot: vi.fn().mockResolvedValue({
+        session_id: "session-1",
+        messages: [
+          {
+            role: "user",
+            content: "write a partial answer",
+            timestamp: "2026-05-01T00:00:00Z",
+            tool_calls: 0,
+          },
+        ],
+        checkpoints: [],
+        events: [],
+      }),
+    });
+    let listener: ((event: { payload: RuntimeEvent }) => void) | undefined;
+    render(
+      <App
+        api={api}
+        listenRuntimeEvent={async (handler) => {
+          listener = handler as (event: { payload: RuntimeEvent }) => void;
+          return () => undefined;
+        }}
+      />,
+    );
+
+    expect((await screen.findAllByText("write a partial answer")).length).toBeGreaterThan(0);
+    await act(async () => {
+      listener?.({
+        payload: {
+          ...sequencedRuntimeEvent(2, "text_delta", {
+            text: "Partial answer before stop.",
+          }),
+          run_id: "run-1",
+          session_id: "session-1",
+        },
+      });
+    });
+    expect(document.querySelector(".content-card-running .content-card-streaming")?.textContent).toContain(
+      "Partial answer before stop.",
+    );
+
+    await act(async () => {
+      listener?.({
+        payload: {
+          ...sequencedRuntimeEvent(3, "cancelled", {
+            message: "Stopped",
+          }),
+          run_id: "run-1",
+          session_id: "session-1",
+        },
+      });
+    });
+
+    await waitFor(() =>
+      expect(document.querySelector(".content-card-running .content-card-streaming")?.textContent).toContain(
+        "Partial answer before stop.",
+      ),
+    );
+    expect(document.querySelectorAll(".msg-thread-content > .content-card-assistant")).toHaveLength(1);
+
+    const composer = screen.getByRole("textbox", { name: /Ask DoWill/ });
+    fireEvent.change(composer, { target: { value: "next question" } });
+    await act(async () => {
+      fireEvent.submit(composer.closest("form")!);
+    });
+
+    await waitFor(() =>
+      expect(api.sendMessage).toHaveBeenCalledWith("next question", [], "session-1"),
+    );
+    expect(
+      [...document.querySelectorAll(".msg-thread-content > .content-card-assistant:not(.content-card-running)")]
+        .some((node) => node.textContent?.includes("Partial answer before stop.")),
+    ).toBe(true);
+  });
+
+  it("shows run activity instead of agent status narration in the trace", async () => {
     const api = createApi({
       getAppState: vi.fn().mockResolvedValue({ ...appState, active_run: true }),
       getSessionSnapshot: vi.fn().mockResolvedValue({
@@ -2067,20 +2282,34 @@ describe("App", () => {
           },
         },
       });
+      listener?.({
+        payload: runActivity(2, {
+          activity_id: "tool:scan-project",
+          kind: "project_scan",
+          status: "running",
+          title: "Inspecting project",
+          target: ".",
+          detail: "project structure",
+          tool_call_id: "scan-project",
+        }),
+      });
     });
 
     await waitFor(() =>
       expect(
         [...document.querySelectorAll(".content-card-running")].some((node) =>
-          node.textContent?.includes("I will first inspect the project structure."),
+          /Inspecting project|正在查看项目/.test(node.textContent ?? ""),
         ),
       ).toBe(true),
     );
     const runningCard = [...document.querySelectorAll(".content-card-running")]
       .find((node) =>
-        node.textContent?.includes("I will first inspect the project structure."),
+        /Inspecting project|正在查看项目/.test(node.textContent ?? ""),
       );
     expect(runningCard).toBeTruthy();
+    expect(runningCard?.textContent).toContain(
+      "I will first inspect the project structure.",
+    );
     expect(runningCard?.textContent).not.toMatch(/stdout|stderr|tool_call_id/i);
   });
 
@@ -2123,29 +2352,25 @@ describe("App", () => {
         },
       });
       listener?.({
-        payload: {
-          type: "tool_call_start",
-          session_id: "session-1",
-          sequence: 2,
-          payload: {
-            tool_call: {
-              id: "read-fast",
-              name: "read_file",
-              arguments: { path: "src/App.tsx" },
-            },
-          },
-        },
+        payload: runActivity(2, {
+          activity_id: "tool:read-fast",
+          kind: "file_read",
+          status: "running",
+          title: "Reading files",
+          target: "src/App.tsx",
+          tool_call_id: "read-fast",
+        }),
       });
       listener?.({
-        payload: {
-          type: "tool_result",
-          session_id: "session-1",
-          sequence: 3,
-          payload: {
-            tool_call_id: "read-fast",
-            result: { output: "raw file output" },
-          },
-        },
+        payload: runActivity(4, {
+          activity_id: "tool:read-fast",
+          kind: "file_read",
+          status: "succeeded",
+          title: "Read files",
+          target: "src/App.tsx",
+          tool_call_id: "read-fast",
+          evidence_event_ids: ["tool-result-read-fast"],
+        }),
       });
     });
 
@@ -2165,7 +2390,12 @@ describe("App", () => {
 
   it("keeps completed assistant messages visible while a run is still active", async () => {
     const api = createApi({
-      getAppState: vi.fn().mockResolvedValue({ ...appState, active_run: true }),
+      getAppState: vi.fn().mockResolvedValue({
+        ...appState,
+        active_run: true,
+        active_run_session_id: "session-1",
+        active_run_id: "run-1",
+      }),
       getSessionSnapshot: vi.fn().mockResolvedValue({
         session_id: "session-1",
         messages: [
@@ -2184,25 +2414,22 @@ describe("App", () => {
         ],
         checkpoints: [],
         events: [
-          { type: "run_started", sequence: 1, payload: { input: "analyze project" } },
           {
-            type: "tool_call_start",
-            sequence: 2,
-            payload: {
-              tool_call: {
-                id: "read-active",
-                name: "read_file",
-                arguments: { path: "src/App.tsx" },
-              },
-            },
+            ...sequencedRuntimeEvent(1, "run_started", { input: "analyze project" }),
+            run_id: "run-1",
           },
           {
-            type: "tool_result",
-            sequence: 3,
-            payload: {
+            ...sequencedRuntimeEvent(3, "run_activity", {
+              activity_id: "tool:read-active",
+              kind: "file_read",
+              status: "succeeded",
+              title: "Read files",
+              target: "src/App.tsx",
+              visibility: "user",
               tool_call_id: "read-active",
-              result: { output: "file content" },
-            },
+              evidence_event_ids: ["tool-result-read-active"],
+            }),
+            run_id: "run-1",
           },
         ],
       }),
@@ -2214,10 +2441,11 @@ describe("App", () => {
       "I have checked the manifest and source layout.",
     );
     expect(assistantText).toBeInTheDocument();
-    expect(document.querySelector(".content-card-running")).toBeNull();
-    expect(document.querySelectorAll(".msg-thread-content .content-card-assistant")).toHaveLength(1);
     expect(
-      document.querySelector(".msg-thread-content .content-card-assistant")?.textContent,
+      document.querySelector(".msg-thread-content .content-card-assistant:not(.content-card-running)")?.textContent,
+    ).toContain("I have checked the manifest and source layout.");
+    expect(
+      document.querySelector(".msg-thread-content .content-card-assistant:not(.content-card-running)")?.textContent,
     ).toMatch(/1 action|1 操作/i);
   });
 
@@ -2227,6 +2455,7 @@ describe("App", () => {
         ...appState,
         active_run: true,
         active_run_session_id: "session-1",
+        active_run_id: "run-current",
       }),
       getSessionSnapshot: vi.fn().mockResolvedValue({
         session_id: "session-1",
@@ -2256,6 +2485,7 @@ describe("App", () => {
         ...appState,
         active_run: true,
         active_run_session_id: "session-1",
+        active_run_id: "run-1",
       }),
       getSessionSnapshot: vi.fn().mockResolvedValue({
         session_id: "session-1",
@@ -2358,12 +2588,12 @@ describe("App", () => {
       expect(card).toBeTruthy();
       return card;
     });
-    expect(runningCard?.querySelector(".run-live-main-summary")).toBeNull();
-    expect(runningCard?.querySelector(".running-progress-main-streaming")).toBeTruthy();
+    expect(runningCard?.querySelector(".run-live-main-summary")).toBeTruthy();
+    expect(runningCard?.textContent).toMatch(/Thinking/);
     expect(runningCard?.querySelector(".running-progress-main-compact")).toBeNull();
     expect(runningCard?.textContent).toMatch(/DoWill is working|正在处理/);
     expect(runningCard?.textContent).not.toMatch(/DoWill is working.*DoWill is working|正在处理.*正在处理/);
-    expect(runningCard?.textContent).not.toMatch(/Request accepted|请求已接收|Runtime accepted/);
+    expect(runningCard?.textContent).not.toMatch(/Request submitted|Runtime accepted/);
   });
 
   it("does not attach the current run progress to a previous assistant reply", async () => {
@@ -2372,6 +2602,7 @@ describe("App", () => {
         ...appState,
         active_run: true,
         active_run_session_id: "session-1",
+        active_run_id: "run-current",
       }),
       getSessionSnapshot: vi.fn().mockResolvedValue({
         session_id: "session-1",
@@ -2397,20 +2628,37 @@ describe("App", () => {
         ],
         checkpoints: [],
         events: [
-          sequencedRuntimeEvent(1, "run_started", { input: "hello" }),
-          sequencedRuntimeEvent(2, "done", { message: { content: "Hello, how can I help?" } }),
+          {
+            ...sequencedRuntimeEvent(1, "run_started", { input: "hello" }),
+            run_id: "run-old",
+          },
+          {
+            ...sequencedRuntimeEvent(2, "done", { message: { content: "Hello, how can I help?" } }),
+            run_id: "run-old",
+          },
+          {
+            ...sequencedRuntimeEvent(3, "run_started", {
+              input: "https://example.com/docs 有什么内容",
+            }),
+            run_id: "run-current",
+          },
           sequencedRuntimeEvent(3, "agent_status", {
             phase: "submitted",
             summary: "https://example.com/docs 有什么内容",
             source: "frontend",
           }),
-          sequencedRuntimeEvent(4, "tool_call_start", {
-            tool_call: {
-              id: "web-current",
-              name: "web_open_page",
-              arguments: { url: "https://example.com/docs" },
-            },
-          }),
+          {
+            ...sequencedRuntimeEvent(5, "run_activity", {
+              activity_id: "tool:web-current",
+              kind: "web_read",
+              status: "running",
+              title: "Reading web page",
+              target: "https://example.com/docs",
+              visibility: "user",
+              tool_call_id: "web-current",
+            }),
+            run_id: "run-current",
+          },
         ],
       }),
     });

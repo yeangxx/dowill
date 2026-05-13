@@ -307,6 +307,8 @@ const SYSTEM_PROMPT: &str = concat!(
     "Ask for permission before risky actions and continue from tool failures when useful. ",
     "For execution tasks, keep using tools until the requested work is complete, explicitly blocked, or waiting on the user. ",
     "Do not end a run by narrating the next step; call the relevant tool instead. ",
+    "When you are about to call tools for a meaningful step, include one concise public progress sentence in assistant content, describing what you have established and what you will do next. ",
+    "This progress sentence is for the user interface only; do not include hidden reasoning, chain-of-thought, secrets, raw tool output, or implementation-private event IDs. ",
     "When a tool fails, carefully read the error message and adjust your approach before retrying. ",
     "For commands that may require interactive input (e.g., npm create, npm init), always use non-interactive flags like --yes, -y, or provide a template. ",
     "If a file or directory does not exist, create it before trying to use it. ",
@@ -1502,6 +1504,25 @@ impl AgentRuntime {
             progress_narration_retries = 0;
             tool_evidence_retries = 0;
             code_step_evidence_retries = 0;
+            if let Some(summary) = tool_call_progress_narration_summary(&completion) {
+                self.emit(
+                    &run_id,
+                    &request.session_id,
+                    &mut sequence,
+                    EventPayload::AgentStatus(AgentStatusPayload {
+                        phase: AgentStatusPhase::ProgressNarration,
+                        summary,
+                        recoverable: true,
+                        source: AgentStatusSource::Runtime,
+                        stage: Some("progress_narration".to_owned()),
+                        run_id: Some(run_id.clone()),
+                        session_id: Some(request.session_id.clone()),
+                        elapsed_ms: None,
+                        details: None,
+                    }),
+                )
+                .await?;
+            }
             let progress_before = semantic_progress_marker(&completion_evidence, &code_step_state);
             messages.push(completion.message.clone());
             self.sessions
@@ -3958,18 +3979,29 @@ fn is_verification_command(command: &str) -> bool {
 }
 
 fn tool_activity_target(call: &ToolCall, result: Option<&ToolResult>) -> Option<String> {
-    result
-        .and_then(|next| next.file_changes.first().map(|change| change.path.clone()))
-        .or_else(|| path_argument(&call.arguments))
-        .or_else(|| web_target_argument(&call.arguments))
-        .or_else(|| {
+    let kind = tool_activity_kind(call);
+    let target = match kind {
+        RunActivityKind::FileRead | RunActivityKind::ProjectScan => path_argument(&call.arguments)
+            .or_else(|| line_range_argument(&call.arguments))
+            .map(|path| append_line_range(path, &call.arguments)),
+        RunActivityKind::CodeSearch => search_target_argument(&call.arguments),
+        RunActivityKind::FileEdit => result
+            .and_then(|next| next.file_changes.first().map(|change| change.path.clone()))
+            .or_else(|| path_argument(&call.arguments))
+            .or_else(|| search_target_argument(&call.arguments)),
+        RunActivityKind::Command | RunActivityKind::Verification => {
             let command = command_argument(&call.arguments);
-            if command.is_empty() {
-                None
-            } else {
-                Some(command)
-            }
-        })
+            (!command.is_empty()).then_some(command)
+        }
+        RunActivityKind::WebSearch | RunActivityKind::WebRead => {
+            web_target_argument(&call.arguments)
+        }
+        _ => path_argument(&call.arguments)
+            .or_else(|| web_target_argument(&call.arguments))
+            .or_else(|| search_target_argument(&call.arguments)),
+    };
+    target
+        .filter(|text| !text.trim().is_empty())
         .or_else(|| Some(call.name.clone()))
         .map(|text| trim_activity_detail(&text))
 }
@@ -3983,6 +4015,13 @@ fn tool_activity_detail(
         return tool_activity_target(call, None);
     }
     if let Some(result) = result {
+        if let Some(command) = &result.command {
+            return Some(trim_activity_detail(&command_activity_detail(
+                &call.arguments,
+                result,
+                command,
+            )));
+        }
         if !result.success {
             if let Some(error) = &result.error {
                 return Some(trim_activity_detail(error));
@@ -3992,18 +4031,61 @@ fn tool_activity_detail(
             }
             return Some("Tool failed".to_owned());
         }
-        if let Some(command) = &result.command {
-            return Some(match command.exit_code {
-                Some(code) => format!("exit code {code}"),
-                None if command.timed_out => "timed out".to_owned(),
-                _ => "completed".to_owned(),
-            });
-        }
         if !result.file_changes.is_empty() {
-            return Some(format!("{} file(s) changed", result.file_changes.len()));
+            let paths = result
+                .file_changes
+                .iter()
+                .take(3)
+                .map(|change| change.path.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Some(trim_activity_detail(&format!(
+                "{} file(s) changed{}",
+                result.file_changes.len(),
+                if paths.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {paths}")
+                }
+            )));
         }
     }
     tool_activity_target(call, result)
+}
+
+fn command_activity_detail(
+    arguments: &Value,
+    result: &ToolResult,
+    command: &opend_protocol::CommandOutput,
+) -> String {
+    let mut parts = Vec::new();
+    if let Some(cwd) = arguments
+        .get("cwd")
+        .and_then(Value::as_str)
+        .or_else(|| result.metadata.get("cwd").and_then(Value::as_str))
+    {
+        parts.push(format!("cwd {cwd}"));
+    }
+    if let Some(code) = command.exit_code {
+        parts.push(format!("exit {code}"));
+    } else if command.timed_out {
+        parts.push("timed out".to_owned());
+    } else if result.success {
+        parts.push("completed".to_owned());
+    } else {
+        parts.push("failed".to_owned());
+    }
+    if let Some(timeout) = result.metadata.get("timeout_secs").and_then(Value::as_u64) {
+        parts.push(format!("timeout {timeout}s"));
+    }
+    if let Some(error) = result
+        .error
+        .as_deref()
+        .filter(|error| !error.trim().is_empty())
+    {
+        parts.push(error.to_owned());
+    }
+    parts.join(", ")
 }
 
 fn tool_activity_title(kind: RunActivityKind, status: RunActivityStatus) -> String {
@@ -4521,6 +4603,17 @@ fn should_retry_progress_narration(completion: &ModelCompletion) -> bool {
     looks_like_progress_narration(content)
 }
 
+fn tool_call_progress_narration_summary(completion: &ModelCompletion) -> Option<String> {
+    if completion.message.tool_calls.is_empty() {
+        return None;
+    }
+    let content = completion.message.content.as_deref()?;
+    if !looks_like_progress_narration(content) {
+        return None;
+    }
+    Some(progress_status_summary(content))
+}
+
 /// Detect progress narration narrowly enough that normal chat answers remain
 /// terminal. The retry path is only for responses that describe an imminent
 /// workspace action without calling a tool.
@@ -4536,6 +4629,10 @@ fn looks_like_progress_narration(content: &str) -> bool {
         &[
             "i'll",
             "i will",
+            "i've",
+            "i have",
+            "i found",
+            "i confirmed",
             "i'm going to",
             "i am going to",
             "let me",
@@ -4548,7 +4645,8 @@ fn looks_like_progress_narration(content: &str) -> bool {
         &lower,
         &[
             "inspect", "check", "read", "open", "list", "search", "run", "execute", "modify",
-            "edit", "write", "create", "update", "test", "build", "look at",
+            "edit", "write", "create", "update", "test", "build", "look at", "patch", "fix", "add",
+            "verify", "review",
         ],
     );
 
@@ -4588,7 +4686,7 @@ fn progress_status_summary(content: &str) -> String {
         .find(|line| !line.trim().is_empty())
         .unwrap_or(trimmed)
         .trim();
-    first_line.chars().take(80).collect()
+    first_line.chars().take(180).collect()
 }
 
 fn contains_any(haystack: &str, needles: &[&str]) -> bool {
@@ -4829,6 +4927,52 @@ fn path_argument(arguments: &Value) -> Option<String> {
         .and_then(Value::as_str)
         .or_else(|| arguments.get("cwd").and_then(Value::as_str))
         .map(ToOwned::to_owned)
+}
+
+fn line_range_argument(arguments: &Value) -> Option<String> {
+    let start = arguments
+        .get("line_start")
+        .or_else(|| arguments.get("start_line"))
+        .or_else(|| arguments.get("offset"))
+        .and_then(Value::as_u64);
+    let end = arguments
+        .get("line_end")
+        .or_else(|| arguments.get("end_line"))
+        .or_else(|| arguments.get("limit"))
+        .and_then(Value::as_u64);
+    match (start, end) {
+        (Some(start), Some(end)) => Some(format!("lines {start}-{end}")),
+        (Some(start), None) => Some(format!("line {start}")),
+        (None, Some(end)) => Some(format!("lines 1-{end}")),
+        (None, None) => None,
+    }
+}
+
+fn append_line_range(path: String, arguments: &Value) -> String {
+    match line_range_argument(arguments) {
+        Some(range) if !path.contains(" line") => format!("{path} {range}"),
+        _ => path,
+    }
+}
+
+fn search_target_argument(arguments: &Value) -> Option<String> {
+    let query = arguments
+        .get("query")
+        .and_then(Value::as_str)
+        .or_else(|| arguments.get("pattern").and_then(Value::as_str))
+        .or_else(|| arguments.get("regex").and_then(Value::as_str))
+        .or_else(|| arguments.get("needle").and_then(Value::as_str));
+    let scope = arguments
+        .get("path")
+        .and_then(Value::as_str)
+        .or_else(|| arguments.get("scope").and_then(Value::as_str))
+        .or_else(|| arguments.get("glob").and_then(Value::as_str));
+    match (query, scope) {
+        (Some(query), Some(scope)) => Some(format!("{query} in {scope}")),
+        (Some(query), None) => Some(query.to_owned()),
+        (None, Some(scope)) => Some(scope.to_owned()),
+        (None, None) => None,
+    }
 }
 
 fn web_target_argument(arguments: &Value) -> Option<String> {
@@ -6944,6 +7088,77 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn run_agent_publishes_tool_call_progress_narration_as_status() {
+        let session_store = Arc::new(MockSessionStore::default());
+        let transport = Arc::new(CapturingTransport::default());
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let runtime = runtime_with_tools(
+            vec![
+                vec![ModelEvent::Done(completion(
+                    "I have confirmed the project layout, next I will run npm --version.",
+                    "tool_calls",
+                    vec![ToolCallInfo {
+                        id: ToolCallId::from("call-1"),
+                        call_id: None,
+                        name: "run_command".to_owned(),
+                        arguments: r#"{"command":"npm --version"}"#.to_owned(),
+                    }],
+                ))],
+                vec![ModelEvent::Done(completion(
+                    "npm version: 10.0.0.",
+                    "stop",
+                    Vec::new(),
+                ))],
+            ],
+            session_store,
+            transport.clone(),
+            RuntimeConfig::default(),
+            Arc::new(RunCommandTools {
+                calls: calls.clone(),
+            }),
+        );
+
+        runtime
+            .run_agent(run_request(), CancellationToken::new())
+            .await
+            .unwrap();
+
+        assert_eq!(calls.lock().unwrap().len(), 1);
+        let events = transport.events.lock().unwrap();
+        let narration = events
+            .iter()
+            .find_map(|event| match &event.payload {
+                EventPayload::AgentStatus(payload)
+                    if payload.phase == AgentStatusPhase::ProgressNarration =>
+                {
+                    Some(payload.summary.as_str())
+                }
+                _ => None,
+            })
+            .expect("progress narration status");
+        assert_eq!(
+            narration,
+            "I have confirmed the project layout, next I will run npm --version."
+        );
+
+        let status_index = events
+            .iter()
+            .position(|event| {
+                matches!(
+                    &event.payload,
+                    EventPayload::AgentStatus(payload)
+                        if payload.phase == AgentStatusPhase::ProgressNarration
+                )
+            })
+            .unwrap();
+        let tool_start_index = events
+            .iter()
+            .position(|event| event.event_type == RuntimeEventType::ToolCallStart)
+            .unwrap();
+        assert!(status_index < tool_start_index);
+    }
+
+    #[tokio::test]
     async fn run_agent_requires_tool_choice_after_progress_narration_without_tool_call() {
         let session_store = Arc::new(MockSessionStore::default());
         let transport = Arc::new(CapturingTransport::default());
@@ -7186,6 +7401,29 @@ mod tests {
         assert_eq!(persisted.messages[3].message.role, MessageRole::Assistant);
 
         let persisted_events = session_store.events.lock().unwrap();
+        let read_activity = persisted_events
+            .iter()
+            .find_map(|event| match &event.payload {
+                EventPayload::RunActivity(payload)
+                    if payload.kind == RunActivityKind::FileRead
+                        && payload.status == RunActivityStatus::Succeeded =>
+                {
+                    Some(payload)
+                }
+                _ => None,
+            })
+            .expect("read activity");
+        assert_eq!(read_activity.target.as_deref(), Some("README.md"));
+        assert_eq!(
+            read_activity.tool_call_id.as_ref(),
+            Some(&ToolCallId::from("call-1"))
+        );
+        assert!(!read_activity.evidence_event_ids.is_empty());
+        assert!(!persisted_events.iter().any(|event| matches!(
+            &event.payload,
+            EventPayload::RunActivity(payload)
+                if payload.kind == RunActivityKind::Permission
+        )));
         let payload = persisted_events
             .iter()
             .find_map(|event| match &event.payload {
@@ -7245,6 +7483,23 @@ mod tests {
             "PermissionRequest must be emitted when needs_user_prompt() returns true"
         );
         assert!(event_types.contains(&RuntimeEventType::PermissionResolved));
+        let permission_activity = events
+            .iter()
+            .find_map(|event| match &event.payload {
+                EventPayload::RunActivity(payload)
+                    if payload.kind == RunActivityKind::Permission
+                        && payload.status == RunActivityStatus::Blocked =>
+                {
+                    Some(payload)
+                }
+                _ => None,
+            })
+            .expect("blocked permission activity");
+        assert_eq!(
+            permission_activity.target.as_deref(),
+            Some("read README.md")
+        );
+        assert!(permission_activity.permission_request_id.is_some());
     }
 
     #[tokio::test]
@@ -7296,6 +7551,23 @@ mod tests {
             &events[file_change_index].payload,
             EventPayload::FileChange(payload) if payload.change.path == "src/main.rs"
         ));
+        let edit_activity = events
+            .iter()
+            .find_map(|event| match &event.payload {
+                EventPayload::RunActivity(payload)
+                    if payload.kind == RunActivityKind::FileEdit
+                        && payload.status == RunActivityStatus::Succeeded =>
+                {
+                    Some(payload)
+                }
+                _ => None,
+            })
+            .expect("file edit activity");
+        assert_eq!(edit_activity.target.as_deref(), Some("src/main.rs"));
+        assert!(edit_activity
+            .detail
+            .as_deref()
+            .is_some_and(|detail| detail.contains("src/main.rs")));
     }
 
     #[tokio::test]

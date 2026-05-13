@@ -1,6 +1,7 @@
 import { fireEvent, render, screen } from "@testing-library/react";
-import { describe, expect, it } from "vitest";
+import { beforeEach, describe, expect, it } from "vitest";
 import { StatusIndicator } from "../components/chat/StatusIndicator";
+import { persistLocale } from "../i18n";
 import type { UserActivityItem, UserActivityView } from "../types";
 
 function item(type: string, kind: UserActivityItem["kind"], detail: string): UserActivityItem {
@@ -43,6 +44,11 @@ function view(items: UserActivityItem[], current = items.at(-1)): UserActivityVi
 }
 
 describe("StatusIndicator", () => {
+  beforeEach(() => {
+    localStorage.clear();
+    persistLocale("en-US");
+  });
+
   it("keeps model-only runs visible after the response completes", () => {
     render(
       <StatusIndicator

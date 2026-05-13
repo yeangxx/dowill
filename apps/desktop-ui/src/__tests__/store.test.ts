@@ -7,7 +7,7 @@ import {
   persistTheme,
   workbenchReducer,
 } from "../store";
-import { persistLocale, t } from "../i18n";
+import { getInitialLocale, persistLocale, t } from "../i18n";
 import type { DesktopAppState, RuntimeEvent } from "../types";
 
 describe("workbench state", () => {
@@ -163,6 +163,11 @@ describe("workbench state", () => {
     expect(state.liveRuns["run-1"]?.summary).toBe(t("activityRequestAccepted"));
   });
 
+  it("uses Chinese as the default locale when no locale is saved", () => {
+    expect(getInitialLocale()).toBe("zh-CN");
+    expect(t("runTraceThinking")).toBe("正在思考");
+  });
+
   it("drops stale permission prompts after a terminal event", () => {
     const request: RuntimeEvent = {
       type: "permission_request",
@@ -308,6 +313,176 @@ describe("workbench state", () => {
     );
     expect(toolStarted.sessionWorkspaces["session-1"]?.streamingText).toBe("");
     expect(toolStarted.sessionWorkspaces["session-1"]?.runActive).toBe(true);
+  });
+
+  it("keeps streamed answer text visible when a run is cancelled", () => {
+    const initial = workbenchReducer(createInitialState("light"), {
+      type: "set_selected_session",
+      sessionId: "session-1",
+    });
+    const streaming = workbenchReducer(initial, {
+      type: "append_streaming_text",
+      sessionId: "session-1",
+      text: "Partial answer before stop.",
+    });
+    const cancelled = workbenchReducer(streaming, {
+      type: "runtime_event",
+      event: {
+        type: "cancelled",
+        session_id: "session-1",
+        payload: { message: "Stopped" },
+      },
+    });
+    const cleared = workbenchReducer(cancelled, {
+      type: "clear_transient_run_state",
+      sessionId: "session-1",
+      preserveStreamingText: true,
+    });
+
+    expect(cancelled.sessionWorkspaces["session-1"]?.streamingText).toBe(
+      "Partial answer before stop.",
+    );
+    expect(cancelled.sessionWorkspaces["session-1"]?.runActive).toBe(false);
+    expect(cleared.sessionWorkspaces["session-1"]?.streamingText).toBe(
+      "Partial answer before stop.",
+    );
+    expect(cleared.sessionWorkspaces["session-1"]?.pendingAssistantDraft).toBe("");
+  });
+
+  it("commits preserved streamed text before starting the next local run", () => {
+    const initial = workbenchReducer(createInitialState("light"), {
+      type: "set_selected_session",
+      sessionId: "session-1",
+    });
+    const streaming = workbenchReducer(initial, {
+      type: "append_streaming_text",
+      sessionId: "session-1",
+      text: "Partial interrupted answer.",
+    });
+    const interrupted = workbenchReducer(streaming, {
+      type: "runtime_event",
+      event: {
+        type: "interrupted",
+        session_id: "session-1",
+        payload: { message: "interrupted" },
+      },
+    });
+    const cleared = workbenchReducer(interrupted, {
+      type: "clear_transient_run_state",
+      sessionId: "session-1",
+      commitStreamingText: true,
+    });
+    const submitted = workbenchReducer(cleared, {
+      type: "local_run_submitted",
+      sessionId: "session-1",
+      message: "next question",
+    });
+    const refreshed = workbenchReducer(submitted, {
+      type: "set_snapshot",
+      snapshot: {
+        session_id: "session-1",
+        messages: [
+          {
+            role: "user",
+            content: "next question",
+            timestamp: "2026-05-01T00:00:03Z",
+            tool_calls: 0,
+          },
+        ],
+        checkpoints: [],
+        events: [],
+      },
+    });
+
+    expect(submitted.sessionWorkspaces["session-1"]?.streamingText).toBe("");
+    expect(
+      submitted.sessionWorkspaces["session-1"]?.messages.map((message) => message.content),
+    ).toEqual(["Partial interrupted answer.", "next question"]);
+    expect(
+      refreshed.sessionWorkspaces["session-1"]?.messages.map((message) => message.content),
+    ).toEqual(["Partial interrupted answer.", "next question"]);
+  });
+
+  it("does not commit streamed tool-call drafts before starting the next local run", () => {
+    const initial = workbenchReducer(createInitialState("light"), {
+      type: "set_selected_session",
+      sessionId: "session-1",
+    });
+    const streaming = workbenchReducer(initial, {
+      type: "append_streaming_text",
+      sessionId: "session-1",
+      text: 'I will inspect files. [{"name":"read_file","arguments":{"path":"README.md"}}]',
+    });
+    const interrupted = workbenchReducer(streaming, {
+      type: "runtime_event",
+      event: {
+        type: "interrupted",
+        session_id: "session-1",
+        payload: { message: "interrupted" },
+      },
+    });
+    const cleared = workbenchReducer(interrupted, {
+      type: "clear_transient_run_state",
+      sessionId: "session-1",
+      commitStreamingText: true,
+    });
+    const submitted = workbenchReducer(cleared, {
+      type: "local_run_submitted",
+      sessionId: "session-1",
+      message: "next question",
+    });
+    const refreshed = workbenchReducer(submitted, {
+      type: "set_snapshot",
+      snapshot: {
+        session_id: "session-1",
+        messages: [
+          {
+            role: "user",
+            content: "next question",
+            timestamp: "2026-05-01T00:00:03Z",
+            tool_calls: 0,
+          },
+        ],
+        checkpoints: [],
+        events: [],
+      },
+    });
+
+    expect(
+      submitted.sessionWorkspaces["session-1"]?.messages.map((message) => message.content),
+    ).toEqual(["next question"]);
+    expect(
+      refreshed.sessionWorkspaces["session-1"]?.messages.map((message) => message.content),
+    ).toEqual(["next question"]);
+  });
+
+  it("does not commit streamed progress narration before starting the next local run", () => {
+    const initial = workbenchReducer(createInitialState("light"), {
+      type: "set_selected_session",
+      sessionId: "session-1",
+    });
+    const streaming = workbenchReducer(initial, {
+      type: "append_streaming_text",
+      sessionId: "session-1",
+      text: "I will inspect the project files first.",
+    });
+    const interrupted = workbenchReducer(streaming, {
+      type: "runtime_event",
+      event: {
+        type: "interrupted",
+        session_id: "session-1",
+        payload: { message: "interrupted" },
+      },
+    });
+    const submitted = workbenchReducer(interrupted, {
+      type: "local_run_submitted",
+      sessionId: "session-1",
+      message: "next question",
+    });
+
+    expect(
+      submitted.sessionWorkspaces["session-1"]?.messages.map((message) => message.content),
+    ).toEqual(["next question"]);
   });
 
   it("does not restore stale permission prompts when authorization_level is full", () => {

@@ -23,7 +23,7 @@ export function reduceRuntimeEvent(
     orderedEvents,
     draft: {
       ...state.draft,
-      activeRunId: event.run_id ?? state.draft.activeRunId,
+      activeRunId: eventRunId(event) ?? state.draft.activeRunId,
     },
   };
 
@@ -51,4 +51,10 @@ export function reduceRuntimeEvent(
   }
 
   return next;
+}
+
+function eventRunId(event: RuntimeEvent): string | undefined {
+  const payload = event.payload as { run_id?: unknown; runId?: unknown };
+  const value = event.run_id ?? payload.run_id ?? payload.runId;
+  return typeof value === "string" && value.trim() ? value : undefined;
 }
