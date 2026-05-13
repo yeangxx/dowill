@@ -70,7 +70,7 @@ pub struct AppConfig {
     pub agent: AgentConfig,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ToolConfig {
     #[serde(default)]
     pub builtins: BTreeMap<String, BuiltInToolConfig>,
@@ -195,30 +195,104 @@ fn default_max_skill_depth() -> u32 {
     2
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WebToolConfig {
+    #[serde(default = "default_web_enabled")]
+    pub enabled: bool,
     #[serde(default = "default_web_user_agent")]
     pub user_agent: String,
     #[serde(default = "default_web_timeout_ms")]
     pub timeout_ms: u64,
+    #[serde(default = "default_web_language")]
+    pub default_language: String,
+    #[serde(default = "default_web_region")]
+    pub default_region: String,
+    #[serde(default = "default_web_max_total_time_ms")]
+    pub max_total_time_ms: u64,
+    #[serde(default = "default_web_max_provider_time_ms")]
+    pub max_provider_time_ms: u64,
+    #[serde(default = "default_web_max_fetch_time_ms")]
+    pub max_fetch_time_ms: u64,
+    #[serde(default = "default_web_max_sources")]
+    pub max_sources: usize,
     #[serde(default = "default_web_max_pages")]
     pub max_pages: usize,
     #[serde(default = "default_web_cache_ttl_seconds")]
     pub cache_ttl_seconds: u64,
     #[serde(default = "default_web_rate_limit_ms")]
     pub rate_limit_ms: u64,
+    #[serde(default = "default_web_providers")]
+    pub providers: BTreeMap<String, WebSearchProviderConfig>,
+    #[serde(default)]
+    pub browser_fallback: WebBrowserFallbackConfig,
 }
 
 impl Default for WebToolConfig {
     fn default() -> Self {
         Self {
+            enabled: default_web_enabled(),
             user_agent: default_web_user_agent(),
             timeout_ms: default_web_timeout_ms(),
+            default_language: default_web_language(),
+            default_region: default_web_region(),
+            max_total_time_ms: default_web_max_total_time_ms(),
+            max_provider_time_ms: default_web_max_provider_time_ms(),
+            max_fetch_time_ms: default_web_max_fetch_time_ms(),
+            max_sources: default_web_max_sources(),
             max_pages: default_web_max_pages(),
             cache_ttl_seconds: default_web_cache_ttl_seconds(),
             rate_limit_ms: default_web_rate_limit_ms(),
+            providers: default_web_providers(),
+            browser_fallback: WebBrowserFallbackConfig::default(),
         }
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WebSearchProviderConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default, skip_serializing)]
+    pub api_key: Option<String>,
+    #[serde(default)]
+    pub base_url: Option<String>,
+    #[serde(default = "default_web_provider_weight")]
+    pub weight: f64,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+}
+
+impl Default for WebSearchProviderConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            api_key: None,
+            base_url: None,
+            weight: default_web_provider_weight(),
+            timeout_ms: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebBrowserFallbackConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_web_browser_fallback_timeout_ms")]
+    pub timeout_ms: u64,
+}
+
+impl Default for WebBrowserFallbackConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            timeout_ms: default_web_browser_fallback_timeout_ms(),
+        }
+    }
+}
+
+fn default_web_enabled() -> bool {
+    true
 }
 
 fn default_web_user_agent() -> String {
@@ -227,6 +301,30 @@ fn default_web_user_agent() -> String {
 
 fn default_web_timeout_ms() -> u64 {
     15_000
+}
+
+fn default_web_language() -> String {
+    "auto".to_owned()
+}
+
+fn default_web_region() -> String {
+    "auto".to_owned()
+}
+
+fn default_web_max_total_time_ms() -> u64 {
+    30_000
+}
+
+fn default_web_max_provider_time_ms() -> u64 {
+    8_000
+}
+
+fn default_web_max_fetch_time_ms() -> u64 {
+    12_000
+}
+
+fn default_web_max_sources() -> usize {
+    5
 }
 
 fn default_web_max_pages() -> usize {
@@ -239,6 +337,89 @@ fn default_web_cache_ttl_seconds() -> u64 {
 
 fn default_web_rate_limit_ms() -> u64 {
     500
+}
+
+fn default_web_provider_weight() -> f64 {
+    1.0
+}
+
+fn default_web_browser_fallback_timeout_ms() -> u64 {
+    20_000
+}
+
+fn default_web_providers() -> BTreeMap<String, WebSearchProviderConfig> {
+    let mut providers = BTreeMap::new();
+    providers.insert(
+        "duckduckgo_html".to_owned(),
+        WebSearchProviderConfig {
+            enabled: true,
+            api_key: None,
+            base_url: None,
+            weight: 0.3,
+            timeout_ms: Some(default_web_max_provider_time_ms()),
+        },
+    );
+    providers.insert(
+        "brave".to_owned(),
+        WebSearchProviderConfig {
+            enabled: false,
+            api_key: None,
+            base_url: Some("https://api.search.brave.com/res/v1/web/search".to_owned()),
+            weight: 1.0,
+            timeout_ms: Some(default_web_max_provider_time_ms()),
+        },
+    );
+    providers.insert(
+        "tavily".to_owned(),
+        WebSearchProviderConfig {
+            enabled: false,
+            api_key: None,
+            base_url: None,
+            weight: 1.0,
+            timeout_ms: Some(default_web_max_provider_time_ms()),
+        },
+    );
+    providers.insert(
+        "exa".to_owned(),
+        WebSearchProviderConfig {
+            enabled: false,
+            api_key: None,
+            base_url: None,
+            weight: 0.9,
+            timeout_ms: Some(default_web_max_provider_time_ms()),
+        },
+    );
+    providers.insert(
+        "firecrawl".to_owned(),
+        WebSearchProviderConfig {
+            enabled: false,
+            api_key: None,
+            base_url: None,
+            weight: 0.9,
+            timeout_ms: Some(default_web_max_provider_time_ms()),
+        },
+    );
+    providers.insert(
+        "official_sites".to_owned(),
+        WebSearchProviderConfig {
+            enabled: true,
+            api_key: None,
+            base_url: None,
+            weight: 0.95,
+            timeout_ms: None,
+        },
+    );
+    providers.insert(
+        "searxng".to_owned(),
+        WebSearchProviderConfig {
+            enabled: false,
+            api_key: None,
+            base_url: Some("http://localhost:8080".to_owned()),
+            weight: 0.7,
+            timeout_ms: Some(default_web_max_provider_time_ms()),
+        },
+    );
+    providers
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1799,6 +1980,14 @@ fn parse_env_overrides() -> Value {
             insert_path(&mut root, &["model", "active_model"], Value::String(value));
             continue;
         }
+        if let Some((provider, field)) = web_provider_env_path(&key[ENV_PREFIX.len()..]) {
+            insert_path(
+                &mut root,
+                &["tools", "web", "providers", provider, field],
+                parse_env_value(&value),
+            );
+            continue;
+        }
 
         let parts = config_key.split(ENV_SEPARATOR).collect::<Vec<_>>();
         if parts.is_empty() || parts.iter().any(|part| part.is_empty()) {
@@ -1813,6 +2002,17 @@ fn parse_env_overrides() -> Value {
     }
 
     root
+}
+
+fn web_provider_env_path(rest: &str) -> Option<(&'static str, &'static str)> {
+    match rest {
+        "BRAVE_SEARCH_API_KEY" => Some(("brave", "api_key")),
+        "TAVILY_API_KEY" => Some(("tavily", "api_key")),
+        "EXA_API_KEY" => Some(("exa", "api_key")),
+        "FIRECRAWL_API_KEY" => Some(("firecrawl", "api_key")),
+        "SEARXNG_BASE_URL" => Some(("searxng", "base_url")),
+        _ => None,
+    }
 }
 
 fn parse_env_value(value: &str) -> Value {
@@ -1987,20 +2187,57 @@ tools:
             r#"
 tools:
   web:
+    enabled: true
     user_agent: OpenD-Test/1.0
     timeout_ms: 5000
+    default_language: zh-CN
+    default_region: CN
+    max_total_time_ms: 25000
+    max_provider_time_ms: 7000
+    max_fetch_time_ms: 9000
+    max_sources: 4
     max_pages: 12
     cache_ttl_seconds: 60
     rate_limit_ms: 25
+    providers:
+      brave:
+        enabled: true
+        api_key: brave-secret
+        weight: 1.2
+        timeout_ms: 3000
+      duckduckgo_html:
+        enabled: true
+        weight: 0.2
+    browser_fallback:
+      enabled: false
+      timeout_ms: 18000
 "#,
         )
         .unwrap();
 
+        assert!(config.tools.web.enabled);
         assert_eq!(config.tools.web.user_agent, "OpenD-Test/1.0");
         assert_eq!(config.tools.web.timeout_ms, 5000);
+        assert_eq!(config.tools.web.default_language, "zh-CN");
+        assert_eq!(config.tools.web.default_region, "CN");
+        assert_eq!(config.tools.web.max_total_time_ms, 25000);
+        assert_eq!(config.tools.web.max_provider_time_ms, 7000);
+        assert_eq!(config.tools.web.max_fetch_time_ms, 9000);
+        assert_eq!(config.tools.web.max_sources, 4);
         assert_eq!(config.tools.web.max_pages, 12);
         assert_eq!(config.tools.web.cache_ttl_seconds, 60);
         assert_eq!(config.tools.web.rate_limit_ms, 25);
+        let brave = config.tools.web.providers.get("brave").unwrap();
+        assert!(brave.enabled);
+        assert_eq!(brave.api_key.as_deref(), Some("brave-secret"));
+        assert_eq!(brave.weight, 1.2);
+        assert_eq!(brave.timeout_ms, Some(3000));
+        assert_eq!(config.tools.web.browser_fallback.timeout_ms, 18000);
+
+        let serialized = serde_json::to_value(&config).unwrap();
+        assert!(serialized["tools"]["web"]["providers"]["brave"]
+            .get("api_key")
+            .is_none());
 
         let old_config = parse_config_text(
             path,
@@ -2008,6 +2245,10 @@ tools:
         )
         .unwrap();
         assert_eq!(old_config.tools.web.timeout_ms, 15_000);
+        assert!(old_config.tools.web.providers["duckduckgo_html"].enabled);
+        assert!(old_config.tools.web.providers["official_sites"].enabled);
+        assert!(!old_config.tools.web.providers["brave"].enabled);
+        assert!(!old_config.tools.web.providers["searxng"].enabled);
     }
 
     #[test]
@@ -2583,6 +2824,7 @@ model:
         let original_home = env::var_os("HOME");
         let original_model = env::var_os("OPEND_MODEL");
         let original_reserved = env::var_os("OPEND_CONTEXT__RESERVED_TOKENS");
+        let original_brave = env::var_os("OPEND_BRAVE_SEARCH_API_KEY");
 
         let home = tempdir().unwrap();
         let project = tempdir().unwrap();
@@ -2614,6 +2856,7 @@ context:
         env::set_var("HOME", home.path());
         env::set_var("OPEND_MODEL", "gpt-env");
         env::set_var("OPEND_CONTEXT__RESERVED_TOKENS", "1024");
+        env::set_var("OPEND_BRAVE_SEARCH_API_KEY", "brave-env-secret");
 
         let loaded = ConfigLoader::load(Some(project.path())).unwrap();
 
@@ -2623,11 +2866,16 @@ context:
         assert_eq!(loaded.context.max_tokens, 256000);
         assert_eq!(loaded.context.reserved_tokens, 1024);
         assert_eq!(loaded.permissions.mode, PermissionMode::Ask);
+        assert_eq!(
+            loaded.tools.web.providers["brave"].api_key.as_deref(),
+            Some("brave-env-secret")
+        );
 
         restore_env("USERPROFILE", original_userprofile);
         restore_env("HOME", original_home);
         restore_env("OPEND_MODEL", original_model);
         restore_env("OPEND_CONTEXT__RESERVED_TOKENS", original_reserved);
+        restore_env("OPEND_BRAVE_SEARCH_API_KEY", original_brave);
     }
 
     fn restore_env(key: &str, value: Option<std::ffi::OsString>) {

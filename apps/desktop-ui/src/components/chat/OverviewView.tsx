@@ -150,7 +150,7 @@ export function OverviewView({
       runTraceView,
       runInProgress,
     );
-  const progressStreamingText = streamingTextLooksLikeRunProgress(streamingText)
+  const progressStreamingText = runTraceView.active && streamingTextLooksLikeRunProgress(streamingText)
     ? streamingText
     : "";
   const answerStreamingText = streamingTextLooksLikeFinalAnswer(streamingText)

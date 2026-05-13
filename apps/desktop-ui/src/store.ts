@@ -879,16 +879,25 @@ function upsertLiveRunFromEvent(
     const activity = liveActivityFromEvent(event, runId);
     if (activity) {
       const terminalStatus = runActivityTerminalStatus(activity);
+      const resumesAfterTerminal = !terminalStatus && isOperationalActivity(activity);
+      const nextActivities = upsertLiveActivity(next.activities, activity);
       next = {
         ...next,
-        active: terminalStatus ? false : next.active,
-        terminalStatus: terminalStatus ?? next.terminalStatus,
+        active: terminalStatus
+          ? false
+          : resumesAfterTerminal &&
+              (activity.status === "running" ||
+                activity.status === "queued" ||
+                activity.status === "blocked")
+            ? true
+            : next.active,
+        terminalStatus: terminalStatus ?? (resumesAfterTerminal ? undefined : next.terminalStatus),
         hasNativeActivity: true,
-        activities: upsertLiveActivity(next.activities, activity),
+        activities: nextActivities,
         summary: summarizeStoredLiveRun({
           ...next,
-          terminalStatus: terminalStatus ?? next.terminalStatus,
-          activities: upsertLiveActivity(next.activities, activity),
+          terminalStatus: terminalStatus ?? (resumesAfterTerminal ? undefined : next.terminalStatus),
+          activities: nextActivities,
         }),
       };
     }
@@ -982,6 +991,8 @@ function localizedRunActivityTitle(
   if (status === "cancelled") return t("agentStopped");
   if (status === "failed") {
     if (kind === "file_edit") return t("activityFileEditFailed");
+    if (kind === "web_search") return `${t("activitySearchedWeb")} ${t("failed")}`;
+    if (kind === "web_read") return `${t("activityReadWebPage")} ${t("failed")}`;
     if (kind === "command") return t("activityCommandFailed");
     if (kind === "verification") return t("failedVerification");
     if (kind === "permission") return t("activityPermissionDenied");

@@ -1,13 +1,23 @@
 use super::{
     api_spec::extract_api_spec_from_page,
+    engine::{
+        plan_queries, source_id_from_url, url_from_source_id, BraveSearchProvider,
+        OfficialSitesProvider, ProviderSearchRequest, SearchProvider, SearchQuerySpec,
+        SearxngSearchProvider, WebErrorKind, WebResearchRequest,
+    },
     parse::{parse_page, WebPage},
     score::rank_links,
-    search::parse_duckduckgo_html,
+    search::{canonicalize_http_url, parse_duckduckgo_html},
     tool::allowed_by_domains,
 };
 use crate::{BuiltInToolRegistry, ToolRuntimeConfig};
 use opend_core::ToolRegistry;
 use serde_json::json;
+use std::{collections::BTreeMap, time::Duration};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+};
 
 fn page_from_html(url: &str, html: &str) -> WebPage {
     parse_page(
@@ -17,6 +27,9 @@ fn page_from_html(url: &str, html: &str) -> WebPage {
             status: 200,
             content_type: Some("text/html".to_owned()),
             body: html.to_owned(),
+            body_truncated: false,
+            bytes_read: html.len(),
+            byte_limit: html.len(),
         },
         "2026-05-08T00:00:00Z".to_owned(),
     )
@@ -41,6 +54,146 @@ fn web_search_parses_duckduckgo_fixture() {
     assert_eq!(results[0].url, "https://docs.example.com/webhooks");
     assert_eq!(results[0].title, "Webhook docs");
     assert!(results[0].snippet.contains("Verify"));
+}
+
+#[test]
+fn web_url_canonicalization_removes_tracking_and_rejects_bad_urls() {
+    assert_eq!(
+        canonicalize_http_url("https://example.com/path?utm_source=x&a=1#section").as_deref(),
+        Some("https://example.com/path?a=1")
+    );
+    assert_eq!(canonicalize_http_url("mailto:security@example.com"), None);
+    assert_eq!(canonicalize_http_url(""), None);
+}
+
+#[test]
+fn web_search_normalizes_duckduckgo_relative_redirects() {
+    let html = r#"
+      <div class="result">
+        <a class="result__a" href="/l/?uddg=https%3A%2F%2Fdocs.example.com%2Fwebhooks%3Futm_source%3Dddg%26ref%3D1">Webhook docs</a>
+        <a class="result__snippet">Verify webhook signatures.</a>
+      </div>
+    "#;
+
+    let results = parse_duckduckgo_html(html, 10);
+
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].url, "https://docs.example.com/webhooks?ref=1");
+}
+
+#[test]
+fn brave_provider_parses_results_without_exposing_auth() {
+    let body = r#"
+    {
+      "web": {
+        "results": [
+          {
+            "title": "OpenD Docs",
+            "url": "https://docs.example.com/start?utm_campaign=test",
+            "description": "Documentation"
+          }
+        ]
+      }
+    }
+    "#;
+
+    let result = BraveSearchProvider::parse_response(body, 5, 1.0);
+
+    assert!(result.failure.is_none());
+    assert_eq!(result.candidates.len(), 1);
+    assert_eq!(result.candidates[0].provider_id, "brave");
+    assert_eq!(result.candidates[0].url, "https://docs.example.com/start");
+}
+
+#[test]
+fn searxng_provider_parses_json_results() {
+    let body = r#"{
+      "results": [
+        {
+          "title": "OpenD Pricing",
+          "url": "https://docs.example.com/pricing?utm_source=search",
+          "content": "OpenD pricing documentation"
+        }
+      ]
+    }"#;
+
+    let result = SearxngSearchProvider::parse_response(body, 5, 0.7);
+
+    assert!(result.failure.is_none());
+    assert_eq!(result.candidates.len(), 1);
+    assert_eq!(result.candidates[0].provider_id, "searxng");
+    assert_eq!(result.candidates[0].url, "https://docs.example.com/pricing");
+}
+
+#[tokio::test]
+async fn official_sites_provider_returns_domestic_model_pricing_sources() {
+    let provider = OfficialSitesProvider::new(0.95);
+
+    let result = provider
+        .search(ProviderSearchRequest {
+            query: SearchQuerySpec {
+                query: "国内 编程 coding 模型 价格 计费 DeepSeek Qwen Kimi Doubao GLM 百度 文心"
+                    .to_owned(),
+                intent: "pricing".to_owned(),
+                language: Some("zh-CN".to_owned()),
+                region: Some("CN".to_owned()),
+                freshness: Some("month".to_owned()),
+                must_open_domains: Vec::new(),
+                avoid_domains: Vec::new(),
+            },
+            top_k: 10,
+            timeout: Duration::from_millis(1),
+        })
+        .await;
+
+    assert!(result.failure.is_none());
+    let urls = result
+        .candidates
+        .iter()
+        .map(|candidate| candidate.url.as_str())
+        .collect::<Vec<_>>();
+    assert!(urls.iter().any(|url| url.contains("api-docs.deepseek.com")));
+    assert!(urls.iter().any(|url| url.contains("moonshot.cn")));
+    assert!(urls.iter().any(|url| url.contains("help.aliyun.com")));
+    assert!(urls.iter().any(|url| url.contains("volcengine.com")));
+    assert!(urls.iter().any(|url| url.contains("bigmodel.cn")));
+    assert!(urls.iter().any(|url| url.contains("cloud.baidu.com")));
+}
+
+#[test]
+fn web_query_planner_keeps_chinese_and_adds_limited_supplements() {
+    let config = super::tool::WebRuntimeConfig::default();
+    let request = WebResearchRequest {
+        task: "豆包 MarsCode 价格 套餐 AI coding".to_owned(),
+        query: None,
+        language: Some("zh-CN".to_owned()),
+        region: Some("CN".to_owned()),
+        freshness: None,
+        allowed_domains: Vec::new(),
+        blocked_domains: Vec::new(),
+        max_sources: 5,
+        max_pages: 5,
+        search_depth: "standard".to_owned(),
+        include_raw_content: false,
+    };
+
+    let plan = plan_queries(&config, &request);
+
+    assert!(!plan.is_empty());
+    assert!(plan.len() <= 3);
+    assert!(plan[0].query.contains("豆包"));
+    assert_eq!(plan[0].freshness.as_deref(), Some("month"));
+}
+
+#[test]
+fn web_source_id_round_trips_canonical_url() {
+    let source_id = source_id_from_url("https://docs.example.com/path?utm_source=x&a=1#top");
+
+    assert!(source_id.starts_with("web:"));
+    assert_eq!(
+        url_from_source_id(&source_id).as_deref(),
+        Some("https://docs.example.com/path?a=1")
+    );
 }
 
 #[test]
@@ -160,9 +313,429 @@ async fn web_tool_definitions_are_registered() {
         .map(|tool| tool.name)
         .collect::<Vec<_>>();
 
+    assert!(names.contains(&"web_research".to_owned()));
     assert!(names.contains(&"web_search".to_owned()));
     assert!(names.contains(&"web_open_page".to_owned()));
     assert!(names.contains(&"web_extract_links".to_owned()));
     assert!(names.contains(&"web_explore".to_owned()));
     assert!(names.contains(&"web_extract_api_spec".to_owned()));
+}
+
+#[tokio::test]
+async fn web_research_reports_structured_failure_when_providers_disabled() {
+    let mut config = ToolRuntimeConfig::new(".");
+    for provider in config.web.providers.values_mut() {
+        provider.enabled = false;
+    }
+    let registry = BuiltInToolRegistry::new(config).unwrap();
+
+    let result = registry
+        .execute_named(
+            "web_research",
+            json!({"task": "OpenD docs", "max_pages": 1}),
+        )
+        .await;
+
+    assert!(!result.success);
+    assert_eq!(result.metadata["error_kind"], "provider_disabled");
+    assert_eq!(
+        result.metadata["failures"][0]["error_kind"],
+        "provider_disabled"
+    );
+}
+
+#[tokio::test]
+async fn web_research_builds_compact_evidence_pack_from_provider_and_page() {
+    let server = TestWebServer::start().await;
+    let mut config = ToolRuntimeConfig::new(".");
+    config.web.providers = BTreeMap::new();
+    config.web.providers.insert(
+        "brave".to_owned(),
+        super::tool::WebSearchProviderRuntimeConfig {
+            enabled: true,
+            api_key: Some("brave-secret-test".to_owned()),
+            base_url: Some(server.url("/search")),
+            weight: 1.0,
+            timeout: Some(Duration::from_secs(2)),
+        },
+    );
+    config.web.max_fetch_time = Duration::from_secs(2);
+    config.web.rate_limit = Duration::from_millis(0);
+    let registry = BuiltInToolRegistry::new(config).unwrap();
+
+    let result = registry
+        .execute_named(
+            "web_research",
+            json!({
+                "task": "OpenD pricing plan",
+                "query": "OpenD pricing",
+                "max_sources": 1,
+                "max_pages": 1
+            }),
+        )
+        .await;
+
+    assert!(result.success, "{result:?}");
+    assert_eq!(result.metadata["tool"], "web_research");
+    assert_eq!(result.metadata["sources"].as_array().unwrap().len(), 1);
+    assert!(result.metadata["facts"].as_array().unwrap().len() <= 3);
+    assert!(result.metadata["sources"][0].get("raw_content").is_none());
+    assert_eq!(
+        result.metadata["telemetry"]["provider_attempts"][0]["provider_id"],
+        "brave"
+    );
+    let metadata = serde_json::to_string(&result.metadata).unwrap();
+    assert!(!metadata.contains("brave-secret-test"));
+}
+
+#[tokio::test]
+async fn web_research_uses_configured_searxng_provider() {
+    let server = TestWebServer::start().await;
+    let mut config = ToolRuntimeConfig::new(".");
+    config.web.providers = BTreeMap::new();
+    config.web.providers.insert(
+        "searxng".to_owned(),
+        super::tool::WebSearchProviderRuntimeConfig {
+            enabled: true,
+            api_key: None,
+            base_url: Some(server.url("/searxng")),
+            weight: 0.7,
+            timeout: Some(Duration::from_secs(2)),
+        },
+    );
+    config.web.max_fetch_time = Duration::from_secs(2);
+    config.web.rate_limit = Duration::from_millis(0);
+    let registry = BuiltInToolRegistry::new(config).unwrap();
+
+    let result = registry
+        .execute_named(
+            "web_research",
+            json!({
+                "task": "OpenD pricing plan",
+                "query": "OpenD pricing",
+                "max_sources": 1,
+                "max_pages": 1
+            }),
+        )
+        .await;
+
+    assert!(result.success, "{result:?}");
+    assert_eq!(
+        result.metadata["telemetry"]["provider_attempts"][0]["provider_id"],
+        "searxng"
+    );
+    assert_eq!(result.metadata["sources"][0]["provider_ids"][0], "searxng");
+}
+
+#[tokio::test]
+async fn web_search_delegates_to_web_research_engine() {
+    let server = TestWebServer::start().await;
+    let mut config = ToolRuntimeConfig::new(".");
+    config.web.providers = BTreeMap::new();
+    config.web.providers.insert(
+        "searxng".to_owned(),
+        super::tool::WebSearchProviderRuntimeConfig {
+            enabled: true,
+            api_key: None,
+            base_url: Some(server.url("/searxng")),
+            weight: 0.7,
+            timeout: Some(Duration::from_secs(2)),
+        },
+    );
+    config.web.max_fetch_time = Duration::from_secs(2);
+    config.web.rate_limit = Duration::from_millis(0);
+    let registry = BuiltInToolRegistry::new(config).unwrap();
+
+    let result = registry
+        .execute_named("web_search", json!({"query": "OpenD pricing", "top_k": 1}))
+        .await;
+
+    assert!(result.success, "{result:?}");
+    assert_eq!(result.metadata["tool"], "web_search");
+    assert_eq!(result.metadata["delegated_tool"], "web_research");
+    assert_eq!(result.metadata["results"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        result.metadata["research"]["telemetry"]["provider_attempts"][0]["provider_id"],
+        "searxng"
+    );
+}
+
+#[tokio::test]
+async fn web_research_circuits_timed_out_provider_across_query_plan() {
+    let server = TestWebServer::start().await;
+    let mut config = ToolRuntimeConfig::new(".");
+    config.web.providers = BTreeMap::new();
+    config.web.providers.insert(
+        "brave".to_owned(),
+        super::tool::WebSearchProviderRuntimeConfig {
+            enabled: true,
+            api_key: Some("brave-secret-test".to_owned()),
+            base_url: Some(server.url("/slow-search")),
+            weight: 1.0,
+            timeout: Some(Duration::from_millis(50)),
+        },
+    );
+    config.web.rate_limit = Duration::from_millis(0);
+    let registry = BuiltInToolRegistry::new(config).unwrap();
+
+    let result = registry
+        .execute_named(
+            "web_research",
+            json!({
+                "task": "OpenD API pricing",
+                "query": "OpenD API pricing",
+                "max_sources": 1,
+                "max_pages": 1
+            }),
+        )
+        .await;
+
+    assert!(!result.success);
+    let attempts = result.metadata["telemetry"]["provider_attempts"]
+        .as_array()
+        .unwrap();
+    assert_eq!(attempts.len(), 1, "{attempts:?}");
+    assert_eq!(attempts[0]["provider_id"], "brave");
+    assert_eq!(attempts[0]["error_kind"], "provider_timeout");
+}
+
+#[tokio::test]
+async fn web_research_returns_candidate_only_sources_when_fetches_fail() {
+    let server = TestWebServer::start().await;
+    let mut config = ToolRuntimeConfig::new(".");
+    config.web.providers = BTreeMap::new();
+    config.web.providers.insert(
+        "searxng".to_owned(),
+        super::tool::WebSearchProviderRuntimeConfig {
+            enabled: true,
+            api_key: None,
+            base_url: Some(server.url("/broken-search")),
+            weight: 0.7,
+            timeout: Some(Duration::from_secs(2)),
+        },
+    );
+    config.web.max_fetch_time = Duration::from_secs(2);
+    config.web.rate_limit = Duration::from_millis(0);
+    let registry = BuiltInToolRegistry::new(config).unwrap();
+
+    let result = registry
+        .execute_named(
+            "web_research",
+            json!({
+                "task": "OpenD pricing plan",
+                "query": "OpenD pricing",
+                "max_sources": 1,
+                "max_pages": 1
+            }),
+        )
+        .await;
+
+    assert!(result.success, "{result:?}");
+    assert_eq!(result.metadata["partial_success"], true);
+    assert_eq!(
+        result.metadata["sources"][0]["source_type"],
+        "search_candidate"
+    );
+    assert_eq!(
+        result.metadata["sources"][0]["evidence"][0]["needs_verification"],
+        true
+    );
+}
+
+#[tokio::test]
+async fn web_open_page_truncates_large_responses_instead_of_failing() {
+    let server = TestWebServer::start().await;
+    let mut config = ToolRuntimeConfig::new(".");
+    config.web.rate_limit = Duration::from_millis(0);
+    let registry = BuiltInToolRegistry::new(config).unwrap();
+
+    let result = registry
+        .execute_named(
+            "web_open_page",
+            json!({
+                "url": server.url("/large"),
+                "max_bytes": 200_000,
+                "max_chars": 2_000
+            }),
+        )
+        .await;
+
+    assert!(result.success, "{result:?}");
+    assert_eq!(result.metadata["page"]["body_truncated"], true);
+    assert_eq!(result.metadata["page"]["byte_limit"], 200_000);
+    assert!(result.metadata["page"]["bytes_read"]
+        .as_u64()
+        .is_some_and(|bytes| bytes > 200_000));
+}
+
+#[tokio::test]
+async fn web_source_open_uses_source_id_and_provider_status_redacts_key() {
+    let server = TestWebServer::start().await;
+    let mut config = ToolRuntimeConfig::new(".");
+    config.web.providers = BTreeMap::new();
+    config.web.providers.insert(
+        "brave".to_owned(),
+        super::tool::WebSearchProviderRuntimeConfig {
+            enabled: true,
+            api_key: Some("brave-secret-test".to_owned()),
+            base_url: Some(server.url("/search")),
+            weight: 1.0,
+            timeout: Some(Duration::from_secs(2)),
+        },
+    );
+    config.web.rate_limit = Duration::from_millis(0);
+    let registry = BuiltInToolRegistry::new(config).unwrap();
+    let source_id = source_id_from_url(&server.url("/pricing"));
+
+    let opened = registry
+        .execute_named(
+            "web_source_open",
+            json!({"source_id": source_id, "max_chars": 1000}),
+        )
+        .await;
+    assert!(opened.success, "{opened:?}");
+    assert_eq!(opened.metadata["tool"], "web_source_open");
+    assert!(opened.metadata["text"]
+        .as_str()
+        .is_some_and(|text| text.contains("free tier")));
+
+    let status = registry
+        .execute_named("web_provider_status", json!({}))
+        .await;
+    assert!(status.success, "{status:?}");
+    assert_eq!(status.metadata["providers"][0]["has_api_key"], true);
+    let metadata = serde_json::to_string(&status.metadata).unwrap();
+    assert!(!metadata.contains("brave-secret-test"));
+}
+
+#[tokio::test]
+async fn web_explore_records_bad_start_url_without_network_when_query_is_missing() {
+    let registry = BuiltInToolRegistry::new(ToolRuntimeConfig::new(".")).unwrap();
+
+    let result = registry
+        .execute_named(
+            "web_explore",
+            json!({
+                "task": "OpenD docs",
+                "start_url": "notaurl",
+                "max_pages": 1
+            }),
+        )
+        .await;
+
+    assert!(!result.success);
+    assert_eq!(
+        result.metadata["error_kind"],
+        WebErrorKind::InvalidInput.as_str()
+    );
+    assert!(result.metadata["failures"]
+        .as_array()
+        .is_some_and(|failures| failures
+            .iter()
+            .any(|failure| failure["error_kind"] == WebErrorKind::InvalidUrl.as_str())));
+}
+
+struct TestWebServer {
+    base_url: String,
+}
+
+impl TestWebServer {
+    async fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buffer = [0_u8; 2048];
+                    let Ok(n) = stream.read(&mut buffer).await else {
+                        return;
+                    };
+                    let request = String::from_utf8_lossy(&buffer[..n]);
+                    let path = request
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let (status, content_type, body) = if path.starts_with("/slow-search") {
+                        tokio::time::sleep(Duration::from_millis(300)).await;
+                        (
+                            "200 OK",
+                            "application/json",
+                            r#"{"web":{"results":[]}}"#.to_owned(),
+                        )
+                    } else if path.starts_with("/broken-search") {
+                        (
+                            "200 OK",
+                            "application/json",
+                            format!(
+                                r#"{{"results":[{{"title":"Broken Pricing","url":"http://{addr}/broken","content":"Broken pricing candidate"}}]}}"#
+                            ),
+                        )
+                    } else if path.starts_with("/searxng") {
+                        (
+                            "200 OK",
+                            "application/json",
+                            format!(
+                                r#"{{"results":[{{"title":"OpenD Pricing","url":"http://{addr}/pricing","content":"OpenD pricing plan documentation"}}]}}"#
+                            ),
+                        )
+                    } else if path.starts_with("/search") {
+                        (
+                            "200 OK",
+                            "application/json",
+                            format!(
+                                r#"{{"web":{{"results":[{{"title":"OpenD Pricing","url":"http://{addr}/pricing","description":"OpenD pricing plan documentation"}}]}}}}"#
+                            ),
+                        )
+                    } else if path.starts_with("/broken") {
+                        (
+                            "500 Internal Server Error",
+                            "text/plain",
+                            "broken".to_owned(),
+                        )
+                    } else if path.starts_with("/pricing") {
+                        (
+                            "200 OK",
+                            "text/html",
+                            r#"
+                            <html><head><title>OpenD Pricing</title></head>
+                            <body><main>
+                              <h1>OpenD pricing plan</h1>
+                              <p>The OpenD pricing plan includes a free tier and a team tier.</p>
+                              <table><tr><th>Plan</th><th>Price</th></tr><tr><td>Free</td><td>$0</td></tr></table>
+                            </main></body></html>
+                            "#
+                            .to_owned(),
+                        )
+                    } else if path.starts_with("/large") {
+                        let repeated = "Moonshot Kimi pricing token billing. ".repeat(8_000);
+                        (
+                            "200 OK",
+                            "text/html",
+                            format!(
+                                "<html><head><title>Large Pricing</title></head><body><main><h1>Large pricing page</h1><p>{repeated}</p></main></body></html>"
+                            ),
+                        )
+                    } else {
+                        ("200 OK", "text/plain", "not found".to_owned())
+                    };
+                    let response = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        Self {
+            base_url: format!("http://{addr}"),
+        }
+    }
+
+    fn url(&self, path: &str) -> String {
+        format!("{}{}", self.base_url, path)
+    }
 }

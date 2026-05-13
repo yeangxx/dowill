@@ -2,7 +2,7 @@ export function streamingTextLooksLikeToolDraft(text: string) {
   const normalized = text.trim();
   if (!normalized) return false;
 
-  const hasKnownToolName = /["'](?:read_file|write_file|edit_file|apply_patch|run_command|search_files|list_directory|web_search|fetch_url)["']/.test(
+  const hasKnownToolName = /["'](?:read_file|write_file|edit_file|apply_patch|run_command|search_files|list_directory|web_research|web_source_open|web_provider_status|web_search|fetch_url)["']/.test(
     normalized,
   );
   const hasToolName = /["']name["']\s*:\s*["'][a-zA-Z_][\w.-]*["']/.test(

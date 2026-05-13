@@ -489,7 +489,7 @@ pub fn build_execution_graph(input: ExecutionGraphPlanInput<'_>) -> ExecutionGra
             "web_research",
             GraphNodeKind::WebResearch,
             json!({
-                "tool": "web_search",
+                "tool": "web_research",
                 "query": input.user_request,
             }),
         );
@@ -898,11 +898,14 @@ fn validate_node(
             );
         }
         GraphNodeKind::WebResearch => {
-            let Some(tool) = tools.get("web_search") else {
+            let Some(tool) = tools
+                .get("web_research")
+                .or_else(|| tools.get("web_search"))
+            else {
                 errors.push(validation_error(
                     GraphErrorCode::ToolNotFound,
                     Some(&node.id),
-                    "web_research requires registered web_search tool",
+                    "web_research requires registered web_research or web_search tool",
                 ));
                 return;
             };
@@ -910,7 +913,7 @@ fn validate_node(
                 errors.push(validation_error(
                     GraphErrorCode::ToolNotAllowed,
                     Some(&node.id),
-                    "web_search must be read-only for web_research node",
+                    "web_research/web_search must be read-only for web_research node",
                 ));
             } else {
                 resolved_tools.push(ResolvedToolHandle {
@@ -1201,10 +1204,10 @@ mod tests {
     }
 
     #[test]
-    fn graph_policy_validator_resolves_web_search_and_rejects_missing_tool() {
+    fn graph_policy_validator_resolves_web_research_and_rejects_missing_tool() {
         let task = compile_task("我需要一个科比扣篮的视频，尽可能真实");
         let policy = DynamicToolPolicyInput::default();
-        let tools = vec![tool("web_search", PermissionLevel::Read)];
+        let tools = vec![tool("web_research", PermissionLevel::Read)];
         let map = capability_map_for(&tools, &policy, &task);
         let graph = build_execution_graph(ExecutionGraphPlanInput {
             user_request: "我需要一个科比扣篮的视频，尽可能真实",
@@ -1226,7 +1229,7 @@ mod tests {
         assert!(valid
             .resolved_tools
             .iter()
-            .any(|tool| tool.tool_name == "web_search"));
+            .any(|tool| tool.tool_name == "web_research"));
 
         let invalid = validate_execution_graph(GraphValidationInput {
             graph: &graph,
@@ -1243,7 +1246,38 @@ mod tests {
 
     #[test]
     fn graph_policy_resolves_registered_tools_before_runner() {
-        graph_policy_validator_resolves_web_search_and_rejects_missing_tool();
+        graph_policy_validator_resolves_web_research_and_rejects_missing_tool();
+    }
+
+    #[test]
+    fn graph_policy_validator_falls_back_to_legacy_web_search() {
+        let request = "I need a realistic basketball dunk video";
+        let task = compile_task(request);
+        let policy = DynamicToolPolicyInput::default();
+        let tools = vec![tool("web_search", PermissionLevel::Read)];
+        let map = capability_map_for(&tools, &policy, &task);
+        let graph = build_execution_graph(ExecutionGraphPlanInput {
+            user_request: request,
+            task: &task,
+            capability_map: &map,
+            needs_web_research: true,
+            needs_tool_draft: true,
+            needs_skill_draft: false,
+            runtime_config: &CapabilityRuntimeConfig::default(),
+        });
+
+        let valid = validate_execution_graph(GraphValidationInput {
+            graph: &graph,
+            tools: &tools,
+            capability_map: &map,
+            dynamic_policy: &policy,
+        });
+
+        assert!(valid.valid);
+        assert!(valid
+            .resolved_tools
+            .iter()
+            .any(|tool| tool.tool_name == "web_search"));
     }
 
     #[test]

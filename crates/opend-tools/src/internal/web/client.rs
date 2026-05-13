@@ -3,6 +3,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use futures_util::StreamExt;
 use reqwest::{header, StatusCode};
 use tokio::time;
 use tracing::debug;
@@ -33,6 +34,9 @@ pub struct FetchResponse {
     pub status: u16,
     pub content_type: Option<String>,
     pub body: String,
+    pub body_truncated: bool,
+    pub bytes_read: usize,
+    pub byte_limit: usize,
 }
 
 impl WebClient {
@@ -93,17 +97,8 @@ impl WebClient {
                             request.url
                         ));
                     }
-                    let bytes = response
-                        .bytes()
-                        .await
-                        .map_err(|error| format!("failed to read response body: {error}"))?;
-                    if bytes.len() > request.max_bytes {
-                        return Err(format!(
-                            "response is too large ({} bytes, limit {} bytes)",
-                            bytes.len(),
-                            request.max_bytes
-                        ));
-                    }
+                    let (bytes, body_truncated, bytes_read) =
+                        read_limited_body(response, request.max_bytes).await?;
                     let body = String::from_utf8_lossy(&bytes).to_string();
                     return Ok(FetchResponse {
                         requested_url: request.url,
@@ -111,6 +106,9 @@ impl WebClient {
                         status: status.as_u16(),
                         content_type,
                         body,
+                        body_truncated,
+                        bytes_read,
+                        byte_limit: request.max_bytes,
                     });
                 }
                 Ok(Err(error)) => {
@@ -146,6 +144,34 @@ impl WebClient {
         self.last_access_by_host
             .insert(host.to_owned(), Instant::now());
     }
+}
+
+async fn read_limited_body(
+    response: reqwest::Response,
+    max_bytes: usize,
+) -> Result<(Vec<u8>, bool, usize), String> {
+    let mut stream = response.bytes_stream();
+    let mut bytes = Vec::with_capacity(max_bytes.min(64 * 1024));
+    let mut bytes_read = 0usize;
+    let mut truncated = false;
+
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|error| format!("failed to read response body: {error}"))?;
+        bytes_read = bytes_read.saturating_add(chunk.len());
+        let remaining = max_bytes.saturating_sub(bytes.len());
+        if remaining == 0 {
+            truncated = true;
+            break;
+        }
+        if chunk.len() > remaining {
+            bytes.extend_from_slice(&chunk[..remaining]);
+            truncated = true;
+            break;
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+
+    Ok((bytes, truncated, bytes_read))
 }
 
 fn is_retryable_status(status: StatusCode) -> bool {

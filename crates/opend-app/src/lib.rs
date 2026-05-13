@@ -315,11 +315,40 @@ pub fn tool_runtime_config(project_path: &Path, config: &AppConfig) -> ToolRunti
     runtime_config.max_file_size = config.context.max_file_size;
     runtime_config.max_output_lines = config.context.max_output_lines as usize;
     runtime_config.denied_command_patterns = config.permissions.denied_commands.clone();
+    runtime_config.web.enabled = config.tools.web.enabled;
     runtime_config.web.user_agent = config.tools.web.user_agent.clone();
     runtime_config.web.timeout = Duration::from_millis(config.tools.web.timeout_ms);
+    runtime_config.web.default_language = config.tools.web.default_language.clone();
+    runtime_config.web.default_region = config.tools.web.default_region.clone();
+    runtime_config.web.max_total_time = Duration::from_millis(config.tools.web.max_total_time_ms);
+    runtime_config.web.max_provider_time =
+        Duration::from_millis(config.tools.web.max_provider_time_ms);
+    runtime_config.web.max_fetch_time = Duration::from_millis(config.tools.web.max_fetch_time_ms);
+    runtime_config.web.max_sources = config.tools.web.max_sources;
     runtime_config.web.max_pages = config.tools.web.max_pages;
     runtime_config.web.cache_ttl = Duration::from_secs(config.tools.web.cache_ttl_seconds);
     runtime_config.web.rate_limit = Duration::from_millis(config.tools.web.rate_limit_ms);
+    runtime_config.web.providers = config
+        .tools
+        .web
+        .providers
+        .iter()
+        .map(|(name, provider)| {
+            (
+                name.clone(),
+                opend_tools::WebSearchProviderRuntimeConfig {
+                    enabled: provider.enabled,
+                    api_key: provider.api_key.clone(),
+                    base_url: provider.base_url.clone(),
+                    weight: provider.weight,
+                    timeout: provider.timeout_ms.map(Duration::from_millis),
+                },
+            )
+        })
+        .collect();
+    runtime_config.web.browser_fallback_enabled = config.tools.web.browser_fallback.enabled;
+    runtime_config.web.browser_fallback_timeout =
+        Duration::from_millis(config.tools.web.browser_fallback.timeout_ms);
     runtime_config.document.session_root = Some(PathBuf::from(&config.session.save_dir));
     runtime_config.dynamic_tools = config.tools.dynamic.clone();
     runtime_config.built_in_tools = config

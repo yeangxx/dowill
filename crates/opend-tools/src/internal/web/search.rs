@@ -139,9 +139,13 @@ fn normalize_duckduckgo_url(raw_url: &str) -> Option<String> {
     }
     if raw_url.starts_with("//duckduckgo.com/l/?")
         || raw_url.starts_with("https://duckduckgo.com/l/?")
+        || raw_url.starts_with("http://duckduckgo.com/l/?")
+        || raw_url.starts_with("/l/?")
     {
         let full = if raw_url.starts_with("//") {
             format!("https:{raw_url}")
+        } else if raw_url.starts_with('/') {
+            format!("https://duckduckgo.com{raw_url}")
         } else {
             raw_url.to_owned()
         };
@@ -149,9 +153,17 @@ fn normalize_duckduckgo_url(raw_url: &str) -> Option<String> {
         return parsed
             .query_pairs()
             .find(|(key, _)| key == "uddg")
-            .map(|(_, value)| value.into_owned());
+            .and_then(|(_, value)| canonicalize_http_url(&value));
     }
-    let parsed = Url::parse(raw_url).ok()?;
+    canonicalize_http_url(raw_url)
+}
+
+pub fn canonicalize_http_url(raw_url: &str) -> Option<String> {
+    let raw_url = raw_url.trim();
+    if raw_url.is_empty() || raw_url.starts_with("//") {
+        return None;
+    }
+    let mut parsed = Url::parse(raw_url).ok()?;
     if !matches!(parsed.scheme(), "http" | "https") {
         return None;
     }
@@ -160,6 +172,35 @@ fn normalize_duckduckgo_url(raw_url: &str) -> Option<String> {
         .is_some_and(|host| host.contains("duckduckgo.com"))
     {
         return None;
+    }
+    parsed.set_fragment(None);
+    let tracking_keys = [
+        "utm_source",
+        "utm_medium",
+        "utm_campaign",
+        "utm_term",
+        "utm_content",
+        "utm_id",
+        "utm_name",
+        "fbclid",
+        "gclid",
+        "msclkid",
+        "yclid",
+        "igshid",
+        "mc_cid",
+        "mc_eid",
+    ];
+    let kept_pairs = parsed
+        .query_pairs()
+        .filter(|(key, _)| {
+            let key = key.to_ascii_lowercase();
+            !tracking_keys.contains(&key.as_str())
+        })
+        .map(|(key, value)| (key.into_owned(), value.into_owned()))
+        .collect::<Vec<_>>();
+    parsed.set_query(None);
+    if !kept_pairs.is_empty() {
+        parsed.query_pairs_mut().extend_pairs(kept_pairs);
     }
     Some(parsed.to_string())
 }

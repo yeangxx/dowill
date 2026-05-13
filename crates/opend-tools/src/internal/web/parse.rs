@@ -24,6 +24,9 @@ pub struct WebPage {
     pub doc_signals: Vec<String>,
     pub api_signals: Vec<String>,
     pub fetched_at: String,
+    pub body_truncated: bool,
+    pub bytes_read: usize,
+    pub byte_limit: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -62,6 +65,9 @@ pub fn parse_page(response: &FetchResponse, fetched_at: String) -> WebPage {
             doc_signals: Vec::new(),
             api_signals: detect_api_signals(&response.body, None, &[]),
             fetched_at,
+            body_truncated: response.body_truncated,
+            bytes_read: response.bytes_read,
+            byte_limit: response.byte_limit,
         };
     }
 
@@ -94,6 +100,9 @@ pub fn parse_page(response: &FetchResponse, fetched_at: String) -> WebPage {
         doc_signals,
         api_signals,
         fetched_at,
+        body_truncated: response.body_truncated,
+        bytes_read: response.bytes_read,
+        byte_limit: response.byte_limit,
     }
 }
 

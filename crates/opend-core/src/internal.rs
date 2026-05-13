@@ -2319,18 +2319,32 @@ impl AgentRuntime {
             sequence,
             cancellation,
         } = input;
-        let Some(tool) = tools.iter().find(|tool| tool.name == "web_search") else {
+        let Some(tool) = tools
+            .iter()
+            .find(|tool| tool.name == "web_research")
+            .or_else(|| tools.iter().find(|tool| tool.name == "web_search"))
+        else {
             return Ok(Some(ToolResult::fail(
-                "needs_web_research=true but no web_search tool is registered",
+                "needs_web_research=true but no web_research or web_search tool is registered",
             )));
+        };
+        let arguments = if tool.name == "web_research" {
+            json!({
+                "task": user_request,
+                "query": user_request,
+                "max_sources": 5,
+                "max_pages": 8
+            })
+        } else {
+            json!({
+                "query": user_request,
+                "top_k": 5
+            })
         };
         let call = ToolCall {
             id: ToolCallId::new(),
             name: tool.name.clone(),
-            arguments: json!({
-                "query": user_request,
-                "top_k": 5
-            }),
+            arguments,
         };
         let start_event = self
             .emit(
@@ -2606,7 +2620,7 @@ impl AgentRuntime {
                             code: GraphErrorCode::ToolNotFound,
                             message: error
                                 .clone()
-                                .unwrap_or_else(|| "web_search failed".to_owned()),
+                                .unwrap_or_else(|| "web research failed".to_owned()),
                             source_node: node.id.clone(),
                         });
                     }
@@ -3856,7 +3870,9 @@ fn tool_activity_kind(call: &ToolCall) -> RunActivityKind {
     }
     if matches!(
         normalized.as_str(),
-        "web_search"
+        "web_research"
+            | "web_provider_status"
+            | "web_search"
             | "search_web"
             | "search_internet"
             | "brave_search"
@@ -3870,6 +3886,7 @@ fn tool_activity_kind(call: &ToolCall) -> RunActivityKind {
     if matches!(
         normalized.as_str(),
         "web_open_page"
+            | "web_source_open"
             | "web_extract_links"
             | "web_explore"
             | "web_extract_api_spec"
@@ -5143,19 +5160,26 @@ fn extend_cold_path_answer(
             "需要网络/资料研究: 是。当前先进入受控研究与草案路径，不伪造已经生成结果。".to_owned(),
         );
         match web_research_result {
-            Some(result) if result.success => lines.push(
-                "网络研究工具: 已执行 web_search，结果只作为候选资料，仍需打开来源验证。"
-                    .to_owned(),
-            ),
+            Some(result) if result.success => {
+                let tool_name = result
+                    .metadata
+                    .get("tool")
+                    .and_then(Value::as_str)
+                    .unwrap_or("web_search");
+                lines.push(format!(
+                    "网络研究工具: 已执行 {tool_name}，结果只作为候选资料，仍需打开来源验证。"
+                ));
+            }
             Some(result) => {
                 let reason = result
                     .error
                     .as_deref()
                     .filter(|value| !value.trim().is_empty())
-                    .unwrap_or("web_search failed");
+                    .unwrap_or("web research failed");
                 lines.push(format!("网络研究 blocker: {reason}"));
             }
-            None => lines.push("网络研究 blocker: 当前没有可用 web_search 工具。".to_owned()),
+            None => lines
+                .push("网络研究 blocker: 当前没有可用 web_research/web_search 工具。".to_owned()),
         }
     }
     if intent.is_some_and(|intent| intent.needs_skill_draft) {
@@ -5432,26 +5456,30 @@ mod tests {
     impl ToolRegistry for WebSearchTools {
         fn list_tools(&self) -> Vec<ToolDefinition> {
             vec![ToolDefinition {
-                name: "web_search".to_owned(),
-                description: "Search the web".to_owned(),
+                name: "web_research".to_owned(),
+                description: "Research the web".to_owned(),
                 parameters_schema: json!({"type": "object"}),
                 permission_level: opend_protocol::PermissionLevel::Read,
             }]
         }
 
         async fn execute(&self, _ctx: ToolContext, call: ToolCall) -> ToolResult {
-            assert_eq!(call.name, "web_search");
-            assert!(call.arguments.get("query").is_some());
+            assert_eq!(call.name, "web_research");
+            assert!(call.arguments.get("task").is_some());
             ToolResult {
                 success: true,
-                output: "found 1 web search candidate(s); open pages before citing them".to_owned(),
+                output:
+                    "web research selected 1 source(s), 1 evidence item(s), stop_reason=completed"
+                        .to_owned(),
                 error: None,
                 metadata: json!({
-                    "results": [
+                    "tool": "web_research",
+                    "sources": [
                         {
+                            "source_id": "S1",
                             "title": "candidate",
                             "url": "https://example.com",
-                            "snippet": "example"
+                            "evidence": [{"kind": "quote", "text": "example"}]
                         }
                     ]
                 }),
@@ -6077,7 +6105,7 @@ mod tests {
             .as_ref()
             .and_then(|message| message.content.as_deref())
             .unwrap_or_default();
-        assert!(content.contains("网络研究工具: 已执行 web_search"));
+        assert!(content.contains("网络研究工具: 已执行 web_research"));
         let saw_web_result = {
             let events = transport.events.lock().unwrap();
             events.iter().any(|event| {
@@ -6085,7 +6113,7 @@ mod tests {
                     &event.payload,
                     EventPayload::ToolResult(payload)
                         if payload.result.success
-                            && payload.result.output.contains("web search candidate")
+                            && payload.result.output.contains("web research selected")
                 )
             })
         };

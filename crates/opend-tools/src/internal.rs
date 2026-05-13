@@ -37,6 +37,8 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
+pub use web::tool::WebSearchProviderRuntimeConfig;
+
 pub type ToolsResult<T> = Result<T, ToolsError>;
 
 const DEFAULT_MAX_FILE_SIZE: u64 = 1_000_000;
@@ -674,6 +676,11 @@ impl BuiltInToolRegistry {
                 self.document_tool
                     .execute(&arguments, self.validator.project_root())
                     .await
+            }
+            "web_research" => web::execute_web_research(&self.config.web, &arguments).await,
+            "web_source_open" => web::execute_web_source_open(&self.config.web, &arguments).await,
+            "web_provider_status" => {
+                web::execute_web_provider_status(&self.config.web, &arguments).await
             }
             "web_search" => web::execute_web_search(&self.config.web, &arguments).await,
             "web_open_page" => web::execute_web_open_page(&self.config.web, &arguments).await,
@@ -3084,15 +3091,69 @@ fn core_tool_definitions() -> Vec<ToolDefinition> {
             read_document_tool_schema(),
         ),
         tool_definition(
+            "web_research",
+            "Research a web task through query planning, provider fanout, page fetching, ranking, compact evidence, failures, and telemetry.",
+            PermissionLevel::Read,
+            json!({
+                "type": "object",
+                "properties": {
+                    "task": {"type": "string", "description": "Research task or question."},
+                    "query": {"type": "string", "description": "Optional explicit search query."},
+                    "language": {"type": "string", "description": "Optional language hint such as auto, en, zh-CN."},
+                    "region": {"type": "string", "description": "Optional region hint such as auto, US, CN."},
+                    "freshness": {"type": "string", "description": "Optional freshness hint such as day, week, month, year."},
+                    "allowed_domains": {"type": "array", "items": {"type": "string"}, "description": "Allowed hostnames or parent domains."},
+                    "blocked_domains": {"type": "array", "items": {"type": "string"}, "description": "Blocked hostnames or parent domains."},
+                    "max_sources": {"type": "integer", "description": "Maximum selected sources to return."},
+                    "max_pages": {"type": "integer", "description": "Maximum candidate pages to open."},
+                    "search_depth": {"type": "string", "description": "Reserved search depth hint: quick, standard, deep."},
+                    "include_raw_content": {"type": "boolean", "description": "Include bounded raw content snippets. Defaults to false."},
+                    "render_js": {"type": "boolean", "description": "Reserved for browser-backed rendering; true is unsupported in the MVP."}
+                },
+                "required": ["task"]
+            }),
+        ),
+        tool_definition(
+            "web_source_open",
+            "Open a previously selected web source by source_id or URL and return bounded page content.",
+            PermissionLevel::Read,
+            json!({
+                "type": "object",
+                "properties": {
+                    "source_id": {"type": "string", "description": "Stable source handle from web_research."},
+                    "url": {"type": "string", "description": "HTTP or HTTPS URL to open when source_id is unavailable."},
+                    "allowed_domains": {"type": "array", "items": {"type": "string"}, "description": "Allowed hostnames or parent domains."},
+                    "timeout_ms": {"type": "integer", "description": "Request timeout in milliseconds."},
+                    "max_bytes": {"type": "integer", "description": "Maximum retained response body bytes; larger pages are truncated before parsing."},
+                    "max_chars": {"type": "integer", "description": "Maximum returned text characters."},
+                    "render_js": {"type": "boolean", "description": "Reserved for browser-backed rendering; true is unsupported in the MVP."}
+                }
+            }),
+        ),
+        tool_definition(
+            "web_provider_status",
+            "Report web search provider configuration status without exposing provider secrets.",
+            PermissionLevel::Read,
+            json!({
+                "type": "object",
+                "properties": {
+                    "include_disabled": {"type": "boolean", "description": "Reserved; status currently reports all configured providers."}
+                }
+            }),
+        ),
+        tool_definition(
             "web_search",
-            "Search the web for candidate pages. Results are candidates only; open pages before citing them.",
+            "Compatibility search wrapper backed by web_research. Results are candidates only; open pages before citing them.",
             PermissionLevel::Read,
             json!({
                 "type": "object",
                 "properties": {
                     "query": {"type": "string", "description": "Search query."},
                     "site": {"type": "string", "description": "Optional site/domain restriction."},
-                    "top_k": {"type": "integer", "description": "Maximum number of candidates to return."}
+                    "top_k": {"type": "integer", "description": "Maximum number of candidates to return."},
+                    "language": {"type": "string", "description": "Optional language hint such as auto, en, zh-CN."},
+                    "region": {"type": "string", "description": "Optional region hint such as auto, US, CN."},
+                    "freshness": {"type": "string", "description": "Optional freshness hint such as day, week, month, year."}
                 },
                 "required": ["query"]
             }),
@@ -3108,7 +3169,7 @@ fn core_tool_definitions() -> Vec<ToolDefinition> {
                     "render_js": {"type": "boolean", "description": "Reserved for browser-backed rendering; true is unsupported in the MVP."},
                     "timeout_ms": {"type": "integer", "description": "Request timeout in milliseconds."},
                     "allowed_domains": {"type": "array", "items": {"type": "string"}, "description": "Allowed hostnames or parent domains."},
-                    "max_bytes": {"type": "integer", "description": "Maximum response body size in bytes."}
+                    "max_bytes": {"type": "integer", "description": "Maximum retained response body bytes; larger pages are truncated before parsing."}
                 },
                 "required": ["url"]
             }),

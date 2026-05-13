@@ -151,6 +151,11 @@ function buildRunTraceView(
     }
   }
 
+  const legacyFinal = legacyAssistantFinalStep(events, active);
+  if (legacyFinal) {
+    upsertStep(steps, stepIndex, legacyFinal);
+  }
+
   const hasOpenUserActivity = steps.some(
     (step) =>
       step.kind !== "thinking" &&
@@ -486,6 +491,65 @@ function terminalStepFromEvent(event: RuntimeEvent): RunTraceStep | undefined {
   };
 }
 
+function legacyAssistantFinalStep(
+  events: RuntimeEvent[],
+  active: boolean,
+): RunTraceStep | undefined {
+  if (active || hasTerminalEvent(events)) {
+    return undefined;
+  }
+  const completedIndex = findLastIndex(
+    events,
+    (event) => event.type === "assistant_message_completed",
+  );
+  if (completedIndex < 0) {
+    return undefined;
+  }
+  const completed = events[completedIndex];
+  if (assistantCompletionHasToolCalls(completed)) {
+    return undefined;
+  }
+  if (events.slice(completedIndex + 1).some(isPostAssistantWorkEvidence)) {
+    return undefined;
+  }
+  return {
+    id: `run:${eventRunId(completed)}:assistant-message-completed`,
+    runId: eventRunId(completed),
+    kind: "final",
+    status: "done",
+    title: t("runComplete"),
+    target: "",
+    detail: "",
+    timestamp: completed.timestamp,
+    eventIds: completed.id ? [completed.id] : [],
+    canAct: false,
+    actions: [],
+    debugPayload: completed.payload,
+  };
+}
+
+function assistantCompletionHasToolCalls(event: RuntimeEvent): boolean {
+  const toolCalls = valueAt(event.payload, "message.tool_calls");
+  return Array.isArray(toolCalls) && toolCalls.length > 0;
+}
+
+function isPostAssistantWorkEvidence(event: RuntimeEvent): boolean {
+  return (
+    event.type === "agent_status" ||
+    event.type === "text_delta" ||
+    event.type === "run_activity" ||
+    event.type === "tool_call_start" ||
+    event.type === "tool_call_delta" ||
+    event.type === "tool_call_completed" ||
+    event.type === "tool_result" ||
+    event.type === "permission_request" ||
+    event.type === "permission_resolved" ||
+    event.type === "file_change" ||
+    event.type === "checkpoint_created" ||
+    event.type === "context_compacted"
+  );
+}
+
 function thinkingStep(events: RuntimeEvent[], activeRunId?: string): RunTraceStep {
   const last = events.at(-1);
   const runId = activeRunId ?? (last ? eventRunId(last) : "__pending__");
@@ -763,6 +827,13 @@ function hasTerminalEvent(events: RuntimeEvent[]): boolean {
   return events.some((event) => isTerminalRuntimeEvent(event) || isTerminalRunActivity(event));
 }
 
+function findLastIndex<T>(items: T[], predicate: (item: T) => boolean): number {
+  for (let index = items.length - 1; index >= 0; index -= 1) {
+    if (predicate(items[index])) return index;
+  }
+  return -1;
+}
+
 function lastEventTimestamp(events: RuntimeEvent[]): string | undefined {
   return [...events].reverse().find((event) => event.timestamp)?.timestamp;
 }
@@ -799,7 +870,7 @@ function isTerminalRunActivity(event: RuntimeEvent): boolean {
 }
 
 function terminalStatus(event: RuntimeEvent): RunTraceStepStatus {
-  if (event.type === "done" || event.type === "assistant_message_completed") return "done";
+  if (event.type === "done") return "done";
   if (event.type === "cancelled") return "cancelled";
   if (event.type === "interrupted") return "failed";
   return "failed";
@@ -813,9 +884,6 @@ function terminalTitle(event: RuntimeEvent): string {
 
 function terminalDetail(event: RuntimeEvent): string {
   if (event.type === "done") {
-    return "";
-  }
-  if (event.type === "assistant_message_completed") {
     return "";
   }
   return firstNonEmptyString(

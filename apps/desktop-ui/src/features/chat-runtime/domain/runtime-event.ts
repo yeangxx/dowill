@@ -18,7 +18,6 @@ export function eventKey(event: RuntimeEventRecord): string {
 export function isTerminalRuntimeEvent(event: RuntimeEventRecord): boolean {
   return [
     "done",
-    "assistant_message_completed",
     "cancelled",
     "interrupted",
     "error",

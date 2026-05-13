@@ -87,6 +87,81 @@ describe("run view derivation", () => {
     expect(deriveLiveRunView({ events, messages: [] }).terminalStatus).toBe("succeeded");
   });
 
+  it("does not keep a stale completed live status when newer tool activity arrives", () => {
+    const stored: LiveRunView = {
+      runId: "run-1",
+      sessionId: "session-1",
+      active: false,
+      terminalStatus: "succeeded",
+      assistantDraft: "",
+      finalText: "previous final",
+      summary: "Run complete",
+      hasNativeActivity: true,
+      debugEvents: [],
+      activities: [
+        {
+          id: "run:run-1:final",
+          runId: "run-1",
+          kind: "final_response",
+          status: "succeeded",
+          title: "Final response ready",
+          detail: "",
+          target: "",
+          visibility: "summary",
+        },
+      ],
+    };
+    const events = [
+      sequencedEvent(1, "run_activity", {
+        activity_id: "tool:web-late",
+        kind: "web_read",
+        status: "running",
+        title: "Reading web page",
+        target: "https://platform.moonshot.cn/docs/pricing/chat",
+        visibility: "user",
+      }),
+    ];
+
+    const view = deriveLiveRunView({
+      events,
+      messages: [],
+      liveRuns: { "run-1": stored },
+      activeRunId: "run-1",
+    });
+
+    expect(view.active).toBe(true);
+    expect(view.terminalStatus).toBeUndefined();
+    expect(view.summary).toMatch(/Reading web page|璇诲彇缃戦〉/);
+    expect(view.summary).not.toMatch(/Run complete|运行完成/i);
+  });
+
+  it("does not report completed when a terminal event is followed by tool activity", () => {
+    const events = [
+      sequencedEvent(1, "run_started", { input: "pricing" }),
+      sequencedEvent(2, "run_activity", {
+        activity_id: "run:run-1:final",
+        kind: "final_response",
+        status: "succeeded",
+        title: "Final response ready",
+        visibility: "summary",
+      }),
+      sequencedEvent(3, "run_activity", {
+        activity_id: "tool:web-late",
+        kind: "web_search",
+        status: "running",
+        title: "Searching web",
+        target: "Doubao pricing",
+        visibility: "user",
+      }),
+    ];
+
+    const view = deriveLiveRunView({ events, messages: [] });
+
+    expect(view.active).toBe(true);
+    expect(view.terminalStatus).toBeUndefined();
+    expect(view.summary).toMatch(/Searching web|鎼滅储缃戠粶/);
+  });
+
   it("extracts text from message payload variants without returning objects", () => {
     expect(deriveAgentRunView({ timeline: [event("assistant_message_completed", { message: { content: "done text" } })], messages: [] }).summary).toBe("done text");
     const completed = deriveAgentRunView({ timeline: [event("done", { message: { content: "final text" } })], messages: [] });
@@ -245,6 +320,26 @@ describe("run view derivation", () => {
     expect(view.current.title).not.toMatch(/complete|完成/i);
     expect(view.operations.some((item) => item.detail.includes("https://example.com/docs"))).toBe(true);
     expect(deriveRunningAssistantText(events)).toMatch(/Reading web page|读取网页/);
+  });
+
+  it("labels failed web operations as failed instead of still running", () => {
+    const view = deriveLiveRunView({
+      events: [
+        sequencedEvent(1, "run_activity", {
+          activity_id: "tool:web-failed",
+          kind: "web_read",
+          status: "failed",
+          title: "Reading web page",
+          detail: "response was truncated",
+          target: "https://platform.moonshot.cn/docs/pricing/chat",
+          visibility: "user",
+        }),
+      ],
+      messages: [],
+    });
+
+    expect(view.activities[0].title).toMatch(/Read web page.*Failed|澶辫触|失败/i);
+    expect(view.activities[0].title).not.toMatch(/^Reading web page$/);
   });
 
   it("derives run status and title from the latest run segment", () => {

@@ -47,10 +47,21 @@ pub struct WebExploreResult {
     pub sources: Vec<SourceRecord>,
     pub facts: Vec<Evidence>,
     pub inferences: Vec<Evidence>,
+    pub failures: Vec<ExploreFailure>,
     pub api_specs: Vec<ApiSpecSummary>,
     pub site_graph: BTreeMap<String, Vec<String>>,
     pub limits: ExploreLimits,
     pub stop_reason: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ExploreFailure {
+    pub error_kind: String,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_id: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -173,6 +184,19 @@ impl WebExploreState {
                 reasons: item.from_url.into_iter().collect(),
             })
             .collect();
+        let failures = self
+            .visited
+            .iter()
+            .filter_map(|record| {
+                let message = record.error.clone()?;
+                Some(ExploreFailure {
+                    error_kind: classify_explore_error(&message).to_owned(),
+                    message,
+                    url: Some(record.url.clone()),
+                    provider_id: None,
+                })
+            })
+            .collect();
         WebExploreResult {
             task: self.task,
             visited: self.visited,
@@ -180,6 +204,7 @@ impl WebExploreState {
             sources: self.current_best_sources,
             facts,
             inferences,
+            failures,
             api_specs: self.api_specs,
             site_graph: self.site_graph,
             limits: self.limits,
@@ -198,6 +223,23 @@ impl WebExploreState {
                 .then_with(|| left.url.cmp(&right.url))
         });
         self.queued = items.into();
+    }
+}
+
+fn classify_explore_error(error: &str) -> &'static str {
+    let lower = error.to_ascii_lowercase();
+    if lower.contains("unsupported url scheme") {
+        "unsupported_url_scheme"
+    } else if lower.contains("invalid") && lower.contains("url") {
+        "invalid_url"
+    } else if lower.contains("timed out") {
+        "fetch_timeout"
+    } else if lower.contains("too large") {
+        "fetch_too_large"
+    } else if lower.contains("outside allowed domains") {
+        "fetch_blocked"
+    } else {
+        "fetch_http_error"
     }
 }
 

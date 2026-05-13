@@ -123,7 +123,7 @@ describe("runtime trace projection", () => {
     expect(view.debugEvents.map((debug) => debug.type)).not.toContain("text_delta");
   });
 
-  it("retains a completed plain-text trace when only assistant_message_completed is present", () => {
+  it("retains an idle legacy assistant_message_completed trace as complete", () => {
     const projection = buildRuntimeProjection([
       event(1, "run_started", { input: "hello" }),
       event(2, "assistant_message_completed", {
@@ -138,6 +138,70 @@ describe("runtime trace projection", () => {
       kind: "final",
       status: "done",
     });
+  });
+
+  it("keeps a run active when assistant_message_completed is followed by more work", () => {
+    const view = trace([
+      event(1, "run_started", { input: "search pricing" }),
+      event(2, "text_delta", { text: "I found candidates." }),
+      event(3, "assistant_message_completed", {
+        message: { content: "I found candidates." },
+      }),
+      event(4, "agent_status", {
+        phase: "progress_narration",
+        summary: "I will open the official pricing pages next.",
+        recoverable: true,
+        source: "runtime",
+      }),
+      event(5, "run_activity", {
+        activity_id: "tool:web-1",
+        kind: "web_read",
+        status: "running",
+        title: "Reading web page",
+        target: "https://platform.moonshot.cn/docs/pricing/chat",
+        visibility: "user",
+        tool_call_id: "web-1",
+      }),
+    ], true);
+
+    expect(view.active).toBe(true);
+    expect(view.finalStep).toBeUndefined();
+    expect(view.summary.status).toBe("running");
+    expect(view.steps.map((step) => step.kind)).toEqual(["thinking", "web"]);
+    expect(view.steps.at(-1)).toMatchObject({
+      kind: "web",
+      status: "running",
+      target: "https://platform.moonshot.cn/docs/pricing/chat",
+    });
+  });
+
+  it("does not synthesize completion from assistant_message_completed when later work exists", () => {
+    const view = trace([
+      event(1, "run_started", { input: "search pricing" }),
+      event(2, "assistant_message_completed", {
+        message: { content: "I found candidates." },
+      }),
+      event(3, "run_activity", {
+        activity_id: "tool:web-1",
+        kind: "web_read",
+        status: "running",
+        title: "Reading web page",
+        target: "https://platform.moonshot.cn/docs/pricing/chat",
+        visibility: "user",
+        tool_call_id: "web-1",
+      }),
+    ]);
+
+    expect(view.active).toBe(false);
+    expect(view.finalStep).toBeUndefined();
+    expect(view.summary.status).toBe("running");
+    expect(view.steps).toMatchObject([
+      {
+        kind: "web",
+        status: "running",
+        target: "https://platform.moonshot.cn/docs/pricing/chat",
+      },
+    ]);
   });
 
   it("projects read_file from run_activity and keeps tool lifecycle as evidence", () => {
