@@ -41,7 +41,7 @@ use opend_protocol::{
 };
 use opend_session::{
     CheckpointTrigger, ConfiguredSessionStore, SessionEventDiagnostic, SessionEventLogRepair,
-    SessionEventQuery,
+    SessionEventQuery, WorkspaceSnapshotRequest,
 };
 use opend_tools::{
     cleanup_expired_temporary_tools, BuiltInToolRegistry, GeneratedToolsPathValidator, GitService,
@@ -49,7 +49,6 @@ use opend_tools::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
-use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
     env, fs, io,
@@ -1388,10 +1387,10 @@ async fn preview_diff(
         .map_err(to_error)
 }
 
-/// Save a file directly from the file panel editor, bypassing the
-/// permission system and session event pipeline.  This is a plain
+/// Save a file from the file panel editor through the shared mutation,
+/// checkpoint, and runtime event pipeline. This is a plain
 /// text-editor-style write — the user explicitly chose to edit the
-/// file, so no permission dialog or checkpoint is needed.
+/// file, so no permission dialog is needed.
 ///
 /// Path safety (traversal check) and optional hash validation are
 /// still enforced so that stale writes are rejected.
@@ -1407,6 +1406,7 @@ async fn direct_save_file(
             &input.content,
             input.expected_hash.as_deref(),
         )
+        .await
         .map_err(to_error)
 }
 
@@ -2701,28 +2701,19 @@ impl DesktopState {
         path: Option<&str>,
     ) -> Result<Vec<FileEntryDto>> {
         let (_, binding) = self.binding_for_scope(session_query)?;
-        let root = binding.project_path;
-        let dir = safe_project_path(&root, path.unwrap_or("."))?;
-        if !dir.is_dir() {
-            anyhow::bail!("path is not a directory: {}", dir.display());
-        }
-        let mut entries = Vec::new();
-        for entry in std::fs::read_dir(&dir)? {
-            let entry = entry?;
-            let path = entry.path();
-            let relative = path
-                .strip_prefix(&root)
-                .unwrap_or(&path)
-                .to_string_lossy()
-                .replace('\\', "/");
-            entries.push(FileEntryDto {
-                name: entry.file_name().to_string_lossy().to_string(),
-                path: relative,
-                directory: path.is_dir(),
-            });
-        }
-        entries.sort_by_key(|entry| (!entry.directory, entry.name.clone()));
-        Ok(entries)
+        let tools =
+            BuiltInToolRegistry::new(tool_runtime_config(&binding.project_path, &binding.config))?;
+        let entries = tools
+            .list_workspace_files(path)
+            .map_err(|error| anyhow::anyhow!(error))?;
+        Ok(entries
+            .into_iter()
+            .map(|entry| FileEntryDto {
+                name: entry.name,
+                path: entry.path,
+                directory: entry.directory,
+            })
+            .collect())
     }
 
     fn search_files(&self, session_query: Option<&str>, query: &str) -> Result<Vec<FileEntryDto>> {
@@ -2730,94 +2721,32 @@ impl DesktopState {
             return Ok(Vec::new());
         }
         let (_, binding) = self.binding_for_scope(session_query)?;
-        let root = binding.project_path;
-        let query_lower = query.to_lowercase();
-        let skip_dirs: HashSet<&str> = [
-            ".git",
-            ".svn",
-            ".hg",
-            "node_modules",
-            "bower_components",
-            "target",
-            "dist",
-            "build",
-            "out",
-            ".next",
-            ".nuxt",
-            "__pycache__",
-            ".mypy_cache",
-            ".cache",
-            ".parcel-cache",
-            "vendor",
-            ".idea",
-            ".vscode",
-            ".DS_Store",
-        ]
-        .into_iter()
-        .collect();
-        const MAX_DEPTH: u32 = 10;
-        const MAX_RESULTS: usize = 50;
-        let mut results = Vec::new();
-        let mut stack = vec![(root.clone(), 0u32)];
-        while let Some((dir, depth)) = stack.pop() {
-            if depth > MAX_DEPTH {
-                continue;
-            }
-            let Ok(read_dir) = std::fs::read_dir(&dir) else {
-                continue;
-            };
-            let mut dir_entries: Vec<_> = read_dir.filter_map(|e| e.ok()).collect();
-            dir_entries.sort_by_key(|a| a.file_name());
-            for entry in dir_entries {
-                let path = entry.path();
-                let file_name = entry.file_name();
-                let file_name_str = file_name.to_string_lossy();
-                if path.is_dir() && skip_dirs.contains(file_name_str.as_ref()) {
-                    continue;
-                }
-                let name_lower = file_name_str.to_lowercase();
-                if name_lower.contains(&query_lower) {
-                    let relative = path
-                        .strip_prefix(&root)
-                        .unwrap_or(&path)
-                        .to_string_lossy()
-                        .replace('\\', "/");
-                    results.push(FileEntryDto {
-                        name: file_name_str.to_string(),
-                        path: relative,
-                        directory: path.is_dir(),
-                    });
-                    if results.len() >= MAX_RESULTS {
-                        results.sort_by(|a, b| a.path.cmp(&b.path));
-                        return Ok(results);
-                    }
-                }
-                if path.is_dir() {
-                    stack.push((path, depth + 1));
-                }
-            }
-        }
-        results.sort_by(|a, b| a.path.cmp(&b.path));
-        Ok(results)
+        let tools =
+            BuiltInToolRegistry::new(tool_runtime_config(&binding.project_path, &binding.config))?;
+        let entries = tools
+            .search_workspace_entries(query)
+            .map_err(|error| anyhow::anyhow!(error))?;
+        Ok(entries
+            .into_iter()
+            .map(|entry| FileEntryDto {
+                name: entry.name,
+                path: entry.path,
+                directory: entry.directory,
+            })
+            .collect())
     }
 
     fn read_file(&self, session_query: Option<&str>, path: &str) -> Result<FileContentDto> {
         let (_, binding) = self.binding_for_scope(session_query)?;
-        let root = binding.project_path;
-        let path = safe_project_path(&root, path)?;
-        if !path.is_file() {
-            anyhow::bail!("path is not a file: {}", path.display());
-        }
-        let content = std::fs::read_to_string(&path)?;
-        let hash = sha256_hex(content.as_bytes());
+        let tools =
+            BuiltInToolRegistry::new(tool_runtime_config(&binding.project_path, &binding.config))?;
+        let content = tools
+            .read_workspace_file(path)
+            .map_err(|error| anyhow::anyhow!(error))?;
         Ok(FileContentDto {
-            path: path
-                .strip_prefix(&root)
-                .unwrap_or(&path)
-                .to_string_lossy()
-                .replace('\\', "/"),
-            content,
-            hash,
+            path: content.path,
+            content: content.content,
+            hash: content.hash,
         })
     }
 
@@ -2952,12 +2881,20 @@ impl DesktopState {
         }
 
         let session = binding.session_store.load(&session_id)?;
-        let checkpoint = binding.session_store.create_checkpoint(
-            &session,
-            "pre-file-save",
-            CheckpointTrigger::PreEdit,
-            format!("before saving {}", request.path),
-        )?;
+        let checkpoint = binding
+            .session_store
+            .create_checkpoint_with_workspace_snapshot(
+                &session,
+                "pre-file-save",
+                CheckpointTrigger::PreEdit,
+                format!("before saving {}", request.path),
+                &binding.project_path,
+                &[WorkspaceSnapshotRequest {
+                    path: request.path.clone(),
+                    restore_expected_hash: Some(preview.after_hash.clone()),
+                    restore_expected_exists: Some(true),
+                }],
+            )?;
         self.emit_runtime_event(
             &binding.session_store,
             &run_id,
@@ -3005,53 +2942,77 @@ impl DesktopState {
             .map(|_| ())
     }
 
-    /// Write a file directly from the file-panel editor without going
-    /// through the permission engine, session event pipeline, or
-    /// checkpoint system.  The user explicitly chose to edit this file,
-    /// so no confirmation dialog is required.
+    /// Write a file from the file-panel editor through the shared mutation
+    /// pipeline. The user explicitly chose to edit this file, so no
+    /// confirmation dialog is required.
     ///
     /// Path safety (traversal check) and optional hash validation are
     /// still enforced so that stale or malicious writes are rejected.
-    fn direct_save_file(
+    async fn direct_save_file(
         &self,
         session_query: Option<&str>,
         path: &str,
         content: &str,
         expected_hash: Option<&str>,
     ) -> Result<FileContentDto> {
-        let (_, binding) = self.binding_for_scope(session_query)?;
-        let root = binding.project_path;
-        let path = safe_project_path(&root, path)?;
-
-        // Hash validation — reject stale writes.
-        let original = if path.exists() {
-            std::fs::read_to_string(&path)?
-        } else {
-            String::new()
+        let (session_id, binding) = self.require_session_binding(session_query)?;
+        let request = MutationApplyRequest {
+            path: path.to_owned(),
+            mutation: MutationOperation::Write {
+                content: content.to_owned(),
+            },
+            expected_hash: non_empty_expected_hash(expected_hash),
+            context_lines: Some(3),
         };
-        let before_hash = sha256_hex(original.as_bytes());
-        if let Some(expected) = non_empty_expected_hash(expected_hash) {
-            if expected != before_hash {
-                anyhow::bail!("hash mismatch: expected {expected}, actual {before_hash}");
-            }
-        }
 
-        // Create parent directories if needed.
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        fs::write(&path, content)?;
+        let tools =
+            BuiltInToolRegistry::new(tool_runtime_config(&binding.project_path, &binding.config))?;
+        let preview = tools
+            .preview_mutation_request(&request)
+            .map_err(|error| anyhow::anyhow!(error))?;
+        let run_id = RunId::new();
+        let mut sequence = 1u64;
 
-        let new_hash = sha256_hex(content.as_bytes());
-        Ok(FileContentDto {
-            path: path
-                .strip_prefix(&root)
-                .unwrap_or(&path)
-                .to_string_lossy()
-                .replace('\\', "/"),
-            content: content.to_owned(),
-            hash: new_hash,
-        })
+        let session = binding.session_store.load(&session_id)?;
+        let checkpoint = binding
+            .session_store
+            .create_checkpoint_with_workspace_snapshot(
+                &session,
+                "pre-file-save",
+                CheckpointTrigger::PreEdit,
+                format!("before saving {}", request.path),
+                &binding.project_path,
+                &[WorkspaceSnapshotRequest {
+                    path: request.path.clone(),
+                    restore_expected_hash: Some(preview.after_hash.clone()),
+                    restore_expected_exists: Some(true),
+                }],
+            )?;
+        self.emit_runtime_event(
+            &binding.session_store,
+            &run_id,
+            &session_id,
+            &mut sequence,
+            EventPayload::CheckpointCreated(CheckpointCreatedPayload {
+                checkpoint_id: checkpoint.metadata.id,
+            }),
+        )
+        .await?;
+
+        let result = tools
+            .apply_mutation_request(&request)
+            .map_err(|error| anyhow::anyhow!(error))?;
+        self.emit_runtime_event(
+            &binding.session_store,
+            &run_id,
+            &session_id,
+            &mut sequence,
+            EventPayload::FileChange(FileChangePayload {
+                change: result.file_change,
+            }),
+        )
+        .await?;
+        self.read_file(Some(session_id.as_str()), path)
     }
 
     async fn emit_runtime_event(
@@ -3727,11 +3688,6 @@ fn tail_lines(text: &str, tail: usize) -> Vec<&str> {
     let lines = text.lines().collect::<Vec<_>>();
     let start = lines.len().saturating_sub(tail);
     lines[start..].to_vec()
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 fn redacted_event(event: RuntimeEvent) -> RuntimeEvent {
@@ -5200,6 +5156,9 @@ fn request_control_preview_for_tools(
         user_request: message,
         task: &task,
         capability_map: &capability_map,
+        needs_web_research: intent
+            .as_ref()
+            .is_some_and(|intent| intent.needs_web_research),
         needs_draft_or_replan: intent.as_ref().is_some_and(|intent| {
             intent.capability_gap || intent.needs_tool_draft || intent.needs_skill_draft
         }),
@@ -5579,6 +5538,7 @@ fn next_action_name(kind: NextActionKind) -> &'static str {
     }
 }
 
+#[cfg(test)]
 fn safe_project_path(root: &Path, path: &str) -> Result<PathBuf> {
     let candidate = if Path::new(path).is_absolute() {
         PathBuf::from(path)
@@ -6016,7 +5976,7 @@ mod tests {
             config,
             project.path().canonicalize().unwrap(),
             session_store,
-            Some(session.id),
+            Some(session.id.clone()),
             runtime.path(),
         );
 
@@ -6047,7 +6007,7 @@ mod tests {
             config,
             project.path().canonicalize().unwrap(),
             session_store,
-            Some(session.id),
+            Some(session.id.clone()),
             runtime.path(),
         );
 
@@ -6092,16 +6052,73 @@ mod tests {
             config,
             project.path().canonicalize().unwrap(),
             session_store,
-            Some(session.id),
+            Some(session.id.clone()),
             runtime.path(),
         );
 
-        let result = state.direct_save_file(None, "a.txt", "updated", Some(""));
+        let result = state
+            .direct_save_file(None, "a.txt", "updated", Some(""))
+            .await;
 
         assert!(result.is_ok());
         assert_eq!(
             std::fs::read_to_string(project.path().join("a.txt")).unwrap(),
             "updated"
+        );
+        let checkpoints = state
+            .inner
+            .session_store
+            .lock()
+            .unwrap()
+            .list_checkpoints(&session.id)
+            .unwrap();
+        assert_eq!(checkpoints.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn save_file_checkpoint_restores_workspace_file() {
+        let project = tempdir().unwrap();
+        let sessions = tempdir().unwrap();
+        let runtime = tempdir().unwrap();
+        fs::write(project.path().join("a.txt"), "before").unwrap();
+        let mut config = AppConfig::default();
+        config.session.save_dir = sessions.path().display().to_string();
+        config.permissions.mode = PermissionMode::Auto;
+        let session_store = ConfiguredSessionStore::json(&config.session.save_dir).unwrap();
+        let session = session_store
+            .create_session(CreateSession {
+                project_path: project.path().display().to_string(),
+                model_name: "gpt-test".to_owned(),
+            })
+            .await
+            .unwrap();
+        let state = test_state(
+            config,
+            project.path().canonicalize().unwrap(),
+            session_store,
+            Some(session.id.clone()),
+            runtime.path(),
+        );
+
+        state.save_file(None, "a.txt", "after", None).await.unwrap();
+        let checkpoint = state
+            .inner
+            .session_store
+            .lock()
+            .unwrap()
+            .list_checkpoints(&session.id)
+            .unwrap()
+            .into_iter()
+            .find(|checkpoint| checkpoint.label == "pre-file-save")
+            .unwrap();
+
+        state
+            .revert_checkpoint(None, checkpoint.id.as_str())
+            .unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(project.path().join("a.txt")).unwrap(),
+            "before"
         );
     }
 

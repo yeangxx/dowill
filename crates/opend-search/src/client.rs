@@ -9,14 +9,14 @@ use tokio::time;
 use tracing::debug;
 use url::Url;
 
-use super::tool::WebRuntimeConfig;
+use crate::{url_policy::validate_fetch_url, SearchRuntimeConfig, UrlPolicyError};
 
 const DEFAULT_RETRIES: usize = 2;
 
 #[derive(Clone, Debug)]
 pub struct WebClient {
     client: reqwest::Client,
-    config: WebRuntimeConfig,
+    config: SearchRuntimeConfig,
     last_access_by_host: BTreeMap<String, Instant>,
 }
 
@@ -40,7 +40,7 @@ pub struct FetchResponse {
 }
 
 impl WebClient {
-    pub fn new(config: WebRuntimeConfig) -> Result<Self, String> {
+    pub fn new(config: SearchRuntimeConfig) -> Result<Self, String> {
         let client = reqwest::Client::builder()
             .user_agent(config.user_agent.clone())
             .redirect(reqwest::redirect::Policy::limited(8))
@@ -54,7 +54,9 @@ impl WebClient {
     }
 
     pub async fn fetch(&mut self, request: FetchRequest) -> Result<FetchResponse, String> {
-        let parsed = Url::parse(&request.url).map_err(|error| format!("invalid url: {error}"))?;
+        let safe_url = validate_fetch_url(&request.url, self.config.allow_private_network)
+            .map_err(url_policy_error_message)?;
+        let parsed = Url::parse(&safe_url).map_err(|error| format!("invalid url: {error}"))?;
         if !matches!(parsed.scheme(), "http" | "https") {
             return Err(format!("unsupported url scheme: {}", parsed.scheme()));
         }
@@ -74,7 +76,11 @@ impl WebClient {
             match result {
                 Ok(Ok(response)) => {
                     let status = response.status();
-                    let final_url = response.url().to_string();
+                    let final_url = validate_fetch_url(
+                        response.url().as_str(),
+                        self.config.allow_private_network,
+                    )
+                    .map_err(url_policy_error_message)?;
                     let content_type = response
                         .headers()
                         .get(header::CONTENT_TYPE)
@@ -91,17 +97,13 @@ impl WebClient {
                         continue;
                     }
                     if !status.is_success() {
-                        return Err(format!(
-                            "http status {} for {}",
-                            status.as_u16(),
-                            request.url
-                        ));
+                        return Err(format!("http status {} for {}", status.as_u16(), safe_url));
                     }
                     let (bytes, body_truncated, bytes_read) =
                         read_limited_body(response, request.max_bytes).await?;
                     let body = String::from_utf8_lossy(&bytes).to_string();
                     return Ok(FetchResponse {
-                        requested_url: request.url,
+                        requested_url: safe_url,
                         final_url,
                         status: status.as_u16(),
                         content_type,
@@ -180,4 +182,14 @@ fn is_retryable_status(status: StatusCode) -> bool {
 
 fn retry_delay(attempt: usize) -> Duration {
     Duration::from_millis(500 * (attempt as u64 + 1))
+}
+
+fn url_policy_error_message(error: UrlPolicyError) -> String {
+    match error {
+        UrlPolicyError::InvalidUrl => "invalid url".to_owned(),
+        UrlPolicyError::UnsupportedUrlScheme => "unsupported url scheme".to_owned(),
+        UrlPolicyError::PrivateNetworkBlocked => {
+            "private network URL blocked by search policy".to_owned()
+        }
+    }
 }

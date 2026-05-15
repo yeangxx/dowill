@@ -1136,8 +1136,8 @@ function humanizeToolName(name: string): string {
   if (/^(search_files|grep_search|file_search|find_files|search_in_file|search_file|semantic_search|ripgrep|rg)$/.test(n)) return t("toolSearchFiles");
   if (/^(list_dir|list_directory|list_files|read_directory|read_directory_tree)$/.test(n)) return t("toolListDirectory");
   if (/^(run_command|run_terminal_command|execute_command|bash|shell|run_in_terminal)$/.test(n)) return t("toolRunCommand");
-  if (/^(web_research|web_provider_status|web_search|search_web|search_internet|brave_search|search_query|web_search_query|browser_search|openai_search)$/.test(n)) return t("toolWebSearch");
-  if (/^(web_open_page|web_source_open|web_extract_links|web_explore|web_extract_api_spec|fetch_url|fetch_webpage|read_url|read_webpage|get_url|open_url|open_page|browser_open)$/.test(n)) return t("toolFetchUrl");
+  if (/^(search_research|search_provider_status|search_extract_structured|web_research|web_provider_status|web_search|search_web|search_internet|brave_search|search_query|web_search_query|browser_search|openai_search)$/.test(n)) return t("toolWebSearch");
+  if (/^(search_open_source|search_crawl_site|web_open_page|web_source_open|web_extract_links|web_explore|web_extract_api_spec|fetch_url|fetch_webpage|read_url|read_webpage|get_url|open_url|open_page|browser_open)$/.test(n)) return t("toolFetchUrl");
   if (/^(get_memory|read_memory|memory_read)$/.test(n)) return t("toolGetMemory");
   if (/^(write_memory|update_memory|save_memory|memory_write|create_memory)$/.test(n)) return t("toolWriteMemory");
   // Unknown tool: snake_case to space-separated words so it's at least readable
@@ -1928,10 +1928,10 @@ function toolCategory(name: string, command?: string): EvidenceCategory {
   if (command && verificationPatterns.some((pattern) => pattern.test(command))) {
     return "verification";
   }
-  if (/^(web_research|web_provider_status|web_search|search_web|search_internet|brave_search|search_query|web_search_query|browser_search|openai_search)$/.test(normalized)) {
+  if (/^(search_research|search_provider_status|search_extract_structured|web_research|web_provider_status|web_search|search_web|search_internet|brave_search|search_query|web_search_query|browser_search|openai_search)$/.test(normalized)) {
     return "web_search";
   }
-  if (/^(web_open_page|web_source_open|web_extract_links|web_explore|web_extract_api_spec|fetch_url|fetch_webpage|read_url|read_webpage|get_url|open_url|open_page|browser_open)$/.test(normalized)) {
+  if (/^(search_open_source|search_crawl_site|web_open_page|web_source_open|web_extract_links|web_explore|web_extract_api_spec|fetch_url|fetch_webpage|read_url|read_webpage|get_url|open_url|open_page|browser_open)$/.test(normalized)) {
     return "web_page";
   }
   if (/^(search_files|grep_search|file_search|search_in_file|search_file|semantic_search|ripgrep|rg)$/.test(normalized)) {

@@ -3073,6 +3073,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "opend-file-engine"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "opend-protocol",
+ "regex",
+ "reqwest 0.12.28",
+ "scraper",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+ "url",
+ "zip",
+]
+
+[[package]]
 name = "opend-model"
 version = "0.1.0"
 dependencies = [
@@ -3100,6 +3119,36 @@ dependencies = [
  "serde_json",
  "thiserror 1.0.69",
  "uuid",
+]
+
+[[package]]
+name = "opend-search"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "chrono",
+ "futures-util",
+ "regex",
+ "reqwest 0.12.28",
+ "scraper",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "thiserror 1.0.69",
+ "tokio",
+ "tracing",
+ "url",
+]
+
+[[package]]
+name = "opend-search-service"
+version = "0.1.0"
+dependencies = [
+ "opend-search",
+ "serde",
+ "serde_json",
+ "tokio",
 ]
 
 [[package]]
@@ -3132,7 +3181,9 @@ dependencies = [
  "opend-config",
  "opend-core",
  "opend-credentials",
+ "opend-file-engine",
  "opend-protocol",
+ "opend-search",
  "regex",
  "reqwest 0.12.28",
  "scraper",

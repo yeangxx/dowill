@@ -11,12 +11,14 @@ use serde_json::{json, Value};
 use tokio::time;
 use url::Url;
 
-use super::{
+use crate::{
     client::{FetchRequest, WebClient},
+    config::{SearchProviderConfig, SearchRuntimeConfig},
+    local::LocalDiscoveryProvider,
     parse::{parse_page, truncate, WebPage},
     score::{score_page, task_keywords},
-    search::{canonicalize_http_url, SearchResult},
-    tool::{WebRuntimeConfig, WebSearchProviderRuntimeConfig},
+    search::{canonicalize_http_url, SerpSearchResult},
+    types::{ProjectCandidate, SearchMode, SearchRequest, SearchResult},
 };
 
 const DEFAULT_MAX_QUERIES: usize = 3;
@@ -32,6 +34,9 @@ pub enum WebErrorKind {
     InvalidInput,
     InvalidUrl,
     UnsupportedUrlScheme,
+    NetworkPolicyBlocked,
+    PrivateNetworkBlocked,
+    DeadLink,
     ProviderDisabled,
     ProviderAuthMissing,
     ProviderAuthFailed,
@@ -45,10 +50,17 @@ pub enum WebErrorKind {
     FetchBlocked,
     FetchUnsupportedContent,
     ExtractEmpty,
+    SchemaValidationFailed,
+    RequiredFieldMissing,
+    ApiPackIncomplete,
     JsRenderRequired,
+    CacheStale,
+    FreshnessUnverified,
+    SourceOpenRequired,
     BudgetExhausted,
     AllProvidersFailed,
     PartialSuccess,
+    VerificationConflict,
 }
 
 impl WebErrorKind {
@@ -57,6 +69,9 @@ impl WebErrorKind {
             Self::InvalidInput => "invalid_input",
             Self::InvalidUrl => "invalid_url",
             Self::UnsupportedUrlScheme => "unsupported_url_scheme",
+            Self::NetworkPolicyBlocked => "network_policy_blocked",
+            Self::PrivateNetworkBlocked => "private_network_blocked",
+            Self::DeadLink => "dead_link",
             Self::ProviderDisabled => "provider_disabled",
             Self::ProviderAuthMissing => "provider_auth_missing",
             Self::ProviderAuthFailed => "provider_auth_failed",
@@ -70,10 +85,17 @@ impl WebErrorKind {
             Self::FetchBlocked => "fetch_blocked",
             Self::FetchUnsupportedContent => "fetch_unsupported_content",
             Self::ExtractEmpty => "extract_empty",
+            Self::SchemaValidationFailed => "schema_validation_failed",
+            Self::RequiredFieldMissing => "required_field_missing",
+            Self::ApiPackIncomplete => "api_pack_incomplete",
             Self::JsRenderRequired => "js_render_required",
+            Self::CacheStale => "cache_stale",
+            Self::FreshnessUnverified => "freshness_unverified",
+            Self::SourceOpenRequired => "source_open_required",
             Self::BudgetExhausted => "budget_exhausted",
             Self::AllProvidersFailed => "all_providers_failed",
             Self::PartialSuccess => "partial_success",
+            Self::VerificationConflict => "verification_conflict",
         }
     }
 }
@@ -141,6 +163,7 @@ pub struct SearchQuerySpec {
 pub struct WebResearchRequest {
     pub task: String,
     pub query: Option<String>,
+    pub mode: SearchMode,
     pub language: Option<String>,
     pub region: Option<String>,
     pub freshness: Option<String>,
@@ -162,6 +185,8 @@ pub struct WebResearchResult {
     pub failures: Vec<WebFailure>,
     pub limits: ResearchLimits,
     pub telemetry: WebSearchTelemetry,
+    #[serde(default)]
+    pub project_candidates: Vec<ProjectCandidate>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -192,13 +217,21 @@ pub struct ResearchSourceRecord {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct EvidenceRecord {
+    pub evidence_id: String,
     pub source_id: String,
     pub kind: String,
     pub text: String,
     pub section: Option<String>,
+    pub locator: EvidenceLocator,
     pub confidence: f64,
     pub char_range: Option<[usize; 2]>,
     pub needs_verification: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EvidenceLocator {
+    pub kind: String,
+    pub value: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -218,11 +251,14 @@ pub struct ProviderAttempt {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WebSearchTelemetry {
     pub provider_attempts: Vec<ProviderAttempt>,
+    pub query_count: usize,
     pub returned_candidates: usize,
     pub deduped_candidates: usize,
     pub opened_pages: usize,
     pub skipped_urls: usize,
     pub cache_hits: usize,
+    pub cache_misses: usize,
+    pub fallback_used: Vec<String>,
     pub total_elapsed_ms: u128,
     pub stop_reason: String,
     pub estimated_output_chars: usize,
@@ -268,11 +304,11 @@ pub trait SearchProvider: Send + Sync {
 
 #[derive(Clone, Debug)]
 pub struct WebSearchEngine {
-    config: WebRuntimeConfig,
+    config: SearchRuntimeConfig,
 }
 
 impl WebSearchEngine {
-    pub fn new(config: WebRuntimeConfig) -> Self {
+    pub fn new(config: SearchRuntimeConfig) -> Self {
         Self { config }
     }
 
@@ -301,11 +337,14 @@ impl WebSearchEngine {
 
         let mut telemetry = WebSearchTelemetry {
             provider_attempts: Vec::new(),
+            query_count: query_plan.len(),
             returned_candidates: 0,
             deduped_candidates: 0,
             opened_pages: 0,
             skipped_urls: 0,
             cache_hits: 0,
+            cache_misses: 0,
+            fallback_used: Vec::new(),
             total_elapsed_ms: 0,
             stop_reason: "completed".to_owned(),
             estimated_output_chars: 0,
@@ -551,11 +590,29 @@ impl WebSearchEngine {
                 "searxng",
             ))));
         }
-        if provider_enabled(&self.config, "official_sites") {
-            providers.push(Box::new(OfficialSitesProvider::new(provider_weight(
+        if provider_enabled(&self.config, "tavily") {
+            providers.push(Box::new(TavilySearchProvider::new(provider_config(
                 &self.config,
-                "official_sites",
+                "tavily",
             ))));
+        }
+        if provider_enabled(&self.config, "exa") {
+            providers.push(Box::new(ExaSearchProvider::new(provider_config(
+                &self.config,
+                "exa",
+            ))));
+        }
+        if provider_enabled(&self.config, "firecrawl") {
+            providers.push(Box::new(FirecrawlSearchProvider::new(provider_config(
+                &self.config,
+                "firecrawl",
+            ))));
+        }
+        if provider_enabled(&self.config, "local_discover") {
+            providers.push(Box::new(LocalDiscoveryProvider::new(
+                self.config.clone(),
+                provider_config(&self.config, "local_discover"),
+            )));
         }
         if provider_enabled(&self.config, "duckduckgo_html") {
             providers.push(Box::new(DuckDuckGoHtmlProvider::new(
@@ -563,17 +620,23 @@ impl WebSearchEngine {
                 provider_weight(&self.config, "duckduckgo_html"),
             )));
         }
+        if provider_enabled(&self.config, "catalog") {
+            providers.push(Box::new(CatalogSearchProvider::new(provider_weight(
+                &self.config,
+                "catalog",
+            ))));
+        }
         providers
     }
 }
 
 pub struct DuckDuckGoHtmlProvider {
-    config: WebRuntimeConfig,
+    config: SearchRuntimeConfig,
     weight: f64,
 }
 
 impl DuckDuckGoHtmlProvider {
-    pub fn new(config: WebRuntimeConfig, weight: f64) -> Self {
+    pub fn new(config: SearchRuntimeConfig, weight: f64) -> Self {
         Self { config, weight }
     }
 }
@@ -634,12 +697,45 @@ impl SearchProvider for DuckDuckGoHtmlProvider {
     }
 }
 
+pub struct CatalogSearchProvider {
+    weight: f64,
+}
+
+impl CatalogSearchProvider {
+    pub fn new(weight: f64) -> Self {
+        Self { weight }
+    }
+}
+
+#[async_trait]
+impl SearchProvider for CatalogSearchProvider {
+    fn id(&self) -> &'static str {
+        "catalog"
+    }
+
+    fn capabilities(&self) -> ProviderCapabilities {
+        ProviderCapabilities {
+            freshness: false,
+            language: true,
+            region: true,
+            site_filter: true,
+        }
+    }
+
+    async fn search(&self, request: ProviderSearchRequest) -> ProviderSearchResult {
+        ProviderSearchResult {
+            candidates: catalog_candidates(&request.query, request.top_k, self.weight),
+            failure: None,
+        }
+    }
+}
+
 pub struct BraveSearchProvider {
-    config: WebSearchProviderRuntimeConfig,
+    config: SearchProviderConfig,
 }
 
 impl BraveSearchProvider {
-    pub fn new(config: WebSearchProviderRuntimeConfig) -> Self {
+    pub fn new(config: SearchProviderConfig) -> Self {
         Self { config }
     }
 
@@ -840,11 +936,34 @@ impl SearchProvider for BraveSearchProvider {
 }
 
 pub struct SearxngSearchProvider {
-    config: WebSearchProviderRuntimeConfig,
+    config: SearchProviderConfig,
+}
+
+#[derive(Clone, Debug)]
+pub struct SearchOrchestrator {
+    engine: WebSearchEngine,
+}
+
+impl SearchOrchestrator {
+    pub fn new(config: SearchRuntimeConfig) -> Self {
+        Self {
+            engine: WebSearchEngine::new(config),
+        }
+    }
+
+    pub async fn search(&self, request: SearchRequest) -> SearchResult {
+        let request_id = request.request_id.clone();
+        let result = self.engine.research(request.into_research_request()).await;
+        SearchResult::from_research_result(request_id, result)
+    }
+
+    pub async fn research(&self, request: WebResearchRequest) -> WebResearchResult {
+        self.engine.research(request).await
+    }
 }
 
 impl SearxngSearchProvider {
-    pub fn new(config: WebSearchProviderRuntimeConfig) -> Self {
+    pub fn new(config: SearchProviderConfig) -> Self {
         Self { config }
     }
 
@@ -1041,41 +1160,466 @@ impl SearchProvider for SearxngSearchProvider {
     }
 }
 
-pub struct OfficialSitesProvider {
-    weight: f64,
+pub struct TavilySearchProvider {
+    config: SearchProviderConfig,
 }
 
-impl OfficialSitesProvider {
-    pub fn new(weight: f64) -> Self {
-        Self { weight }
-    }
-}
-
-#[async_trait]
-impl SearchProvider for OfficialSitesProvider {
-    fn id(&self) -> &'static str {
-        "official_sites"
+impl TavilySearchProvider {
+    pub fn new(config: SearchProviderConfig) -> Self {
+        Self { config }
     }
 
-    fn capabilities(&self) -> ProviderCapabilities {
-        ProviderCapabilities {
-            freshness: false,
-            language: true,
-            region: true,
-            site_filter: true,
-        }
-    }
-
-    async fn search(&self, request: ProviderSearchRequest) -> ProviderSearchResult {
+    pub fn parse_response(body: &str, top_k: usize, weight: f64) -> ProviderSearchResult {
+        let parsed: Value = match serde_json::from_str(body) {
+            Ok(value) => value,
+            Err(error) => {
+                return ProviderSearchResult {
+                    candidates: Vec::new(),
+                    failure: Some(WebFailure::provider(
+                        "tavily",
+                        WebErrorKind::ProviderParseFailed,
+                        format!("failed to parse Tavily response: {error}"),
+                    )),
+                };
+            }
+        };
+        let results = parsed
+            .get("results")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .take(top_k)
+            .enumerate()
+            .filter_map(|(index, item)| {
+                let url = item.get("url").and_then(Value::as_str)?;
+                let canonical = canonicalize_http_url(url)?;
+                Some(ProviderCandidate {
+                    title: item
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                    url: canonical,
+                    snippet: item
+                        .get("content")
+                        .or_else(|| item.get("snippet"))
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                    rank: index + 1,
+                    provider_id: "tavily".to_owned(),
+                    provider_weight: weight,
+                })
+            })
+            .collect::<Vec<_>>();
         ProviderSearchResult {
-            candidates: official_site_candidates(&request.query, request.top_k, self.weight),
+            candidates: results,
             failure: None,
         }
     }
 }
 
+#[async_trait]
+impl SearchProvider for TavilySearchProvider {
+    fn id(&self) -> &'static str {
+        "tavily"
+    }
+
+    fn capabilities(&self) -> ProviderCapabilities {
+        ProviderCapabilities {
+            freshness: true,
+            language: false,
+            region: false,
+            site_filter: true,
+        }
+    }
+
+    async fn search(&self, request: ProviderSearchRequest) -> ProviderSearchResult {
+        let Some(api_key) = self
+            .config
+            .api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        else {
+            return ProviderSearchResult {
+                candidates: Vec::new(),
+                failure: Some(WebFailure::provider(
+                    self.id(),
+                    WebErrorKind::ProviderAuthMissing,
+                    "Tavily provider is enabled but no API key is configured",
+                )),
+            };
+        };
+        let endpoint = self
+            .config
+            .base_url
+            .as_deref()
+            .unwrap_or("https://api.tavily.com/search");
+        let body = json!({
+            "api_key": api_key,
+            "query": request.query.query,
+            "max_results": request.top_k.min(20),
+            "search_depth": "basic",
+            "include_answer": false,
+            "include_raw_content": false,
+            "include_domains": request.query.must_open_domains,
+            "exclude_domains": request.query.avoid_domains
+        });
+        post_json_search(self.id(), endpoint, None, body, request.timeout, |body| {
+            Self::parse_response(body, request.top_k, self.config.weight)
+        })
+        .await
+    }
+}
+
+async fn post_json_search<F>(
+    provider_id: &'static str,
+    endpoint: &str,
+    auth_header: Option<(&'static str, String)>,
+    body: Value,
+    timeout: Duration,
+    parse: F,
+) -> ProviderSearchResult
+where
+    F: FnOnce(&str) -> ProviderSearchResult,
+{
+    let url = match Url::parse(endpoint) {
+        Ok(url) => url,
+        Err(error) => {
+            return ProviderSearchResult {
+                candidates: Vec::new(),
+                failure: Some(WebFailure::provider(
+                    provider_id,
+                    WebErrorKind::ProviderDisabled,
+                    format!("{provider_id} endpoint is invalid: {error}"),
+                )),
+            };
+        }
+    };
+    let client = reqwest::Client::new();
+    let mut request = client
+        .post(url)
+        .header(header::ACCEPT, "application/json")
+        .json(&body);
+    if let Some((name, value)) = auth_header {
+        request = request.header(name, value);
+    }
+    let sent = time::timeout(timeout, request.send()).await;
+    let response = match sent {
+        Ok(Ok(response)) => response,
+        Ok(Err(error)) => {
+            return ProviderSearchResult {
+                candidates: Vec::new(),
+                failure: Some(WebFailure::provider(
+                    provider_id,
+                    WebErrorKind::ProviderHttpError,
+                    format!("{provider_id} request failed: {error}"),
+                )),
+            };
+        }
+        Err(_) => {
+            return ProviderSearchResult {
+                candidates: Vec::new(),
+                failure: Some(WebFailure::provider(
+                    provider_id,
+                    WebErrorKind::ProviderTimeout,
+                    format!(
+                        "{provider_id} request timed out after {} ms",
+                        timeout.as_millis()
+                    ),
+                )),
+            };
+        }
+    };
+    let status = response.status();
+    if status.as_u16() == 401 || status.as_u16() == 403 {
+        return ProviderSearchResult {
+            candidates: Vec::new(),
+            failure: Some(WebFailure::provider(
+                provider_id,
+                WebErrorKind::ProviderAuthFailed,
+                format!("{provider_id} returned status {}", status.as_u16()),
+            )),
+        };
+    }
+    if status.as_u16() == 429 {
+        return ProviderSearchResult {
+            candidates: Vec::new(),
+            failure: Some(WebFailure::provider(
+                provider_id,
+                WebErrorKind::ProviderRateLimited,
+                format!("{provider_id} rate limited the request"),
+            )),
+        };
+    }
+    if !status.is_success() {
+        return ProviderSearchResult {
+            candidates: Vec::new(),
+            failure: Some(WebFailure::provider(
+                provider_id,
+                WebErrorKind::ProviderHttpError,
+                format!("{provider_id} returned status {}", status.as_u16()),
+            )),
+        };
+    }
+    match response.text().await {
+        Ok(body) => parse(&body),
+        Err(error) => ProviderSearchResult {
+            candidates: Vec::new(),
+            failure: Some(WebFailure::provider(
+                provider_id,
+                WebErrorKind::ProviderHttpError,
+                format!("failed to read {provider_id} response: {error}"),
+            )),
+        },
+    }
+}
+
+pub struct ExaSearchProvider {
+    config: SearchProviderConfig,
+}
+
+impl ExaSearchProvider {
+    pub fn new(config: SearchProviderConfig) -> Self {
+        Self { config }
+    }
+
+    pub fn parse_response(body: &str, top_k: usize, weight: f64) -> ProviderSearchResult {
+        let parsed: Value = match serde_json::from_str(body) {
+            Ok(value) => value,
+            Err(error) => {
+                return ProviderSearchResult {
+                    candidates: Vec::new(),
+                    failure: Some(WebFailure::provider(
+                        "exa",
+                        WebErrorKind::ProviderParseFailed,
+                        format!("failed to parse Exa response: {error}"),
+                    )),
+                };
+            }
+        };
+        let results = parsed
+            .get("results")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .take(top_k)
+            .enumerate()
+            .filter_map(|(index, item)| {
+                let url = item.get("url").and_then(Value::as_str)?;
+                let canonical = canonicalize_http_url(url)?;
+                let snippet = item
+                    .get("text")
+                    .or_else(|| item.get("summary"))
+                    .or_else(|| item.get("highlights").and_then(|value| value.get(0)))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                Some(ProviderCandidate {
+                    title: item
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                    url: canonical,
+                    snippet,
+                    rank: index + 1,
+                    provider_id: "exa".to_owned(),
+                    provider_weight: weight,
+                })
+            })
+            .collect::<Vec<_>>();
+        ProviderSearchResult {
+            candidates: results,
+            failure: None,
+        }
+    }
+}
+
+#[async_trait]
+impl SearchProvider for ExaSearchProvider {
+    fn id(&self) -> &'static str {
+        "exa"
+    }
+
+    fn capabilities(&self) -> ProviderCapabilities {
+        ProviderCapabilities {
+            freshness: false,
+            language: false,
+            region: false,
+            site_filter: true,
+        }
+    }
+
+    async fn search(&self, request: ProviderSearchRequest) -> ProviderSearchResult {
+        let Some(api_key) = self
+            .config
+            .api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        else {
+            return ProviderSearchResult {
+                candidates: Vec::new(),
+                failure: Some(WebFailure::provider(
+                    self.id(),
+                    WebErrorKind::ProviderAuthMissing,
+                    "Exa provider is enabled but no API key is configured",
+                )),
+            };
+        };
+        let endpoint = self
+            .config
+            .base_url
+            .as_deref()
+            .unwrap_or("https://api.exa.ai/search");
+        let mut body = json!({
+            "query": request.query.query,
+            "numResults": request.top_k.min(10)
+        });
+        if !request.query.must_open_domains.is_empty() {
+            body["includeDomains"] = json!(request.query.must_open_domains);
+        }
+        if !request.query.avoid_domains.is_empty() {
+            body["excludeDomains"] = json!(request.query.avoid_domains);
+        }
+        post_json_search(
+            self.id(),
+            endpoint,
+            Some(("x-api-key", api_key.to_owned())),
+            body,
+            request.timeout,
+            |body| Self::parse_response(body, request.top_k, self.config.weight),
+        )
+        .await
+    }
+}
+
+pub struct FirecrawlSearchProvider {
+    config: SearchProviderConfig,
+}
+
+impl FirecrawlSearchProvider {
+    pub fn new(config: SearchProviderConfig) -> Self {
+        Self { config }
+    }
+
+    pub fn parse_response(body: &str, top_k: usize, weight: f64) -> ProviderSearchResult {
+        let parsed: Value = match serde_json::from_str(body) {
+            Ok(value) => value,
+            Err(error) => {
+                return ProviderSearchResult {
+                    candidates: Vec::new(),
+                    failure: Some(WebFailure::provider(
+                        "firecrawl",
+                        WebErrorKind::ProviderParseFailed,
+                        format!("failed to parse Firecrawl response: {error}"),
+                    )),
+                };
+            }
+        };
+        let items = parsed
+            .get("data")
+            .or_else(|| parsed.get("results"))
+            .and_then(Value::as_array);
+        let results = items
+            .into_iter()
+            .flatten()
+            .take(top_k)
+            .enumerate()
+            .filter_map(|(index, item)| {
+                let url = item
+                    .get("url")
+                    .or_else(|| item.get("source_url"))
+                    .and_then(Value::as_str)?;
+                let canonical = canonicalize_http_url(url)?;
+                Some(ProviderCandidate {
+                    title: item
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                    url: canonical,
+                    snippet: item
+                        .get("description")
+                        .or_else(|| item.get("markdown"))
+                        .or_else(|| item.get("content"))
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                    rank: index + 1,
+                    provider_id: "firecrawl".to_owned(),
+                    provider_weight: weight,
+                })
+            })
+            .collect::<Vec<_>>();
+        ProviderSearchResult {
+            candidates: results,
+            failure: None,
+        }
+    }
+}
+
+#[async_trait]
+impl SearchProvider for FirecrawlSearchProvider {
+    fn id(&self) -> &'static str {
+        "firecrawl"
+    }
+
+    fn capabilities(&self) -> ProviderCapabilities {
+        ProviderCapabilities {
+            freshness: false,
+            language: false,
+            region: false,
+            site_filter: false,
+        }
+    }
+
+    async fn search(&self, request: ProviderSearchRequest) -> ProviderSearchResult {
+        let Some(api_key) = self
+            .config
+            .api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        else {
+            return ProviderSearchResult {
+                candidates: Vec::new(),
+                failure: Some(WebFailure::provider(
+                    self.id(),
+                    WebErrorKind::ProviderAuthMissing,
+                    "Firecrawl provider is enabled but no API key is configured",
+                )),
+            };
+        };
+        let endpoint = self
+            .config
+            .base_url
+            .as_deref()
+            .unwrap_or("https://api.firecrawl.dev/v2/search");
+        let body = json!({
+            "query": request.query.query,
+            "limit": request.top_k.min(10),
+            "sources": ["web"],
+            "scrapeOptions": {
+                "formats": ["markdown"]
+            }
+        });
+        post_json_search(
+            self.id(),
+            endpoint,
+            Some(("Authorization", format!("Bearer {api_key}"))),
+            body,
+            request.timeout,
+            |body| Self::parse_response(body, request.top_k, self.config.weight),
+        )
+        .await
+    }
+}
+
 pub fn plan_queries(
-    config: &WebRuntimeConfig,
+    config: &SearchRuntimeConfig,
     request: &WebResearchRequest,
 ) -> Vec<SearchQuerySpec> {
     let base = request
@@ -1091,11 +1635,13 @@ pub fn plan_queries(
         .language
         .clone()
         .filter(|value| value != "auto")
+        .or_else(|| infer_language(base))
         .or_else(|| (config.default_language != "auto").then(|| config.default_language.clone()));
     let region = request
         .region
         .clone()
         .filter(|value| value != "auto")
+        .or_else(|| infer_region(base))
         .or_else(|| (config.default_region != "auto").then(|| config.default_region.clone()));
     let freshness = request.freshness.clone().or_else(|| infer_freshness(base));
     let mut specs = Vec::new();
@@ -1108,8 +1654,9 @@ pub fn plan_queries(
         must_open_domains: request.allowed_domains.clone(),
         avoid_domains: request.blocked_domains.clone(),
     });
+    let max_queries = max_queries_for_mode(request.mode);
     let lower = base.to_ascii_lowercase();
-    if specs.len() < DEFAULT_MAX_QUERIES
+    if specs.len() < max_queries
         && (lower.contains("official")
             || lower.contains("docs")
             || lower.contains("documentation")
@@ -1132,7 +1679,35 @@ pub fn plan_queries(
             avoid_domains: request.blocked_domains.clone(),
         });
     }
-    if specs.len() < DEFAULT_MAX_QUERIES && contains_cjk(base) {
+    if request.mode == SearchMode::DiscoverProjects && specs.len() < max_queries {
+        specs.push(SearchQuerySpec {
+            query: apply_site_filters(
+                &format!("{base} github open source license demo paper"),
+                &request.allowed_domains,
+            ),
+            intent: "discover_projects".to_owned(),
+            language: Some("en".to_owned()),
+            region: region.clone(),
+            freshness: freshness.clone(),
+            must_open_domains: request.allowed_domains.clone(),
+            avoid_domains: request.blocked_domains.clone(),
+        });
+    }
+    if request.mode == SearchMode::DeepDocs && specs.len() < max_queries {
+        specs.push(SearchQuerySpec {
+            query: apply_site_filters(
+                &format!("{base} api reference authentication examples OpenAPI"),
+                &request.allowed_domains,
+            ),
+            intent: "deep_docs".to_owned(),
+            language: language.clone(),
+            region: region.clone(),
+            freshness: freshness.clone(),
+            must_open_domains: request.allowed_domains.clone(),
+            avoid_domains: request.blocked_domains.clone(),
+        });
+    }
+    if specs.len() < max_queries && contains_cjk(base) {
         specs.push(SearchQuerySpec {
             query: apply_site_filters(&format!("{base} official"), &request.allowed_domains),
             intent: "cross_language_supplement".to_owned(),
@@ -1143,12 +1718,30 @@ pub fn plan_queries(
             avoid_domains: request.blocked_domains.clone(),
         });
     }
-    dedupe_query_specs(specs)
+    dedupe_query_specs(specs, max_queries)
+}
+
+fn max_queries_for_mode(mode: SearchMode) -> usize {
+    match mode {
+        SearchMode::Quick | SearchMode::OpenSource | SearchMode::ExtractStructured => 1,
+        SearchMode::DeepDocs | SearchMode::DiscoverProjects => 5,
+        SearchMode::Research | SearchMode::Verify => DEFAULT_MAX_QUERIES,
+    }
 }
 
 pub fn classify_fetch_error(error: &str) -> WebErrorKind {
     let lower = error.to_ascii_lowercase();
-    if lower.contains("timed out") {
+    if http_status_in_error(&lower, 404) || http_status_in_error(&lower, 410) {
+        WebErrorKind::DeadLink
+    } else if lower.contains("private network") {
+        WebErrorKind::PrivateNetworkBlocked
+    } else if http_status_in_error(&lower, 451)
+        || lower.contains("status 401")
+        || lower.contains("status 403")
+        || lower.contains("blocked")
+    {
+        WebErrorKind::FetchBlocked
+    } else if lower.contains("timed out") {
         WebErrorKind::FetchTimeout
     } else if lower.contains("too large") || lower.contains("limit") && lower.contains("bytes") {
         WebErrorKind::FetchTooLarge
@@ -1156,19 +1749,22 @@ pub fn classify_fetch_error(error: &str) -> WebErrorKind {
         WebErrorKind::UnsupportedUrlScheme
     } else if lower.contains("invalid url") {
         WebErrorKind::InvalidUrl
-    } else if lower.contains("status 401")
-        || lower.contains("status 403")
-        || lower.contains("blocked")
-    {
-        WebErrorKind::FetchBlocked
     } else {
         WebErrorKind::FetchHttpError
     }
 }
 
+fn http_status_in_error(error: &str, status: u16) -> bool {
+    error.contains(&format!("status {status}"))
+}
+
 pub fn source_id_from_url(url: &str) -> String {
     let canonical = canonicalize_http_url(url).unwrap_or_else(|| url.trim().to_owned());
     format!("web:{}", URL_SAFE_NO_PAD.encode(canonical.as_bytes()))
+}
+
+fn evidence_id(source_id: &str, kind: &str, index: usize) -> String {
+    format!("{source_id}#e:{kind}:{index}")
 }
 
 pub fn url_from_source_id(source_id: &str) -> Option<String> {
@@ -1207,15 +1803,19 @@ fn empty_result(
         },
         telemetry: WebSearchTelemetry {
             provider_attempts: Vec::new(),
+            query_count: 0,
             returned_candidates: 0,
             deduped_candidates: 0,
             opened_pages: 0,
             skipped_urls: 0,
             cache_hits: 0,
+            cache_misses: 0,
+            fallback_used: Vec::new(),
             total_elapsed_ms: started.elapsed().as_millis(),
             stop_reason: stop_reason.to_owned(),
             estimated_output_chars: 0,
         },
+        project_candidates: Vec::new(),
     }
 }
 
@@ -1257,6 +1857,11 @@ fn result_from_sources(
     if telemetry.stop_reason == "completed" && !fallback_stop_reason.is_empty() {
         telemetry.stop_reason = fallback_stop_reason.to_owned();
     }
+    let project_candidates = if request.mode == SearchMode::DiscoverProjects {
+        discover_project_candidates(&sources)
+    } else {
+        Vec::new()
+    };
     WebResearchResult {
         task: request.task,
         query_plan,
@@ -1272,13 +1877,140 @@ fn result_from_sources(
             include_raw_content: request.include_raw_content,
         },
         telemetry,
+        project_candidates,
     }
+}
+
+fn discover_project_candidates(sources: &[ResearchSourceRecord]) -> Vec<ProjectCandidate> {
+    let mut candidates = sources
+        .iter()
+        .filter_map(|source| {
+            let haystack = format!(
+                "{} {} {}",
+                source.title.as_deref().unwrap_or_default(),
+                source.url,
+                source
+                    .evidence
+                    .iter()
+                    .map(|evidence| evidence.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            );
+            let lower = haystack.to_ascii_lowercase();
+            let is_repo = lower.contains("github.com")
+                || lower.contains("gitlab.com")
+                || lower.contains("license")
+                || lower.contains("open source");
+            if !is_repo {
+                return None;
+            }
+            let mut signals = Vec::new();
+            for (needle, signal) in [
+                ("github.com", "repo"),
+                ("license", "license"),
+                ("stars", "stars"),
+                ("release", "release"),
+                ("demo", "demo"),
+                ("paper", "paper"),
+                ("arxiv", "paper"),
+                ("docs", "docs"),
+                ("readme", "readme"),
+            ] {
+                if lower.contains(needle) {
+                    signals.push(signal.to_owned());
+                }
+            }
+            signals.sort();
+            signals.dedup();
+            let name = source
+                .title
+                .clone()
+                .or_else(|| project_name_from_url(&source.url))
+                .unwrap_or_else(|| source.url.clone());
+            let repo_url = lower
+                .contains("github.com")
+                .then(|| source.canonical_url.clone());
+            let score = source.score
+                + signals.len() as f64
+                + if repo_url.is_some() { 4.0 } else { 0.0 }
+                + if signals.iter().any(|signal| signal == "license") {
+                    2.0
+                } else {
+                    0.0
+                };
+            Some(ProjectCandidate {
+                name,
+                repo_url,
+                homepage: Some(source.canonical_url.clone()),
+                license: infer_license(&lower),
+                stars: infer_stars(&lower),
+                last_release: None,
+                primary_language: infer_primary_language(&lower),
+                paper_url: lower
+                    .contains("arxiv")
+                    .then(|| source.canonical_url.clone()),
+                demo_url: lower.contains("demo").then(|| source.canonical_url.clone()),
+                docs_url: lower.contains("docs").then(|| source.canonical_url.clone()),
+                signals,
+                score,
+                source_id: source.source_id.clone(),
+            })
+        })
+        .collect::<Vec<_>>();
+    candidates.sort_by(|left, right| {
+        right
+            .score
+            .partial_cmp(&left.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| left.name.cmp(&right.name))
+    });
+    candidates
+}
+
+fn project_name_from_url(url: &str) -> Option<String> {
+    let parsed = Url::parse(url).ok()?;
+    let mut segments = parsed
+        .path_segments()?
+        .filter(|segment| !segment.is_empty());
+    let owner = segments.next()?;
+    let repo = segments.next()?;
+    Some(format!("{owner}/{repo}"))
+}
+
+fn infer_license(lower: &str) -> Option<String> {
+    for license in ["mit", "apache-2.0", "bsd", "gpl", "agpl", "mpl"] {
+        if lower.contains(license) {
+            return Some(license.to_owned());
+        }
+    }
+    lower.contains("license").then(|| "unknown".to_owned())
+}
+
+fn infer_stars(lower: &str) -> Option<u64> {
+    let regex = regex::Regex::new(r#"(?i)(\d+(?:\.\d+)?)\s*k?\s+stars?"#).ok()?;
+    let captures = regex.captures(lower)?;
+    let raw = captures.get(1)?.as_str().parse::<f64>().ok()?;
+    let multiplier = if captures.get(0)?.as_str().contains('k') {
+        1000.0
+    } else {
+        1.0
+    };
+    Some((raw * multiplier) as u64)
+}
+
+fn infer_primary_language(lower: &str) -> Option<String> {
+    for language in ["rust", "python", "typescript", "javascript", "go", "java"] {
+        if lower.contains(language) {
+            return Some(language.to_owned());
+        }
+    }
+    None
 }
 
 fn provider_candidates(
     provider_id: &str,
     weight: f64,
-    results: Vec<SearchResult>,
+    results: Vec<SerpSearchResult>,
 ) -> Vec<ProviderCandidate> {
     results
         .into_iter()
@@ -1296,8 +2028,7 @@ fn provider_candidates(
         .collect()
 }
 
-#[derive(Clone, Copy)]
-struct OfficialSourceDefinition {
+struct CatalogSourceDefinition {
     title: &'static str,
     url: &'static str,
     snippet: &'static str,
@@ -1305,110 +2036,68 @@ struct OfficialSourceDefinition {
     generic_pricing: bool,
 }
 
-const OFFICIAL_SOURCE_DEFINITIONS: &[OfficialSourceDefinition] = &[
-    OfficialSourceDefinition {
-        title: "DeepSeek API pricing",
-        url: "https://api-docs.deepseek.com/quick_start/pricing-details-usd",
-        snippet: "Official DeepSeek API pricing and token billing documentation.",
-        keywords: &["deepseek", "深度求索", "价格", "计费", "token", "pricing"],
+const CATALOG_SOURCE_DEFINITIONS: &[CatalogSourceDefinition] = &[
+    CatalogSourceDefinition {
+        title: "OpenAI API pricing",
+        url: "https://openai.com/api/pricing/",
+        snippet: "Official OpenAI API pricing and token billing reference.",
+        keywords: &["openai", "api", "pricing", "price", "token", "model"],
         generic_pricing: true,
     },
-    OfficialSourceDefinition {
-        title: "Moonshot Kimi API pricing",
-        url: "https://platform.moonshot.cn/docs/pricing/chat",
-        snippet: "Official Moonshot/Kimi chat model pricing and token billing documentation.",
-        keywords: &[
-            "kimi",
-            "moonshot",
-            "月之暗面",
-            "价格",
-            "计费",
-            "token",
-            "pricing",
-        ],
-        generic_pricing: true,
+    CatalogSourceDefinition {
+        title: "OpenAI API documentation",
+        url: "https://platform.openai.com/docs/",
+        snippet: "Official OpenAI platform API documentation.",
+        keywords: &["openai", "api", "docs", "responses", "authentication"],
+        generic_pricing: false,
     },
-    OfficialSourceDefinition {
-        title: "Alibaba Cloud Model Studio Qwen models",
+    CatalogSourceDefinition {
+        title: "Tauri documentation",
+        url: "https://tauri.app/start/",
+        snippet: "Official Tauri application framework documentation.",
+        keywords: &["tauri", "docs", "command", "invoke"],
+        generic_pricing: false,
+    },
+    CatalogSourceDefinition {
+        title: "Rust reqwest documentation",
+        url: "https://docs.rs/reqwest/latest/reqwest/",
+        snippet: "Official docs.rs documentation for reqwest.",
+        keywords: &["rust", "reqwest", "timeout", "docs"],
+        generic_pricing: false,
+    },
+    CatalogSourceDefinition {
+        title: "GitHub Actions cache documentation",
+        url: "https://docs.github.com/actions/using-workflows/caching-dependencies-to-speed-up-workflows",
+        snippet: "Official GitHub Actions dependency caching documentation.",
+        keywords: &["github", "actions", "cache", "v4", "deprecation"],
+        generic_pricing: false,
+    },
+    CatalogSourceDefinition {
+        title: "Alibaba Cloud Codeup documentation",
+        url: "https://help.aliyun.com/zh/yunxiao/user-guide/codeup",
+        snippet: "Official Alibaba Cloud Yunxiao Codeup documentation.",
+        keywords: &["aliyun", "alibaba", "codeup", "云效", "代码管理", "文档"],
+        generic_pricing: false,
+    },
+    CatalogSourceDefinition {
+        title: "Alibaba Cloud Model Studio models",
         url: "https://help.aliyun.com/zh/model-studio/models",
-        snippet: "Official Alibaba Cloud Model Studio model list and billing reference for Qwen models.",
-        keywords: &[
-            "qwen",
-            "通义",
-            "千问",
-            "百炼",
-            "阿里",
-            "aliyun",
-            "dashscope",
-            "价格",
-            "计费",
-            "token",
-        ],
-        generic_pricing: true,
-    },
-    OfficialSourceDefinition {
-        title: "Volcengine Ark Doubao model pricing",
-        url: "https://www.volcengine.com/docs/82379/1544106",
-        snippet: "Official Volcengine Ark model pricing documentation for Doubao models.",
-        keywords: &[
-            "doubao",
-            "豆包",
-            "火山",
-            "方舟",
-            "volcengine",
-            "ark",
-            "价格",
-            "计费",
-            "token",
-        ],
-        generic_pricing: true,
-    },
-    OfficialSourceDefinition {
-        title: "Zhipu BigModel pricing",
-        url: "https://open.bigmodel.cn/pricing",
-        snippet: "Official Zhipu BigModel pricing page for GLM API usage.",
-        keywords: &[
-            "glm",
-            "智谱",
-            "zhipu",
-            "bigmodel",
-            "价格",
-            "计费",
-            "token",
-            "pricing",
-        ],
-        generic_pricing: true,
-    },
-    OfficialSourceDefinition {
-        title: "Baidu AI Cloud Qianfan documentation",
-        url: "https://cloud.baidu.com/doc/WENXINWORKSHOP/index.html",
-        snippet: "Official Baidu AI Cloud Qianfan/Wenxin documentation entrypoint for model API usage and billing references.",
-        keywords: &[
-            "baidu",
-            "百度",
-            "wenxin",
-            "文心",
-            "qianfan",
-            "千帆",
-            "ernie",
-            "价格",
-            "计费",
-            "token",
-        ],
+        snippet: "Official Alibaba Cloud Model Studio model list and billing reference.",
+        keywords: &["qwen", "通义", "百炼", "aliyun", "dashscope", "价格", "计费"],
         generic_pricing: true,
     },
 ];
 
-fn official_site_candidates(
+fn catalog_candidates(
     query: &SearchQuerySpec,
     top_k: usize,
     weight: f64,
 ) -> Vec<ProviderCandidate> {
     let generic_pricing = looks_like_model_pricing_query(&query.query);
-    let mut matched = OFFICIAL_SOURCE_DEFINITIONS
+    let mut matched = CATALOG_SOURCE_DEFINITIONS
         .iter()
         .filter_map(|source| {
-            let score = official_source_match_score(&query.query, source);
+            let score = catalog_source_match_score(&query.query, source);
             if score == 0 && !(generic_pricing && source.generic_pricing) {
                 return None;
             }
@@ -1435,13 +2124,13 @@ fn official_site_candidates(
             url,
             snippet: source.snippet.to_owned(),
             rank: index + 1,
-            provider_id: "official_sites".to_owned(),
+            provider_id: "catalog".to_owned(),
             provider_weight: weight,
         })
         .collect()
 }
 
-fn official_source_match_score(query: &str, source: &OfficialSourceDefinition) -> usize {
+fn catalog_source_match_score(query: &str, source: &CatalogSourceDefinition) -> usize {
     source
         .keywords
         .iter()
@@ -1557,10 +2246,7 @@ fn candidate_fallback_sources(
             let canonical_url = canonicalize_http_url(&candidate.url)?;
             let source_id = source_id_from_url(&canonical_url);
             let title = non_empty(candidate.title.clone());
-            let mut signals = vec!["candidate_only".to_owned()];
-            if candidate.provider_id == "official_sites" {
-                signals.push("official_source".to_owned());
-            }
+            let signals = vec!["candidate_only".to_owned()];
             let evidence_text = if candidate.snippet.trim().is_empty() {
                 format!(
                     "Search candidate from {}: {}",
@@ -1586,10 +2272,15 @@ fn candidate_fallback_sources(
                 score: candidate_score(candidate, &task_keywords(&request.task)),
                 signals,
                 evidence: vec![EvidenceRecord {
+                    evidence_id: evidence_id(&source_id, "metadata", 0),
                     source_id,
                     kind: "metadata".to_owned(),
                     text: evidence_text,
                     section: None,
+                    locator: EvidenceLocator {
+                        kind: "candidate".to_owned(),
+                        value: "search_result".to_owned(),
+                    },
                     confidence: 0.35,
                     char_range: None,
                     needs_verification: true,
@@ -1603,7 +2294,7 @@ fn candidate_fallback_sources(
 async fn fetch_page_for_research(
     client: &mut WebClient,
     url: &str,
-    config: &WebRuntimeConfig,
+    config: &SearchRuntimeConfig,
 ) -> Result<WebPage, WebFailure> {
     match client
         .fetch(FetchRequest {
@@ -1632,11 +2323,17 @@ fn build_evidence_records(
             break;
         }
         if keyword_matches(table, &keywords) || table.len() > 20 {
+            let evidence_index = evidence.len();
             evidence.push(EvidenceRecord {
+                evidence_id: evidence_id(source_id, "table", evidence_index),
                 source_id: source_id.to_owned(),
                 kind: "table".to_owned(),
                 text: truncate(table.clone(), max_chars),
                 section: Some(format!("table {}", index + 1)),
+                locator: EvidenceLocator {
+                    kind: "table".to_owned(),
+                    value: (index + 1).to_string(),
+                },
                 confidence: 0.75,
                 char_range: None,
                 needs_verification: false,
@@ -1648,11 +2345,17 @@ fn build_evidence_records(
             break;
         }
         if keyword_matches(heading, &keywords) {
+            let evidence_index = evidence.len();
             evidence.push(EvidenceRecord {
+                evidence_id: evidence_id(source_id, "heading", evidence_index),
                 source_id: source_id.to_owned(),
                 kind: "heading".to_owned(),
                 text: truncate(heading.clone(), max_chars),
                 section: Some(heading.clone()),
+                locator: EvidenceLocator {
+                    kind: "heading".to_owned(),
+                    value: heading.clone(),
+                },
                 confidence: 0.7,
                 char_range: None,
                 needs_verification: false,
@@ -1665,11 +2368,17 @@ fn build_evidence_records(
         }
         if keyword_matches(&sentence, &keywords) && sentence.len() > 24 {
             let end = start + sentence.len();
+            let evidence_index = evidence.len();
             evidence.push(EvidenceRecord {
+                evidence_id: evidence_id(source_id, "quote", evidence_index),
                 source_id: source_id.to_owned(),
                 kind: "quote".to_owned(),
                 text: truncate(sentence, max_chars),
                 section: nearest_section(page, &keywords),
+                locator: EvidenceLocator {
+                    kind: "char_range".to_owned(),
+                    value: format!("{start}-{end}"),
+                },
                 confidence: 0.8,
                 char_range: Some([start, end]),
                 needs_verification: false,
@@ -1679,10 +2388,15 @@ fn build_evidence_records(
     if evidence.is_empty() {
         if let Some(title) = page.title.as_ref().filter(|title| !title.trim().is_empty()) {
             evidence.push(EvidenceRecord {
+                evidence_id: evidence_id(source_id, "metadata", evidence.len()),
                 source_id: source_id.to_owned(),
                 kind: "metadata".to_owned(),
                 text: truncate(format!("Page title: {title}"), max_chars),
                 section: None,
+                locator: EvidenceLocator {
+                    kind: "title".to_owned(),
+                    value: "title".to_owned(),
+                },
                 confidence: 0.5,
                 char_range: None,
                 needs_verification: true,
@@ -1691,7 +2405,9 @@ fn build_evidence_records(
     }
     if evidence.len() < max_items && (!page.doc_signals.is_empty() || !page.api_signals.is_empty())
     {
+        let evidence_index = evidence.len();
         evidence.push(EvidenceRecord {
+            evidence_id: evidence_id(source_id, "inferred", evidence_index),
             source_id: source_id.to_owned(),
             kind: "inferred".to_owned(),
             text: truncate(
@@ -1703,6 +2419,10 @@ fn build_evidence_records(
                 max_chars,
             ),
             section: None,
+            locator: EvidenceLocator {
+                kind: "signals".to_owned(),
+                value: "doc_api_signals".to_owned(),
+            },
             confidence: 0.45,
             char_range: None,
             needs_verification: true,
@@ -1716,7 +2436,7 @@ fn split_sentences_with_offsets(text: &str) -> Vec<(usize, String)> {
     let mut sentences = Vec::new();
     let mut start = 0usize;
     for (index, ch) in text.char_indices() {
-        if matches!(ch, '.' | ';' | '\n' | '。' | '！' | '？' | '；') {
+        if matches!(ch, '.' | ';' | '\n' | '。' | '；' | '！' | '？') {
             let sentence = text[start..index]
                 .split_whitespace()
                 .collect::<Vec<_>>()
@@ -1837,7 +2557,21 @@ fn infer_intent(query: &str) -> String {
         || query.contains("套餐")
     {
         "pricing".to_owned()
-    } else if lower.contains("api") || lower.contains("docs") || query.contains("文档") {
+    } else if lower.contains("api")
+        || lower.contains("docs")
+        || lower.contains("documentation")
+        || lower.contains("guide")
+        || lower.contains("help")
+        || lower.contains("codeup")
+        || lower.contains("coding plan")
+        || lower.contains("model studio")
+        || lower.contains("yunxiao")
+        || query.contains("文档")
+        || query.contains("帮助")
+        || query.contains("云效")
+        || query.contains("百炼")
+        || query.contains("代码管理")
+    {
         "documentation".to_owned()
     } else if lower.contains("release") || lower.contains("changelog") {
         "release".to_owned()
@@ -1880,14 +2614,14 @@ fn apply_site_filters(query: &str, allowed_domains: &[String]) -> String {
     format!("({site_filters}) {query}")
 }
 
-fn dedupe_query_specs(specs: Vec<SearchQuerySpec>) -> Vec<SearchQuerySpec> {
+fn dedupe_query_specs(specs: Vec<SearchQuerySpec>, max_queries: usize) -> Vec<SearchQuerySpec> {
     let mut seen = BTreeSet::new();
     let mut deduped = Vec::new();
     for spec in specs {
         if seen.insert(spec.query.clone()) {
             deduped.push(spec);
         }
-        if deduped.len() >= DEFAULT_MAX_QUERIES {
+        if deduped.len() >= max_queries {
             break;
         }
     }
@@ -1899,7 +2633,27 @@ fn contains_cjk(text: &str) -> bool {
         .any(|ch| ('\u{4e00}'..='\u{9fff}').contains(&ch))
 }
 
-fn provider_enabled(config: &WebRuntimeConfig, id: &str) -> bool {
+fn infer_language(query: &str) -> Option<String> {
+    contains_cjk(query).then(|| "zh-CN".to_owned())
+}
+
+fn infer_region(query: &str) -> Option<String> {
+    let lower = query.to_ascii_lowercase();
+    if contains_cjk(query)
+        || lower.contains("aliyun")
+        || lower.contains("alibaba cloud")
+        || lower.contains("tencent")
+        || lower.contains("baidu")
+        || lower.contains("volcengine")
+        || lower.contains("zhipu")
+    {
+        Some("CN".to_owned())
+    } else {
+        None
+    }
+}
+
+fn provider_enabled(config: &SearchRuntimeConfig, id: &str) -> bool {
     config
         .providers
         .get(id)
@@ -1907,11 +2661,11 @@ fn provider_enabled(config: &WebRuntimeConfig, id: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn provider_config(config: &WebRuntimeConfig, id: &str) -> WebSearchProviderRuntimeConfig {
+fn provider_config(config: &SearchRuntimeConfig, id: &str) -> SearchProviderConfig {
     config.providers.get(id).cloned().unwrap_or_default()
 }
 
-fn provider_weight(config: &WebRuntimeConfig, id: &str) -> f64 {
+fn provider_weight(config: &SearchRuntimeConfig, id: &str) -> f64 {
     config
         .providers
         .get(id)
@@ -1919,7 +2673,7 @@ fn provider_weight(config: &WebRuntimeConfig, id: &str) -> f64 {
         .unwrap_or(1.0)
 }
 
-fn provider_timeout(config: &WebRuntimeConfig, id: &str) -> Duration {
+fn provider_timeout(config: &SearchRuntimeConfig, id: &str) -> Duration {
     config
         .providers
         .get(id)

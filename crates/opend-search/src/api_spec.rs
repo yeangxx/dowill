@@ -6,7 +6,7 @@ use url::Url;
 use super::{
     client::{FetchRequest, WebClient},
     parse::{detect_openapi_links, truncate, WebPage},
-    tool::{allowed_by_domains, normalize_url},
+    url_policy::{allowed_by_domains, normalize_url},
 };
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

@@ -8,7 +8,7 @@ use super::{
 };
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct SearchResult {
+pub struct SerpSearchResult {
     pub title: String,
     pub url: String,
     pub snippet: String,
@@ -22,7 +22,7 @@ pub async fn search_web(
     top_k: usize,
     timeout: std::time::Duration,
     max_bytes: usize,
-) -> Result<Vec<SearchResult>, String> {
+) -> Result<Vec<SerpSearchResult>, String> {
     let query = match site {
         Some(site) if !site.trim().is_empty() => format!("site:{} {}", site.trim(), query),
         _ => query.to_owned(),
@@ -39,7 +39,7 @@ pub async fn search_web(
     Ok(parse_duckduckgo_html(&response.body, top_k))
 }
 
-pub fn parse_duckduckgo_html(html: &str, top_k: usize) -> Vec<SearchResult> {
+pub fn parse_duckduckgo_html(html: &str, top_k: usize) -> Vec<SerpSearchResult> {
     let document = Html::parse_document(html);
     let result_selector = Selector::parse(".result, .web-result").ok();
     let link_selector = Selector::parse("a.result__a, a.result__url, a[href]").ok();
@@ -72,7 +72,7 @@ pub fn parse_duckduckgo_html(html: &str, top_k: usize) -> Vec<SearchResult> {
             if title.is_empty() && snippet.is_empty() {
                 continue;
             }
-            results.push(SearchResult {
+            results.push(SerpSearchResult {
                 title,
                 url,
                 snippet,
@@ -88,7 +88,7 @@ pub fn parse_duckduckgo_html(html: &str, top_k: usize) -> Vec<SearchResult> {
     }
 }
 
-fn parse_fallback_links(document: &Html, top_k: usize) -> Vec<SearchResult> {
+fn parse_fallback_links(document: &Html, top_k: usize) -> Vec<SerpSearchResult> {
     let Ok(selector) = Selector::parse("a[href]") else {
         return Vec::new();
     };
@@ -107,7 +107,7 @@ fn parse_fallback_links(document: &Html, top_k: usize) -> Vec<SearchResult> {
         if title.is_empty() {
             continue;
         }
-        results.push(SearchResult {
+        results.push(SerpSearchResult {
             title,
             url,
             snippet: String::new(),
@@ -117,7 +117,7 @@ fn parse_fallback_links(document: &Html, top_k: usize) -> Vec<SearchResult> {
     dedupe_results(results, top_k)
 }
 
-fn dedupe_results(results: Vec<SearchResult>, top_k: usize) -> Vec<SearchResult> {
+fn dedupe_results(results: Vec<SerpSearchResult>, top_k: usize) -> Vec<SerpSearchResult> {
     let mut seen = std::collections::BTreeSet::new();
     let mut deduped = Vec::new();
     for mut result in results {

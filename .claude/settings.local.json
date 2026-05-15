@@ -1,0 +1,20 @@
+{
+  "permissions": {
+    "allow": [
+      "WebSearch",
+      "WebFetch(domain:docs.rs)",
+      "WebFetch(domain:pages.pvv.ntnu.no)",
+      "Bash(cargo test *)",
+      "Bash(git diff *)",
+      "Bash(xargs grep -l \"enum EventPayload\\\\|struct RuntimeEvent\")",
+      "Bash(node_modules/.bin/vitest run *)",
+      "Bash(echo \"exit=$?\")",
+      "Bash(node node_modules/vitest/vitest.mjs run)",
+      "Bash(cd \"F:\\\\\\\\workspace\\\\\\\\home\\\\\\\\dowill\\\\\\\\apps\\\\\\\\desktop-ui\")",
+      "Bash(pnpm test *)",
+      "Bash(echo \"EXIT:$?\")",
+      "Bash(pnpm --dir \"F:/workspace/home/dowill/apps/desktop-ui\" test)",
+      "Bash(npm run *)"
+    ]
+  }
+}

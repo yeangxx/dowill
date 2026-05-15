@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     api_spec::ApiSpecSummary,
+    engine::classify_fetch_error,
     parse::WebPage,
     score::{score_page, ScoredLink},
 };
@@ -227,20 +228,7 @@ impl WebExploreState {
 }
 
 fn classify_explore_error(error: &str) -> &'static str {
-    let lower = error.to_ascii_lowercase();
-    if lower.contains("unsupported url scheme") {
-        "unsupported_url_scheme"
-    } else if lower.contains("invalid") && lower.contains("url") {
-        "invalid_url"
-    } else if lower.contains("timed out") {
-        "fetch_timeout"
-    } else if lower.contains("too large") {
-        "fetch_too_large"
-    } else if lower.contains("outside allowed domains") {
-        "fetch_blocked"
-    } else {
-        "fetch_http_error"
-    }
+    classify_fetch_error(error).as_str()
 }
 
 fn build_evidence(page: &WebPage, task: &str) -> Vec<Evidence> {

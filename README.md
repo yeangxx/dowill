@@ -7,7 +7,7 @@ OpenD is a Codex-style local coding agent runtime with a Rust CLI and a Tauri de
 - `crates/opend-cli`: command-line entrypoint.
 - `crates/opend-desktop`: Tauri backend and IPC commands.
 - `apps/desktop-ui`: React desktop frontend.
-- `crates/opend-core`, `crates/opend-tools`, `crates/opend-session`, `crates/opend-config`: shared runtime, tools, sessions, and config.
+- `crates/opend-core`, `crates/opend-file-engine`, `crates/opend-tools`, `crates/opend-session`, `crates/opend-config`: shared runtime, file authority, tool engine, sessions, and config.
 
 ## Requirements
 

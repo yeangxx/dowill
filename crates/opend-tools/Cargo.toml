@@ -14,7 +14,9 @@ futures-util.workspace = true
 opend-core = { path = "../opend-core" }
 opend-config = { path = "../opend-config" }
 opend-credentials = { path = "../opend-credentials" }
+opend-file-engine = { path = "../opend-file-engine" }
 opend-protocol = { path = "../opend-protocol" }
+opend-search = { path = "../opend-search" }
 regex.workspace = true
 reqwest.workspace = true
 scraper.workspace = true

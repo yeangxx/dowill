@@ -1,139 +1,26 @@
-use std::{collections::BTreeMap, time::Duration};
+use std::time::Duration;
 
 use chrono::Utc;
 use opend_protocol::ToolResult;
+use opend_search::{
+    allowed_by_domains, api_summary_to_value, classify_fetch_error, extract_api_spec_from_page,
+    extract_api_spec_from_url, extract_structured, failure_metadata, normalize_url, parse_page,
+    rank_links, source_id_from_url, truncate, url_from_source_id, ExploreLimits, FetchRequest,
+    QueueItem, ResearchSourceRecord, ScoredLink, SearchMode, SearchProviderConfig,
+    SearchRuntimeConfig, StructuredExtractionRequest, VisitRecord, WebClient, WebErrorKind,
+    WebExploreResult, WebExploreState, WebLink, WebPage, WebResearchRequest, WebSearchEngine,
+};
 use serde_json::{json, Value};
 use url::Url;
 
-use super::{
-    api_spec::{api_summary_to_value, extract_api_spec_from_page, extract_api_spec_from_url},
-    client::{FetchRequest, WebClient},
-    engine::{
-        classify_fetch_error, failure_metadata, source_id_from_url, url_from_source_id,
-        ResearchSourceRecord, WebErrorKind, WebResearchRequest, WebSearchEngine,
-    },
-    parse::{parse_page, WebLink, WebPage},
-    score::{rank_links, ScoredLink},
-    search::canonicalize_http_url,
-    state::{ExploreLimits, QueueItem, VisitRecord, WebExploreResult, WebExploreState},
-};
+pub type WebRuntimeConfig = SearchRuntimeConfig;
+pub type WebSearchProviderRuntimeConfig = SearchProviderConfig;
 
-const DEFAULT_MAX_PAGES: usize = 8;
 const HARD_MAX_PAGES: usize = 30;
 const DEFAULT_MAX_DEPTH: usize = 2;
 const HARD_MAX_DEPTH: usize = 4;
 const DEFAULT_TOP_K: usize = 5;
-const DEFAULT_TIMEOUT: Duration = Duration::from_secs(15);
 const DEFAULT_MAX_BYTES: usize = 2 * 1024 * 1024;
-const DEFAULT_CACHE_TTL: Duration = Duration::from_secs(600);
-const DEFAULT_RATE_LIMIT: Duration = Duration::from_millis(500);
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct WebRuntimeConfig {
-    pub enabled: bool,
-    pub user_agent: String,
-    pub timeout: Duration,
-    pub default_language: String,
-    pub default_region: String,
-    pub max_total_time: Duration,
-    pub max_provider_time: Duration,
-    pub max_fetch_time: Duration,
-    pub max_sources: usize,
-    pub max_pages: usize,
-    pub cache_ttl: Duration,
-    pub rate_limit: Duration,
-    pub providers: BTreeMap<String, WebSearchProviderRuntimeConfig>,
-    pub browser_fallback_enabled: bool,
-    pub browser_fallback_timeout: Duration,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct WebSearchProviderRuntimeConfig {
-    pub enabled: bool,
-    pub api_key: Option<String>,
-    pub base_url: Option<String>,
-    pub weight: f64,
-    pub timeout: Option<Duration>,
-}
-
-impl Default for WebRuntimeConfig {
-    fn default() -> Self {
-        Self {
-            enabled: true,
-            user_agent: "OpenD-WebTool/0.1 (+https://opend.local)".to_owned(),
-            timeout: DEFAULT_TIMEOUT,
-            default_language: "auto".to_owned(),
-            default_region: "auto".to_owned(),
-            max_total_time: Duration::from_secs(30),
-            max_provider_time: Duration::from_secs(8),
-            max_fetch_time: Duration::from_secs(12),
-            max_sources: DEFAULT_TOP_K,
-            max_pages: DEFAULT_MAX_PAGES,
-            cache_ttl: DEFAULT_CACHE_TTL,
-            rate_limit: DEFAULT_RATE_LIMIT,
-            providers: default_provider_configs(),
-            browser_fallback_enabled: false,
-            browser_fallback_timeout: Duration::from_secs(20),
-        }
-    }
-}
-
-impl Default for WebSearchProviderRuntimeConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            api_key: None,
-            base_url: None,
-            weight: 1.0,
-            timeout: None,
-        }
-    }
-}
-
-fn default_provider_configs() -> BTreeMap<String, WebSearchProviderRuntimeConfig> {
-    let mut providers = BTreeMap::new();
-    providers.insert(
-        "duckduckgo_html".to_owned(),
-        WebSearchProviderRuntimeConfig {
-            enabled: true,
-            api_key: None,
-            base_url: None,
-            weight: 0.3,
-            timeout: Some(Duration::from_secs(8)),
-        },
-    );
-    providers.insert(
-        "brave".to_owned(),
-        WebSearchProviderRuntimeConfig {
-            enabled: false,
-            api_key: None,
-            base_url: Some("https://api.search.brave.com/res/v1/web/search".to_owned()),
-            weight: 1.0,
-            timeout: Some(Duration::from_secs(8)),
-        },
-    );
-    providers.insert(
-        "official_sites".to_owned(),
-        WebSearchProviderRuntimeConfig {
-            enabled: true,
-            api_key: None,
-            base_url: None,
-            weight: 0.95,
-            timeout: None,
-        },
-    );
-    providers.insert(
-        "searxng".to_owned(),
-        WebSearchProviderRuntimeConfig {
-            enabled: false,
-            api_key: None,
-            base_url: Some("http://localhost:8080".to_owned()),
-            weight: 0.7,
-            timeout: Some(Duration::from_secs(8)),
-        },
-    );
-    providers
-}
 
 pub async fn execute_web_search(config: &WebRuntimeConfig, arguments: &Value) -> ToolResult {
     let query = match required_str(arguments, "query") {
@@ -150,6 +37,7 @@ pub async fn execute_web_search(config: &WebRuntimeConfig, arguments: &Value) ->
     let request = WebResearchRequest {
         task: query.to_owned(),
         query: Some(query.to_owned()),
+        mode: SearchMode::Quick,
         language: optional_str(arguments, "language").map(str::to_owned),
         region: optional_str(arguments, "region").map(str::to_owned),
         freshness: optional_str(arguments, "freshness").map(str::to_owned),
@@ -273,6 +161,10 @@ pub async fn execute_web_research(config: &WebRuntimeConfig, arguments: &Value) 
     let request = WebResearchRequest {
         task: task.clone(),
         query: optional_str(arguments, "query").map(str::to_owned),
+        mode: parse_search_mode(
+            optional_str(arguments, "mode"),
+            optional_str(arguments, "search_depth"),
+        ),
         language: optional_str(arguments, "language").map(str::to_owned),
         region: optional_str(arguments, "region").map(str::to_owned),
         freshness: optional_str(arguments, "freshness").map(str::to_owned),
@@ -392,7 +284,7 @@ pub async fn execute_web_source_open(config: &WebRuntimeConfig, arguments: &Valu
                 "body_truncated": page.body_truncated,
                 "bytes_read": page.bytes_read,
                 "byte_limit": page.byte_limit,
-                "text": super::parse::truncate(page.text.clone(), max_chars),
+                "text": truncate(page.text.clone(), max_chars),
                 "headings": page.headings,
                 "tables": page.tables,
                 "code_blocks": page.code_blocks,
@@ -668,6 +560,7 @@ pub async fn execute_web_explore(config: &WebRuntimeConfig, arguments: &Value) -
             .research(WebResearchRequest {
                 task: task.clone(),
                 query: Some(query.to_owned()),
+                mode: SearchMode::Quick,
                 language: None,
                 region: None,
                 freshness: None,
@@ -847,6 +740,98 @@ pub async fn execute_web_extract_api_spec(
     }
 }
 
+pub async fn execute_search_extract_structured(
+    config: &WebRuntimeConfig,
+    arguments: &Value,
+) -> ToolResult {
+    let raw_url = match optional_str(arguments, "url")
+        .map(str::to_owned)
+        .or_else(|| optional_str(arguments, "source_id").and_then(url_from_source_id))
+    {
+        Some(url) => url,
+        None => {
+            return web_fail(
+                WebErrorKind::InvalidInput,
+                "url or source_id is required for search_extract_structured",
+            )
+        }
+    };
+    let url = match validate_url(&raw_url) {
+        Ok(value) => value,
+        Err(error) => return web_fail(WebErrorKind::InvalidUrl, error),
+    };
+    let allowed_domains = string_list(arguments, "allowed_domains");
+    if !allowed_by_domains(&url, &allowed_domains) {
+        return web_fail(
+            WebErrorKind::FetchBlocked,
+            format!("url is outside allowed domains: {url}"),
+        );
+    }
+    let schema_id = optional_str(arguments, "schema_id")
+        .or_else(|| optional_str(arguments, "schema"))
+        .unwrap_or("pricing")
+        .to_owned();
+    let timeout = timeout_arg(config, arguments);
+    let max_bytes = clamp_usize(
+        optional_usize(arguments, "max_bytes").unwrap_or(DEFAULT_MAX_BYTES),
+        1_024,
+        10 * 1024 * 1024,
+    );
+    let mut client = match WebClient::new(config.clone()) {
+        Ok(client) => client,
+        Err(error) => return web_fail(WebErrorKind::FetchHttpError, error),
+    };
+    match fetch_page(&mut client, &url, timeout, max_bytes).await {
+        Ok(page) => {
+            let extraction = extract_structured(
+                &page,
+                StructuredExtractionRequest {
+                    schema_id: schema_id.clone(),
+                    strict: optional_bool(arguments, "strict").unwrap_or(true),
+                },
+            );
+            let success = extraction.failures.is_empty() && !extraction.records.is_empty();
+            let mut metadata = json!({
+                "tool": "search_extract_structured",
+                "schema_id": schema_id,
+                "source_id": source_id_from_url(&page.final_url),
+                "url": page.final_url,
+                "extraction": extraction,
+            });
+            let error_kind = metadata["extraction"]["failures"]
+                .as_array()
+                .and_then(|failures| failures.first())
+                .and_then(|failure| failure.get("error_kind"))
+                .cloned();
+            if let (Some(object), Some(error_kind)) = (metadata.as_object_mut(), error_kind) {
+                object.insert("error_kind".to_owned(), error_kind);
+            }
+            ToolResult {
+                success,
+                output: if success {
+                    format!(
+                        "structured extraction returned {} record(s)",
+                        metadata["extraction"]["records"]
+                            .as_array()
+                            .map_or(0, Vec::len)
+                    )
+                } else {
+                    "structured extraction did not satisfy schema requirements".to_owned()
+                },
+                error: if success {
+                    None
+                } else {
+                    Some("structured extraction did not satisfy schema requirements".to_owned())
+                },
+                metadata,
+                command: None,
+                file_changes: Vec::new(),
+            }
+        }
+        Err(error) => web_fail(classify_fetch_error(&error), error),
+    }
+}
+
 async fn fetch_page(
     client: &mut WebClient,
     url: &str,
@@ -949,23 +934,6 @@ fn scored_link_to_web_link(link: ScoredLink) -> WebLink {
     }
 }
 
-pub fn allowed_by_domains(url: &str, allowed_domains: &[String]) -> bool {
-    if allowed_domains.is_empty() {
-        return true;
-    }
-    let Some(host) = host_of(url) else {
-        return false;
-    };
-    allowed_domains.iter().any(|domain| {
-        let domain = domain.trim().trim_start_matches("*.").to_ascii_lowercase();
-        host == domain || host.ends_with(&format!(".{domain}"))
-    })
-}
-
-pub fn normalize_url(url: &str) -> Option<String> {
-    canonicalize_http_url(url)
-}
-
 fn validate_url(url: &str) -> Result<String, String> {
     let trimmed = url.trim();
     if trimmed.is_empty() {
@@ -977,6 +945,62 @@ fn validate_url(url: &str) -> Result<String, String> {
         }
     }
     normalize_url(trimmed).ok_or_else(|| format!("invalid url: {url}"))
+}
+
+pub async fn execute_search_research(config: &WebRuntimeConfig, arguments: &Value) -> ToolResult {
+    retag_tool(
+        execute_web_research(config, arguments).await,
+        "search_research",
+        Some("web_research"),
+    )
+}
+
+pub async fn execute_search_open_source(
+    config: &WebRuntimeConfig,
+    arguments: &Value,
+) -> ToolResult {
+    retag_tool(
+        execute_web_source_open(config, arguments).await,
+        "search_open_source",
+        Some("web_source_open"),
+    )
+}
+
+pub async fn execute_search_provider_status(
+    config: &WebRuntimeConfig,
+    arguments: &Value,
+) -> ToolResult {
+    retag_tool(
+        execute_web_provider_status(config, arguments).await,
+        "search_provider_status",
+        Some("web_provider_status"),
+    )
+}
+
+pub async fn execute_search_crawl_site(config: &WebRuntimeConfig, arguments: &Value) -> ToolResult {
+    retag_tool(
+        execute_web_explore(config, arguments).await,
+        "search_crawl_site",
+        Some("web_explore"),
+    )
+}
+
+fn parse_search_mode(mode: Option<&str>, search_depth: Option<&str>) -> SearchMode {
+    match mode
+        .or(search_depth)
+        .unwrap_or("research")
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "quick" => SearchMode::Quick,
+        "deep" | "deep_docs" | "deepdocs" => SearchMode::DeepDocs,
+        "verify" => SearchMode::Verify,
+        "open_source" | "open" => SearchMode::OpenSource,
+        "extract_structured" | "structured" => SearchMode::ExtractStructured,
+        "discover_projects" | "discover" | "projects" => SearchMode::DiscoverProjects,
+        _ => SearchMode::Research,
+    }
 }
 
 fn host_of(url: &str) -> Option<String> {
@@ -1044,6 +1068,16 @@ fn ok_json(output: String, metadata: Value) -> ToolResult {
         command: None,
         file_changes: Vec::new(),
     }
+}
+
+fn retag_tool(mut result: ToolResult, tool: &str, legacy_tool: Option<&str>) -> ToolResult {
+    if let Some(object) = result.metadata.as_object_mut() {
+        object.insert("tool".to_owned(), json!(tool));
+        if let Some(legacy_tool) = legacy_tool {
+            object.insert("legacy_tool".to_owned(), json!(legacy_tool));
+        }
+    }
+    result
 }
 
 fn web_fail(kind: WebErrorKind, error: impl Into<String>) -> ToolResult {

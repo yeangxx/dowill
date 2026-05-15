@@ -315,6 +315,7 @@ pub struct ExecutionGraphTriggerInput<'a> {
     pub user_request: &'a str,
     pub task: &'a TaskCompilation,
     pub capability_map: &'a CapabilityMap,
+    pub needs_web_research: bool,
     pub needs_draft_or_replan: bool,
 }
 
@@ -437,6 +438,9 @@ pub fn trigger_execution_graph(
     }
     if input.task.primary_goal == PrimaryGoal::Extend {
         reasons.push("real_capability_gap".to_owned());
+    }
+    if input.needs_web_research {
+        reasons.push("web_research_requested".to_owned());
     }
     if input.needs_draft_or_replan
         || input.task.next_action.kind == crate::NextActionKind::ResearchCapabilityGap
@@ -1188,6 +1192,7 @@ mod tests {
             user_request: "我需要一个科比扣篮的视频，尽可能真实",
             task: &video,
             capability_map: &video_map,
+            needs_web_research: false,
             needs_draft_or_replan: true,
         });
         assert!(decision.should_enter);
@@ -1198,9 +1203,33 @@ mod tests {
             user_request: "修复 parser bug，文件很多，需要搜索",
             task: &edit,
             capability_map: &edit_map,
+            needs_web_research: false,
             needs_draft_or_replan: false,
         });
         assert!(!decision.should_enter);
+    }
+
+    #[test]
+    fn trigger_policy_enters_for_explicit_web_research_request() {
+        let request = "search the latest Z.ai coding plan pricing";
+        let task = compile_task(request);
+        let policy = DynamicToolPolicyInput::default();
+        let tools = vec![tool("web_research", PermissionLevel::Read)];
+        let map = capability_map_for(&tools, &policy, &task);
+
+        let decision = trigger_execution_graph(ExecutionGraphTriggerInput {
+            user_request: request,
+            task: &task,
+            capability_map: &map,
+            needs_web_research: true,
+            needs_draft_or_replan: false,
+        });
+
+        assert!(decision.should_enter);
+        assert!(decision
+            .reasons
+            .iter()
+            .any(|reason| reason == "web_research_requested"));
     }
 
     #[test]

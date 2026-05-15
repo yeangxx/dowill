@@ -53,6 +53,8 @@ pub enum SessionError {
     InvalidLegacy(String),
     #[error("attachment is invalid: {0}")]
     InvalidAttachment(String),
+    #[error("workspace snapshot conflict: {0}")]
+    WorkspaceSnapshotConflict(String),
     #[error(
         "sqlite session storage is not enabled; rebuild with the opend-session/sqlite feature"
     )]
@@ -106,6 +108,37 @@ pub struct LocalCheckpoint {
     pub usage: TokenUsage,
     #[serde(default, skip_serializing_if = "Value::is_null")]
     pub runtime_state: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_snapshot: Option<WorkspaceFileSnapshot>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceFileSnapshot {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub entries: Vec<WorkspaceFileSnapshotEntry>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceFileSnapshotEntry {
+    pub path: String,
+    pub existed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    #[serde(default)]
+    pub size: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_base64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restore_expected_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restore_expected_exists: Option<bool>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkspaceSnapshotRequest {
+    pub path: String,
+    pub restore_expected_hash: Option<String>,
+    pub restore_expected_exists: Option<bool>,
 }
 
 pub const SESSION_BUNDLE_SCHEMA_VERSION: u32 = 1;
@@ -186,6 +219,7 @@ pub struct StageAttachmentInput {
 }
 
 pub const MAX_ATTACHMENTS_PER_MESSAGE: usize = 10;
+const MAX_WORKSPACE_SNAPSHOT_FILE_BYTES: u64 = 5 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ImportBundleOptions {
@@ -463,9 +497,26 @@ impl LocalSessionStore {
             messages: session.messages.clone(),
             usage: session.usage.clone(),
             runtime_state: session.runtime_state.clone(),
+            workspace_snapshot: None,
         };
         self.save_checkpoint(&checkpoint)?;
         self.cleanup_checkpoints(&session.id)?;
+        Ok(checkpoint)
+    }
+
+    pub fn create_checkpoint_with_workspace_snapshot(
+        &self,
+        session: &Session,
+        label: impl Into<String>,
+        trigger: CheckpointTrigger,
+        description: impl Into<String>,
+        project_root: impl AsRef<Path>,
+        requests: &[WorkspaceSnapshotRequest],
+    ) -> SessionResult<LocalCheckpoint> {
+        let mut checkpoint = self.create_checkpoint(session, label, trigger, description)?;
+        let snapshot = capture_workspace_snapshot(project_root.as_ref(), requests)?;
+        checkpoint.workspace_snapshot = Some(snapshot);
+        self.save_checkpoint(&checkpoint)?;
         Ok(checkpoint)
     }
 
@@ -538,14 +589,36 @@ impl LocalSessionStore {
         checkpoint_id: &CheckpointId,
     ) -> SessionResult<Session> {
         let mut session = self.load(session_id)?;
-        self.create_checkpoint(
-            &session,
-            "pre-restore backup",
-            CheckpointTrigger::Manual,
-            format!("backup before restoring {}", checkpoint_id.as_str()),
-        )?;
-
         let checkpoint = self.load_checkpoint(session_id, checkpoint_id)?;
+        if let Some(snapshot) = checkpoint.workspace_snapshot.as_ref() {
+            let backup_requests = snapshot
+                .entries
+                .iter()
+                .map(|entry| WorkspaceSnapshotRequest {
+                    path: entry.path.clone(),
+                    restore_expected_hash: entry.sha256.clone(),
+                    restore_expected_exists: Some(entry.existed),
+                })
+                .collect::<Vec<_>>();
+            self.create_checkpoint_with_workspace_snapshot(
+                &session,
+                "pre-restore backup",
+                CheckpointTrigger::Manual,
+                format!("backup before restoring {}", checkpoint_id.as_str()),
+                &session.project_path,
+                &backup_requests,
+            )?;
+        } else {
+            self.create_checkpoint(
+                &session,
+                "pre-restore backup",
+                CheckpointTrigger::Manual,
+                format!("backup before restoring {}", checkpoint_id.as_str()),
+            )?;
+        }
+        if let Some(snapshot) = checkpoint.workspace_snapshot.as_ref() {
+            restore_workspace_snapshot(&session, snapshot)?;
+        }
         session.messages = checkpoint.messages;
         session.usage = checkpoint.usage;
         session.runtime_state = checkpoint.runtime_state;
@@ -1072,6 +1145,38 @@ impl ConfiguredSessionStore {
         }
     }
 
+    pub fn create_checkpoint_with_workspace_snapshot(
+        &self,
+        session: &Session,
+        label: impl Into<String>,
+        trigger: CheckpointTrigger,
+        description: impl Into<String>,
+        project_root: impl AsRef<Path>,
+        requests: &[WorkspaceSnapshotRequest],
+    ) -> SessionResult<LocalCheckpoint> {
+        let label = label.into();
+        let description = description.into();
+        match self {
+            Self::Json(store) => store.create_checkpoint_with_workspace_snapshot(
+                session,
+                label,
+                trigger,
+                description,
+                project_root,
+                requests,
+            ),
+            #[cfg(feature = "sqlite")]
+            Self::Sqlite(store) => store.create_checkpoint_with_workspace_snapshot(
+                session,
+                label,
+                trigger,
+                description,
+                project_root,
+                requests,
+            ),
+        }
+    }
+
     pub fn create_runtime_checkpoint(
         &self,
         session_id: &SessionId,
@@ -1510,6 +1615,27 @@ impl SqliteSessionStore {
             .json
             .create_checkpoint(session, label, trigger, description)?;
         self.sync_checkpoints(&session.id)?;
+        Ok(checkpoint)
+    }
+
+    pub fn create_checkpoint_with_workspace_snapshot(
+        &self,
+        session: &Session,
+        label: impl Into<String>,
+        trigger: CheckpointTrigger,
+        description: impl Into<String>,
+        project_root: impl AsRef<Path>,
+        requests: &[WorkspaceSnapshotRequest],
+    ) -> SessionResult<LocalCheckpoint> {
+        let checkpoint = self.json.create_checkpoint_with_workspace_snapshot(
+            session,
+            label,
+            trigger,
+            description,
+            project_root,
+            requests,
+        )?;
+        self.upsert_checkpoint(&checkpoint)?;
         Ok(checkpoint)
     }
 
@@ -2414,6 +2540,245 @@ fn attachment_paths_from_messages(messages: &[SessionMessage]) -> BTreeSet<Strin
         }
     }
     paths
+}
+
+fn capture_workspace_snapshot(
+    project_root: &Path,
+    requests: &[WorkspaceSnapshotRequest],
+) -> SessionResult<WorkspaceFileSnapshot> {
+    let root = canonicalize_existing(project_root)?;
+    let mut entries = Vec::new();
+    let mut seen = BTreeSet::new();
+
+    for request in requests {
+        let target = normalize_workspace_target(&root, &request.path)?;
+        let display_path = workspace_display_path(&root, &target);
+        if !seen.insert(display_path.clone()) {
+            continue;
+        }
+        let restore_expected_exists = request
+            .restore_expected_exists
+            .or_else(|| request.restore_expected_hash.as_ref().map(|_| true));
+
+        if !target.exists() {
+            entries.push(WorkspaceFileSnapshotEntry {
+                path: display_path,
+                existed: false,
+                sha256: None,
+                size: 0,
+                content_base64: None,
+                restore_expected_hash: request.restore_expected_hash.clone(),
+                restore_expected_exists,
+            });
+            continue;
+        }
+        if !target.is_file() {
+            return Err(SessionError::WorkspaceSnapshotConflict(format!(
+                "snapshot target is not a file: {}",
+                display_path
+            )));
+        }
+
+        let metadata = fs::metadata(&target).map_err(|source| SessionError::Io {
+            path: target.display().to_string(),
+            source,
+        })?;
+        if metadata.len() > MAX_WORKSPACE_SNAPSHOT_FILE_BYTES {
+            return Err(SessionError::WorkspaceSnapshotConflict(format!(
+                "snapshot target is too large: {} ({} bytes)",
+                display_path,
+                metadata.len()
+            )));
+        }
+        let bytes = fs::read(&target).map_err(|source| SessionError::Io {
+            path: target.display().to_string(),
+            source,
+        })?;
+        let sha256 = format!("{:x}", Sha256::digest(&bytes));
+        entries.push(WorkspaceFileSnapshotEntry {
+            path: display_path,
+            existed: true,
+            sha256: Some(sha256),
+            size: metadata.len(),
+            content_base64: Some(BASE64_STANDARD.encode(bytes)),
+            restore_expected_hash: request.restore_expected_hash.clone(),
+            restore_expected_exists,
+        });
+    }
+
+    Ok(WorkspaceFileSnapshot { entries })
+}
+
+fn restore_workspace_snapshot(
+    session: &Session,
+    snapshot: &WorkspaceFileSnapshot,
+) -> SessionResult<()> {
+    if snapshot.entries.is_empty() {
+        return Ok(());
+    }
+    let root = canonicalize_existing(Path::new(&session.project_path))?;
+
+    for entry in &snapshot.entries {
+        let target = normalize_workspace_target(&root, &entry.path)?;
+        if entry.restore_expected_exists == Some(false) {
+            if target.exists() {
+                return Err(SessionError::WorkspaceSnapshotConflict(format!(
+                    "restore target should be absent: {}",
+                    entry.path
+                )));
+            }
+            continue;
+        }
+        if entry.restore_expected_exists == Some(true) && !target.exists() {
+            return Err(SessionError::WorkspaceSnapshotConflict(format!(
+                "restore target is missing: {}",
+                entry.path
+            )));
+        }
+        if let Some(expected_hash) = entry.restore_expected_hash.as_deref() {
+            if target.exists() {
+                if !target.is_file() {
+                    return Err(SessionError::WorkspaceSnapshotConflict(format!(
+                        "restore target is not a file: {}",
+                        entry.path
+                    )));
+                }
+                let current_hash = file_sha256_hex(&target)?;
+                if current_hash != expected_hash {
+                    return Err(SessionError::WorkspaceSnapshotConflict(format!(
+                        "restore target changed since checkpoint: {}",
+                        entry.path
+                    )));
+                }
+            } else if entry.existed {
+                return Err(SessionError::WorkspaceSnapshotConflict(format!(
+                    "restore target is missing: {}",
+                    entry.path
+                )));
+            }
+        }
+    }
+
+    for entry in &snapshot.entries {
+        let target = normalize_workspace_target(&root, &entry.path)?;
+        if entry.existed {
+            let encoded = entry.content_base64.as_deref().ok_or_else(|| {
+                SessionError::WorkspaceSnapshotConflict(format!(
+                    "snapshot content is missing for {}",
+                    entry.path
+                ))
+            })?;
+            let bytes = BASE64_STANDARD.decode(encoded).map_err(|source| {
+                SessionError::WorkspaceSnapshotConflict(format!(
+                    "snapshot content is not valid base64 for {}: {source}",
+                    entry.path
+                ))
+            })?;
+            atomic_write_bytes(&target, &bytes)?;
+        } else if target.exists() {
+            if target.is_file() {
+                remove_file(&target)?;
+            } else {
+                return Err(SessionError::WorkspaceSnapshotConflict(format!(
+                    "restore target is not a file: {}",
+                    entry.path
+                )));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn canonicalize_existing(path: &Path) -> SessionResult<PathBuf> {
+    path.canonicalize().map_err(|source| SessionError::Io {
+        path: path.display().to_string(),
+        source,
+    })
+}
+
+fn normalize_workspace_target(root: &Path, path: &str) -> SessionResult<PathBuf> {
+    let raw = Path::new(path);
+    let candidate = if raw.is_absolute() {
+        raw.to_path_buf()
+    } else {
+        root.join(raw)
+    };
+    let target = if candidate.exists() {
+        candidate
+            .canonicalize()
+            .map_err(|source| SessionError::Io {
+                path: candidate.display().to_string(),
+                source,
+            })?
+    } else {
+        let mut ancestor = candidate.parent().ok_or_else(|| {
+            SessionError::WorkspaceSnapshotConflict(format!("workspace path has no parent: {path}"))
+        })?;
+        while !ancestor.exists() {
+            ancestor = ancestor.parent().ok_or_else(|| {
+                SessionError::WorkspaceSnapshotConflict(format!(
+                    "workspace path has no existing ancestor: {path}"
+                ))
+            })?;
+        }
+        let ancestor = ancestor.canonicalize().map_err(|source| SessionError::Io {
+            path: candidate.display().to_string(),
+            source,
+        })?;
+        let relative = candidate.strip_prefix(&ancestor).map_err(|_| {
+            SessionError::WorkspaceSnapshotConflict(format!(
+                "workspace path cannot be normalized: {path}"
+            ))
+        })?;
+        ancestor.join(relative)
+    };
+    if !target.starts_with(root) {
+        return Err(SessionError::WorkspaceSnapshotConflict(format!(
+            "workspace path escapes project root: {}",
+            target.display()
+        )));
+    }
+    Ok(target)
+}
+
+fn workspace_display_path(root: &Path, path: &Path) -> String {
+    path.strip_prefix(root)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
+fn file_sha256_hex(path: &Path) -> SessionResult<String> {
+    let bytes = fs::read(path).map_err(|source| SessionError::Io {
+        path: path.display().to_string(),
+        source,
+    })?;
+    Ok(format!("{:x}", Sha256::digest(&bytes)))
+}
+
+fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> SessionResult<()> {
+    if let Some(parent) = path.parent() {
+        create_dir_all(parent)?;
+    }
+    let tmp_path = path.with_file_name(format!(
+        ".{}.{}.tmp",
+        path.file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("workspace"),
+        Uuid::new_v4()
+    ));
+    fs::write(&tmp_path, bytes).map_err(|source| SessionError::Io {
+        path: tmp_path.display().to_string(),
+        source,
+    })?;
+    fs::rename(&tmp_path, path).map_err(|source| {
+        let _ = fs::remove_file(&tmp_path);
+        SessionError::Io {
+            path: path.display().to_string(),
+            source,
+        }
+    })
 }
 
 fn create_dir_all(path: &Path) -> SessionResult<()> {
@@ -3661,6 +4026,185 @@ mod tests {
             json!("verify")
         );
         assert_eq!(restored.messages.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn workspace_snapshot_checkpoint_restores_file_content() {
+        let sessions = tempdir().unwrap();
+        let project = tempdir().unwrap();
+        let store = LocalSessionStore::new(sessions.path()).unwrap();
+        fs::write(project.path().join("a.txt"), "before").unwrap();
+        let session = SessionStore::create_session(
+            &store,
+            CreateSession {
+                project_path: project.path().display().to_string(),
+                model_name: "gpt-test".to_owned(),
+            },
+        )
+        .await
+        .unwrap();
+        let after_hash = format!("{:x}", Sha256::digest(b"after"));
+
+        let checkpoint = store
+            .create_checkpoint_with_workspace_snapshot(
+                &session,
+                "pre-file-save",
+                CheckpointTrigger::PreEdit,
+                "before saving a.txt",
+                project.path(),
+                &[WorkspaceSnapshotRequest {
+                    path: "a.txt".to_owned(),
+                    restore_expected_hash: Some(after_hash),
+                    restore_expected_exists: Some(true),
+                }],
+            )
+            .unwrap();
+        fs::write(project.path().join("a.txt"), "after").unwrap();
+
+        store
+            .restore_checkpoint(&session.id, &checkpoint.metadata.id)
+            .unwrap();
+
+        assert_eq!(
+            fs::read_to_string(project.path().join("a.txt")).unwrap(),
+            "before"
+        );
+    }
+
+    #[tokio::test]
+    async fn workspace_snapshot_restore_rejects_conflicting_file() {
+        let sessions = tempdir().unwrap();
+        let project = tempdir().unwrap();
+        let store = LocalSessionStore::new(sessions.path()).unwrap();
+        fs::write(project.path().join("a.txt"), "before").unwrap();
+        let session = SessionStore::create_session(
+            &store,
+            CreateSession {
+                project_path: project.path().display().to_string(),
+                model_name: "gpt-test".to_owned(),
+            },
+        )
+        .await
+        .unwrap();
+        let after_hash = format!("{:x}", Sha256::digest(b"after"));
+        let checkpoint = store
+            .create_checkpoint_with_workspace_snapshot(
+                &session,
+                "pre-file-save",
+                CheckpointTrigger::PreEdit,
+                "before saving a.txt",
+                project.path(),
+                &[WorkspaceSnapshotRequest {
+                    path: "a.txt".to_owned(),
+                    restore_expected_hash: Some(after_hash),
+                    restore_expected_exists: Some(true),
+                }],
+            )
+            .unwrap();
+        fs::write(project.path().join("a.txt"), "external").unwrap();
+
+        let error = store
+            .restore_checkpoint(&session.id, &checkpoint.metadata.id)
+            .unwrap_err();
+
+        assert!(matches!(error, SessionError::WorkspaceSnapshotConflict(_)));
+        assert_eq!(
+            fs::read_to_string(project.path().join("a.txt")).unwrap(),
+            "external"
+        );
+    }
+
+    #[tokio::test]
+    async fn workspace_snapshot_restore_backup_restores_post_edit_content() {
+        let sessions = tempdir().unwrap();
+        let project = tempdir().unwrap();
+        let store = LocalSessionStore::new(sessions.path()).unwrap();
+        fs::write(project.path().join("a.txt"), "before").unwrap();
+        let session = SessionStore::create_session(
+            &store,
+            CreateSession {
+                project_path: project.path().display().to_string(),
+                model_name: "gpt-test".to_owned(),
+            },
+        )
+        .await
+        .unwrap();
+        let after_hash = format!("{:x}", Sha256::digest(b"after"));
+        let checkpoint = store
+            .create_checkpoint_with_workspace_snapshot(
+                &session,
+                "pre-file-save",
+                CheckpointTrigger::PreEdit,
+                "before saving a.txt",
+                project.path(),
+                &[WorkspaceSnapshotRequest {
+                    path: "a.txt".to_owned(),
+                    restore_expected_hash: Some(after_hash),
+                    restore_expected_exists: Some(true),
+                }],
+            )
+            .unwrap();
+        fs::write(project.path().join("a.txt"), "after").unwrap();
+
+        store
+            .restore_checkpoint(&session.id, &checkpoint.metadata.id)
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(project.path().join("a.txt")).unwrap(),
+            "before"
+        );
+
+        store.undo(&session.id).unwrap();
+        assert_eq!(
+            fs::read_to_string(project.path().join("a.txt")).unwrap(),
+            "after"
+        );
+    }
+
+    #[tokio::test]
+    async fn workspace_snapshot_restore_backup_rejects_recreated_new_file() {
+        let sessions = tempdir().unwrap();
+        let project = tempdir().unwrap();
+        let store = LocalSessionStore::new(sessions.path()).unwrap();
+        let session = SessionStore::create_session(
+            &store,
+            CreateSession {
+                project_path: project.path().display().to_string(),
+                model_name: "gpt-test".to_owned(),
+            },
+        )
+        .await
+        .unwrap();
+        let after_hash = format!("{:x}", Sha256::digest(b"after"));
+        let checkpoint = store
+            .create_checkpoint_with_workspace_snapshot(
+                &session,
+                "pre-file-save",
+                CheckpointTrigger::PreEdit,
+                "before saving a.txt",
+                project.path(),
+                &[WorkspaceSnapshotRequest {
+                    path: "a.txt".to_owned(),
+                    restore_expected_hash: Some(after_hash),
+                    restore_expected_exists: Some(true),
+                }],
+            )
+            .unwrap();
+        fs::write(project.path().join("a.txt"), "after").unwrap();
+
+        store
+            .restore_checkpoint(&session.id, &checkpoint.metadata.id)
+            .unwrap();
+        assert!(!project.path().join("a.txt").exists());
+        fs::write(project.path().join("a.txt"), "external").unwrap();
+
+        let error = store.undo(&session.id).unwrap_err();
+
+        assert!(matches!(error, SessionError::WorkspaceSnapshotConflict(_)));
+        assert_eq!(
+            fs::read_to_string(project.path().join("a.txt")).unwrap(),
+            "external"
+        );
     }
 
     #[test]

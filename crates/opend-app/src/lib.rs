@@ -342,6 +342,7 @@ pub fn tool_runtime_config(project_path: &Path, config: &AppConfig) -> ToolRunti
                     base_url: provider.base_url.clone(),
                     weight: provider.weight,
                     timeout: provider.timeout_ms.map(Duration::from_millis),
+                    provider_class: None,
                 },
             )
         })

@@ -1,3 +1,4 @@
+use crate::OpenDIgnore;
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 use opend_protocol::ToolResult;
 use serde::{Deserialize, Serialize};
@@ -485,6 +486,9 @@ impl DocumentSource {
         session_root: Option<&Path>,
         max_input_bytes: u64,
     ) -> Result<Self, String> {
+        let project_root =
+            normalize_existing_path(project_root).unwrap_or_else(|_| project_root.to_path_buf());
+        let project_root = project_root.as_path();
         let candidate = if Path::new(path_arg).is_absolute() {
             PathBuf::from(path_arg)
         } else {
@@ -498,6 +502,15 @@ impl DocumentSource {
                 path.display(),
                 project_root.display()
             ));
+        }
+        if let Ok(relative) = path.strip_prefix(project_root) {
+            let ignore = OpenDIgnore::find_and_load(project_root);
+            if ignore.is_ignored(relative) {
+                return Err(format!(
+                    "path safety check failed: path is ignored by .opendignore: {}",
+                    relative.to_string_lossy().replace('\\', "/")
+                ));
+            }
         }
         if !path.is_file() {
             return Err(format!("path is not a file: {path_arg}"));
@@ -2182,6 +2195,18 @@ mod tests {
 
         assert!(!result.success);
         assert!(result.error.unwrap().contains("outside project root"));
+    }
+
+    #[tokio::test]
+    async fn rejects_ignored_project_document_paths() {
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join(".env"), "secret").unwrap();
+        let tool = DocumentTool::new(DocumentRuntimeConfig::new(dir.path()));
+
+        let result = tool.execute(&json!({"path": ".env"}), dir.path()).await;
+
+        assert!(!result.success);
+        assert!(result.error.unwrap().contains(".opendignore"));
     }
 
     #[tokio::test]

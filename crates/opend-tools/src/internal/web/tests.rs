@@ -1,17 +1,12 @@
-use super::{
-    api_spec::extract_api_spec_from_page,
-    engine::{
-        plan_queries, source_id_from_url, url_from_source_id, BraveSearchProvider,
-        OfficialSitesProvider, ProviderSearchRequest, SearchProvider, SearchQuerySpec,
-        SearxngSearchProvider, WebErrorKind, WebResearchRequest,
-    },
-    parse::{parse_page, WebPage},
-    score::rank_links,
-    search::{canonicalize_http_url, parse_duckduckgo_html},
-    tool::allowed_by_domains,
-};
 use crate::{BuiltInToolRegistry, ToolRuntimeConfig};
 use opend_core::ToolRegistry;
+use opend_search::{
+    allowed_by_domains, canonicalize_http_url, classify_fetch_error, extract_api_spec_from_page,
+    parse_duckduckgo_html, parse_page, plan_queries, rank_links, source_id_from_url,
+    url_from_source_id, BraveSearchProvider, ExaSearchProvider, FetchResponse,
+    FirecrawlSearchProvider, SearchMode, SearxngSearchProvider, TavilySearchProvider, WebErrorKind,
+    WebPage, WebResearchRequest,
+};
 use serde_json::json;
 use std::{collections::BTreeMap, time::Duration};
 use tokio::{
@@ -21,7 +16,7 @@ use tokio::{
 
 fn page_from_html(url: &str, html: &str) -> WebPage {
     parse_page(
-        &super::client::FetchResponse {
+        &FetchResponse {
             requested_url: url.to_owned(),
             final_url: url.to_owned(),
             status: 200,
@@ -64,6 +59,22 @@ fn web_url_canonicalization_removes_tracking_and_rejects_bad_urls() {
     );
     assert_eq!(canonicalize_http_url("mailto:security@example.com"), None);
     assert_eq!(canonicalize_http_url(""), None);
+}
+
+#[test]
+fn web_fetch_error_classification_marks_dead_links() {
+    assert_eq!(
+        classify_fetch_error("http status 404 for https://example.com/missing"),
+        WebErrorKind::DeadLink
+    );
+    assert_eq!(
+        classify_fetch_error("http status 410 for https://example.com/gone"),
+        WebErrorKind::DeadLink
+    );
+    assert_eq!(
+        classify_fetch_error("http status 451 for https://example.com/legal"),
+        WebErrorKind::FetchBlocked
+    );
 }
 
 #[test]
@@ -125,39 +136,67 @@ fn searxng_provider_parses_json_results() {
     assert_eq!(result.candidates[0].url, "https://docs.example.com/pricing");
 }
 
-#[tokio::test]
-async fn official_sites_provider_returns_domestic_model_pricing_sources() {
-    let provider = OfficialSitesProvider::new(0.95);
+#[test]
+fn tavily_provider_parses_results() {
+    let body = r#"{
+      "results": [
+        {
+          "title": "OpenD docs",
+          "url": "https://docs.example.com/start?utm_source=tavily",
+          "content": "OpenD documentation search result"
+        }
+      ]
+    }"#;
 
-    let result = provider
-        .search(ProviderSearchRequest {
-            query: SearchQuerySpec {
-                query: "国内 编程 coding 模型 价格 计费 DeepSeek Qwen Kimi Doubao GLM 百度 文心"
-                    .to_owned(),
-                intent: "pricing".to_owned(),
-                language: Some("zh-CN".to_owned()),
-                region: Some("CN".to_owned()),
-                freshness: Some("month".to_owned()),
-                must_open_domains: Vec::new(),
-                avoid_domains: Vec::new(),
-            },
-            top_k: 10,
-            timeout: Duration::from_millis(1),
-        })
-        .await;
+    let result = TavilySearchProvider::parse_response(body, 5, 1.0);
 
     assert!(result.failure.is_none());
-    let urls = result
-        .candidates
-        .iter()
-        .map(|candidate| candidate.url.as_str())
-        .collect::<Vec<_>>();
-    assert!(urls.iter().any(|url| url.contains("api-docs.deepseek.com")));
-    assert!(urls.iter().any(|url| url.contains("moonshot.cn")));
-    assert!(urls.iter().any(|url| url.contains("help.aliyun.com")));
-    assert!(urls.iter().any(|url| url.contains("volcengine.com")));
-    assert!(urls.iter().any(|url| url.contains("bigmodel.cn")));
-    assert!(urls.iter().any(|url| url.contains("cloud.baidu.com")));
+    assert_eq!(result.candidates.len(), 1);
+    assert_eq!(result.candidates[0].provider_id, "tavily");
+    assert_eq!(result.candidates[0].url, "https://docs.example.com/start");
+    assert!(result.candidates[0].snippet.contains("documentation"));
+}
+
+#[test]
+fn exa_provider_parses_results() {
+    let body = r#"{
+      "results": [
+        {
+          "title": "OpenD docs",
+          "url": "https://docs.example.com/start?utm_campaign=exa",
+          "text": "OpenD documentation search result"
+        }
+      ]
+    }"#;
+
+    let result = ExaSearchProvider::parse_response(body, 5, 0.9);
+
+    assert!(result.failure.is_none());
+    assert_eq!(result.candidates.len(), 1);
+    assert_eq!(result.candidates[0].provider_id, "exa");
+    assert_eq!(result.candidates[0].url, "https://docs.example.com/start");
+    assert!(result.candidates[0].snippet.contains("documentation"));
+}
+
+#[test]
+fn firecrawl_provider_parses_results() {
+    let body = r#"{
+      "data": [
+        {
+          "title": "OpenD docs",
+          "url": "https://docs.example.com/start?utm_medium=firecrawl",
+          "description": "OpenD documentation search result"
+        }
+      ]
+    }"#;
+
+    let result = FirecrawlSearchProvider::parse_response(body, 5, 0.9);
+
+    assert!(result.failure.is_none());
+    assert_eq!(result.candidates.len(), 1);
+    assert_eq!(result.candidates[0].provider_id, "firecrawl");
+    assert_eq!(result.candidates[0].url, "https://docs.example.com/start");
+    assert!(result.candidates[0].snippet.contains("documentation"));
 }
 
 #[test]
@@ -166,6 +205,7 @@ fn web_query_planner_keeps_chinese_and_adds_limited_supplements() {
     let request = WebResearchRequest {
         task: "豆包 MarsCode 价格 套餐 AI coding".to_owned(),
         query: None,
+        mode: SearchMode::Research,
         language: Some("zh-CN".to_owned()),
         region: Some("CN".to_owned()),
         freshness: None,
@@ -182,6 +222,8 @@ fn web_query_planner_keeps_chinese_and_adds_limited_supplements() {
     assert!(!plan.is_empty());
     assert!(plan.len() <= 3);
     assert!(plan[0].query.contains("豆包"));
+    assert_eq!(plan[0].language.as_deref(), Some("zh-CN"));
+    assert_eq!(plan[0].region.as_deref(), Some("CN"));
     assert_eq!(plan[0].freshness.as_deref(), Some("month"));
 }
 
@@ -319,11 +361,39 @@ async fn web_tool_definitions_are_registered() {
     assert!(names.contains(&"web_extract_links".to_owned()));
     assert!(names.contains(&"web_explore".to_owned()));
     assert!(names.contains(&"web_extract_api_spec".to_owned()));
+    assert!(names.contains(&"search_research".to_owned()));
+    assert!(names.contains(&"search_open_source".to_owned()));
+    assert!(names.contains(&"search_extract_structured".to_owned()));
+    assert!(names.contains(&"search_crawl_site".to_owned()));
+}
+
+#[tokio::test]
+async fn default_web_providers_do_not_include_static_official_source_provider() {
+    let registry = BuiltInToolRegistry::new(ToolRuntimeConfig::new(".")).unwrap();
+
+    let status = registry
+        .execute_named("web_provider_status", json!({}))
+        .await;
+
+    assert!(status.success, "{status:?}");
+    let provider_ids = status.metadata["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|provider| provider["provider_id"].as_str())
+        .collect::<Vec<_>>();
+    assert!(provider_ids.contains(&"duckduckgo_html"));
+    assert!(provider_ids.contains(&"local_discover"));
+    assert!(provider_ids.contains(&"tavily"));
+    assert!(provider_ids.contains(&"exa"));
+    assert!(provider_ids.contains(&"firecrawl"));
+    assert!(!provider_ids.contains(&"official_sites"));
 }
 
 #[tokio::test]
 async fn web_research_reports_structured_failure_when_providers_disabled() {
     let mut config = ToolRuntimeConfig::new(".");
+    config.web.allow_private_network = true;
     for provider in config.web.providers.values_mut() {
         provider.enabled = false;
     }
@@ -348,6 +418,7 @@ async fn web_research_reports_structured_failure_when_providers_disabled() {
 async fn web_research_builds_compact_evidence_pack_from_provider_and_page() {
     let server = TestWebServer::start().await;
     let mut config = ToolRuntimeConfig::new(".");
+    config.web.allow_private_network = true;
     config.web.providers = BTreeMap::new();
     config.web.providers.insert(
         "brave".to_owned(),
@@ -357,6 +428,7 @@ async fn web_research_builds_compact_evidence_pack_from_provider_and_page() {
             base_url: Some(server.url("/search")),
             weight: 1.0,
             timeout: Some(Duration::from_secs(2)),
+            provider_class: None,
         },
     );
     config.web.max_fetch_time = Duration::from_secs(2);
@@ -392,6 +464,7 @@ async fn web_research_builds_compact_evidence_pack_from_provider_and_page() {
 async fn web_research_uses_configured_searxng_provider() {
     let server = TestWebServer::start().await;
     let mut config = ToolRuntimeConfig::new(".");
+    config.web.allow_private_network = true;
     config.web.providers = BTreeMap::new();
     config.web.providers.insert(
         "searxng".to_owned(),
@@ -401,6 +474,7 @@ async fn web_research_uses_configured_searxng_provider() {
             base_url: Some(server.url("/searxng")),
             weight: 0.7,
             timeout: Some(Duration::from_secs(2)),
+            provider_class: None,
         },
     );
     config.web.max_fetch_time = Duration::from_secs(2);
@@ -431,6 +505,7 @@ async fn web_research_uses_configured_searxng_provider() {
 async fn web_search_delegates_to_web_research_engine() {
     let server = TestWebServer::start().await;
     let mut config = ToolRuntimeConfig::new(".");
+    config.web.allow_private_network = true;
     config.web.providers = BTreeMap::new();
     config.web.providers.insert(
         "searxng".to_owned(),
@@ -440,6 +515,7 @@ async fn web_search_delegates_to_web_research_engine() {
             base_url: Some(server.url("/searxng")),
             weight: 0.7,
             timeout: Some(Duration::from_secs(2)),
+            provider_class: None,
         },
     );
     config.web.max_fetch_time = Duration::from_secs(2);
@@ -464,6 +540,7 @@ async fn web_search_delegates_to_web_research_engine() {
 async fn web_research_circuits_timed_out_provider_across_query_plan() {
     let server = TestWebServer::start().await;
     let mut config = ToolRuntimeConfig::new(".");
+    config.web.allow_private_network = true;
     config.web.providers = BTreeMap::new();
     config.web.providers.insert(
         "brave".to_owned(),
@@ -473,6 +550,7 @@ async fn web_research_circuits_timed_out_provider_across_query_plan() {
             base_url: Some(server.url("/slow-search")),
             weight: 1.0,
             timeout: Some(Duration::from_millis(50)),
+            provider_class: None,
         },
     );
     config.web.rate_limit = Duration::from_millis(0);
@@ -503,6 +581,7 @@ async fn web_research_circuits_timed_out_provider_across_query_plan() {
 async fn web_research_returns_candidate_only_sources_when_fetches_fail() {
     let server = TestWebServer::start().await;
     let mut config = ToolRuntimeConfig::new(".");
+    config.web.allow_private_network = true;
     config.web.providers = BTreeMap::new();
     config.web.providers.insert(
         "searxng".to_owned(),
@@ -512,6 +591,7 @@ async fn web_research_returns_candidate_only_sources_when_fetches_fail() {
             base_url: Some(server.url("/broken-search")),
             weight: 0.7,
             timeout: Some(Duration::from_secs(2)),
+            provider_class: None,
         },
     );
     config.web.max_fetch_time = Duration::from_secs(2);
@@ -546,6 +626,7 @@ async fn web_research_returns_candidate_only_sources_when_fetches_fail() {
 async fn web_open_page_truncates_large_responses_instead_of_failing() {
     let server = TestWebServer::start().await;
     let mut config = ToolRuntimeConfig::new(".");
+    config.web.allow_private_network = true;
     config.web.rate_limit = Duration::from_millis(0);
     let registry = BuiltInToolRegistry::new(config).unwrap();
 
@@ -569,9 +650,55 @@ async fn web_open_page_truncates_large_responses_instead_of_failing() {
 }
 
 #[tokio::test]
+async fn web_open_page_reports_dead_link_for_404() {
+    let server = TestWebServer::start().await;
+    let mut config = ToolRuntimeConfig::new(".");
+    config.web.allow_private_network = true;
+    config.web.rate_limit = Duration::from_millis(0);
+    let registry = BuiltInToolRegistry::new(config).unwrap();
+
+    let result = registry
+        .execute_named("web_open_page", json!({"url": server.url("/not-found")}))
+        .await;
+
+    assert!(!result.success);
+    assert_eq!(result.metadata["error_kind"], "dead_link");
+    assert_eq!(result.metadata["failures"][0]["error_kind"], "dead_link");
+    assert!(result
+        .error
+        .as_deref()
+        .is_some_and(|error| error.contains("http status 404")));
+}
+
+#[tokio::test]
+async fn web_explore_records_dead_link_failures() {
+    let server = TestWebServer::start().await;
+    let mut config = ToolRuntimeConfig::new(".");
+    config.web.allow_private_network = true;
+    config.web.rate_limit = Duration::from_millis(0);
+    let registry = BuiltInToolRegistry::new(config).unwrap();
+
+    let result = registry
+        .execute_named(
+            "web_explore",
+            json!({
+                "task": "inspect missing page",
+                "start_url": server.url("/not-found"),
+                "max_pages": 1,
+                "max_depth": 0
+            }),
+        )
+        .await;
+
+    assert!(result.success, "{result:?}");
+    assert_eq!(result.metadata["failures"][0]["error_kind"], "dead_link");
+}
+
+#[tokio::test]
 async fn web_source_open_uses_source_id_and_provider_status_redacts_key() {
     let server = TestWebServer::start().await;
     let mut config = ToolRuntimeConfig::new(".");
+    config.web.allow_private_network = true;
     config.web.providers = BTreeMap::new();
     config.web.providers.insert(
         "brave".to_owned(),
@@ -581,6 +708,7 @@ async fn web_source_open_uses_source_id_and_provider_status_redacts_key() {
             base_url: Some(server.url("/search")),
             weight: 1.0,
             timeout: Some(Duration::from_secs(2)),
+            provider_class: None,
         },
     );
     config.web.rate_limit = Duration::from_millis(0);
@@ -606,6 +734,33 @@ async fn web_source_open_uses_source_id_and_provider_status_redacts_key() {
     assert_eq!(status.metadata["providers"][0]["has_api_key"], true);
     let metadata = serde_json::to_string(&status.metadata).unwrap();
     assert!(!metadata.contains("brave-secret-test"));
+}
+
+#[tokio::test]
+async fn search_extract_structured_returns_pricing_field_evidence() {
+    let server = TestWebServer::start().await;
+    let mut config = ToolRuntimeConfig::new(".");
+    config.web.allow_private_network = true;
+    config.web.rate_limit = Duration::from_millis(0);
+    let registry = BuiltInToolRegistry::new(config).unwrap();
+
+    let result = registry
+        .execute_named(
+            "search_extract_structured",
+            json!({
+                "url": server.url("/pricing"),
+                "schema_id": "pricing",
+                "strict": true
+            }),
+        )
+        .await;
+
+    assert!(result.success, "{result:?}");
+    assert_eq!(result.metadata["tool"], "search_extract_structured");
+    assert!(!result.metadata["extraction"]["field_evidence"]
+        .as_array()
+        .unwrap()
+        .is_empty());
 }
 
 #[tokio::test]
@@ -696,6 +851,13 @@ impl TestWebServer {
                             "text/plain",
                             "broken".to_owned(),
                         )
+                    } else if path.starts_with("/not-found") {
+                        (
+                            "404 Not Found",
+                            "text/html",
+                            "<html><head><title>Not Found</title></head><body>not found</body></html>"
+                                .to_owned(),
+                        )
                     } else if path.starts_with("/pricing") {
                         (
                             "200 OK",
@@ -705,7 +867,7 @@ impl TestWebServer {
                             <body><main>
                               <h1>OpenD pricing plan</h1>
                               <p>The OpenD pricing plan includes a free tier and a team tier.</p>
-                              <table><tr><th>Plan</th><th>Price</th></tr><tr><td>Free</td><td>$0</td></tr></table>
+                              <table><tr><th>Model</th><th>Input</th><th>Output</th><th>Unit</th></tr><tr><td>OpenD Free</td><td>$0</td><td>$0</td><td>per 1M tokens</td></tr></table>
                             </main></body></html>
                             "#
                             .to_owned(),

@@ -699,6 +699,10 @@ impl AgentRuntime {
             user_request: &request.input,
             task: &task_compilation,
             capability_map: &capability_map,
+            needs_web_research: intent_outcome
+                .intent
+                .as_ref()
+                .is_some_and(|intent| intent.needs_web_research),
             needs_draft_or_replan: intent_outcome.intent.as_ref().is_some_and(|intent| {
                 intent.needs_tool_draft || intent.needs_skill_draft || intent.capability_gap
             }),
