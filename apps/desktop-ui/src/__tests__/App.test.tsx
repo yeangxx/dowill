@@ -19,6 +19,7 @@ import type {
   RunActivityStatus,
   RunActivityVisibility,
   RuntimeEvent,
+  RuntimeSurface,
 } from "../types";
 
 const appState = {
@@ -149,6 +150,61 @@ function runCapabilitySummarySnapshot(): RunCapabilitySummary {
   };
 }
 
+function runtimeSurfaceSnapshot(): RuntimeSurface {
+  return {
+    capability_summary: runCapabilitySummarySnapshot(),
+    engines: [
+      {
+        id: "file",
+        kind: "file",
+        display_name: "File Engine",
+        version: "0.1.0",
+        capabilities: ["file.read", "file.mutate"],
+        permission_profile: ["read", "write"],
+        side_effects: ["read", "write"],
+        health: "healthy",
+      },
+      {
+        id: "command",
+        kind: "command",
+        display_name: "Command Engine",
+        version: "0.1.0",
+        capabilities: ["command.execute"],
+        permission_profile: ["execute"],
+        side_effects: ["read", "write", "execute"],
+        health: "healthy",
+      },
+    ],
+    tools: [
+      {
+        name: "read_file",
+        description: "Read a UTF-8 file, optionally by line range.",
+        permission_level: "read",
+        owner: "file",
+        owner_kind: "file",
+        owner_display_name: "File Engine",
+      },
+      {
+        name: "run_command",
+        description: "Run a command in the project.",
+        permission_level: "execute",
+        owner: "command",
+        owner_kind: "command",
+        owner_display_name: "Command Engine",
+      },
+    ],
+    conflicts: [],
+    internal_actions: [
+      {
+        name: "data.refine",
+        owner: "data",
+        owner_kind: "data",
+        owner_display_name: "Data Engine",
+      },
+    ],
+  };
+}
+
 function createApi(overrides: Partial<ApiClient> = {}): ApiClient {
   const api = {
     getAppState: vi.fn().mockResolvedValue(appState),
@@ -247,6 +303,7 @@ function createApi(overrides: Partial<ApiClient> = {}): ApiClient {
     getRunCapabilitySummary: vi
       .fn()
       .mockResolvedValue(runCapabilitySummarySnapshot()),
+    getRuntimeSurface: vi.fn().mockResolvedValue(runtimeSurfaceSnapshot()),
     saveProviderSettings: vi.fn().mockResolvedValue(appState),
     saveBuiltinToolSettings: vi.fn().mockResolvedValue(appState),
     validateGeneratedToolsRoot: vi.fn().mockResolvedValue(undefined),
@@ -535,10 +592,9 @@ describe("App", () => {
     const api = createApi();
     render(<App api={api} listenRuntimeEvent={async () => () => undefined} />);
 
-    expect(
-      await screen.findByRole("button", { name: /Overview/ }),
-    ).toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /^Files$/ })).toBeInTheDocument();
+    expect(await screen.findByRole("button", { name: /^Files$/ })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Task progress/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^Engines$/ })).not.toBeInTheDocument();
     expect(
       screen.getByRole("button", { name: /^Changes$/ }),
     ).toBeInTheDocument();
@@ -583,8 +639,8 @@ describe("App", () => {
     const filesTab = await screen.findByRole("button", { name: /^Files$/ });
     const changesTab = await screen.findByRole("button", { name: /^Changes$/ });
     fireEvent.click(filesTab);
-    expect(filesTab).toHaveClass("active");
-    expect(changesTab).not.toHaveClass("active");
+    expect(filesTab).toHaveAttribute("aria-pressed", "true");
+    expect(changesTab).toHaveAttribute("aria-pressed", "false");
     // Directory button accessible name is just the directory name
     // (chevron and folder icon are aria-hidden).
     fireEvent.click(await screen.findByRole("button", { name: /^src$/ }));
@@ -4139,7 +4195,7 @@ describe("App", () => {
         },
       });
     });
-    expect(await screen.findByText("stream from alpha")).toBeInTheDocument();
+    expect((await screen.findAllByText("stream from alpha")).length).toBeGreaterThan(0);
 
     fireEvent.click(await screen.findByText("beta task"));
     await waitFor(() => expect(api.resumeSession).toHaveBeenCalledWith("session-2"));

@@ -17,6 +17,7 @@ export function ChatMessage({
   messageKey,
   onRegenerate,
   onContinue,
+  headerContent,
   beforeContent,
   children,
 }: {
@@ -24,6 +25,7 @@ export function ChatMessage({
   messageKey?: string;
   onRegenerate?: () => void;
   onContinue?: () => void;
+  headerContent?: React.ReactNode;
   beforeContent?: React.ReactNode;
   children?: React.ReactNode;
 }) {
@@ -71,11 +73,15 @@ export function ChatMessage({
   return (
     <article
       id={messageDomId(message, messageKey)}
-      className={`content-card content-card-${message.role}`}
+      className={`content-card content-card-${message.role}${headerContent ? " content-card-has-header-status" : ""}`}
     >
       <div className="content-card-header">
         <AgentAvatar className="content-card-agent-avatar" />
-        <span className="content-card-agent-name">{roleLabel}</span>
+        {headerContent ? (
+          <div className="content-card-header-status">{headerContent}</div>
+        ) : (
+          <span className="content-card-agent-name">{roleLabel}</span>
+        )}
         <div className="content-card-header-spacer" />
         <MessageActions
           content={content}

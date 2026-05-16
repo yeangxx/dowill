@@ -3092,6 +3092,7 @@ dependencies = [
  "opend-config",
  "opend-core",
  "opend-credentials",
+ "opend-engine",
  "opend-model",
  "opend-protocol",
  "opend-session",

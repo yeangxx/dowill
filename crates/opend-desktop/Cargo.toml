@@ -28,6 +28,7 @@ opend-config = { path = "../opend-config" }
 opend-app = { path = "../opend-app" }
 opend-core = { path = "../opend-core" }
 opend-credentials = { path = "../opend-credentials" }
+opend-engine = { path = "../opend-engine" }
 opend-model = { path = "../opend-model" }
 opend-protocol = { path = "../opend-protocol" }
 opend-session = { path = "../opend-session" }

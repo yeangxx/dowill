@@ -26,6 +26,11 @@
     min-height: 26px;
 }
 
+.content-card-has-header-status .content-card-header,
+.content-card-running .content-card-header {
+    align-items: flex-start;
+}
+
 .content-card-agent-avatar {
     width: 26px;
     height: 26px;
@@ -35,6 +40,11 @@
     flex-shrink: 0;
     background: transparent;
     overflow: visible;
+}
+
+.content-card-has-header-status .content-card-agent-avatar,
+.content-card-running .content-card-agent-avatar {
+    margin-top: 1px;
 }
 
 .content-card-agent-avatar img {
@@ -48,6 +58,23 @@
     font-size: 13px;
     font-weight: 600;
     color: var(--text);
+}
+
+.content-card-header-status {
+    align-self: flex-start;
+    min-width: 0;
+    max-width: 100%;
+    flex: 0 1 auto;
+}
+
+.content-card-header-status .running-progress-inline,
+.content-card-header-status .run-live-summary,
+.content-card-header-status .run-live-debug {
+    margin-top: 0;
+}
+
+.content-card-header-status .running-progress-title {
+    font-size: 13px;
 }
 
 .codex-chat .content-card-assistant .content-card-agent-name,
@@ -256,9 +283,7 @@
 }
 
 .codeblock-body pre code {
-    font-family:
-        "Söhne Mono", "SFMono-Regular", Consolas, "Liberation Mono", Menlo,
-        monospace;
+    font-family: var(--font-mono);
     tab-size: 4;
 }
 
@@ -419,7 +444,7 @@
     border-radius: var(--radius-sm, 4px);
     background: var(--code-bg);
     color: var(--code-text);
-    font-family: "Söhne Mono", "SFMono-Regular", Consolas, monospace;
+    font-family: var(--font-mono);
     font-size: 12px;
     line-height: 1.5;
     white-space: pre-wrap;
@@ -519,7 +544,7 @@
     border-radius: 5px;
     background: var(--code-bg, var(--panel-muted));
     color: var(--code-text);
-    font-family: "Sohne Mono", "SFMono-Regular", Consolas, monospace;
+    font-family: var(--font-mono);
     font-size: 0.9em;
 }
 

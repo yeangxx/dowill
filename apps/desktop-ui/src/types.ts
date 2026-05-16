@@ -21,6 +21,7 @@ export type ThemeMode = "light" | "dark";
 export type LocaleMode = "zh-CN" | "en-US";
 export type InspectorTab =
   | "plan"
+  | "engines"
   | "files"
   | "changes"
   | "terminal"
@@ -495,6 +496,47 @@ export interface RunCapabilitySummary {
   raw_logs_visible: boolean;
   raw_tool_arguments_visible: boolean;
   diagnostics: CapabilityDiagnostic[];
+}
+
+export interface RuntimeSurface {
+  engines: RuntimeEngine[];
+  tools: RuntimeTool[];
+  conflicts: RuntimeToolConflict[];
+  internal_actions: RuntimeInternalAction[];
+  capability_summary: RunCapabilitySummary;
+}
+
+export interface RuntimeEngine {
+  id: string;
+  kind: string;
+  display_name: string;
+  version: string;
+  capabilities: string[];
+  permission_profile: string[];
+  side_effects: string[];
+  health: string;
+}
+
+export interface RuntimeTool {
+  name: string;
+  description: string;
+  permission_level: ToolPermissionLevel;
+  owner: string;
+  owner_kind: string;
+  owner_display_name: string;
+}
+
+export interface RuntimeToolConflict {
+  tool_name: string;
+  existing_owner: string;
+  skipped_owner: string;
+}
+
+export interface RuntimeInternalAction {
+  name: string;
+  owner?: string;
+  owner_kind?: string;
+  owner_display_name?: string;
 }
 
 export interface DynamicToolSettingsDraft {

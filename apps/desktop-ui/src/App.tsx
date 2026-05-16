@@ -1,18 +1,18 @@
 import React from "react";
 import { api as defaultApi, type ApiClient } from "./ipc";
-import { t } from "./i18n";
 import { CodexSidebar as _CodexSidebar } from "./components/sidebar/CodexSidebar";
 import { AgentSidebar as _AgentSidebar } from "./components/sidebar/AgentSidebar";
 import { ProjectSwitcher } from "./components/sidebar/ProjectSwitcher";
 import { TaskTopbar as _TaskTopbar } from "./components/topbar/TaskTopbar";
-import { OverviewView } from "./components/chat/OverviewView";
 import { ChangesPanel } from "./components/inspector/ChangesPanel";
 import { FilesPanel } from "./components/inspector/FilesPanel";
 import { PermissionDialog } from "./components/inspector/PermissionDialog";
 import { TerminalPanel } from "./components/inspector/TerminalPanel";
 import { SettingsDialog } from "./components/settings/SettingsDialog";
-import { TabButton } from "./components/ui";
-import type { InspectorTab } from "./types";
+import {
+  RuntimeDocument,
+  RuntimeWorkbench,
+} from "./features/runtime-workbench";
 
 // Memoize layout shells so streaming text changes (which only affect OverviewView)
 // do not cascade re-renders into sidebar, topbar, and inspector panels.
@@ -25,15 +25,6 @@ import { useWorkbenchController } from "./useWorkbenchController";
 interface AppProps {
   api?: ApiClient;
   listenRuntimeEvent?: ListenRuntimeEvent;
-}
-
-function cockpitTabs(): { label: string; tab: InspectorTab }[] {
-  return [
-    { label: t("overview"), tab: "plan" },
-    { label: t("files"), tab: "files" },
-    { label: t("changes"), tab: "changes" },
-    { label: t("terminal"), tab: "terminal" },
-  ];
 }
 
 function bindSessionApi(
@@ -72,6 +63,8 @@ function bindSessionApi(
       api.deleteCapabilityDraft(id, requestedSessionId ?? sessionId),
     getRunCapabilitySummary: (requestedSessionId?: string) =>
       api.getRunCapabilitySummary(requestedSessionId ?? sessionId),
+    getRuntimeSurface: (requestedSessionId?: string) =>
+      api.getRuntimeSurface(requestedSessionId ?? sessionId),
     readFile: (path: string) => api.readFile(path, sessionId),
     previewMutation: (request) => api.previewMutation(request, sessionId),
     applyMutation: (request) => api.applyMutation(request, sessionId),
@@ -179,10 +172,8 @@ export function App({ api = defaultApi, listenRuntimeEvent }: AppProps) {
     currentGitStatus,
     currentError,
     currentErrorDiagnostic,
-    timelineItems,
     changeItems,
     activeProjectSessions,
-    showChat,
     interactionBusy,
     hasActiveRun,
     setFileDraft,
@@ -240,21 +231,17 @@ export function App({ api = defaultApi, listenRuntimeEvent }: AppProps) {
     [api, state.selectedSessionId, state.app?.current_session_id],
   );
 
-  const workspaceContent = showChat ? null : currentInspectorTab ===
-    "files" ? (
+  const filesPanel = (
     <FilesPanel
       projectPath={activeProjectPath}
       onOpenFile={openFile}
       onSaveFile={(path, content, hash) => {
-        void sessionScopedApi.directSaveFile(
-          path,
-          content,
-          hash,
-        );
+        void sessionScopedApi.directSaveFile(path, content, hash);
       }}
       api={sessionScopedApi}
     />
-  ) : currentInspectorTab === "changes" ? (
+  );
+  const changesPanel = (
     <ChangesPanel
       currentFile={currentFile}
       review={fileReview}
@@ -273,7 +260,8 @@ export function App({ api = defaultApi, listenRuntimeEvent }: AppProps) {
       onRefreshGitStatus={refreshGitStatus}
       api={sessionScopedApi}
     />
-  ) : currentInspectorTab === "terminal" ? (
+  );
+  const terminalPanel = (
     <TerminalPanel
       currentDirectory={currentDirectory}
       gitStatus={currentGitStatus}
@@ -282,37 +270,40 @@ export function App({ api = defaultApi, listenRuntimeEvent }: AppProps) {
       errorDiagnostic={currentErrorDiagnostic}
       api={sessionScopedApi}
     />
-  ) : null;
+  );
+  const runtimeInspectorTab =
+    currentInspectorTab === "settings" ? "plan" : currentInspectorTab;
 
   return (
-    <main className="cockpit-shell">
-      <CodexSidebar
-        app={state.app}
-        projects={projectRegistry}
-        hiddenProjectKeys={hiddenProjectKeys}
-        sessionsByPath={projectSessionsByPath}
-        activeProjectPath={selectedProjectPath || activeProjectPath}
-        activeSessionId={state.selectedSessionId ?? state.app?.current_session_id}
-        sessionRunStatuses={sessionRunStatuses}
-        globalPendingPermissions={globalPendingPermissions}
-        sidebarExpanded={sidebarExpanded}
-        sidebarWidth={sidebarWidth}
-        onToggleProject={toggleSidebarProject}
-        onNewSessionForProject={newSessionForProject}
-        onResume={resumeSession}
-        onRespondPermission={(requestId, allow, alwaysAllowSession) =>
-          void respondPermission(allow, alwaysAllowSession, requestId)
-        }
-        onDeleteSession={deleteSession}
-        onRemoveProject={removeProject}
-        onOpenFolderPicker={openFolderPicker}
-        onSettings={() => void openSettingsPage()}
-        onResizeStart={handleSidebarDragStart}
-        busy={state.busy}
-        draftTask={draftTask}
-      />
-
-      <section className="cockpit-main" aria-label="Task workspace">
+    <RuntimeWorkbench
+      sidebar={
+        <CodexSidebar
+          app={state.app}
+          projects={projectRegistry}
+          hiddenProjectKeys={hiddenProjectKeys}
+          sessionsByPath={projectSessionsByPath}
+          activeProjectPath={selectedProjectPath || activeProjectPath}
+          activeSessionId={state.selectedSessionId ?? state.app?.current_session_id}
+          sessionRunStatuses={sessionRunStatuses}
+          globalPendingPermissions={globalPendingPermissions}
+          sidebarExpanded={sidebarExpanded}
+          sidebarWidth={sidebarWidth}
+          onToggleProject={toggleSidebarProject}
+          onNewSessionForProject={newSessionForProject}
+          onResume={resumeSession}
+          onRespondPermission={(requestId, allow, alwaysAllowSession) =>
+            void respondPermission(allow, alwaysAllowSession, requestId)
+          }
+          onDeleteSession={deleteSession}
+          onRemoveProject={removeProject}
+          onOpenFolderPicker={openFolderPicker}
+          onSettings={() => void openSettingsPage()}
+          onResizeStart={handleSidebarDragStart}
+          busy={state.busy}
+          draftTask={draftTask}
+        />
+      }
+      topbar={
         <TaskTopbar
           app={state.app}
           runView={visibleRunView}
@@ -334,119 +325,111 @@ export function App({ api = defaultApi, listenRuntimeEvent }: AppProps) {
           theme={state.theme}
           locale={locale}
         />
-        <nav className="cockpit-tabs" aria-label="Task views">
-          {cockpitTabs().map((tab) => (
-            <TabButton
-              key={tab.tab}
-              active={currentInspectorTab === tab.tab}
-              className={
-                currentInspectorTab === tab.tab
-                  ? "cockpit-tab active"
-                  : "cockpit-tab"
-              }
-              onClick={() => setInspectorTab(tab.tab)}
-            >
-              {tab.label}
-            </TabButton>
-          ))}
-        </nav>
-        <section className="cockpit-content">
-          {showChat ? (
-            <OverviewView
-              messages={visibleMessages}
-              runView={visibleRunView}
-              plan={visiblePlan}
-              verification={visibleRunView.verification}
-              timelineItems={visibleTimelineItems}
-              userActivityView={visibleUserActivityView}
-              runTraceView={visibleRunTraceView}
-              runTraceViews={visibleRunTraceViews}
-              runInProgress={currentRunInProgress}
-              composerValue={composerValue}
-              busy={interactionBusy}
-              error={currentError}
-              errorDiagnostic={currentErrorDiagnostic}
-              onComposerChange={setComposerValue}
-              onSubmit={sendMessage}
-              onAttachFiles={chooseAttachments}
-              pendingAttachments={pendingAttachments}
-              onRemoveAttachment={removePendingAttachment}
-              onDropAttachments={handleDroppedAttachments}
-              onCreatePlan={createPlan}
-              composerRef={composerRef}
-              draftTask={draftTask}
-              chatScrollRef={chatScrollRef}
-              onChatScroll={handleChatScroll}
-              streamingText={streamingText}
-              runtimeDiagnostics={visibleRuntimeDiagnostics}
-              onRunTracePermissionAction={(requestId, allow, alwaysAllowSession) =>
-                void respondPermission(allow, alwaysAllowSession, requestId)
-              }
-            />
-          ) : (
-            <div className="cockpit-workspace">{workspaceContent}</div>
-          )}
-        </section>
-        <PermissionDialog
-          event={visiblePendingPermission}
-          onRespond={respondPermission}
-        />
-        <ProjectSwitcher
-          open={projectSwitcherOpen}
-          currentPath={state.app?.project_path}
-          projects={projectRegistry}
-          sessionsByPath={projectSessionsByPath}
-          selectedProjectPath={selectedProjectPath}
-          busy={state.busy}
-          onClose={closeProjectSwitcher}
-          onOpen={addProject}
-          onSelectProject={setSelectedProjectPath}
-        />
-      </section>
-
-      {settingsPageOpen && (
-        <SettingsDialog
-          settings={modelSettings}
-          builtinTools={builtinToolSettings}
-          dynamicTools={dynamicToolSettings}
-          capabilityLibrary={capabilityLibrary}
-          runCapabilitySummary={runCapabilitySummary}
-          scope={modelSettingsScope}
-          result={modelSettingsResult}
-          testResult={modelSettingsTestResult}
-          busy={state.busy}
-          error={modelSettingsError || currentError}
-          permissionMode={permissionDraft}
-          authorizationLevel={authorizationDraft}
-          theme={state.theme}
-          locale={locale}
-          onScope={(scope) => void loadModelSettings(scope)}
-          onSave={(input) => void saveSettingsDialog(input)}
-          onValidateDynamicTools={validateDynamicToolSettings}
-          onRefreshCapabilities={refreshCapabilityLibrary}
-          onValidateCapabilities={validateCapabilities}
-          onPromoteCapability={promoteCapability}
-          onBlockCapability={blockCapability}
-          onDeleteCapabilityDraft={deleteCapabilityDraft}
-          onTest={(input) => void testModelSettings(input)}
-          onClose={closeSettingsDialog}
-          onPermissionModeChange={(mode) => void savePermissionMode(mode)}
-          onAuthorizationLevelChange={(level) =>
-            void saveAuthorizationLevel(level)
+      }
+      document={
+        <RuntimeDocument
+          messages={visibleMessages}
+          runView={visibleRunView}
+          plan={visiblePlan}
+          verification={visibleRunView.verification}
+          timelineItems={visibleTimelineItems}
+          userActivityView={visibleUserActivityView}
+          runTraceView={visibleRunTraceView}
+          runTraceViews={visibleRunTraceViews}
+          runInProgress={currentRunInProgress}
+          composerValue={composerValue}
+          busy={interactionBusy}
+          error={currentError}
+          errorDiagnostic={currentErrorDiagnostic}
+          onComposerChange={setComposerValue}
+          onSubmit={sendMessage}
+          onAttachFiles={chooseAttachments}
+          pendingAttachments={pendingAttachments}
+          onRemoveAttachment={removePendingAttachment}
+          onDropAttachments={handleDroppedAttachments}
+          onCreatePlan={createPlan}
+          composerRef={composerRef}
+          draftTask={draftTask}
+          chatScrollRef={chatScrollRef}
+          onChatScroll={handleChatScroll}
+          streamingText={streamingText}
+          runtimeDiagnostics={visibleRuntimeDiagnostics}
+          activeInspectorTab={runtimeInspectorTab}
+          onInspectorTabChange={(tab) => setInspectorTab(tab)}
+          filesPanel={filesPanel}
+          changesPanel={changesPanel}
+          terminalPanel={terminalPanel}
+          onRunTracePermissionAction={(requestId, allow, alwaysAllowSession) =>
+            void respondPermission(allow, alwaysAllowSession, requestId)
           }
-          onThemeChange={switchTheme}
-          onLocaleChange={switchLocale}
         />
-      )}
-
-      <AgentSidebar
-        app={state.app}
-        runView={visibleRunView}
-        sessionCount={activeProjectSessions}
-        busy={interactionBusy}
-        onAction={sendAgentAction}
-        onSettings={() => void openSettingsPage()}
-      />
-    </main>
+      }
+      inspector={null}
+      actions={
+        <AgentSidebar
+          app={state.app}
+          runView={visibleRunView}
+          sessionCount={activeProjectSessions}
+          busy={interactionBusy}
+          onAction={sendAgentAction}
+          onSettings={() => void openSettingsPage()}
+        />
+      }
+      overlays={
+        <>
+          <PermissionDialog
+            event={visiblePendingPermission}
+            onRespond={respondPermission}
+          />
+          <ProjectSwitcher
+            open={projectSwitcherOpen}
+            currentPath={state.app?.project_path}
+            projects={projectRegistry}
+            sessionsByPath={projectSessionsByPath}
+            selectedProjectPath={selectedProjectPath}
+            busy={state.busy}
+            onClose={closeProjectSwitcher}
+            onOpen={addProject}
+            onSelectProject={setSelectedProjectPath}
+          />
+        </>
+      }
+      settings={
+        settingsPageOpen ? (
+          <SettingsDialog
+            settings={modelSettings}
+            builtinTools={builtinToolSettings}
+            dynamicTools={dynamicToolSettings}
+            capabilityLibrary={capabilityLibrary}
+            runCapabilitySummary={runCapabilitySummary}
+            scope={modelSettingsScope}
+            result={modelSettingsResult}
+            testResult={modelSettingsTestResult}
+            busy={state.busy}
+            error={modelSettingsError || currentError}
+            permissionMode={permissionDraft}
+            authorizationLevel={authorizationDraft}
+            theme={state.theme}
+            locale={locale}
+            onScope={(scope) => void loadModelSettings(scope)}
+            onSave={(input) => void saveSettingsDialog(input)}
+            onValidateDynamicTools={validateDynamicToolSettings}
+            onRefreshCapabilities={refreshCapabilityLibrary}
+            onValidateCapabilities={validateCapabilities}
+            onPromoteCapability={promoteCapability}
+            onBlockCapability={blockCapability}
+            onDeleteCapabilityDraft={deleteCapabilityDraft}
+            onTest={(input) => void testModelSettings(input)}
+            onClose={closeSettingsDialog}
+            onPermissionModeChange={(mode) => void savePermissionMode(mode)}
+            onAuthorizationLevelChange={(level) =>
+              void saveAuthorizationLevel(level)
+            }
+            onThemeChange={switchTheme}
+            onLocaleChange={switchLocale}
+          />
+        ) : null
+      }
+    />
   );
 }

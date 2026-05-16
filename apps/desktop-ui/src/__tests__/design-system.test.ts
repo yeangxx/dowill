@@ -5,13 +5,20 @@ import { describe, expect, it } from "vitest";
 
 const testDir = dirname(fileURLToPath(import.meta.url));
 const componentsDir = resolve(testDir, "../components");
+const featuresDir = resolve(testDir, "../features");
 const stylesDir = resolve(testDir, "../styles");
+const i18nPath = resolve(testDir, "../i18n.ts");
 
-const rawControlAllowed = new Set(["ui/Button.tsx", "ui/Form.tsx", "ui/Segmented.tsx"]);
+const rawControlAllowed = new Set([
+  "components/ui/Button.tsx",
+  "components/ui/Form.tsx",
+  "components/ui/Segmented.tsx",
+]);
 const rawControlPattern = /<(button|input|textarea|select)\b/g;
 const legacyMarkers = ["className=\"command", "className=\"icon-command", "segmented-active", "dialog-close-btn"];
 const hardCodedColorPattern = /#[0-9a-fA-F]{3,8}|rgba?\(/g;
 const adHocMotionPattern = /transition:\s*all|\bcubic-bezier\(|\b[0-9]+ms\s+ease\b|\b0\.[0-9]+s\b|ease-in|ease-out|ease;/g;
+const mojibakeMarkers = ["�", "鎿", "锟", "鐨", "闂", "瑙", "鈥", "鈫"];
 
 type SourceFile = {
   path: string;
@@ -25,11 +32,11 @@ function walk(dir: string): string[] {
   });
 }
 
-function loadSources(root: string, extension: string): SourceFile[] {
+function loadSources(root: string, extension: string, prefix = ""): SourceFile[] {
   return walk(root)
     .filter((filePath) => filePath.endsWith(extension))
     .map((filePath) => ({
-      path: relative(root, filePath).replace(/\\/g, "/"),
+      path: `${prefix}${relative(root, filePath).replace(/\\/g, "/")}`,
       text: readFileSync(filePath, "utf8"),
     }));
 }
@@ -47,7 +54,10 @@ function lineMatches(source: SourceFile, matcher: RegExp | string): string[] {
 }
 
 describe("design system boundaries", () => {
-  const components = loadSources(componentsDir, ".tsx");
+  const components = [
+    ...loadSources(componentsDir, ".tsx", "components/"),
+    ...loadSources(featuresDir, ".tsx", "features/"),
+  ];
   const styles = loadSources(stylesDir, ".css");
 
   it("keeps raw interactive controls inside ui primitives", () => {
@@ -78,6 +88,13 @@ describe("design system boundaries", () => {
     const offenders = styles
       .filter((style) => style.path !== "tokens.css")
       .flatMap((style) => lineMatches(style, adHocMotionPattern));
+
+    expect(offenders).toEqual([]);
+  });
+
+  it("rejects mojibake in localized copy", () => {
+    const text = readFileSync(i18nPath, "utf8");
+    const offenders = mojibakeMarkers.filter((marker) => text.includes(marker));
 
     expect(offenders).toEqual([]);
   });

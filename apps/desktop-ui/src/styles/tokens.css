@@ -1,37 +1,56 @@
 :root {
-    --color-bg-app: #0d0d0d;
+    --font-sans:
+        "Söhne",
+        "Sohne",
+        "Inter",
+        -apple-system,
+        BlinkMacSystemFont,
+        "Segoe UI",
+        Roboto,
+        Helvetica,
+        Arial,
+        sans-serif;
+    --font-mono:
+        "Söhne Mono",
+        "Sohne Mono",
+        "SFMono-Regular",
+        Consolas,
+        "Liberation Mono",
+        Menlo,
+        monospace;
+    --color-bg-app: #0e0e0e;
     --color-bg-surface: #171717;
-    --color-bg-muted: #1e1e1e;
-    --color-bg-elevated: #1a1a1a;
-    --color-bg-overlay: rgba(0, 0, 0, 0.56);
+    --color-bg-muted: #202020;
+    --color-bg-elevated: #1f1f1f;
+    --color-bg-overlay: rgba(0, 0, 0, 0.62);
     --color-text-primary: #ececec;
-    --color-text-muted: #8e8ea0;
-    --color-text-subtle: #6f6f7d;
-    --color-text-inverse: #ffffff;
-    --color-border-default: #2a2a32;
-    --color-border-strong: #3e3e4a;
-    --color-border-focus: #10a37f;
-    --color-intent-accent: #10a37f;
-    --color-intent-accent-hover: #0d8a6c;
-    --color-intent-success: #10a37f;
-    --color-intent-success-bg: rgba(16, 163, 127, 0.12);
-    --color-intent-warning: #d97706;
-    --color-intent-warning-bg: rgba(217, 119, 6, 0.15);
-    --color-intent-danger: #ef4444;
-    --color-intent-danger-bg: rgba(239, 68, 68, 0.08);
-    --color-intent-info: #3b82f6;
-    --color-intent-info-bg: rgba(59, 130, 246, 0.14);
-    --color-intent-permission: #8b5cf6;
-    --color-muted-bg: rgba(142, 142, 160, 0.15);
-    --color-diff-add-bg: rgba(16, 163, 127, 0.12);
-    --color-diff-add-text: #6ee7b7;
-    --color-diff-remove-bg: rgba(239, 68, 68, 0.12);
-    --color-diff-remove-text: #fca5a5;
-    --color-diff-hunk-bg: rgba(16, 163, 127, 0.08);
-    --color-diff-hunk-text: #6ee7b7;
-    --color-code-bg: #0a0a0a;
-    --color-code-text: #d4d4d4;
-    --color-surface-dark: #0d0d0d;
+    --color-text-muted: #b4b4ad;
+    --color-text-subtle: #8e8e86;
+    --color-text-inverse: #0e0e0e;
+    --color-border-default: #303030;
+    --color-border-strong: #464646;
+    --color-border-focus: #ececec;
+    --color-intent-accent: #ececec;
+    --color-intent-accent-hover: #d9d9d6;
+    --color-intent-success: #52b788;
+    --color-intent-success-bg: rgba(82, 183, 136, 0.14);
+    --color-intent-warning: #e3b341;
+    --color-intent-warning-bg: rgba(227, 179, 65, 0.15);
+    --color-intent-danger: #ff5c5c;
+    --color-intent-danger-bg: rgba(255, 92, 92, 0.11);
+    --color-intent-info: #8fb4ff;
+    --color-intent-info-bg: rgba(143, 180, 255, 0.14);
+    --color-intent-permission: #c5b5ff;
+    --color-muted-bg: rgba(180, 180, 173, 0.12);
+    --color-diff-add-bg: rgba(82, 183, 136, 0.13);
+    --color-diff-add-text: #86e1b8;
+    --color-diff-remove-bg: rgba(255, 92, 92, 0.12);
+    --color-diff-remove-text: #ffb0b0;
+    --color-diff-hunk-bg: rgba(143, 180, 255, 0.09);
+    --color-diff-hunk-text: #b4cfff;
+    --color-code-bg: #0b0b0b;
+    --color-code-text: #e4e4e4;
+    --color-surface-dark: #0e0e0e;
     --color-surface-dark-text: #ececec;
     --space-1: 4px;
     --space-2: 8px;
@@ -45,9 +64,9 @@
     --radius-2: 6px;
     --radius-3: 8px;
     --radius-pill: 9999px;
-    --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.24);
-    --shadow-md: 0 8px 24px rgba(0, 0, 0, 0.32);
-    --shadow-lg: 0 18px 48px rgba(0, 0, 0, 0.42);
+    --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.28);
+    --shadow-md: 0 10px 30px rgba(0, 0, 0, 0.34);
+    --shadow-lg: 0 22px 64px rgba(0, 0, 0, 0.46);
     --text-xs: 11px;
     --text-sm: 12px;
     --text-base: 14px;
@@ -73,83 +92,83 @@
 }
 
 :root[data-theme="dark"] {
-    --color-bg-app: #0d0d0d;
+    --color-bg-app: #0e0e0e;
     --color-bg-surface: #171717;
-    --color-bg-muted: #1e1e1e;
-    --color-bg-elevated: #1a1a1a;
-    --color-bg-overlay: rgba(0, 0, 0, 0.56);
+    --color-bg-muted: #202020;
+    --color-bg-elevated: #1f1f1f;
+    --color-bg-overlay: rgba(0, 0, 0, 0.62);
     --color-text-primary: #ececec;
-    --color-text-muted: #8e8ea0;
-    --color-text-subtle: #6f6f7d;
-    --color-text-inverse: #ffffff;
-    --color-border-default: #2a2a32;
-    --color-border-strong: #3e3e4a;
-    --color-border-focus: #10a37f;
-    --color-intent-accent: #10a37f;
-    --color-intent-accent-hover: #0d8a6c;
-    --color-intent-success: #10a37f;
-    --color-intent-success-bg: rgba(16, 163, 127, 0.12);
-    --color-intent-warning: #d97706;
-    --color-intent-warning-bg: rgba(217, 119, 6, 0.15);
-    --color-intent-danger: #ef4444;
-    --color-intent-danger-bg: rgba(239, 68, 68, 0.08);
-    --color-intent-info: #3b82f6;
-    --color-intent-info-bg: rgba(59, 130, 246, 0.14);
-    --color-intent-permission: #8b5cf6;
-    --color-muted-bg: rgba(142, 142, 160, 0.15);
-    --color-diff-add-bg: rgba(16, 163, 127, 0.12);
-    --color-diff-add-text: #6ee7b7;
-    --color-diff-remove-bg: rgba(239, 68, 68, 0.12);
-    --color-diff-remove-text: #fca5a5;
-    --color-diff-hunk-bg: rgba(16, 163, 127, 0.08);
-    --color-diff-hunk-text: #6ee7b7;
-    --color-code-bg: #0a0a0a;
-    --color-code-text: #d4d4d4;
-    --color-surface-dark: #0d0d0d;
+    --color-text-muted: #b4b4ad;
+    --color-text-subtle: #8e8e86;
+    --color-text-inverse: #0e0e0e;
+    --color-border-default: #303030;
+    --color-border-strong: #464646;
+    --color-border-focus: #ececec;
+    --color-intent-accent: #ececec;
+    --color-intent-accent-hover: #d9d9d6;
+    --color-intent-success: #52b788;
+    --color-intent-success-bg: rgba(82, 183, 136, 0.14);
+    --color-intent-warning: #e3b341;
+    --color-intent-warning-bg: rgba(227, 179, 65, 0.15);
+    --color-intent-danger: #ff5c5c;
+    --color-intent-danger-bg: rgba(255, 92, 92, 0.11);
+    --color-intent-info: #8fb4ff;
+    --color-intent-info-bg: rgba(143, 180, 255, 0.14);
+    --color-intent-permission: #c5b5ff;
+    --color-muted-bg: rgba(180, 180, 173, 0.12);
+    --color-diff-add-bg: rgba(82, 183, 136, 0.13);
+    --color-diff-add-text: #86e1b8;
+    --color-diff-remove-bg: rgba(255, 92, 92, 0.12);
+    --color-diff-remove-text: #ffb0b0;
+    --color-diff-hunk-bg: rgba(143, 180, 255, 0.09);
+    --color-diff-hunk-text: #b4cfff;
+    --color-code-bg: #0b0b0b;
+    --color-code-text: #e4e4e4;
+    --color-surface-dark: #0e0e0e;
     --color-surface-dark-text: #ececec;
-    --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.24);
-    --shadow-md: 0 8px 24px rgba(0, 0, 0, 0.32);
-    --shadow-lg: 0 18px 48px rgba(0, 0, 0, 0.42);
+    --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.28);
+    --shadow-md: 0 10px 30px rgba(0, 0, 0, 0.34);
+    --shadow-lg: 0 22px 64px rgba(0, 0, 0, 0.46);
 }
 
 :root[data-theme="light"] {
-    --color-bg-app: #f7f7f5;
+    --color-bg-app: #f7f7f4;
     --color-bg-surface: #ffffff;
-    --color-bg-muted: #f1f2ef;
-    --color-bg-elevated: #fafafa;
-    --color-bg-overlay: rgba(15, 23, 42, 0.42);
-    --color-text-primary: #1f2328;
-    --color-text-muted: #687076;
-    --color-text-subtle: #7a8288;
+    --color-bg-muted: #f1f1ee;
+    --color-bg-elevated: #fbfbf8;
+    --color-bg-overlay: rgba(31, 31, 29, 0.36);
+    --color-text-primary: #1f1f1d;
+    --color-text-muted: #6f6f68;
+    --color-text-subtle: #8a8a82;
     --color-text-inverse: #ffffff;
-    --color-border-default: #dde1e4;
-    --color-border-strong: #c5cbd1;
-    --color-border-focus: #0f7f64;
-    --color-intent-accent: #10a37f;
-    --color-intent-accent-hover: #0d8a6c;
-    --color-intent-success: #168a5f;
-    --color-intent-success-bg: rgba(16, 163, 127, 0.1);
-    --color-intent-warning: #b45309;
-    --color-intent-warning-bg: rgba(180, 83, 9, 0.14);
+    --color-border-default: #deded8;
+    --color-border-strong: #c9c9c2;
+    --color-border-focus: #1f1f1d;
+    --color-intent-accent: #1f1f1d;
+    --color-intent-accent-hover: #343431;
+    --color-intent-success: #18794e;
+    --color-intent-success-bg: rgba(24, 121, 78, 0.1);
+    --color-intent-warning: #a66a00;
+    --color-intent-warning-bg: rgba(166, 106, 0, 0.12);
     --color-intent-danger: #c93f3f;
-    --color-intent-danger-bg: rgba(201, 63, 63, 0.08);
-    --color-intent-info: #2563eb;
-    --color-intent-info-bg: rgba(37, 99, 235, 0.12);
-    --color-intent-permission: #7c3aed;
-    --color-muted-bg: rgba(104, 112, 118, 0.14);
-    --color-diff-add-bg: rgba(16, 163, 127, 0.1);
-    --color-diff-add-text: #0f7f64;
+    --color-intent-danger-bg: rgba(201, 63, 63, 0.09);
+    --color-intent-info: #2d5bd1;
+    --color-intent-info-bg: rgba(45, 91, 209, 0.11);
+    --color-intent-permission: #6f42c1;
+    --color-muted-bg: rgba(111, 111, 104, 0.13);
+    --color-diff-add-bg: rgba(24, 121, 78, 0.1);
+    --color-diff-add-text: #18794e;
     --color-diff-remove-bg: rgba(201, 63, 63, 0.1);
     --color-diff-remove-text: #a93535;
-    --color-diff-hunk-bg: rgba(16, 163, 127, 0.08);
-    --color-diff-hunk-text: #0f7f64;
-    --color-code-bg: #f3f4f4;
-    --color-code-text: #2f3337;
+    --color-diff-hunk-bg: rgba(45, 91, 209, 0.08);
+    --color-diff-hunk-text: #2d5bd1;
+    --color-code-bg: #f4f4f1;
+    --color-code-text: #2f302d;
     --color-surface-dark: #171717;
-    --color-surface-dark-text: #f7f7f5;
-    --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.08);
-    --shadow-md: 0 8px 22px rgba(15, 23, 42, 0.12);
-    --shadow-lg: 0 18px 44px rgba(15, 23, 42, 0.18);
+    --color-surface-dark-text: #f7f7f4;
+    --shadow-sm: 0 1px 2px rgba(31, 31, 29, 0.08);
+    --shadow-md: 0 10px 28px rgba(31, 31, 29, 0.12);
+    --shadow-lg: 0 22px 58px rgba(31, 31, 29, 0.18);
 }
 
 :root {

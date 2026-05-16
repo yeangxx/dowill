@@ -15,10 +15,15 @@ export function MessageBookmarks({ messages }: { messages: SessionMessage[] }) {
   const previousBookmarkCountRef = useRef(0);
 
   const bookmarks = useMemo(
-    () =>
-      messages
+    () => {
+      const userMessages = messages
         .map((m, i) => ({ message: m, index: i, key: stableMessageKey(messages, m, i) }))
-        .filter(({ message }) => message.role === "user"),
+        .filter(({ message }) => message.role === "user");
+      if (userMessages.length > 0) return userMessages;
+      return messages
+        .map((m, i) => ({ message: m, index: i, key: stableMessageKey(messages, m, i) }))
+        .filter(({ message }) => message.content.trim().length > 0);
+    },
     [messages],
   );
 
@@ -35,7 +40,7 @@ export function MessageBookmarks({ messages }: { messages: SessionMessage[] }) {
     }
   }, [bookmarks]);
 
-  if (bookmarks.length <= 1) return null;
+  if (bookmarks.length === 0) return null;
 
   function handleScroll(event: React.UIEvent<HTMLElement>) {
     bookmarkStickToBottomRef.current = isNearScrollBottom(event.currentTarget);
@@ -44,7 +49,7 @@ export function MessageBookmarks({ messages }: { messages: SessionMessage[] }) {
   function scrollTo(message: SessionMessage, idx: number, key: string) {
     const el = document.getElementById(messageDomId(message, key));
     if (el) {
-      el.scrollIntoView({ behavior: "smooth", block: "center" });
+      scrollMessageContainerTo(el);
       setActiveIdx(idx);
       // Brief highlight
       el.classList.add("bookmark-highlight");
@@ -67,19 +72,39 @@ export function MessageBookmarks({ messages }: { messages: SessionMessage[] }) {
             variant="ghost"
             align="start"
             selected={activeIdx === index}
-            className={`msg-bookmark ${activeIdx === index ? "active" : ""}`}
-            title={truncate(message.content, 120)}
+            className={`msg-bookmark msg-bookmark-${message.role} ${activeIdx === index ? "active" : ""}`}
+            title={truncate(message.content, 120) || roleLabel(message.role)}
             onClick={() => scrollTo(message, index, key)}
           >
             <span className="msg-bookmark-pin" aria-hidden="true" />
             <span className="msg-bookmark-text">
-              {truncate(message.content, 36)}
+              {truncate(message.content, 36) || roleLabel(message.role)}
             </span>
           </Button>
         ))}
       </div>
     </nav>
   );
+}
+
+function scrollMessageContainerTo(el: HTMLElement) {
+  const container = el.closest<HTMLElement>(".msg-bookmarks-content");
+  if (!container) {
+    el.scrollIntoView({ behavior: "smooth", block: "center" });
+    return;
+  }
+  const containerRect = container.getBoundingClientRect();
+  const targetRect = el.getBoundingClientRect();
+  const top =
+    container.scrollTop +
+    targetRect.top -
+    containerRect.top -
+    container.clientHeight / 2 +
+    targetRect.height / 2;
+  container.scrollTo({
+    top: Math.max(0, top),
+    behavior: "smooth",
+  });
 }
 
 function stableMessageKey(
@@ -118,6 +143,12 @@ function truncate(text: string, max: number): string {
   const cleaned = first.replace(/^#+\s*/, "").trim();
   if (cleaned.length <= max) return cleaned;
   return cleaned.slice(0, max) + "\u2026";
+}
+
+function roleLabel(role: SessionMessage["role"]) {
+  if (role === "user") return "You";
+  if (role === "system") return "System";
+  return "DoWill";
 }
 
 function isNearScrollBottom(el: HTMLElement, threshold = 48) {

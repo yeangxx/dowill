@@ -27,6 +27,9 @@ use opend_core::{
     ToolRegistry,
 };
 use opend_credentials::{redact_json, redact_text};
+use opend_engine::{
+    EngineDescriptor, EngineHealth, EngineKind, EngineSideEffect, RegisteredTool, ToolConflict,
+};
 use opend_model::{
     ModelCallContext, ModelCallPurpose, ModelEvent, ModelGateway, ModelProbeReport, ModelRequest,
     ToolSchemaMode,
@@ -376,6 +379,7 @@ pub fn run() {
             block_capability,
             delete_capability_draft,
             get_run_capability_summary,
+            get_runtime_surface,
             send_message,
             stop_generation,
             respond_permission,
@@ -717,6 +721,55 @@ pub struct RunCapabilitySummaryDto {
     pub raw_logs_visible: bool,
     pub raw_tool_arguments_visible: bool,
     pub diagnostics: Vec<CapabilityDiagnosticDto>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct RuntimeSurfaceDto {
+    pub engines: Vec<RuntimeEngineDto>,
+    pub tools: Vec<RuntimeToolDto>,
+    pub conflicts: Vec<RuntimeToolConflictDto>,
+    pub internal_actions: Vec<RuntimeInternalActionDto>,
+    pub capability_summary: RunCapabilitySummaryDto,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct RuntimeEngineDto {
+    pub id: String,
+    pub kind: String,
+    pub display_name: String,
+    pub version: String,
+    pub capabilities: Vec<String>,
+    pub permission_profile: Vec<String>,
+    pub side_effects: Vec<String>,
+    pub health: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct RuntimeToolDto {
+    pub name: String,
+    pub description: String,
+    pub permission_level: String,
+    pub owner: String,
+    pub owner_kind: String,
+    pub owner_display_name: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct RuntimeToolConflictDto {
+    pub tool_name: String,
+    pub existing_owner: String,
+    pub skipped_owner: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct RuntimeInternalActionDto {
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner_kind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner_display_name: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -1254,6 +1307,17 @@ async fn get_run_capability_summary(
 ) -> Result<RunCapabilitySummaryDto, String> {
     state
         .run_capability_summary(input.unwrap_or(CapabilityScopedInput { session_id: None }))
+        .await
+        .map_err(to_error)
+}
+
+#[tauri::command]
+async fn get_runtime_surface(
+    input: Option<CapabilityScopedInput>,
+    state: State<'_, DesktopState>,
+) -> Result<RuntimeSurfaceDto, String> {
+    state
+        .runtime_surface(input.unwrap_or(CapabilityScopedInput { session_id: None }))
         .await
         .map_err(to_error)
 }
@@ -2427,6 +2491,34 @@ impl DesktopState {
             raw_logs_visible: false,
             raw_tool_arguments_visible: false,
             diagnostics: diagnostics.iter().map(capability_diagnostic_dto).collect(),
+        })
+    }
+
+    pub async fn runtime_surface(&self, input: CapabilityScopedInput) -> Result<RuntimeSurfaceDto> {
+        let (_, binding) = self.binding_for_scope(input.session_id.as_deref())?;
+        let tools = build_engine_manager(&binding.project_path, &binding.config).await?;
+        let descriptors = tools.engine_descriptors();
+        let descriptor_by_id = descriptors
+            .iter()
+            .map(|descriptor| (descriptor.id.as_str().to_owned(), descriptor.clone()))
+            .collect::<HashMap<_, _>>();
+        let registered_tools = tools.registered_tools();
+        let conflicts = tools.engine_load_report().conflicts;
+        let internal_actions = tools.list_internal_actions();
+        let capability_summary = self.run_capability_summary(input).await?;
+
+        Ok(RuntimeSurfaceDto {
+            engines: descriptors.iter().map(runtime_engine_dto).collect(),
+            tools: registered_tools
+                .iter()
+                .map(|tool| runtime_tool_dto(tool, &descriptor_by_id))
+                .collect(),
+            conflicts: conflicts.iter().map(runtime_tool_conflict_dto).collect(),
+            internal_actions: internal_actions
+                .iter()
+                .map(|action| runtime_internal_action_dto(action, &descriptors))
+                .collect(),
+            capability_summary,
         })
     }
 
@@ -5445,6 +5537,119 @@ fn capability_diagnostic_dto(diagnostic: &CapabilityDiagnostic) -> CapabilityDia
             .and_then(|name| name.to_str())
             .map(ToOwned::to_owned),
         message: diagnostic.message.clone(),
+    }
+}
+
+fn runtime_engine_dto(descriptor: &EngineDescriptor) -> RuntimeEngineDto {
+    RuntimeEngineDto {
+        id: descriptor.id.as_str().to_owned(),
+        kind: engine_kind_name(descriptor.kind).to_owned(),
+        display_name: descriptor.display_name.clone(),
+        version: descriptor.version.clone(),
+        capabilities: descriptor.capabilities.clone(),
+        permission_profile: descriptor
+            .permission_profile
+            .iter()
+            .map(|level| permission_level_name(level).to_owned())
+            .collect(),
+        side_effects: descriptor
+            .side_effects
+            .iter()
+            .map(|side_effect| engine_side_effect_name(*side_effect).to_owned())
+            .collect(),
+        health: engine_health_name(descriptor.health).to_owned(),
+    }
+}
+
+fn runtime_tool_dto(
+    tool: &RegisteredTool,
+    descriptor_by_id: &HashMap<String, EngineDescriptor>,
+) -> RuntimeToolDto {
+    let owner = tool.owner.as_str();
+    let owner_descriptor = descriptor_by_id.get(owner);
+    RuntimeToolDto {
+        name: tool.definition.name.clone(),
+        description: tool.definition.description.clone(),
+        permission_level: permission_level_name(&tool.definition.permission_level).to_owned(),
+        owner: owner.to_owned(),
+        owner_kind: owner_descriptor
+            .map(|descriptor| engine_kind_name(descriptor.kind).to_owned())
+            .unwrap_or_else(|| "unknown".to_owned()),
+        owner_display_name: owner_descriptor
+            .map(|descriptor| descriptor.display_name.clone())
+            .unwrap_or_else(|| owner.to_owned()),
+    }
+}
+
+fn runtime_tool_conflict_dto(conflict: &ToolConflict) -> RuntimeToolConflictDto {
+    RuntimeToolConflictDto {
+        tool_name: conflict.tool_name.clone(),
+        existing_owner: conflict.existing_owner.as_str().to_owned(),
+        skipped_owner: conflict.skipped_owner.as_str().to_owned(),
+    }
+}
+
+fn runtime_internal_action_dto(
+    action: &str,
+    descriptors: &[EngineDescriptor],
+) -> RuntimeInternalActionDto {
+    let owner = infer_internal_action_owner(action, descriptors);
+    RuntimeInternalActionDto {
+        name: action.to_owned(),
+        owner: owner.map(|descriptor| descriptor.id.as_str().to_owned()),
+        owner_kind: owner.map(|descriptor| engine_kind_name(descriptor.kind).to_owned()),
+        owner_display_name: owner.map(|descriptor| descriptor.display_name.clone()),
+    }
+}
+
+fn infer_internal_action_owner<'a>(
+    action: &str,
+    descriptors: &'a [EngineDescriptor],
+) -> Option<&'a EngineDescriptor> {
+    descriptors.iter().find(|descriptor| {
+        let id = descriptor.id.as_str();
+        action == id
+            || action
+                .strip_prefix(id)
+                .is_some_and(|suffix| suffix.starts_with('.'))
+    })
+}
+
+fn engine_kind_name(kind: EngineKind) -> &'static str {
+    match kind {
+        EngineKind::File => "file",
+        EngineKind::Code => "code",
+        EngineKind::Data => "data",
+        EngineKind::Search => "search",
+        EngineKind::Tool => "tool",
+        EngineKind::Command => "command",
+        EngineKind::Document => "document",
+        EngineKind::PluginMcp => "plugin_mcp",
+    }
+}
+
+fn engine_health_name(health: EngineHealth) -> &'static str {
+    match health {
+        EngineHealth::Healthy => "healthy",
+        EngineHealth::Degraded => "degraded",
+        EngineHealth::Unavailable => "unavailable",
+    }
+}
+
+fn engine_side_effect_name(side_effect: EngineSideEffect) -> &'static str {
+    match side_effect {
+        EngineSideEffect::Read => "read",
+        EngineSideEffect::Write => "write",
+        EngineSideEffect::Execute => "execute",
+        EngineSideEffect::Network => "network",
+    }
+}
+
+fn permission_level_name(level: &PermissionLevel) -> &'static str {
+    match level {
+        PermissionLevel::Read => "read",
+        PermissionLevel::Write => "write",
+        PermissionLevel::Execute => "execute",
     }
 }
 

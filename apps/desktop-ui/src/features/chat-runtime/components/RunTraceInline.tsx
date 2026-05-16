@@ -26,12 +26,15 @@ export function RunTraceInline({
     trace.summary.status === "failed" ||
     trace.summary.status === "blocked" ||
     trace.summary.status === "cancelled";
-  const summaryDetail = [trace.summary.detail, countText(trace.summary.count)]
-    .filter(Boolean)
-    .join(" - ");
+  const summaryDetail = uniqueSummaryParts([
+    trace.summary.detail,
+    countText(trace.summary.count),
+  ]).join(" - ");
 
   return (
-    <div className={`running-progress-inline ${trace.active ? "is-active" : ""}`}>
+    <div
+      className={`running-progress-inline running-progress-status-${trace.summary.status} ${trace.active ? "is-active" : ""}`}
+    >
       {hasDetails ? (
         <details
           className="run-live-summary run-live-main-summary run-trace-summary"
@@ -82,4 +85,14 @@ function summaryTitle(trace: RunTraceView) {
 
 function countText(count: number) {
   return count > 0 ? `${count} ${t("actions")}` : "";
+}
+
+function uniqueSummaryParts(parts: Array<string | undefined>) {
+  const seen = new Set<string>();
+  return parts.filter((part): part is string => {
+    const normalized = part?.trim();
+    if (!normalized || seen.has(normalized)) return false;
+    seen.add(normalized);
+    return true;
+  });
 }

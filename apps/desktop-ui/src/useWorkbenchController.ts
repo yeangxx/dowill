@@ -573,6 +573,8 @@ export function useWorkbenchController({
     useState<CapabilityLibrary>();
   const [runCapabilitySummary, setRunCapabilitySummary] =
     useState<Awaited<ReturnType<ApiClient["getRunCapabilitySummary"]>>>();
+  const [runtimeSurface, setRuntimeSurface] =
+    useState<Awaited<ReturnType<ApiClient["getRuntimeSurface"]>>>();
   const [workbenchModelSettings, setWorkbenchModelSettings] =
     useState<ProviderSettingsSnapshot>();
   const [modelSettingsResult, setModelSettingsResult] = useState("");
@@ -865,6 +867,22 @@ export function useWorkbenchController({
     }
   }, [api, selectedSessionId]);
 
+  const hydrateRuntimeSurface = useCallback(async (sessionId?: string | null) => {
+    const scopedSessionId = sessionId === null ? undefined : (sessionId ?? selectedSessionId);
+    try {
+      const surface = await withTimeout(
+        api.getRuntimeSurface(scopedSessionId),
+        PROVIDER_SETTINGS_TIMEOUT_MS,
+      );
+      setRuntimeSurface(surface);
+      setRunCapabilitySummary(surface.capability_summary);
+      return surface;
+    } catch {
+      setRuntimeSurface(undefined);
+      return undefined;
+    }
+  }, [api, selectedSessionId]);
+
   async function hydrateWorkbenchRunConfig(sessionId = selectedSessionId) {
     const app = await withTimeout(api.getAppState(sessionId), BOOTSTRAP_TIMEOUT_MS);
     dispatch({ type: "set_app", app });
@@ -872,7 +890,10 @@ export function useWorkbenchController({
     setPermissionDraft(app.permission_mode);
     setAuthorizationDraft(app.authorization_level);
     setModelDraft(app.model);
-    await hydrateWorkbenchModelProviders(sessionId);
+    await Promise.all([
+      hydrateWorkbenchModelProviders(sessionId),
+      hydrateRuntimeSurface(sessionId),
+    ]);
     return app;
   }
 
@@ -1029,7 +1050,10 @@ export function useWorkbenchController({
         if (app.current_session_id) {
           await hydrateWorkbenchRunConfig(app.current_session_id);
         } else {
-          await hydrateWorkbenchModelProviders();
+          await Promise.all([
+            hydrateWorkbenchModelProviders(null),
+            hydrateRuntimeSurface(null),
+          ]);
         }
         await refreshGitStatus();
       } catch (error) {
@@ -1526,6 +1550,7 @@ export function useWorkbenchController({
       void refreshFiles(".", id).catch(() => {});
       void refreshGitStatus(id).catch(() => {});
       void hydrateWorkbenchModelProviders(id).catch(() => {});
+      void hydrateRuntimeSurface(id).catch(() => {});
       void withTimeout(api.listSessions(), BOOTSTRAP_TIMEOUT_MS)
         .then((sessions) => {
           dispatch({ type: "set_sessions", sessions });
@@ -1850,12 +1875,14 @@ export function useWorkbenchController({
 
   async function loadCapabilityLibrary(sessionId = selectedSessionId) {
     try {
-      const [library, summary] = await Promise.all([
+      const [library, summary, surface] = await Promise.all([
         api.listCapabilities(sessionId),
         api.getRunCapabilitySummary(sessionId),
+        api.getRuntimeSurface(sessionId).catch(() => undefined),
       ]);
       setCapabilityLibrary(library);
-      setRunCapabilitySummary(summary);
+      setRuntimeSurface(surface);
+      setRunCapabilitySummary(surface?.capability_summary ?? summary);
       return library;
     } catch (error) {
       setCapabilityLibrary({
@@ -1921,6 +1948,7 @@ export function useWorkbenchController({
       .getRunCapabilitySummary(selectedSessionId)
       .then(setRunCapabilitySummary)
       .catch(() => {});
+    void hydrateRuntimeSurface(selectedSessionId).catch(() => {});
     return result;
   }
 
@@ -1931,6 +1959,7 @@ export function useWorkbenchController({
       .getRunCapabilitySummary(selectedSessionId)
       .then(setRunCapabilitySummary)
       .catch(() => {});
+    void hydrateRuntimeSurface(selectedSessionId).catch(() => {});
     return result;
   }
 
@@ -1941,6 +1970,7 @@ export function useWorkbenchController({
       .getRunCapabilitySummary(selectedSessionId)
       .then(setRunCapabilitySummary)
       .catch(() => {});
+    void hydrateRuntimeSurface(selectedSessionId).catch(() => {});
     return library;
   }
 
@@ -1955,6 +1985,7 @@ export function useWorkbenchController({
       setModelSettingsResult(t("saveState"));
       setModelSettingsTestResult(undefined);
       await hydrateWorkbenchModelProviders(selectedSessionId);
+      await hydrateRuntimeSurface(selectedSessionId);
     });
   }
 
@@ -2020,6 +2051,7 @@ export function useWorkbenchController({
       void loadDynamicToolSettings(input.provider.scope, providers);
       void loadCapabilityLibrary(selectedSessionId);
       await hydrateWorkbenchModelProviders(selectedSessionId);
+      await hydrateRuntimeSurface(selectedSessionId);
     } catch (error) {
       const message = formatError(error);
       setModelSettingsResult("");
@@ -2123,6 +2155,7 @@ export function useWorkbenchController({
       setPermissionDraft(app.permission_mode);
       setAuthorizationDraft(app.authorization_level);
       void hydrateWorkbenchModelProviders(targetSessionId).catch(() => {});
+      void hydrateRuntimeSurface(targetSessionId).catch(() => {});
       void refreshSnapshot(targetSessionId).catch(() => {});
       void withTimeout(api.listSessions(), BOOTSTRAP_TIMEOUT_MS)
         .then((sessions) => {
@@ -2246,6 +2279,7 @@ export function useWorkbenchController({
       setPermissionDraft(app.permission_mode);
       setAuthorizationDraft(app.authorization_level);
       void hydrateWorkbenchModelProviders(targetSessionId).catch(() => {});
+      void hydrateRuntimeSurface(targetSessionId).catch(() => {});
       await refreshSnapshot(targetSessionId, {
         reportError: true,
         messagePrefix: t("snapshotRefreshTimeout"),
@@ -2464,6 +2498,7 @@ export function useWorkbenchController({
       setPermissionDraft(app.permission_mode);
       setAuthorizationDraft(app.authorization_level);
       await hydrateWorkbenchModelProviders(selectedSessionId);
+      await hydrateRuntimeSurface(selectedSessionId);
     });
   }
 
@@ -2580,6 +2615,7 @@ export function useWorkbenchController({
       void refreshFiles(".", sessionId).catch(() => {});
       void refreshGitStatus(sessionId).catch(() => {});
       void hydrateWorkbenchModelProviders(sessionId).catch(() => {});
+      void hydrateRuntimeSurface(sessionId).catch(() => {});
       void withTimeout(api.listSessions(), BOOTSTRAP_TIMEOUT_MS)
         .then((sessions) => {
           dispatch({ type: "set_sessions", sessions });
@@ -2595,7 +2631,11 @@ export function useWorkbenchController({
 
   function setInspectorTab(tab: InspectorTab) {
     setSettingsPageOpen(false);
-    dispatch({ type: "set_inspector_tab", sessionId: selectedSessionId, tab });
+    dispatch({
+      type: "set_inspector_tab",
+      sessionId: selectedSessionId ?? stateRef.current.app?.current_session_id,
+      tab,
+    });
   }
 
   const changeItems = visibleTimelineItems.filter((item) => item.kind === "file");
@@ -2625,6 +2665,7 @@ export function useWorkbenchController({
     dynamicToolSettings,
     capabilityLibrary,
     runCapabilitySummary,
+    runtimeSurface,
     workbenchModelSettings,
     modelSettingsScope,
     modelSettingsResult,

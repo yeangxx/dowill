@@ -57,7 +57,12 @@ export function TaskTopbar({
   return (
     <header className="task-topbar">
       <div className="task-title-wrap">
-        <h1>{title}</h1>
+        <span className="task-title-stack">
+          <h1>{title}</h1>
+          {app?.project_path ? (
+            <small className="task-project-path">{app.project_path}</small>
+          ) : null}
+        </span>
         <span className={`run-badge run-badge-${runView.status}`}>
           {runView.status}
         </span>

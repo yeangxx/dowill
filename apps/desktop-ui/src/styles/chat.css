@@ -1,39 +1,47 @@
 /* ====== OpenD chat view ====== */
 
 .overview-shell {
-    --thread-title-width: 1040px;
-    --thread-body-width: 1120px;
-    --bookmark-rail-width: 120px;
-    --bookmark-rail-gap: 16px;
+    --thread-body-width: 1180px;
+    --thread-stage-width: min(calc(100% - var(--thread-stage-gutter)), clamp(760px, 75%, var(--thread-body-width)));
+    --thread-stage-gutter: 48px;
+    --thread-content-width: 900px;
+    --composer-body-width: 860px;
+    --bookmark-rail-width: 156px;
+    --bookmark-rail-gap: 22px;
 }
 
 /* --- Message bookmarks --- */
 .msg-bookmarks-layout {
-    position: relative;
-    width: min(var(--thread-body-width), 100%);
+    display: grid;
+    grid-template-columns: var(--bookmark-rail-width) minmax(0, 1fr);
+    gap: var(--bookmark-rail-gap);
+    flex: 0 0 auto;
+    width: var(--thread-stage-width);
+    max-width: none;
     height: 100%;
     min-height: 0;
+    min-width: 0;
     margin: 0 auto;
-    overflow: visible;
+    overflow: hidden;
 }
 
 .msg-bookmarks {
-    position: absolute;
-    top: 22px;
-    bottom: 24px;
-    left: calc((var(--bookmark-rail-width) + var(--bookmark-rail-gap)) * -1);
+    position: relative;
     width: var(--bookmark-rail-width);
     min-width: var(--bookmark-rail-width);
+    min-height: 0;
+    height: 100%;
     overflow-y: auto;
     overflow-anchor: none;
+    overscroll-behavior: contain;
     border-right: 1px solid color-mix(in srgb, var(--border) 50%, transparent);
-    padding: 8px 0;
+    padding: 24px 12px 150px 0;
 }
 
 .msg-bookmarks-inner {
     display: flex;
     flex-direction: column;
-    gap: 2px;
+    gap: 3px;
 }
 
 .msg-bookmark {
@@ -42,9 +50,9 @@
     gap: 6px;
     width: 100%;
     min-height: 30px;
-    padding: 5px 10px;
+    padding: 5px 8px;
     border: 0;
-    border-radius: 0;
+    border-radius: 6px;
     background: transparent;
     color: var(--muted);
     font-size: 11px;
@@ -91,28 +99,34 @@
 }
 
 .msg-bookmarks-content {
+    min-width: 0;
+    min-height: 0;
     width: 100%;
     height: 100%;
     overflow-y: auto;
     overflow-anchor: none;
-    padding: 22px 0 24px;
+    overscroll-behavior: contain;
+    padding: 24px 0 150px;
 }
 
 .msg-thread-content {
     display: flex;
     flex: 1 1 auto;
     flex-direction: column;
+    width: min(var(--thread-content-width), 100%);
     max-width: 100%;
     min-height: 100%;
-    margin: 0;
+    margin: 0 auto;
 }
 
 .msg-bookmarks-content-empty {
     display: flex;
-    flex: 1 1 auto;
+    flex: 0 1 var(--thread-stage-width);
     flex-direction: column;
-    width: min(var(--thread-body-width), 100%);
+    width: var(--thread-stage-width);
+    max-width: none;
     margin: 0 auto;
+    padding-bottom: 150px;
 }
 
 .msg-bookmarks-content-empty .msg-thread-content {
@@ -190,15 +204,19 @@
 }
 
 .codex-chat {
+    position: relative;
     display: flex;
     flex-direction: column;
     height: 100%;
     min-height: 0;
+    overflow: hidden;
 }
 
 .codex-chat-messages {
     display: flex;
     flex: 1;
+    justify-content: center;
+    min-width: 0;
     min-height: 0;
     overflow: hidden;
     padding: 0;
@@ -210,21 +228,26 @@
 }
 
 .run-details {
+    position: sticky;
+    top: 0;
+    z-index: 4;
     flex: 0 0 auto;
     border-bottom: 1px solid color-mix(in srgb, var(--border) 68%, transparent);
-    background: color-mix(in srgb, var(--panel) 94%, transparent);
+    background: color-mix(in srgb, var(--panel) 95%, transparent);
+    backdrop-filter: blur(18px);
 }
 
 .run-details summary {
     position: relative;
     display: grid;
-    grid-template-columns: auto minmax(0, 1fr) auto;
+    grid-template-columns: auto minmax(180px, 1fr) auto auto;
     align-items: center;
-    gap: 10px;
-    min-height: 58px;
-    max-width: min(960px, 100%);
+    gap: 12px;
+    min-height: 56px;
+    width: var(--thread-stage-width);
+    max-width: none;
     margin: 0 auto;
-    padding: 8px 20px 7px;
+    padding: 8px 0 7px;
     color: var(--text);
     cursor: pointer;
     list-style: none;
@@ -241,6 +264,84 @@
 
 .run-details summary:hover .run-summary-main strong {
     color: var(--accent);
+}
+
+.run-summary-tabs {
+    justify-self: end;
+    max-width: min(360px, 30vw);
+    min-width: 0;
+    overflow-x: auto;
+    border-color: color-mix(in srgb, var(--border) 70%, transparent);
+    background: color-mix(in srgb, var(--panel-muted) 42%, transparent);
+    scrollbar-width: none;
+}
+
+.run-summary-tabs::-webkit-scrollbar {
+    display: none;
+}
+
+.run-summary-tab.ui-button {
+    flex: 0 0 auto;
+    gap: 5px;
+    min-height: 30px;
+    border-radius: 6px;
+    padding: 4px 9px;
+    color: var(--muted);
+    font-size: 12px;
+}
+
+.run-summary-tab.ui-button[aria-pressed="true"] {
+    background: color-mix(in srgb, var(--text) 9%, transparent);
+    color: var(--text);
+}
+
+.runtime-document-panel {
+    flex: 0 0 auto;
+    display: grid;
+    grid-template-rows: auto minmax(0, 1fr);
+    width: var(--thread-stage-width);
+    max-width: none;
+    height: min(460px, 48vh);
+    min-height: 280px;
+    margin: 10px auto 0;
+    overflow: hidden;
+    border: 1px solid color-mix(in srgb, var(--border-strong) 36%, var(--border));
+    border-radius: 10px;
+    background: color-mix(in srgb, var(--panel) 92%, var(--bg));
+    box-shadow: 0 12px 34px color-mix(in srgb, var(--color-bg-app) 20%, transparent);
+}
+
+.runtime-document-panel-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    min-height: 38px;
+    border-bottom: 1px solid var(--border);
+    padding: 6px 10px 6px 12px;
+}
+
+.runtime-document-panel-header strong {
+    min-width: 0;
+    overflow: hidden;
+    color: var(--text);
+    font-size: 13px;
+    font-weight: 650;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.runtime-document-panel-body {
+    min-width: 0;
+    min-height: 0;
+    overflow: auto;
+    padding: 10px;
+}
+
+.runtime-document-panel-body > .ft-layout,
+.runtime-document-panel-body > .gc-layout,
+.runtime-document-panel-body > .term-panel {
+    height: 100%;
 }
 
 .run-summary-avatar-wrap {
@@ -308,8 +409,7 @@
 
 .run-summary-eyebrow,
 .run-summary-main strong,
-.run-summary-main small,
-.run-summary-meta {
+.run-summary-main small {
     min-width: 0;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -387,19 +487,12 @@
     color: var(--danger);
 }
 
-.run-summary-meta {
-    justify-self: end;
-    color: var(--muted);
-    font-size: 10px;
-    white-space: nowrap;
-    opacity: 0.86;
-}
-
 .overview-board {
     display: grid;
     grid-template-columns: minmax(0, 1.08fr) minmax(300px, 0.92fr);
     gap: 14px;
-    max-width: min(960px, 100%);
+    width: min(var(--thread-content-width), 100%);
+    max-width: 100%;
     margin: 0 auto;
     padding: 4px 20px 18px;
 }
@@ -409,14 +502,41 @@
 }
 
 @media (max-width: 860px) {
+    .overview-shell {
+        --thread-stage-gutter: 24px;
+        --bookmark-rail-width: 0px;
+        --bookmark-rail-gap: 0px;
+    }
+
+    .msg-bookmarks-layout {
+        display: block;
+    }
+
+    .msg-bookmarks {
+        display: none;
+    }
+
     .run-details summary {
         grid-template-columns: auto minmax(0, 1fr);
         align-items: start;
+        padding-right: 0;
+        padding-left: 0;
+    }
+
+    .run-summary-tabs {
+        grid-column: 1 / -1;
+        justify-self: stretch;
+        max-width: 100%;
     }
 
     .run-summary-side {
         grid-column: 2;
         justify-items: start;
+    }
+
+    .runtime-document-panel {
+        width: var(--thread-stage-width);
+        max-width: none;
     }
 
     .overview-board {
@@ -711,9 +831,9 @@
 }
 
 .chat-message-user .chat-avatar {
-    background: var(--accent);
-    color: var(--color-text-inverse);
-    border-color: var(--accent);
+    background: var(--panel);
+    color: var(--text);
+    border-color: var(--border-strong);
 }
 
 .chat-bubble {
@@ -744,26 +864,54 @@
     background: var(--code-bg);
     border-color: var(--border);
     color: var(--muted);
-    font-family: "Söhne Mono", "SFMono-Regular", Consolas, monospace;
+    font-family: var(--font-mono);
     font-size: 12px;
 }
 
 .codex-composer {
-    padding: 0 0 18px;
+    position: absolute;
+    right: 0;
+    bottom: 0;
+    left: 0;
+    z-index: 5;
+    display: flex;
+    justify-content: center;
+    padding: 12px 0 18px;
     background: transparent;
+    pointer-events: none;
 }
 
 .msg-bookmarks-content-empty + .codex-composer {
     margin-top: -10px;
 }
 
-.codex-composer-shell {
-    width: min(var(--thread-body-width), 100%);
+.codex-composer-layout {
+    display: grid;
+    width: var(--thread-stage-width);
+    max-width: none;
     margin: 0 auto;
+    pointer-events: none;
+}
+
+.codex-chat.has-message-bookmarks .codex-composer-layout {
+    grid-template-columns: var(--bookmark-rail-width) minmax(0, 1fr);
+    gap: var(--bookmark-rail-gap);
+}
+
+.codex-composer-bookmark-spacer {
+    min-width: 0;
+    pointer-events: none;
+}
+
+.codex-composer-shell {
+    width: min(var(--composer-body-width), 100%);
+    justify-self: center;
+    pointer-events: auto;
 }
 
 .codex-chat.has-message-bookmarks .codex-composer-shell {
-    width: min(var(--thread-body-width), 100%);
+    grid-column: 2;
+    transform: none;
 }
 
 .codex-composer-form {
@@ -931,6 +1079,7 @@
     display: grid;
     grid-template-columns: auto minmax(0, 1fr);
     gap: 12px;
+    width: 100%;
     max-width: min(960px, 100%);
     margin: 0 auto;
     padding: 16px 0;
@@ -989,7 +1138,7 @@
 }
 
 .codex-chat .chat-message-tool .inline-code {
-    font-family: "Sohne Mono", "SFMono-Regular", Consolas, monospace;
+    font-family: var(--font-mono);
     font-size: 12px;
 }
 
@@ -1013,8 +1162,9 @@
 /* ====== Content card overrides inside codex-chat ====== */
 .codex-chat .content-card {
     padding: 16px 0;
+    width: min(900px, 100%);
     max-width: 100%;
-    margin: 0;
+    margin: 0 auto;
 }
 
 .codex-chat .content-card-user {
@@ -1026,25 +1176,12 @@
 }
 
 .running-progress-inline {
-    --run-summary-bg: linear-gradient(180deg, color-mix(in srgb, var(--panel) 95%, transparent) 0%, color-mix(in srgb, var(--panel) 91%, var(--panel-muted) 9%) 100%);
-    --run-summary-border: color-mix(in srgb, var(--border-strong) 30%, var(--border));
-    --run-summary-shadow: none;
-    --run-sheen-edge: color-mix(in srgb, white 88%, transparent);
-    --run-sheen-core: color-mix(in srgb, white 68%, transparent);
-    display: grid;
+    display: block;
     gap: 0;
-    margin-top: 10px;
+    margin-top: 4px;
     position: relative;
     overflow: visible;
     padding: 0;
-}
-
-:root[data-theme="light"] .running-progress-inline {
-    --run-summary-bg: linear-gradient(180deg, color-mix(in srgb, var(--accent) 6%, var(--panel)) 0%, color-mix(in srgb, var(--info) 3%, var(--panel-muted)) 100%);
-    --run-summary-border: color-mix(in srgb, var(--accent) 34%, var(--border-strong));
-    --run-summary-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 8%, transparent), 0 8px 22px color-mix(in srgb, var(--accent) 8%, transparent);
-    --run-sheen-edge: color-mix(in srgb, var(--accent) 14%, transparent);
-    --run-sheen-core: color-mix(in srgb, var(--info) 22%, transparent);
 }
 
 .run-streaming-answer {
@@ -1109,20 +1246,19 @@
 
 .run-live-main-summary > summary {
     position: relative;
-    display: grid;
-    grid-template-columns: auto minmax(0, 1fr);
+    display: inline-flex;
     align-items: center;
-    column-gap: 7px;
-    width: min(900px, 100%);
+    gap: 7px;
+    width: fit-content;
     max-width: 100%;
-    min-height: 38px;
-    padding: 6px 10px;
-    border: 1px solid var(--run-summary-border);
-    border-radius: 10px;
-    background: var(--run-summary-bg);
-    box-shadow: var(--run-summary-shadow);
+    min-height: 0;
+    padding: 0;
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+    box-shadow: none;
     color: var(--text);
-    line-height: 1.28;
+    line-height: 1.45;
     list-style: none;
     overflow: hidden;
 }
@@ -1133,43 +1269,28 @@
 
 .run-live-main-summary > summary::after,
 .running-progress-main-streaming::after {
-    content: "";
-    position: absolute;
-    inset: 0;
-    background: linear-gradient(
-        108deg,
-        transparent 0%,
-        transparent 30%,
-        var(--run-sheen-edge) 46%,
-        var(--run-sheen-core) 50%,
-        var(--run-sheen-edge) 54%,
-        transparent 66%,
-        transparent 100%
-    );
-    opacity: 0;
-    transform: translateX(-72%);
-    pointer-events: none;
+    content: none;
 }
 
 .running-progress-inline.is-active .run-live-main-summary > summary::after,
 .running-progress-inline.is-active .running-progress-main-streaming::after {
-    opacity: 0.72;
-    animation: run-message-sheen 4.8s linear infinite;
+    animation: none;
 }
 
 .run-live-main-summary > summary::before {
     content: "";
     position: relative;
     z-index: 1;
-    width: 6px;
-    height: 6px;
-    margin-left: 1px;
-    border-right: 1.5px solid currentColor;
-    border-bottom: 1.5px solid currentColor;
+    flex: 0 0 auto;
+    width: 5px;
+    height: 5px;
+    margin-left: 2px;
+    border-right: 1.25px solid currentColor;
+    border-bottom: 1.25px solid currentColor;
     color: var(--muted);
     transform: rotate(-45deg);
     transition: transform 220ms var(--ease-standard), color 180ms var(--ease-standard), opacity 180ms var(--ease-standard);
-    opacity: 0.9;
+    opacity: 0.68;
 }
 
 .run-live-main-summary[open] > summary::before {
@@ -1182,14 +1303,16 @@
 
 .running-progress-main-streaming {
     position: relative;
-    width: min(900px, 100%);
+    display: inline-flex;
+    align-items: center;
+    width: fit-content;
     max-width: 100%;
-    min-height: 38px;
-    padding: 6px 10px;
-    border: 1px solid var(--run-summary-border);
-    border-radius: 10px;
-    background: var(--run-summary-bg);
-    box-shadow: var(--run-summary-shadow);
+    min-height: 0;
+    padding: 0;
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+    box-shadow: none;
     overflow: hidden;
 }
 
@@ -1260,9 +1383,13 @@
 .running-progress-copy {
     position: relative;
     z-index: 1;
-    display: grid;
-    gap: 0;
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
     min-width: 0;
+    max-width: 100%;
+    overflow: hidden;
+    white-space: nowrap;
 }
 
 .running-progress-eyebrow {
@@ -1280,24 +1407,32 @@
     display: inline-block;
     max-width: 100%;
     overflow: hidden;
-    color: var(--text);
-    font-size: 14px;
-    font-weight: 700;
-    line-height: 1.08;
-    letter-spacing: -0.01em;
+    color: var(--muted);
+    font-size: 13px;
+    font-weight: 650;
+    line-height: 1.35;
+    letter-spacing: 0;
     text-overflow: ellipsis;
     vertical-align: top;
     white-space: nowrap;
 }
 
 .running-progress-detail {
+    display: inline-block;
     min-width: 0;
     overflow: hidden;
     color: var(--muted);
-    font-size: 10px;
-    line-height: 1.2;
+    font-size: 12px;
+    line-height: 1.35;
     text-overflow: ellipsis;
     white-space: nowrap;
+    opacity: 0.84;
+}
+
+.running-progress-detail::before {
+    content: "-";
+    margin-right: 8px;
+    color: color-mix(in srgb, var(--muted) 64%, transparent);
 }
 
 .running-progress-detail .streaming-text {
@@ -1305,7 +1440,22 @@
 }
 
 .running-progress-inline.is-active .running-progress-title {
-    color: var(--text);
+    color: var(--accent);
+}
+
+.running-progress-status-blocked .running-progress-title,
+.running-progress-status-cancelled .running-progress-title {
+    color: var(--warning);
+}
+
+.running-progress-status-failed .running-progress-title {
+    color: var(--danger);
+}
+
+.running-progress-status-done .running-progress-title,
+.running-progress-status-passed .running-progress-title,
+.running-progress-status-complete .running-progress-title {
+    color: color-mix(in srgb, var(--success) 82%, var(--text));
 }
 
 @keyframes run-message-sheen {
@@ -1492,14 +1642,9 @@
     min-width: 0;
 }
 
-.run-trace-actions button {
+.run-trace-actions .ui-button {
     min-height: 24px;
-    border: 1px solid color-mix(in srgb, var(--border-strong) 34%, var(--border));
-    border-radius: var(--radius-sm);
-    background: color-mix(in srgb, var(--panel) 86%, var(--panel-muted) 14%);
-    color: var(--text);
     font-size: 10px;
-    font-weight: 600;
     line-height: 1;
     padding: 5px 8px;
 }

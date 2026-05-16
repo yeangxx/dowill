@@ -2,6 +2,7 @@ import { useLayoutEffect, useMemo, useRef } from "react";
 import type React from "react";
 import { t } from "../../../i18n";
 import { StreamingText } from "../../../components/chat/StreamingText";
+import { Button } from "../../../components/ui";
 import type {
   RunTraceStep,
   RunTraceStepStatus,
@@ -175,27 +176,33 @@ function RunTraceRow({
       </span>
       {step.canAct && step.permissionRequestId && onPermissionAction ? (
         <span className="run-trace-actions">
-          <button
+          <Button
             type="button"
+            size="sm"
+            variant="secondary"
             aria-label={`${t("runTraceApproveStep")} ${permissionActionTarget}`}
             onClick={() => onPermissionAction(step.permissionRequestId!, true, false)}
           >
             {t("allow")}
-          </button>
-          <button
+          </Button>
+          <Button
             type="button"
+            size="sm"
+            variant="secondary"
             aria-label={`${t("runTraceApproveStepForSession")} ${permissionActionTarget}`}
             onClick={() => onPermissionAction(step.permissionRequestId!, true, true)}
           >
             {t("sessionAllow")}
-          </button>
-          <button
+          </Button>
+          <Button
             type="button"
+            size="sm"
+            variant="danger"
             aria-label={`${t("runTraceRejectStep")} ${permissionActionTarget}`}
             onClick={() => onPermissionAction(step.permissionRequestId!, false, false)}
           >
             {t("deny")}
-          </button>
+          </Button>
         </span>
       ) : showStatusBadge ? (
         <span className={`running-operation-badge ${statusClass}`}>

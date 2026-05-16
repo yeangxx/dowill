@@ -35,6 +35,7 @@ import type {
   PermissionMode,
   RequestControlPreview,
   RunCapabilitySummary,
+  RuntimeSurface,
   SessionSnapshot,
   SessionSummary,
   TaskPlan,
@@ -130,6 +131,10 @@ export const api = {
     }),
   getRunCapabilitySummary: (sessionId?: string) =>
     invokeTauri<RunCapabilitySummary>("get_run_capability_summary", {
+      input: { session_id: sessionId },
+    }),
+  getRuntimeSurface: (sessionId?: string) =>
+    invokeTauri<RuntimeSurface>("get_runtime_surface", {
       input: { session_id: sessionId },
     }),
   newSession: () => invokeTauri<string>("new_session"),

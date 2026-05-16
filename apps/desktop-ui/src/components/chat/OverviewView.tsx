@@ -1,10 +1,18 @@
 import type React from "react";
 import { Fragment, useMemo, useState } from "react";
-import { FileText, Paperclip, Send, X } from "lucide-react";
+import {
+  FileText,
+  FolderTree,
+  GitBranch,
+  Paperclip,
+  Send,
+  Terminal,
+  X,
+} from "lucide-react";
 import { t } from "../../i18n";
 import { Panel } from "../common/Panel";
 import { TaskProgress } from "../inspector/TaskProgress";
-import { Button, IconButton, Input, Textarea } from "../ui";
+import { Button, IconButton, Input, TabButton, Tabs, Textarea } from "../ui";
 import { AgentAvatar, ChatMessage } from "./ChatMessage";
 import { MessageBookmarks } from "./MessageBookmarks";
 import { StreamingText } from "./StreamingText";
@@ -23,12 +31,18 @@ import type {
   AgentRunView,
   ArtifactRef,
   ErrorDiagnostic,
+  InspectorTab,
   PendingAttachment,
   RunTimelineItem,
   SessionMessage,
   TaskPlan,
   UserActivityView,
 } from "../../types";
+
+type RuntimeHeaderTab = Extract<
+  InspectorTab,
+  "files" | "changes" | "terminal"
+>;
 
 export function OverviewView({
   messages,
@@ -57,6 +71,11 @@ export function OverviewView({
   onChatScroll,
   streamingText,
   runtimeDiagnostics,
+  activeInspectorTab,
+  onInspectorTabChange,
+  filesPanel,
+  changesPanel,
+  terminalPanel,
   onRunTracePermissionAction,
 }: {
   messages: SessionMessage[];
@@ -85,6 +104,11 @@ export function OverviewView({
   onChatScroll: (event: React.UIEvent<HTMLDivElement>) => void;
   streamingText: string;
   runtimeDiagnostics?: RuntimeRunDiagnostics;
+  activeInspectorTab?: InspectorTab;
+  onInspectorTabChange?: (tab: RuntimeHeaderTab | "plan") => void;
+  filesPanel?: React.ReactNode;
+  changesPanel?: React.ReactNode;
+  terminalPanel?: React.ReactNode;
   onRunTracePermissionAction?: (
     requestId: string,
     allow: boolean,
@@ -106,12 +130,7 @@ export function OverviewView({
     .filter((item) => item.kind === "file")
     .slice(-6)
     .reverse();
-  const userMessageIndexes = messages.reduce<number[]>(
-    (indexes, message, index) =>
-      message.role === "user" ? [...indexes, index] : indexes,
-    [],
-  );
-  const hasMessageBookmarks = userMessageIndexes.length > 1;
+  const hasMessageBookmarks = messages.length > 0;
   const canSubmit =
     composerValue.trim().length > 0 || pendingAttachments.length > 0;
   const liveRunHasReviewableProgress =
@@ -160,13 +179,17 @@ export function OverviewView({
     : "";
   const showSeparateStreamingAnswer =
     Boolean(answerStreamingText) && !showLiveRunCard;
-  const showRunSummary =
-    messages.length > 0 ||
-    showStandaloneRunningProgress ||
-    Boolean(error) ||
-    runView.status === "idle" ||
-    runView.status === "cancelled";
+  const showRunSummary = true;
   const messageKeys = useMemo(() => stableMessageKeys(messages), [messages]);
+  const headerInspectorTab = normalizeHeaderTab(activeInspectorTab);
+  const headerInspectorPanel = inlineHeaderPanel(headerInspectorTab, {
+    filesPanel,
+    changesPanel,
+    terminalPanel,
+  });
+  const headerInspectorTitle = headerInspectorTab
+    ? runtimeHeaderTitle(headerInspectorTab)
+    : undefined;
 
   async function submitPlan(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -226,12 +249,13 @@ export function OverviewView({
             <span className="run-summary-main">
               <strong>{summaryTitle}</strong>
             </span>
+            <RuntimeHeaderTabs
+              activeTab={headerInspectorTab}
+              onSelect={(tab) => onInspectorTabChange?.(tab)}
+            />
             <span className="run-summary-side">
               <span className={`run-summary-status run-summary-status-${runView.status}`}>
                 {summaryStatusLabel}
-              </span>
-              <span className="run-summary-meta">
-                {steps.length} {t("tasks")} / {changedFiles.length} {t("files")}
               </span>
             </span>
           </summary>
@@ -346,6 +370,28 @@ export function OverviewView({
         </details>
       ) : null}
 
+      {headerInspectorPanel && headerInspectorTitle ? (
+        <section
+          className={`runtime-document-panel runtime-document-panel-${headerInspectorTab}`}
+          aria-label={headerInspectorTitle}
+        >
+          <div className="runtime-document-panel-header">
+            <strong>{headerInspectorTitle}</strong>
+            <IconButton
+              type="button"
+              size="sm"
+              aria-label={t("close")}
+              onClick={() => onInspectorTabChange?.("plan")}
+            >
+              <X size={14} aria-hidden="true" />
+            </IconButton>
+          </div>
+          <div className="runtime-document-panel-body">
+            {headerInspectorPanel}
+          </div>
+        </section>
+      ) : null}
+
       <div className="codex-chat-messages">
         {messages.length === 0 ? (
           <div
@@ -389,7 +435,7 @@ export function OverviewView({
                       <ChatMessage
                         message={message}
                         messageKey={messageKeys[index]}
-                        beforeContent={
+                        headerContent={
                           trace ? (
                             <RunTraceInline
                               trace={trace}
@@ -438,67 +484,143 @@ export function OverviewView({
       </div>
 
       <div className="codex-composer">
-        <div className="codex-composer-shell">
-          {pendingAttachments.length > 0 ? (
-            <div className="composer-attachments">
-              {pendingAttachments.map((attachment) => (
-                <span key={attachment.path} className="composer-attachment">
-                  <FileText size={14} aria-hidden="true" />
-                  <span>{attachment.name}</span>
-                  <small>{attachmentDetail(attachment)}</small>
-                  <IconButton
-                    type="button"
-                    size="sm"
-                    aria-label={`${t("delete")} ${attachment.name}`}
-                    onClick={() => onRemoveAttachment(attachment.path)}
-                  >
-                    <X size={13} aria-hidden="true" />
-                  </IconButton>
-                </span>
-              ))}
-            </div>
+        <div className="codex-composer-layout">
+          {hasMessageBookmarks ? (
+            <div className="codex-composer-bookmark-spacer" aria-hidden="true" />
           ) : null}
-          <form
-            className="codex-composer-form"
-            onSubmit={onSubmit}
-            onDragOver={(event) => event.preventDefault()}
-            onDrop={handleDrop}
-          >
-            <IconButton
-              type="button"
-              size="md"
-              className="codex-attach-btn"
-              aria-label={t("addAttachment")}
-              title={t("addAttachment")}
-              disabled={busy}
-              onClick={onAttachFiles}
+          <div className="codex-composer-shell">
+            {pendingAttachments.length > 0 ? (
+              <div className="composer-attachments">
+                {pendingAttachments.map((attachment) => (
+                  <span key={attachment.path} className="composer-attachment">
+                    <FileText size={14} aria-hidden="true" />
+                    <span>{attachment.name}</span>
+                    <small>{attachmentDetail(attachment)}</small>
+                    <IconButton
+                      type="button"
+                      size="sm"
+                      aria-label={`${t("delete")} ${attachment.name}`}
+                      onClick={() => onRemoveAttachment(attachment.path)}
+                    >
+                      <X size={13} aria-hidden="true" />
+                    </IconButton>
+                  </span>
+                ))}
+              </div>
+            ) : null}
+            <form
+              className="codex-composer-form"
+              onSubmit={onSubmit}
+              onDragOver={(event) => event.preventDefault()}
+              onDrop={handleDrop}
             >
-              <Paperclip size={17} aria-hidden="true" />
-            </IconButton>
-            <Textarea
-              ref={composerRef}
-              aria-label={t("askOpenD")}
-              value={composerValue}
-              rows={1}
-              placeholder={t("askOpenD")}
-              onChange={(event) => onComposerChange(event.target.value)}
-              onKeyDown={handleKeyDown}
-            />
-            <IconButton
-              type="submit"
-              size="md"
-              className="codex-send-btn"
-              aria-label={t("send")}
-              disabled={busy || !canSubmit}
-            >
-              <Send size={17} aria-hidden="true" />
-              <span className="sr-only">{t("send")}</span>
-            </IconButton>
-          </form>
+              <IconButton
+                type="button"
+                size="md"
+                className="codex-attach-btn"
+                aria-label={t("addAttachment")}
+                title={t("addAttachment")}
+                disabled={busy}
+                onClick={onAttachFiles}
+              >
+                <Paperclip size={17} aria-hidden="true" />
+              </IconButton>
+              <Textarea
+                ref={composerRef}
+                aria-label={t("askOpenD")}
+                value={composerValue}
+                rows={1}
+                placeholder={t("askOpenD")}
+                onChange={(event) => onComposerChange(event.target.value)}
+                onKeyDown={handleKeyDown}
+              />
+              <IconButton
+                type="submit"
+                size="md"
+                className="codex-send-btn"
+                aria-label={t("send")}
+                disabled={busy || !canSubmit}
+              >
+                <Send size={17} aria-hidden="true" />
+                <span className="sr-only">{t("send")}</span>
+              </IconButton>
+            </form>
+          </div>
         </div>
       </div>
     </div>
   );
+}
+
+function RuntimeHeaderTabs({
+  activeTab,
+  onSelect,
+}: {
+  activeTab?: RuntimeHeaderTab;
+  onSelect: (tab: RuntimeHeaderTab) => void;
+}) {
+  return (
+    <Tabs className="run-summary-tabs" aria-label={t("inspector")}>
+      {runtimeHeaderTabs().map((tab) => (
+        <TabButton
+          key={tab.tab}
+          active={activeTab === tab.tab}
+          className="run-summary-tab"
+          onClick={(event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            onSelect(tab.tab);
+          }}
+        >
+          {tab.icon}
+          <span>{tab.label}</span>
+        </TabButton>
+      ))}
+    </Tabs>
+  );
+}
+
+function runtimeHeaderTabs(): {
+  tab: RuntimeHeaderTab;
+  label: string;
+  icon: React.ReactNode;
+}[] {
+  return [
+    { tab: "files", label: t("files"), icon: <FolderTree size={14} aria-hidden="true" /> },
+    { tab: "changes", label: t("changes"), icon: <GitBranch size={14} aria-hidden="true" /> },
+    { tab: "terminal", label: t("terminal"), icon: <Terminal size={14} aria-hidden="true" /> },
+  ];
+}
+
+function inlineHeaderPanel(
+  tab: RuntimeHeaderTab | undefined,
+  panels: {
+    filesPanel?: React.ReactNode;
+    changesPanel?: React.ReactNode;
+    terminalPanel?: React.ReactNode;
+  },
+) {
+  if (tab === "files") return panels.filesPanel;
+  if (tab === "changes") return panels.changesPanel;
+  if (tab === "terminal") return panels.terminalPanel;
+  return null;
+}
+
+function normalizeHeaderTab(tab: InspectorTab | undefined): RuntimeHeaderTab | undefined {
+  if (
+    tab === "files" ||
+    tab === "changes" ||
+    tab === "terminal"
+  ) {
+    return tab;
+  }
+  return undefined;
+}
+
+function runtimeHeaderTitle(tab: RuntimeHeaderTab) {
+  if (tab === "files") return t("files");
+  if (tab === "changes") return t("changes");
+  return t("terminal");
 }
 
 function attachmentDetail(attachment: PendingAttachment) {
@@ -719,14 +841,15 @@ function RunLiveCard({
         <AgentAvatar
           className={`content-card-agent-avatar ${trace.active ? "is-breathing" : ""}`}
         />
-        <span className="content-card-agent-name">DoWill</span>
+        <div className="content-card-header-status">
+          <RunTraceInline
+            trace={trace}
+            progressStreamingText={progressStreamingText}
+            onPermissionAction={onPermissionAction}
+          />
+        </div>
       </div>
       <div className="content-card-body">
-        <RunTraceInline
-          trace={trace}
-          progressStreamingText={progressStreamingText}
-          onPermissionAction={onPermissionAction}
-        />
         <RunStreamingAnswer text={answerStreamingText ?? ""} />
       </div>
     </article>
