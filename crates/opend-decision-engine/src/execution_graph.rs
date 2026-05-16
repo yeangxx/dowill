@@ -1,10 +1,7 @@
 //! Controlled artifact execution graph contracts and MVP validation.
 
-use crate::{
-    CapabilityMap, CapabilityRuntimeConfig, DynamicToolPolicyInput, PrimaryGoal, TaskCompilation,
-    TaskTargetKind,
-};
-use opend_protocol::{PermissionLevel, ToolDefinition};
+use crate::{CapabilityMap, DynamicToolPolicyInput, PrimaryGoal, TaskCompilation, TaskTargetKind};
+use opend_protocol::{EngineActionDefinition, PermissionLevel};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -32,7 +29,7 @@ pub enum ExecutionGraphStatus {
 pub enum GraphNodeKind {
     ContextCollect,
     CapabilityCheck,
-    ToolCall,
+    EngineCall,
     WebResearch,
     ToolDraft,
     SkillDraft,
@@ -326,12 +323,25 @@ pub struct ExecutionGraphPlanInput<'a> {
     pub needs_web_research: bool,
     pub needs_tool_draft: bool,
     pub needs_skill_draft: bool,
-    pub runtime_config: &'a CapabilityRuntimeConfig,
+    pub runtime_config: &'a ExecutionGraphRuntimeConfig,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecutionGraphRuntimeConfig {
+    pub max_tool_drafts_per_run: u32,
+}
+
+impl Default for ExecutionGraphRuntimeConfig {
+    fn default() -> Self {
+        Self {
+            max_tool_drafts_per_run: DEFAULT_GRAPH_MAX_DRAFTS,
+        }
+    }
 }
 
 pub struct GraphValidationInput<'a> {
     pub graph: &'a ExecutionGraph,
-    pub tools: &'a [ToolDefinition],
+    pub tools: &'a [EngineActionDefinition],
     pub capability_map: &'a CapabilityMap,
     pub dynamic_policy: &'a DynamicToolPolicyInput,
 }
@@ -758,7 +768,7 @@ pub fn tool_draft_spec(contract: &ArtifactContract, used_by_node: &str) -> ToolD
         ],
         expected_outputs: vec![
             "artifact_path".to_owned(),
-            "tool_result".to_owned(),
+            "engine_result".to_owned(),
             "verification_result".to_owned(),
         ],
         why_missing: "No registered tool can produce the requested artifact.".to_owned(),
@@ -832,7 +842,7 @@ fn infer_artifact_contract(user_request: &str, task: &TaskCompilation) -> Artifa
     let text = normalize(user_request);
     let (artifact_type, expected_format) = if contains_any(&text, &["视频", "video"]) {
         ("video", "mp4")
-    } else if contains_any(&text, &["ppt", "powerpoint", "slide", "幻灯片"]) {
+    } else if contains_any(&text, &["ppt", "powerpoint", "slide", "slides"]) {
         ("presentation", "pptx")
     } else if contains_any(&text, &["表格", "xlsx", "excel", "spreadsheet"]) {
         ("spreadsheet", "xlsx")
@@ -870,7 +880,7 @@ fn infer_artifact_contract(user_request: &str, task: &TaskCompilation) -> Artifa
 
 fn validate_node(
     node: &GraphNode,
-    tools: &BTreeMap<&str, &ToolDefinition>,
+    tools: &BTreeMap<&str, &EngineActionDefinition>,
     capability_map: &CapabilityMap,
     dynamic_policy: &DynamicToolPolicyInput,
     resolved_tools: &mut Vec<ResolvedToolHandle>,
@@ -891,7 +901,7 @@ fn validate_node(
                 ));
             }
         }
-        GraphNodeKind::ToolCall => {
+        GraphNodeKind::EngineCall => {
             validate_tool_ref(
                 node,
                 tools,
@@ -1006,7 +1016,7 @@ fn validate_node(
 
 fn validate_tool_ref(
     node: &GraphNode,
-    tools: &BTreeMap<&str, &ToolDefinition>,
+    tools: &BTreeMap<&str, &EngineActionDefinition>,
     capability_map: &CapabilityMap,
     dynamic_policy: &DynamicToolPolicyInput,
     resolved_tools: &mut Vec<ResolvedToolHandle>,
@@ -1074,7 +1084,7 @@ fn explicit_artifact_request(text: &str) -> bool {
             "video",
             "ppt",
             "powerpoint",
-            "幻灯片",
+            "slides",
             "pdf",
             "docx",
             "word",
@@ -1143,17 +1153,17 @@ mod tests {
     use super::*;
     use crate::{build_capability_map, compile_task, CapabilityMapInput, DynamicToolPolicyInput};
 
-    fn tool(name: &str, level: PermissionLevel) -> ToolDefinition {
-        ToolDefinition {
+    fn tool(name: &str, level: PermissionLevel) -> EngineActionDefinition {
+        EngineActionDefinition {
             name: name.to_owned(),
             description: String::new(),
-            parameters_schema: json!({"type": "object"}),
+            input_schema: json!({"type": "object"}),
             permission_level: level,
         }
     }
 
     fn capability_map_for<'a>(
-        tools: &'a [ToolDefinition],
+        tools: &'a [EngineActionDefinition],
         policy: &'a DynamicToolPolicyInput,
         task: &'a TaskCompilation,
     ) -> CapabilityMap {
@@ -1189,7 +1199,7 @@ mod tests {
         let video = compile_task("我需要一个科比扣篮的视频，尽可能真实");
         let video_map = capability_map_for(&tools, &policy, &video);
         let decision = trigger_execution_graph(ExecutionGraphTriggerInput {
-            user_request: "我需要一个科比扣篮的视频，尽可能真实",
+            user_request: "I need a video",
             task: &video,
             capability_map: &video_map,
             needs_web_research: false,
@@ -1197,10 +1207,10 @@ mod tests {
         });
         assert!(decision.should_enter);
 
-        let edit = compile_task("修复 parser bug，文件很多，需要搜索");
+        let edit = compile_task("fix parser bug across many files and search broadly");
         let edit_map = capability_map_for(&tools, &policy, &edit);
         let decision = trigger_execution_graph(ExecutionGraphTriggerInput {
-            user_request: "修复 parser bug，文件很多，需要搜索",
+            user_request: "fix parser bug across many files and search broadly",
             task: &edit,
             capability_map: &edit_map,
             needs_web_research: false,
@@ -1234,18 +1244,18 @@ mod tests {
 
     #[test]
     fn graph_policy_validator_resolves_web_research_and_rejects_missing_tool() {
-        let task = compile_task("我需要一个科比扣篮的视频，尽可能真实");
+        let task = compile_task("I need a video");
         let policy = DynamicToolPolicyInput::default();
         let tools = vec![tool("web_research", PermissionLevel::Read)];
         let map = capability_map_for(&tools, &policy, &task);
         let graph = build_execution_graph(ExecutionGraphPlanInput {
-            user_request: "我需要一个科比扣篮的视频，尽可能真实",
+            user_request: "I need a video",
             task: &task,
             capability_map: &map,
             needs_web_research: true,
             needs_tool_draft: true,
             needs_skill_draft: false,
-            runtime_config: &CapabilityRuntimeConfig::default(),
+            runtime_config: &ExecutionGraphRuntimeConfig::default(),
         });
 
         let valid = validate_execution_graph(GraphValidationInput {
@@ -1292,7 +1302,7 @@ mod tests {
             needs_web_research: true,
             needs_tool_draft: true,
             needs_skill_draft: false,
-            runtime_config: &CapabilityRuntimeConfig::default(),
+            runtime_config: &ExecutionGraphRuntimeConfig::default(),
         });
 
         let valid = validate_execution_graph(GraphValidationInput {
@@ -1322,11 +1332,11 @@ mod tests {
             needs_web_research: false,
             needs_tool_draft: true,
             needs_skill_draft: false,
-            runtime_config: &CapabilityRuntimeConfig::default(),
+            runtime_config: &ExecutionGraphRuntimeConfig::default(),
         });
         graph.nodes.push(GraphNode {
             id: "install".to_owned(),
-            kind: GraphNodeKind::ToolCall,
+            kind: GraphNodeKind::EngineCall,
             input: json!({"tool": "tool_factory_install"}),
         });
 
@@ -1346,14 +1356,14 @@ mod tests {
 
     #[test]
     fn graph_policy_validator_rejects_invalid_decision_gate_and_budget() {
-        let task = compile_task("我需要一个视频");
+        let task = compile_task("I need a video");
         let policy = DynamicToolPolicyInput::default();
         let tools = vec![tool("web_search", PermissionLevel::Read)];
         let map = capability_map_for(&tools, &policy, &task);
         let graph = ExecutionGraph {
             schema_version: 1,
             graph_id: "g".to_owned(),
-            artifact_contract: infer_artifact_contract("我需要一个视频", &task),
+            artifact_contract: infer_artifact_contract("I need a video", &task),
             nodes: vec![GraphNode {
                 id: "gate".to_owned(),
                 kind: GraphNodeKind::DecisionGate,
@@ -1386,18 +1396,18 @@ mod tests {
 
     #[test]
     fn graph_runner_default_video_graph_contains_cold_path_nodes() {
-        let task = compile_task("我需要一个科比扣篮的视频，尽可能真实");
+        let task = compile_task("I need a video");
         let policy = DynamicToolPolicyInput::default();
         let tools = vec![tool("web_search", PermissionLevel::Read)];
         let map = capability_map_for(&tools, &policy, &task);
         let graph = build_execution_graph(ExecutionGraphPlanInput {
-            user_request: "我需要一个科比扣篮的视频，尽可能真实",
+            user_request: "I need a video",
             task: &task,
             capability_map: &map,
             needs_web_research: true,
             needs_tool_draft: true,
             needs_skill_draft: false,
-            runtime_config: &CapabilityRuntimeConfig::default(),
+            runtime_config: &ExecutionGraphRuntimeConfig::default(),
         });
         let kinds = graph.nodes.iter().map(|node| node.kind).collect::<Vec<_>>();
 
@@ -1414,18 +1424,18 @@ mod tests {
 
     #[test]
     fn final_guard_uses_evidence_pool_not_text_claims() {
-        let task = compile_task("我需要一个视频");
+        let task = compile_task("I need a video");
         let policy = DynamicToolPolicyInput::default();
         let tools = Vec::new();
         let map = capability_map_for(&tools, &policy, &task);
         let graph = build_execution_graph(ExecutionGraphPlanInput {
-            user_request: "我需要一个视频",
+            user_request: "I need a video",
             task: &task,
             capability_map: &map,
             needs_web_research: false,
             needs_tool_draft: true,
             needs_skill_draft: false,
-            runtime_config: &CapabilityRuntimeConfig::default(),
+            runtime_config: &ExecutionGraphRuntimeConfig::default(),
         });
         let mut state = ExecutionGraphState::new(&graph, "run-1");
 

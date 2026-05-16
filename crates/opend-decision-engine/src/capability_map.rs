@@ -1,9 +1,10 @@
 //! Read-only capability snapshots for task planning.
 
 use crate::{PrimaryGoal, TaskCompilation};
-use opend_protocol::{PermissionLevel, ToolDefinition};
+use opend_engine::{EngineDescriptor, EngineKind, RegisteredTool};
+use opend_protocol::{EngineActionDefinition, PermissionLevel};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
 };
 
@@ -22,6 +23,8 @@ pub struct ToolCapability {
     pub name: String,
     pub permission_level: PermissionLevel,
     pub groups: Vec<CapabilityGroup>,
+    pub engine_id: Option<String>,
+    pub engine_kind: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -74,16 +77,37 @@ pub struct CapabilityMap {
 
 #[derive(Clone, Copy, Debug)]
 pub struct CapabilityMapInput<'a> {
-    pub tools: &'a [ToolDefinition],
+    pub tools: &'a [EngineActionDefinition],
     pub dynamic_policy: &'a DynamicToolPolicyInput,
     pub project_root: Option<&'a Path>,
     pub task: &'a TaskCompilation,
 }
 
 pub fn build_capability_map(input: CapabilityMapInput<'_>) -> CapabilityMap {
+    build_capability_map_internal(input, None)
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct CapabilityMapEngineMetadata<'a> {
+    pub descriptors: &'a [EngineDescriptor],
+    pub registered_tools: &'a [RegisteredTool],
+}
+
+pub fn build_capability_map_with_engine_metadata(
+    input: CapabilityMapInput<'_>,
+    metadata: CapabilityMapEngineMetadata<'_>,
+) -> CapabilityMap {
+    build_capability_map_internal(input, Some(metadata))
+}
+
+fn build_capability_map_internal(
+    input: CapabilityMapInput<'_>,
+    metadata: Option<CapabilityMapEngineMetadata<'_>>,
+) -> CapabilityMap {
     let mut group_set = BTreeSet::from([CapabilityGroup::Answer]);
     let mut unknowns = Vec::new();
     let mut tools = Vec::with_capacity(input.tools.len());
+    let engine_metadata = metadata.map(EngineMetadataLookup::new);
 
     if input.tools.is_empty() {
         unknowns.push(
@@ -93,7 +117,11 @@ pub fn build_capability_map(input: CapabilityMapInput<'_>) -> CapabilityMap {
     }
 
     for definition in input.tools {
-        let groups = classify_tool(definition);
+        let engine = engine_metadata
+            .as_ref()
+            .and_then(|metadata| metadata.for_tool(&definition.name));
+        let groups =
+            classify_tool_with_engine(definition, engine.as_ref().map(|engine| engine.kind));
         if groups.is_empty() && !is_dynamic_tool_registration(&definition.name) {
             unknowns.push(format!(
                 "Tool '{}' did not match a known capability group.",
@@ -105,6 +133,10 @@ pub fn build_capability_map(input: CapabilityMapInput<'_>) -> CapabilityMap {
             name: definition.name.clone(),
             permission_level: definition.permission_level.clone(),
             groups,
+            engine_id: engine.as_ref().map(|engine| engine.id.clone()),
+            engine_kind: engine
+                .as_ref()
+                .map(|engine| engine_kind_name(engine.kind).to_owned()),
         });
     }
 
@@ -121,7 +153,102 @@ pub fn build_capability_map(input: CapabilityMapInput<'_>) -> CapabilityMap {
     }
 }
 
-fn classify_tool(definition: &ToolDefinition) -> Vec<CapabilityGroup> {
+#[derive(Clone, Debug)]
+struct EngineMetadataLookup {
+    descriptors: BTreeMap<String, EngineDescriptor>,
+    tool_owners: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Debug)]
+struct ToolEngineMetadata {
+    id: String,
+    kind: EngineKind,
+}
+
+impl EngineMetadataLookup {
+    fn new(metadata: CapabilityMapEngineMetadata<'_>) -> Self {
+        let descriptors = metadata
+            .descriptors
+            .iter()
+            .map(|descriptor| (descriptor.id.as_str().to_owned(), descriptor.clone()))
+            .collect();
+        let tool_owners = metadata
+            .registered_tools
+            .iter()
+            .map(|tool| (tool.definition.name.clone(), tool.owner.as_str().to_owned()))
+            .collect();
+        Self {
+            descriptors,
+            tool_owners,
+        }
+    }
+
+    fn for_tool(&self, tool_name: &str) -> Option<ToolEngineMetadata> {
+        let owner = self.tool_owners.get(tool_name)?;
+        let descriptor = self.descriptors.get(owner)?;
+        Some(ToolEngineMetadata {
+            id: owner.clone(),
+            kind: descriptor.kind,
+        })
+    }
+}
+
+fn classify_tool_with_engine(
+    definition: &EngineActionDefinition,
+    engine_kind: Option<EngineKind>,
+) -> Vec<CapabilityGroup> {
+    if let Some(engine_kind) = engine_kind {
+        let mut groups = BTreeSet::new();
+        match engine_kind {
+            EngineKind::File => match &definition.permission_level {
+                PermissionLevel::Read => {
+                    groups.insert(CapabilityGroup::CodeUnderstand);
+                }
+                PermissionLevel::Write => {
+                    groups.insert(CapabilityGroup::CodeModify);
+                }
+                PermissionLevel::Execute => {}
+            },
+            EngineKind::Search => {
+                if definition.permission_level == PermissionLevel::Read {
+                    groups.insert(CapabilityGroup::WebRead);
+                }
+            }
+            EngineKind::Command => {
+                if definition.permission_level == PermissionLevel::Execute {
+                    groups.insert(CapabilityGroup::CommandExecution);
+                }
+            }
+            EngineKind::Document => {
+                if definition.permission_level == PermissionLevel::Read {
+                    groups.insert(CapabilityGroup::DocumentRead);
+                }
+            }
+            EngineKind::Code | EngineKind::Data | EngineKind::Tool | EngineKind::PluginMcp => {}
+        }
+
+        if !groups.is_empty() {
+            return groups.into_iter().collect();
+        }
+    }
+
+    classify_tool(definition)
+}
+
+fn engine_kind_name(kind: EngineKind) -> &'static str {
+    match kind {
+        EngineKind::File => "file",
+        EngineKind::Code => "code",
+        EngineKind::Data => "data",
+        EngineKind::Search => "search",
+        EngineKind::Tool => "tool",
+        EngineKind::Command => "command",
+        EngineKind::Document => "document",
+        EngineKind::PluginMcp => "plugin_mcp",
+    }
+}
+
+fn classify_tool(definition: &EngineActionDefinition) -> Vec<CapabilityGroup> {
     let name = definition.name.to_ascii_lowercase();
     let mut groups = BTreeSet::new();
 
@@ -155,7 +282,7 @@ fn matches_any_token(name: &str, tokens: &[&str]) -> bool {
 }
 
 fn dynamic_tool_policy_snapshot(
-    tools: &[ToolDefinition],
+    tools: &[EngineActionDefinition],
     input: &DynamicToolPolicyInput,
     task: &TaskCompilation,
 ) -> DynamicToolPolicySnapshot {
@@ -225,21 +352,22 @@ fn project_capability_snapshot(root: Option<&Path>) -> ProjectCapabilitySnapshot
 mod tests {
     use super::*;
     use crate::{compile_task, PrimaryGoal, TaskCompilation};
+    use opend_engine::{EngineHealth, EngineId, EngineSideEffect};
     use opend_protocol::PermissionLevel;
     use serde_json::json;
     use std::fs;
     use tempfile::tempdir;
 
-    fn tool(name: &str, permission_level: PermissionLevel) -> ToolDefinition {
-        ToolDefinition {
+    fn tool(name: &str, permission_level: PermissionLevel) -> EngineActionDefinition {
+        EngineActionDefinition {
             name: name.to_owned(),
             description: String::new(),
-            parameters_schema: json!({"type": "object"}),
+            input_schema: json!({"type": "object"}),
             permission_level,
         }
     }
 
-    fn map_for_tools(tools: &[ToolDefinition]) -> CapabilityMap {
+    fn map_for_tools(tools: &[EngineActionDefinition]) -> CapabilityMap {
         let task = compile_task("explain the project");
         build_capability_map(CapabilityMapInput {
             tools,
@@ -251,6 +379,30 @@ mod tests {
 
     fn assert_has_group(map: &CapabilityMap, group: CapabilityGroup) {
         assert!(map.groups.contains(&group), "{map:#?}");
+    }
+
+    fn descriptor(id: &str, kind: EngineKind) -> EngineDescriptor {
+        EngineDescriptor {
+            id: EngineId::from(id),
+            kind,
+            display_name: id.to_owned(),
+            version: "test".to_owned(),
+            capabilities: Vec::new(),
+            permission_profile: vec![PermissionLevel::Read],
+            side_effects: vec![EngineSideEffect::Read],
+            health: EngineHealth::Healthy,
+        }
+    }
+
+    fn registered_tool(
+        name: &str,
+        owner: &str,
+        permission_level: PermissionLevel,
+    ) -> RegisteredTool {
+        RegisteredTool {
+            definition: tool(name, permission_level),
+            owner: EngineId::from(owner),
+        }
     }
 
     #[test]
@@ -273,6 +425,35 @@ mod tests {
         let map = map_for_tools(&tools);
 
         assert_has_group(&map, CapabilityGroup::CodeUnderstand);
+    }
+
+    #[test]
+    fn capability_map_prefers_engine_metadata_before_name_fallback() {
+        let tools = vec![tool("lookup_reference", PermissionLevel::Read)];
+        let descriptors = vec![descriptor("search", EngineKind::Search)];
+        let registered_tools = vec![registered_tool(
+            "lookup_reference",
+            "search",
+            PermissionLevel::Read,
+        )];
+        let task = compile_task("research a reference");
+        let map = build_capability_map_with_engine_metadata(
+            CapabilityMapInput {
+                tools: &tools,
+                dynamic_policy: &DynamicToolPolicyInput::default(),
+                project_root: None,
+                task: &task,
+            },
+            CapabilityMapEngineMetadata {
+                descriptors: &descriptors,
+                registered_tools: &registered_tools,
+            },
+        );
+
+        assert_has_group(&map, CapabilityGroup::WebRead);
+        assert!(map.unknowns.is_empty(), "{map:#?}");
+        assert_eq!(map.tools[0].engine_id.as_deref(), Some("search"));
+        assert_eq!(map.tools[0].engine_kind.as_deref(), Some("search"));
     }
 
     #[test]

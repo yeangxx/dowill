@@ -32,11 +32,11 @@ mod tests {
     use chrono::Utc;
     use opend_config::DynamicToolSettings;
     use opend_protocol::{
-        GeneratedToolInstallStatus, GeneratedToolKind, GeneratedToolManifest,
+        EngineContext, GeneratedToolInstallStatus, GeneratedToolKind, GeneratedToolManifest,
         GeneratedToolMetadata, GeneratedToolRiskLevel, GeneratedToolSourceType,
         GeneratedToolStatus, GeneratedToolTests, GeneratedToolValidationStatus,
         GeneratedToolsLoadMode, ReuseDecisionReport, ReuseRecommendedAction,
-        ToolAcquisitionStrategy, ToolContext,
+        ToolAcquisitionStrategy,
     };
     use serde_json::json;
     use std::fs;
@@ -190,23 +190,23 @@ mod tests {
         let result = registry
             .invoke(
                 "echo",
-                ToolContext {
+                EngineContext {
                     session_id: opend_protocol::SessionId::from("s1"),
                     project_root: project.path().display().to_string(),
                 },
                 json!({"value": 1}),
             )
             .await;
-        assert!(result.success);
-        assert_eq!(result.output, "ok");
+        assert!(result.is_success());
+        assert_eq!(result.output_text(), "ok");
     }
 
     #[test]
     fn reuse_analyzer_prefers_direct_reuse() {
-        let tools = vec![opend_protocol::ToolDefinition {
+        let tools = vec![opend_protocol::EngineActionDefinition {
             name: "read_file".to_owned(),
             description: "Read a file from the workspace".to_owned(),
-            parameters_schema: json!({"type": "object"}),
+            input_schema: json!({"type": "object"}),
             permission_level: opend_protocol::PermissionLevel::Read,
         }];
         let candidates =
@@ -233,10 +233,10 @@ mod tests {
 
     #[test]
     fn capability_gap_analyzer_reuses_existing_tools() {
-        let tools = vec![opend_protocol::ToolDefinition {
+        let tools = vec![opend_protocol::EngineActionDefinition {
             name: "web_fetch".to_owned(),
             description: "Fetch a web page".to_owned(),
-            parameters_schema: json!({"type": "object"}),
+            input_schema: json!({"type": "object"}),
             permission_level: opend_protocol::PermissionLevel::Read,
         }];
         let candidates = ToolDiscoveryEngine::new(tools.clone(), Vec::new(), Vec::new())

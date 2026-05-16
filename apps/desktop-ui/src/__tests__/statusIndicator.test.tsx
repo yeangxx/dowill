@@ -67,7 +67,7 @@ describe("StatusIndicator", () => {
     render(
       <StatusIndicator
         activityView={view([
-          item("tool_result", "progress", ""),
+          item("engine_call_finished", "progress", ""),
         ])}
       />,
     );
@@ -81,7 +81,7 @@ describe("StatusIndicator", () => {
         activityView={view(
           [item("activity-inspected", "progress", "57 actions")],
           {
-            ...item("tool_call_start", "progress", "57 actions"),
+            ...item("engine_call_started", "progress", "57 actions"),
             title: "Inspecting project",
             status: "running",
           },

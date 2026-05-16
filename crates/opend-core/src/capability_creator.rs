@@ -4,7 +4,7 @@ use crate::{
     CapabilityRuntimeConfig, CapabilityRuntimeMode, CapabilityStatus, CapabilityTrustLevel,
     CapabilityType, FileCapabilityRegistry, LoadedCapability, PrimaryGoal, TaskCompilation,
 };
-use opend_protocol::{PermissionLevel, ToolDefinition};
+use opend_protocol::{EngineActionDefinition, PermissionLevel};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -82,7 +82,7 @@ pub struct SkillDraft {
 pub struct SkillCreationInput<'a> {
     pub user_request: &'a str,
     pub task: &'a TaskCompilation,
-    pub available_tools: &'a [ToolDefinition],
+    pub available_tools: &'a [EngineActionDefinition],
     pub registry: &'a FileCapabilityRegistry,
     pub constraints: RuntimeConstraints,
     pub generated_skills_this_run: u32,
@@ -123,7 +123,7 @@ pub struct AgentDraft {
 pub struct AgentCreationInput<'a> {
     pub user_request: &'a str,
     pub task: &'a TaskCompilation,
-    pub available_tools: &'a [ToolDefinition],
+    pub available_tools: &'a [EngineActionDefinition],
     pub registry: &'a FileCapabilityRegistry,
     pub constraints: RuntimeConstraints,
     pub generated_agents_this_run: u32,
@@ -316,11 +316,11 @@ pub fn skill_descriptor(capability: &LoadedCapability) -> String {
     )
 }
 
-pub fn tool_names(tools: &[ToolDefinition]) -> BTreeSet<String> {
+pub fn tool_names(tools: &[EngineActionDefinition]) -> BTreeSet<String> {
     tools.iter().map(|tool| tool.name.clone()).collect()
 }
 
-fn read_tools(tools: &[ToolDefinition]) -> Vec<String> {
+fn read_tools(tools: &[EngineActionDefinition]) -> Vec<String> {
     tools
         .iter()
         .filter(|tool| tool.permission_level == PermissionLevel::Read)
@@ -328,7 +328,7 @@ fn read_tools(tools: &[ToolDefinition]) -> Vec<String> {
         .collect()
 }
 
-fn unavailable_mutating_tools(tools: &[ToolDefinition]) -> Vec<String> {
+fn unavailable_mutating_tools(tools: &[EngineActionDefinition]) -> Vec<String> {
     tools
         .iter()
         .filter(|tool| tool.permission_level != PermissionLevel::Read)
@@ -398,11 +398,11 @@ mod tests {
     use opend_protocol::PermissionLevel;
     use serde_json::json;
 
-    fn tool(name: &str, permission_level: PermissionLevel) -> ToolDefinition {
-        ToolDefinition {
+    fn tool(name: &str, permission_level: PermissionLevel) -> EngineActionDefinition {
+        EngineActionDefinition {
             name: name.to_owned(),
             description: String::new(),
-            parameters_schema: json!({"type": "object"}),
+            input_schema: json!({"type": "object"}),
             permission_level,
         }
     }
@@ -445,9 +445,9 @@ mod tests {
 
     #[test]
     fn skill_creator_rejects_non_extend_task() {
-        let task = compile_task("修 bug");
+        let task = compile_task("unicode task");
         let error = create_skill_draft(SkillCreationInput {
-            user_request: "修 bug",
+            user_request: "unicode task",
             task: &task,
             available_tools: &[],
             registry: &empty_registry(),

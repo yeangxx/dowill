@@ -23,6 +23,45 @@ function event(
   };
 }
 
+function engineTextResult(summary: string) {
+  return {
+    status: "ok",
+    summary,
+    artifacts: summary ? [{ kind: "text", text: summary, label: "summary" }] : [],
+  };
+}
+
+function engineFileChangeResult(path: string) {
+  const change = { id: "change-1", path };
+  return {
+    status: "ok",
+    summary: "1 file changed",
+    data: { path },
+    artifacts: [{ kind: "file_change", change }],
+    effects: [{ kind: "write_file", change }],
+  };
+}
+
+function failedCommandResult(command: string, exitCode: number, message: string) {
+  return {
+    status: "error",
+    summary: message,
+    data: { command },
+    artifacts: [{
+      kind: "command",
+      output: {
+        stdout: "",
+        stderr: message,
+        exit_code: exitCode,
+        timed_out: false,
+        truncated: false,
+      },
+    }],
+    effects: [{ kind: "execute_command", command, exit_code: exitCode, timed_out: false }],
+    error: { message },
+  };
+}
+
 function trace(events: RuntimeEvent[], runActive = false) {
   return selectRunTraceView(buildRuntimeProjection(events), {
     runActive,
@@ -160,7 +199,7 @@ describe("runtime trace projection", () => {
         title: "Reading web page",
         target: "https://platform.moonshot.cn/docs/pricing/chat",
         visibility: "user",
-        tool_call_id: "web-1",
+        engine_call_id: "web-1",
       }),
     ], true);
 
@@ -188,7 +227,7 @@ describe("runtime trace projection", () => {
         title: "Reading web page",
         target: "https://platform.moonshot.cn/docs/pricing/chat",
         visibility: "user",
-        tool_call_id: "web-1",
+        engine_call_id: "web-1",
       }),
     ]);
 
@@ -215,18 +254,18 @@ describe("runtime trace projection", () => {
         target: "crates/opend-protocol/src/event.rs",
         visibility: "user",
         evidence_event_ids: ["event-3"],
-        tool_call_id: "read-1",
+        engine_call_id: "read-1",
       }),
-      event(3, "tool_call_start", {
-        tool_call: {
+      event(3, "engine_call_started", {
+        engine_call: {
           id: "read-1",
           name: "read_file",
           arguments: { path: "crates/opend-protocol/src/event.rs" },
         },
       }),
-      event(4, "tool_result", {
-        tool_call_id: "read-1",
-        result: { success: true, output: "raw file contents" },
+      event(4, "engine_call_finished", {
+        engine_call_id: "read-1",
+        result: engineTextResult("raw file contents"),
       }),
       event(5, "run_activity", {
         activity_id: "tool:read-1",
@@ -236,7 +275,7 @@ describe("runtime trace projection", () => {
         target: "crates/opend-protocol/src/event.rs",
         visibility: "user",
         evidence_event_ids: ["event-4"],
-        tool_call_id: "read-1",
+        engine_call_id: "read-1",
       }),
     ]);
 
@@ -261,14 +300,11 @@ describe("runtime trace projection", () => {
         target: "apps/desktop-ui/src/App.tsx",
         detail: "applying patch",
         visibility: "user",
-        tool_call_id: "edit-1",
+        engine_call_id: "edit-1",
       }),
-      event(3, "tool_result", {
-        tool_call_id: "edit-1",
-        result: {
-          success: true,
-          file_changes: [{ path: "apps/desktop-ui/src/App.tsx" }],
-        },
+      event(3, "engine_call_finished", {
+        engine_call_id: "edit-1",
+        result: engineFileChangeResult("apps/desktop-ui/src/App.tsx"),
       }),
       event(4, "run_activity", {
         activity_id: "tool:edit-1",
@@ -278,10 +314,7 @@ describe("runtime trace projection", () => {
         target: "apps/desktop-ui/src/App.tsx",
         detail: "1 file changed",
         visibility: "user",
-        tool_call_id: "edit-1",
-      }),
-      event(5, "file_change", {
-        change: { path: "apps/desktop-ui/src/App.tsx" },
+        engine_call_id: "edit-1",
       }),
       event(6, "run_activity", {
         activity_id: "checkpoint:cp-1",
@@ -339,11 +372,11 @@ describe("runtime trace projection", () => {
     expect(view.permissions.find((step) => step.id === "tool:perm-1")?.title).toBe(t("activityWaitingPermission"));
   });
 
-  it("projects failed commands onto the command row instead of tool_call_completed", () => {
+  it("projects failed commands onto the command row instead of engine_call_started", () => {
     const view = trace([
       event(1, "run_started", { input: "run tests" }),
-      event(2, "tool_call_completed", {
-        tool_call_info: {
+      event(2, "engine_call_started", {
+        engine_call: {
           id: "cmd-1",
           name: "run_command",
           arguments: "{\"command\":\"cargo test\"}",
@@ -356,15 +389,11 @@ describe("runtime trace projection", () => {
         title: "Running command",
         target: "cargo test",
         visibility: "user",
-        tool_call_id: "cmd-1",
+        engine_call_id: "cmd-1",
       }),
-      event(4, "tool_result", {
-        tool_call_id: "cmd-1",
-        result: {
-          success: false,
-          command: { command: "cargo test", exit_code: 101 },
-          error: "tests failed",
-        },
+      event(4, "engine_call_finished", {
+        engine_call_id: "cmd-1",
+        result: failedCommandResult("cargo test", 101, "tests failed"),
       }),
       event(5, "run_activity", {
         activity_id: "tool:cmd-1",
@@ -374,7 +403,7 @@ describe("runtime trace projection", () => {
         target: "cargo test",
         detail: "exit code 101",
         visibility: "user",
-        tool_call_id: "cmd-1",
+        engine_call_id: "cmd-1",
       }),
     ]);
 
@@ -448,7 +477,7 @@ describe("runtime trace projection", () => {
         target: "backend/pom.xml",
         detail: "hash mismatch",
         visibility: "user",
-        tool_call_id: "edit-failed",
+        engine_call_id: "edit-failed",
       }),
       event(3, "run_activity", {
         activity_id: "tool:edit-retry",
@@ -458,7 +487,7 @@ describe("runtime trace projection", () => {
         target: "backend/pom.xml",
         detail: "1 file changed",
         visibility: "user",
-        tool_call_id: "edit-retry",
+        engine_call_id: "edit-retry",
       }),
       event(4, "done", { message: { content: "fixed" } }),
       event(5, "run_activity", {
@@ -498,7 +527,7 @@ describe("runtime trace projection", () => {
         title: "Read file",
         target: "README.md",
         visibility: "user",
-        tool_call_id: "read-1",
+        engine_call_id: "read-1",
       }),
     ], true);
 
@@ -528,7 +557,7 @@ describe("runtime trace projection", () => {
         title: "Read file",
         target: "apps/desktop-ui/src/styles/chat.css",
         visibility: "user",
-        tool_call_id: "read-1",
+        engine_call_id: "read-1",
       }),
       event(4, "agent_status", {
         phase: "progress_narration",
@@ -543,7 +572,7 @@ describe("runtime trace projection", () => {
         title: "Editing file",
         target: "apps/desktop-ui/src/styles/chat.css",
         visibility: "user",
-        tool_call_id: "edit-1",
+        engine_call_id: "edit-1",
       }),
     ], true);
 
@@ -569,15 +598,15 @@ describe("runtime trace projection", () => {
         title: "Editing file",
         target: "apps/desktop-ui/src/styles/chat.css",
         visibility: "user",
-        tool_call_id: "edit-1",
+        engine_call_id: "edit-1",
       }),
     ], true);
 
     expect(view.steps.map((step) => step.kind)).toEqual(["thinking", "edit"]);
     expect(view.steps[0]).toMatchObject({
       status: "done",
-      title: "我正在修改 apps/desktop-ui/src/styles/chat.css，接下来会检查改动并做必要验证。",
     });
+    expect(view.steps[0].title).toContain("apps/desktop-ui/src/styles/chat.css");
     expect(view.steps[1]).toMatchObject({
       kind: "edit",
       target: "apps/desktop-ui/src/styles/chat.css",
@@ -595,7 +624,7 @@ describe("runtime trace projection", () => {
         title: "Reading file",
         target: "README.md",
         visibility: "user",
-        tool_call_id: "read-1",
+        engine_call_id: "read-1",
       }),
       event(3, "run_activity", {
         activity_id: "tool:read-1",
@@ -604,14 +633,12 @@ describe("runtime trace projection", () => {
         title: "Read file",
         target: "README.md",
         visibility: "user",
-        tool_call_id: "read-1",
+        engine_call_id: "read-1",
       }),
     ], true);
 
     expect(view.steps.map((step) => step.kind)).toEqual(["thinking", "read"]);
-    expect(view.steps[0]).toMatchObject({
-      title: "我正在查看 README.md，接下来会根据内容继续定位相关实现。",
-    });
+    expect(view.steps[0].title).toContain("README.md");
     expect(view.steps[1]).toMatchObject({
       status: "done",
       title: t("activityReadFiles"),

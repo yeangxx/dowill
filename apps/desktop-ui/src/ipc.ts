@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import type {
+  ArtifactRead,
   AuthorizationLevel,
   AttachmentInput,
   CapabilityInspection,
@@ -137,6 +138,15 @@ export const api = {
   readFile: (path: string, sessionId?: string) =>
     invokeTauri<FileContent>("read_file", {
       input: { path, session_id: sessionId },
+    }),
+  readArtifact: (
+    uri: string,
+    sessionId?: string,
+    offset = 0,
+    limit = 64 * 1024,
+  ) =>
+    invokeTauri<ArtifactRead>("read_artifact", {
+      input: { uri, session_id: sessionId, offset, limit },
     }),
   previewMutation: (request: MutationApplyRequest, sessionId?: string) =>
     invokeTauri<MutationPreview>("preview_mutation", {

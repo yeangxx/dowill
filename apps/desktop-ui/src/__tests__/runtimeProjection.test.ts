@@ -23,6 +23,31 @@ function event(
   };
 }
 
+function failedCommandResult(command: string, exitCode: number, message: string) {
+  return {
+    status: "error",
+    summary: message,
+    data: { command },
+    artifacts: [{
+      kind: "command",
+      output: {
+        stdout: "",
+        stderr: message,
+        exit_code: exitCode,
+        timed_out: false,
+        truncated: false,
+      },
+    }],
+    effects: [{
+      kind: "execute_command",
+      command,
+      exit_code: exitCode,
+      timed_out: false,
+    }],
+    error: { message },
+  };
+}
+
 describe("runtime projection selectors", () => {
   it("derives permission state from the replayed runtime projection", () => {
     const request = event(2, "permission_request", {
@@ -104,22 +129,16 @@ describe("runtime projection selectors", () => {
         decision: "allow",
         record: { reason: "Approved for this session" },
       }),
-      event(5, "tool_call_start", {
-        tool_call: {
+      event(5, "engine_call_started", {
+        engine_call: {
           id: "tool-1",
           name: "run_command",
           arguments: { command: "cargo test" },
         },
       }),
-      event(6, "tool_result", {
-        tool_call_id: "tool-1",
-        result: {
-          success: false,
-          command: "cargo test",
-          error: "test failed",
-          exit_code: 101,
-          duration_ms: 128,
-        },
+      event(6, "engine_call_finished", {
+        engine_call_id: "tool-1",
+        result: failedCommandResult("cargo test", 101, "test failed"),
       }),
       event(7, "error", {
         envelope: {
@@ -146,7 +165,7 @@ describe("runtime projection selectors", () => {
       stage: "loading_tools",
       durationMs: 15,
     });
-    expect(diagnostics.recentEvidence.map((item) => item.type)).toContain("tool_result");
+    expect(diagnostics.recentEvidence.map((item) => item.type)).toContain("engine_call_finished");
   });
 
   it("lets a later successful terminal event settle diagnostics after recovered errors", () => {

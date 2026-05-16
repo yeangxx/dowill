@@ -1,7 +1,6 @@
 //! Controlled multi-stage execution contract for code tasks.
 
-use crate::{PrimaryGoal, TaskCompilation, TaskTargetKind};
-use opend_protocol::{PermissionLevel, ToolDefinition, ToolResult};
+use opend_protocol::{EngineActionDefinition, EngineResult, PermissionLevel};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -189,11 +188,24 @@ pub struct StepRunnerTriggerDecision {
     pub reasons: Vec<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CodeTaskPrimaryGoal {
+    Modify,
+    Other,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CodeTaskTargetKind {
+    Code,
+    Other,
+}
+
 #[derive(Clone, Debug)]
-pub struct StepRunnerTriggerInput<'a> {
+pub struct CodeTaskTriggerInput<'a> {
     pub user_request: &'a str,
-    pub task: &'a TaskCompilation,
-    pub tools: &'a [ToolDefinition],
+    pub primary_goal: CodeTaskPrimaryGoal,
+    pub target_kind: CodeTaskTargetKind,
+    pub tools: &'a [EngineActionDefinition],
     pub execution_graph_triggered: bool,
 }
 
@@ -232,11 +244,11 @@ impl CodeRunState {
         &mut self,
         stage: CodeRunStage,
         tool_name: &str,
-        tool: Option<&ToolDefinition>,
-        result: &ToolResult,
+        tool: Option<&EngineActionDefinition>,
+        result: &EngineResult,
     ) {
-        if let Some(command) = &result.command {
-            let outcome = if result.success && command.exit_code.unwrap_or_default() == 0 {
+        if let Some(command) = result.command_output() {
+            let outcome = if result.is_success() && command.exit_code.unwrap_or_default() == 0 {
                 VerifyOutcome::Passed
             } else if command.timed_out {
                 VerifyOutcome::FailedWithBlocker
@@ -252,31 +264,31 @@ impl CodeRunState {
                 self.blockers.push(CodeBlocker {
                     code: "command_timeout".to_owned(),
                     message: result
-                        .error
-                        .clone()
-                        .unwrap_or_else(|| "verification command timed out".to_owned()),
+                        .error_message()
+                        .unwrap_or("verification command timed out")
+                        .to_owned(),
                     source_stage: stage,
                 });
             }
         }
 
-        if !result.success {
-            if result.command.is_none() {
-                if let Some(error) = &result.error {
+        if result.is_failure() {
+            if result.command_output().is_none() {
+                if let Some(error) = result.error_message() {
                     self.blockers.push(CodeBlocker {
                         code: "tool_failed".to_owned(),
-                        message: error.clone(),
+                        message: error.to_owned(),
                         source_stage: stage,
                     });
                 }
             } else if matches!(
-                result.command.as_ref().map(|command| command.timed_out),
+                result.command_output().map(|command| command.timed_out),
                 Some(true)
-            ) && result.error.is_some()
+            ) && result.error_message().is_some()
             {
                 self.blockers.push(CodeBlocker {
                     code: "tool_failed".to_owned(),
-                    message: result.error.clone().unwrap_or_default(),
+                    message: result.error_message().unwrap_or_default().to_owned(),
                     source_stage: stage,
                 });
             }
@@ -299,7 +311,7 @@ impl CodeRunState {
             source_stage: stage,
         });
 
-        for change in &result.file_changes {
+        for change in result.file_changes() {
             self.file_changes.push(CodeFileChangeRecord {
                 path: change.path.clone(),
                 change_id: change.id.as_str().to_owned(),
@@ -360,8 +372,8 @@ pub fn can_code_stage_transition(from: CodeRunStage, to: CodeRunStage) -> bool {
     )
 }
 
-pub fn trigger_code_step_runner(input: StepRunnerTriggerInput<'_>) -> StepRunnerTriggerDecision {
-    if input.execution_graph_triggered || input.task.primary_goal != PrimaryGoal::Modify {
+pub fn trigger_code_task_runner(input: CodeTaskTriggerInput<'_>) -> StepRunnerTriggerDecision {
+    if input.execution_graph_triggered || input.primary_goal != CodeTaskPrimaryGoal::Modify {
         return StepRunnerTriggerDecision {
             should_enter: false,
             reasons: Vec::new(),
@@ -370,7 +382,7 @@ pub fn trigger_code_step_runner(input: StepRunnerTriggerInput<'_>) -> StepRunner
 
     let text = normalize(input.user_request);
     let mut reasons = Vec::new();
-    if input.task.target.kind == TaskTargetKind::Code {
+    if input.target_kind == CodeTaskTargetKind::Code {
         reasons.push("code_target".to_owned());
     }
     if mentions_real_file(&text) {
@@ -686,9 +698,9 @@ fn asks_for_verification(text: &str) -> bool {
             "clippy",
             "typecheck",
             "run checks",
-            "跑测试",
+            "run tests",
             "验证",
-            "检查",
+            "check",
         ],
     )
 }
@@ -707,7 +719,7 @@ fn asks_for_cross_file_work(text: &str) -> bool {
             "trace",
             "很多文件",
             "多个文件",
-            "跨文件",
+            "cross file",
             "搜索",
             "定位",
             "链路",
@@ -748,12 +760,12 @@ fn asks_for_execution_not_discussion(text: &str) -> bool {
             "不要只给方案",
             "修改",
             "实现",
-            "开发",
+            "develop",
         ],
     )
 }
 
-fn has_command_tools(tools: &[ToolDefinition]) -> bool {
+fn has_command_tools(tools: &[EngineActionDefinition]) -> bool {
     tools
         .iter()
         .any(|tool| tool.name.contains("run") || tool.name.contains("command"))
@@ -779,21 +791,21 @@ mod tests {
     use opend_protocol::{ChangeId, CommandOutput, FileChange};
     use serde_json::json;
 
-    fn tool(name: &str, permission_level: PermissionLevel) -> ToolDefinition {
-        ToolDefinition {
+    fn tool(name: &str, permission_level: PermissionLevel) -> EngineActionDefinition {
+        EngineActionDefinition {
             name: name.to_owned(),
             description: String::new(),
-            parameters_schema: json!({"type": "object"}),
+            input_schema: json!({"type": "object"}),
             permission_level,
         }
     }
 
     #[test]
     fn code_step_runner_triggers_for_code_modify_shape() {
-        let task = crate::compile_task("修复 apps/desktop-ui/src/App.tsx 的 bug 并跑测试");
-        let decision = trigger_code_step_runner(StepRunnerTriggerInput {
-            user_request: "修复 apps/desktop-ui/src/App.tsx 的 bug 并跑测试",
-            task: &task,
+        let decision = trigger_code_task_runner(CodeTaskTriggerInput {
+            user_request: "modify src/main.rs and run cargo test",
+            primary_goal: CodeTaskPrimaryGoal::Modify,
+            target_kind: CodeTaskTargetKind::Code,
             tools: &[tool("run_command", PermissionLevel::Execute)],
             execution_graph_triggered: false,
         });
@@ -809,20 +821,19 @@ mod tests {
 
     #[test]
     fn code_step_runner_does_not_trigger_for_answer_or_artifact() {
-        let answer = crate::compile_task("解释 Capability Map 是什么");
-        let answer_decision = trigger_code_step_runner(StepRunnerTriggerInput {
-            user_request: "解释 Capability Map 是什么",
-            task: &answer,
+        let answer_decision = trigger_code_task_runner(CodeTaskTriggerInput {
+            user_request: "explain Capability Map",
+            primary_goal: CodeTaskPrimaryGoal::Other,
+            target_kind: CodeTaskTargetKind::Other,
             tools: &[],
             execution_graph_triggered: false,
         });
         assert!(!answer_decision.should_enter);
 
-        let mut artifact = crate::compile_task("我需要一个 PDF 产物");
-        artifact.primary_goal = PrimaryGoal::Extend;
-        let artifact_decision = trigger_code_step_runner(StepRunnerTriggerInput {
-            user_request: "我需要一个 PDF 产物",
-            task: &artifact,
+        let artifact_decision = trigger_code_task_runner(CodeTaskTriggerInput {
+            user_request: "I need a PDF artifact",
+            primary_goal: CodeTaskPrimaryGoal::Other,
+            target_kind: CodeTaskTargetKind::Other,
             tools: &[],
             execution_graph_triggered: true,
         });
@@ -831,12 +842,10 @@ mod tests {
 
     #[test]
     fn complexity_alone_does_not_trigger_without_code_shape() {
-        let mut task = crate::compile_task("任务很复杂 文件很多 需要搜索很多位置");
-        task.primary_goal = PrimaryGoal::Answer;
-        task.target.kind = TaskTargetKind::Project;
-        let decision = trigger_code_step_runner(StepRunnerTriggerInput {
-            user_request: "任务很复杂 文件很多 需要搜索很多位置",
-            task: &task,
+        let decision = trigger_code_task_runner(CodeTaskTriggerInput {
+            user_request: "complex task with many files and many locations to search",
+            primary_goal: CodeTaskPrimaryGoal::Other,
+            target_kind: CodeTaskTargetKind::Other,
             tools: &[tool("run_command", PermissionLevel::Execute)],
             execution_graph_triggered: false,
         });
@@ -935,26 +944,26 @@ mod tests {
     #[test]
     fn records_file_change_and_verification_evidence_from_tools() {
         let mut state = CodeRunState::new("run-1", "fix bug");
-        let result = ToolResult {
-            success: true,
-            output: String::new(),
-            error: None,
-            metadata: json!({}),
-            command: Some(CommandOutput {
+        let result = EngineResult::ok("")
+            .with_data(json!({}))
+            .with_command(CommandOutput {
                 stdout: "ok".to_owned(),
                 stderr: String::new(),
+                stdout_ref: None,
+                stderr_ref: None,
                 exit_code: Some(0),
                 timed_out: false,
                 truncated: false,
-            }),
-            file_changes: vec![FileChange {
+            })
+            .with_file_change(FileChange {
                 id: ChangeId::from("change-1"),
                 path: "src/main.rs".to_owned(),
                 before_hash: None,
                 after_hash: None,
                 diff: None,
-            }],
-        };
+                diff_ref: None,
+                diff_truncated: false,
+            });
 
         state.record_tool_result(
             CodeRunStage::Edit,

@@ -1,7 +1,7 @@
 //! Runtime tool exposure policy for the su1 execution contract.
 
 use crate::{CapabilityMap, PrimaryGoal, TaskCompilation};
-use opend_protocol::ToolDefinition;
+use opend_protocol::EngineActionDefinition;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HiddenToolReason {
@@ -17,13 +17,13 @@ pub struct HiddenTool {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct ToolExposure {
-    pub tools: Vec<ToolDefinition>,
+    pub tools: Vec<EngineActionDefinition>,
     pub hidden_tools: Vec<HiddenTool>,
 }
 
 #[derive(Clone, Copy, Debug)]
 pub struct ToolExposureInput<'a> {
-    pub tools: &'a [ToolDefinition],
+    pub tools: &'a [EngineActionDefinition],
     pub task: &'a TaskCompilation,
     pub capability_map: &'a CapabilityMap,
 }
@@ -92,14 +92,14 @@ mod tests {
     use crate::{
         build_capability_map, compile_task, CapabilityMapInput, DynamicToolPolicyInput, PrimaryGoal,
     };
-    use opend_protocol::{PermissionLevel, ToolDefinition};
+    use opend_protocol::{EngineActionDefinition, PermissionLevel};
     use serde_json::json;
 
-    fn tool(name: &str, permission_level: PermissionLevel) -> ToolDefinition {
-        ToolDefinition {
+    fn tool(name: &str, permission_level: PermissionLevel) -> EngineActionDefinition {
+        EngineActionDefinition {
             name: name.to_owned(),
             description: String::new(),
-            parameters_schema: json!({"type": "object"}),
+            input_schema: json!({"type": "object"}),
             permission_level,
         }
     }

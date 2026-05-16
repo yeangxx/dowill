@@ -3,6 +3,13 @@
 use crate::{
     CapabilityRuntimeMode, FileCapabilityRegistry, PrimaryGoal, TaskCompilation, ToolRegistry,
 };
+use opend_decision_engine::{
+    CompletionEvidence, DecisionEngine, DecisionInput, DynamicToolPolicyInput,
+};
+use opend_orchestration_engine::{
+    OrchestrationEngine, OrchestrationInput, OrchestrationMode, OrchestrationRuntimeConfig,
+    OrchestrationRuntimeMode,
+};
 use opend_protocol::PermissionLevel;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -103,6 +110,52 @@ fn build_execution_plan(
     tools: &dyn ToolRegistry,
 ) -> OrchestrationDecision {
     let available_tools = tools.list_tools();
+    let dynamic_policy = DynamicToolPolicyInput::default();
+    let synthetic_request = format!("{} {}", task.target.description, task.done_when.description);
+    let engine_descriptors = tools.engine_descriptors();
+    let registered_tools = tools.registered_tools();
+    let runtime_decision = DecisionEngine::new().decide_runtime(DecisionInput {
+        user_request: &synthetic_request,
+        task,
+        tools: &available_tools,
+        engine_descriptors: &engine_descriptors,
+        registered_tools: &registered_tools,
+        dynamic_policy: &dynamic_policy,
+        project_root: None,
+        intent: None,
+        evidence: &CompletionEvidence::default(),
+    });
+    let plan = OrchestrationEngine::new().plan(OrchestrationInput {
+        user_request: &synthetic_request,
+        task,
+        runtime_decision: &runtime_decision,
+        tools: &available_tools,
+        engine_descriptors: &engine_descriptors,
+        registered_tools: &registered_tools,
+        dynamic_policy: &dynamic_policy,
+        runtime_config: OrchestrationRuntimeConfig {
+            enabled: true,
+            runtime_mode: OrchestrationRuntimeMode::Orchestrate,
+            budgets: opend_orchestration_engine::OrchestrationBudgets::default(),
+        },
+    });
+    if plan.mode == OrchestrationMode::MultiWorker {
+        return OrchestrationDecision::Plan(adapt_orchestration_plan(
+            task,
+            registry,
+            available_tools,
+            plan,
+        ));
+    }
+
+    legacy_execution_plan(task, registry, available_tools)
+}
+
+fn legacy_execution_plan(
+    task: &TaskCompilation,
+    registry: &FileCapabilityRegistry,
+    available_tools: Vec<opend_protocol::EngineActionDefinition>,
+) -> OrchestrationDecision {
     let tool_names = available_tools
         .iter()
         .map(|tool| tool.name.clone())
@@ -167,6 +220,77 @@ fn build_execution_plan(
     })
 }
 
+fn adapt_orchestration_plan(
+    task: &TaskCompilation,
+    registry: &FileCapabilityRegistry,
+    available_tools: Vec<opend_protocol::EngineActionDefinition>,
+    plan: opend_orchestration_engine::OrchestrationPlan,
+) -> ExecutionPlan {
+    let tool_names = available_tools
+        .iter()
+        .map(|tool| tool.name.clone())
+        .collect::<BTreeSet<_>>();
+    let selected = registry
+        .active_candidates()
+        .into_iter()
+        .filter(|capability| {
+            capability
+                .manifest
+                .permissions
+                .tools
+                .iter()
+                .all(|tool| tool_names.contains(tool))
+        })
+        .map(|capability| capability.manifest.id.clone())
+        .collect::<Vec<_>>();
+    let allowed_tools = plan
+        .workers
+        .iter()
+        .flat_map(|worker| worker.allowed_tools.iter().cloned())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>();
+    let forbidden_tools = plan
+        .workers
+        .iter()
+        .flat_map(|worker| worker.forbidden_tools.iter().cloned())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>();
+    let steps =
+        plan.nodes
+            .iter()
+            .enumerate()
+            .map(|(index, node)| {
+                let worker = node.worker_id.as_deref().and_then(|worker_id| {
+                    plan.workers.iter().find(|worker| worker.id == worker_id)
+                });
+                ExecutionStep {
+                    id: (index + 1) as u32,
+                    title: worker
+                        .map(|worker| worker.title.clone())
+                        .unwrap_or_else(|| format!("{:?}", node.kind)),
+                    tool_name: worker.and_then(|worker| worker.allowed_tools.first().cloned()),
+                    permission_level: worker
+                        .and_then(|worker| worker.allowed_tools.first())
+                        .and_then(|name| available_tools.iter().find(|tool| tool.name == *name))
+                        .map(|tool| tool.permission_level.clone()),
+                }
+            })
+            .collect();
+    ExecutionPlan {
+        plan_id: plan.plan_id,
+        primary_goal: primary_goal_name(task.primary_goal).to_owned(),
+        selected_capabilities: selected,
+        steps,
+        allowed_tools,
+        forbidden_tools,
+        done_when: task.done_when.description.clone(),
+        fallback: "fall back to the existing AgentRuntime loop if orchestration cannot proceed"
+            .to_owned(),
+    }
+}
+
 fn primary_goal_name(goal: PrimaryGoal) -> &'static str {
     match goal {
         PrimaryGoal::Modify => "modify",
@@ -181,28 +305,28 @@ mod tests {
     use super::*;
     use crate::{compile_task, ToolRegistry};
     use async_trait::async_trait;
-    use opend_protocol::{ToolCall, ToolContext, ToolDefinition, ToolResult};
+    use opend_protocol::{EngineActionDefinition, EngineCall, EngineContext, EngineResult};
     use serde_json::json;
     use tempfile::tempdir;
 
-    struct TestTools(Vec<ToolDefinition>);
+    struct TestTools(Vec<EngineActionDefinition>);
 
     #[async_trait]
     impl ToolRegistry for TestTools {
-        fn list_tools(&self) -> Vec<ToolDefinition> {
+        fn list_tools(&self) -> Vec<EngineActionDefinition> {
             self.0.clone()
         }
 
-        async fn execute(&self, _ctx: ToolContext, _call: ToolCall) -> ToolResult {
-            ToolResult::ok("ok")
+        async fn execute(&self, _ctx: EngineContext, _call: EngineCall) -> EngineResult {
+            EngineResult::ok("ok")
         }
     }
 
-    fn tool(name: &str, permission_level: PermissionLevel) -> ToolDefinition {
-        ToolDefinition {
+    fn tool(name: &str, permission_level: PermissionLevel) -> EngineActionDefinition {
+        EngineActionDefinition {
             name: name.to_owned(),
             description: String::new(),
-            parameters_schema: json!({"type": "object"}),
+            input_schema: json!({"type": "object"}),
             permission_level,
         }
     }

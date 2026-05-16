@@ -24,6 +24,10 @@ import {
   mergeAssistantTurns,
 } from "./runView";
 import {
+  engineResultHasFileChange,
+  normalizeRuntimeEvent,
+} from "./runtimeEventV2";
+import {
   buildRuntimeProjection,
   selectPendingPermission,
   selectPermissionReview,
@@ -459,6 +463,23 @@ const PROVIDER_SETTINGS_TIMEOUT_MS = 8_000;
 const GIT_STATUS_TIMEOUT_MS = 8_000;
 const ACTION_TIMEOUT_MS = 20_000;
 const RUN_CONFIRMATION_RECONCILE_MS = 1_500;
+const STOP_CURRENT_SESSION_KEY = "__current__";
+
+interface SnapshotRefreshOptions {
+  reportError?: boolean;
+  messagePrefix?: string;
+}
+
+interface SnapshotRefreshQueue {
+  inFlight?: Promise<SessionSnapshot | undefined>;
+  trailing: boolean;
+  nextOptions?: SnapshotRefreshOptions;
+}
+
+interface RuntimeRefreshQueue {
+  inFlight?: Promise<void>;
+  trailing: boolean;
+}
 
 async function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
   let id: number | undefined;
@@ -582,6 +603,9 @@ export function useWorkbenchController({
   const stateRef = useRef(state);
   const pendingLegacyEventsRef = useRef<RuntimeEvent[]>([]);
   const runConfirmationTimersRef = useRef<Record<string, number>>({});
+  const stoppingSessionsRef = useRef<Set<string>>(new Set());
+  const snapshotRefreshesRef = useRef<Record<string, SnapshotRefreshQueue>>({});
+  const runtimeRefreshesRef = useRef<Record<string, RuntimeRefreshQueue>>({});
   const composerRef = useRef<HTMLTextAreaElement>(null);
   const chatScrollRef = useRef<HTMLDivElement>(null);
   const chatStickToBottomRef = useRef(true);
@@ -1058,6 +1082,7 @@ export function useWorkbenchController({
   ]);
 
   async function handleRuntimeEvent(event: RuntimeEvent) {
+    event = normalizeRuntimeEvent(event);
     const currentSessionId =
       stateRef.current.selectedSessionId ?? stateRef.current.app?.current_session_id;
     const eventSessionId = event.session_id?.trim();
@@ -1101,6 +1126,7 @@ export function useWorkbenchController({
       event: eventSessionId ? event : { ...event, session_id: targetSessionId },
     });
     if (event.type === "run_started") {
+      stoppingSessionsRef.current.delete(targetSessionId ?? STOP_CURRENT_SESSION_KEY);
       setSubmittingMessage(false);
       dispatch({ type: "set_run_active", sessionId: targetSessionId, active: true });
       await refreshRuntimeState(targetSessionId);
@@ -1108,18 +1134,7 @@ export function useWorkbenchController({
     if (event.type === "permission_request") {
       setSubmittingMessage(false);
     }
-    if (
-      [
-        "assistant_message_completed",
-        "tool_result",
-        "usage_updated",
-        "checkpoint_created",
-        "file_change",
-      ].includes(event.type)
-    ) {
-      await refreshSnapshot(targetSessionId);
-    }
-    if (event.type === "file_change") {
+    if (event.type === "engine_call_finished" && engineResultHasFileChange(event)) {
       const workspace =
         (targetSessionId &&
           stateRef.current.sessionWorkspaces[targetSessionId]) ||
@@ -1192,22 +1207,66 @@ export function useWorkbenchController({
     if (!sessionId) return;
     snapshotRequestSeq.current[sessionId] =
       (snapshotRequestSeq.current[sessionId] ?? 0) + 1;
+    const queue = snapshotRefreshesRef.current[sessionId];
+    if (queue?.inFlight) {
+      queue.trailing = true;
+    }
   }
 
   async function refreshSnapshot(
     sessionId = selectedSessionId,
-    options?: {
-    reportError?: boolean;
-    messagePrefix?: string;
-  }): Promise<SessionSnapshot | undefined> {
+    options?: SnapshotRefreshOptions,
+  ): Promise<SessionSnapshot | undefined> {
     if (!sessionId) {
       return undefined;
     }
+    const existing = snapshotRefreshesRef.current[sessionId];
+    if (existing?.inFlight) {
+      existing.trailing = true;
+      existing.nextOptions = mergeSnapshotRefreshOptions(
+        existing.nextOptions,
+        options,
+      );
+      return existing.inFlight;
+    }
+    const queue: SnapshotRefreshQueue = {
+      trailing: false,
+      nextOptions: options,
+    };
+    snapshotRefreshesRef.current[sessionId] = queue;
+    const promise = runSnapshotRefreshQueue(sessionId, queue)
+      .finally(() => {
+        if (snapshotRefreshesRef.current[sessionId] === queue) {
+          delete snapshotRefreshesRef.current[sessionId];
+        }
+      });
+    queue.inFlight = promise;
+    return promise;
+  }
+
+  async function runSnapshotRefreshQueue(
+    sessionId: string,
+    queue: SnapshotRefreshQueue,
+  ): Promise<SessionSnapshot | undefined> {
+    let snapshot: SessionSnapshot | undefined;
+    do {
+      const options = queue.nextOptions;
+      queue.nextOptions = undefined;
+      queue.trailing = false;
+      snapshot = await refreshSnapshotOnce(sessionId, options);
+    } while (queue.trailing);
+    return snapshot;
+  }
+
+  async function refreshSnapshotOnce(
+    sessionId: string,
+    options?: SnapshotRefreshOptions,
+  ): Promise<SessionSnapshot | undefined> {
     const requestId = (snapshotRequestSeq.current[sessionId] ?? 0) + 1;
     snapshotRequestSeq.current[sessionId] = requestId;
     try {
       const snapshot = await withTimeout(
-        api.getSessionHistory(sessionId, undefined, true),
+        api.getSessionSnapshot(sessionId),
         SNAPSHOT_TIMEOUT_MS,
       );
       if (snapshotRequestSeq.current[sessionId] !== requestId) {
@@ -1235,7 +1294,47 @@ export function useWorkbenchController({
     }
   }
 
+  function mergeSnapshotRefreshOptions(
+    current?: SnapshotRefreshOptions,
+    next?: SnapshotRefreshOptions,
+  ): SnapshotRefreshOptions | undefined {
+    if (!next) return current;
+    return {
+      reportError: Boolean(current?.reportError || next.reportError),
+      messagePrefix: next.messagePrefix ?? current?.messagePrefix,
+    };
+  }
+
   async function refreshRuntimeState(sessionId = selectedSessionId) {
+    const key = sessionId ?? STOP_CURRENT_SESSION_KEY;
+    const existing = runtimeRefreshesRef.current[key];
+    if (existing?.inFlight) {
+      existing.trailing = true;
+      return existing.inFlight;
+    }
+    const queue: RuntimeRefreshQueue = { trailing: false };
+    runtimeRefreshesRef.current[key] = queue;
+    const promise = runRuntimeRefreshQueue(sessionId, queue)
+      .finally(() => {
+        if (runtimeRefreshesRef.current[key] === queue) {
+          delete runtimeRefreshesRef.current[key];
+        }
+      });
+    queue.inFlight = promise;
+    return promise;
+  }
+
+  async function runRuntimeRefreshQueue(
+    sessionId: string | undefined,
+    queue: RuntimeRefreshQueue,
+  ) {
+    do {
+      queue.trailing = false;
+      await refreshRuntimeStateOnce(sessionId);
+    } while (queue.trailing);
+  }
+
+  async function refreshRuntimeStateOnce(sessionId = selectedSessionId) {
     const app = await api.getAppState(sessionId);
     dispatch({ type: "set_app", app });
     if (!sessionId || sessionId === selectedSessionId) {
@@ -2182,6 +2281,11 @@ export function useWorkbenchController({
     const app = snapshot.app;
     const currentSessionId =
       selectedSessionId ?? snapshot.selectedSessionId ?? app?.current_session_id;
+    const stopKey = currentSessionId ?? STOP_CURRENT_SESSION_KEY;
+    if (stoppingSessionsRef.current.has(stopKey)) {
+      return;
+    }
+    stoppingSessionsRef.current.add(stopKey);
     const workspace =
       (currentSessionId && snapshot.sessionWorkspaces[currentSessionId]) ||
       emptyWorkspace();
@@ -2202,7 +2306,24 @@ export function useWorkbenchController({
       sessionId: currentSessionId,
       preserveStreamingText: true,
     });
+    dispatch({ type: "set_run_active", sessionId: currentSessionId, active: false });
     dispatch({ type: "clear_permission", sessionId: currentSessionId });
+    setSubmittingMessage(false);
+    if (app?.active_run) {
+      const appRunSessionId = app.active_run_session_id ?? app.current_session_id;
+      if (!currentSessionId || appRunSessionId === currentSessionId) {
+        dispatch({
+          type: "set_app",
+          app: {
+            ...app,
+            active_run: false,
+            active_run_session_id: undefined,
+            active_run_id: undefined,
+            active_run_phase: undefined,
+          },
+        });
+      }
+    }
     if (shouldMarkCancelled) {
       dispatch({
         type: "runtime_event",
@@ -2220,7 +2341,10 @@ export function useWorkbenchController({
         invalidateSnapshot(currentSessionId);
         await refreshRuntimeState(currentSessionId);
       })
-      .catch(() => {});
+      .catch(() => {})
+      .finally(() => {
+        stoppingSessionsRef.current.delete(stopKey);
+      });
   }
 
   async function respondPermission(

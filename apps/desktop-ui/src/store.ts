@@ -410,12 +410,10 @@ function isRetainableRunTraceEvent(event: RuntimeEvent) {
     "run_started",
     "agent_status",
     "run_activity",
-    "tool_call_start",
-    "tool_call_completed",
-    "tool_result",
+    "engine_call_started",
+    "engine_call_finished",
     "permission_request",
     "permission_resolved",
-    "file_change",
     "checkpoint_created",
     "context_compacted",
   ].includes(event.type);
@@ -948,7 +946,7 @@ function liveActivityFromEvent(event: RuntimeEvent, runId: string) {
     target: String(payload.target ?? ""),
     visibility: payload.visibility ?? "user",
     timestamp: event.timestamp,
-    toolCallId: payload.tool_call_id,
+    toolCallId: payload.engine_call_id,
     permissionRequestId: payload.permission_request_id,
     durationMs: payload.duration_ms,
   };
@@ -1217,7 +1215,7 @@ function localPartialAssistantMessage(text: string): SessionMessage | undefined 
     content,
     timestamp: new Date().toISOString(),
     tool_calls: 0,
-    tool_call_id: localPartialAssistantToolCallId,
+    engine_call_id: localPartialAssistantToolCallId,
   };
 }
 
@@ -1266,7 +1264,7 @@ function mergeSnapshotMessages(
 }
 
 function isLocalPartialAssistantMessage(message: SessionMessage) {
-  return message.tool_call_id === localPartialAssistantToolCallId;
+  return message.engine_call_id === localPartialAssistantToolCallId;
 }
 
 function isLocalSubmittedUserMessage(message: SessionMessage) {
@@ -1309,7 +1307,7 @@ function messagesAreSameTurn(left: SessionMessage, right: SessionMessage) {
     left.role === right.role &&
     left.timestamp === right.timestamp &&
     left.content.trim() === right.content.trim() &&
-    (left.tool_call_id ?? "") === (right.tool_call_id ?? "")
+    (left.engine_call_id ?? "") === (right.engine_call_id ?? "")
   );
 }
 
@@ -1452,13 +1450,11 @@ function isRunActivityEvent(event: RuntimeEvent) {
   return [
     "assistant_message_completed",
     "run_activity",
-    "tool_call_start",
-    "tool_call_delta",
-    "tool_call_completed",
-    "tool_result",
+    "engine_call_started",
+    "engine_call_delta",
+    "engine_call_finished",
     "permission_request",
     "permission_resolved",
-    "file_change",
     "checkpoint_created",
     "context_compacted",
   ].includes(event.type);
@@ -1466,9 +1462,8 @@ function isRunActivityEvent(event: RuntimeEvent) {
 
 function eventStartsToolPhase(event: RuntimeEvent) {
   if (
-    event.type === "tool_call_start" ||
-    event.type === "tool_call_delta" ||
-    event.type === "tool_call_completed"
+    event.type === "engine_call_started" ||
+    event.type === "engine_call_delta"
   ) {
     return true;
   }

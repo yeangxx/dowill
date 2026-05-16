@@ -1,7 +1,7 @@
 //! Completion evidence checks for workspace-modification tasks.
 
 use crate::{PrimaryGoal, TaskCompilation};
-use opend_protocol::{PermissionLevel, ToolCall, ToolDefinition, ToolResult};
+use opend_protocol::{EngineActionDefinition, EngineCall, EngineResult, PermissionLevel};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CompletionEvidence {
@@ -22,18 +22,18 @@ pub enum CompletionDecision {
 impl CompletionEvidence {
     pub fn record_tool_result(
         &mut self,
-        call: &ToolCall,
-        tools: &[ToolDefinition],
-        result: &ToolResult,
+        call: &EngineCall,
+        tools: &[EngineActionDefinition],
+        result: &EngineResult,
     ) {
         self.completed_tool_calls += 1;
-        if !result.success {
+        if result.is_failure() {
             self.failed_tool_calls += 1;
             return;
         }
 
         self.successful_tool_calls += 1;
-        self.file_changes += result.file_changes.len();
+        self.file_changes += result.file_changes().len();
 
         let permission_level = tools
             .iter()
@@ -104,17 +104,17 @@ mod tests {
     use opend_protocol::{ChangeId, FileChange, ToolCallId};
     use serde_json::json;
 
-    fn tool(name: &str, permission_level: PermissionLevel) -> ToolDefinition {
-        ToolDefinition {
+    fn tool(name: &str, permission_level: PermissionLevel) -> EngineActionDefinition {
+        EngineActionDefinition {
             name: name.to_owned(),
             description: String::new(),
-            parameters_schema: json!({"type": "object"}),
+            input_schema: json!({"type": "object"}),
             permission_level,
         }
     }
 
-    fn call(name: &str) -> ToolCall {
-        ToolCall {
+    fn call(name: &str) -> EngineCall {
+        EngineCall {
             id: ToolCallId::from("call-1"),
             name: name.to_owned(),
             arguments: json!({}),
@@ -139,7 +139,7 @@ mod tests {
         task.primary_goal = PrimaryGoal::Modify;
         let mut evidence = CompletionEvidence::default();
         let tools = vec![tool("write_file", PermissionLevel::Write)];
-        evidence.record_tool_result(&call("write_file"), &tools, &ToolResult::ok("wrote"));
+        evidence.record_tool_result(&call("write_file"), &tools, &EngineResult::ok("wrote"));
 
         assert_eq!(
             completion_decision(&task, &evidence, Some("Done.")),
@@ -153,20 +153,17 @@ mod tests {
         task.primary_goal = PrimaryGoal::Modify;
         let mut evidence = CompletionEvidence::default();
         let tools = vec![tool("read_file", PermissionLevel::Read)];
-        let result = ToolResult {
-            success: true,
-            output: String::new(),
-            error: None,
-            metadata: json!({}),
-            command: None,
-            file_changes: vec![FileChange {
+        let result = EngineResult::ok("")
+            .with_data(json!({}))
+            .with_file_change(FileChange {
                 id: ChangeId::from("change-1"),
                 path: "src/main.rs".to_owned(),
                 before_hash: Some("a".to_owned()),
                 after_hash: Some("b".to_owned()),
                 diff: Some("@@".to_owned()),
-            }],
-        };
+                diff_ref: None,
+                diff_truncated: false,
+            });
         evidence.record_tool_result(&call("read_file"), &tools, &result);
 
         assert_eq!(

@@ -6,10 +6,10 @@ use super::{
 use crate::ToolsResult;
 use chrono::Utc;
 use opend_protocol::{
-    GeneratedToolInstallStatus, GeneratedToolKind, GeneratedToolManifest, GeneratedToolMetadata,
-    GeneratedToolRiskLevel, GeneratedToolSourceType, GeneratedToolStatus, GeneratedToolTests,
-    GeneratedToolValidationStatus, ReuseDecisionReport, ReuseRecommendedAction,
-    ToolAcquisitionStrategy, ToolDefinition, ToolProposal, ValidationReport,
+    EngineActionDefinition, GeneratedToolInstallStatus, GeneratedToolKind, GeneratedToolManifest,
+    GeneratedToolMetadata, GeneratedToolRiskLevel, GeneratedToolSourceType, GeneratedToolStatus,
+    GeneratedToolTests, GeneratedToolValidationStatus, ReuseDecisionReport, ReuseRecommendedAction,
+    ToolAcquisitionStrategy, ToolProposal, ValidationReport,
 };
 use serde_json::{json, Value};
 
@@ -38,7 +38,7 @@ pub struct ToolFactoryInstallResult {
 pub struct ToolFactory<'a> {
     pub registry: &'a mut DynamicToolRegistry,
     pub policy: DynamicToolPolicy,
-    pub available_tools: Vec<ToolDefinition>,
+    pub available_tools: Vec<EngineActionDefinition>,
 }
 
 impl<'a> ToolFactory<'a> {

@@ -1,7 +1,12 @@
 [workspace]
 members = [
   "crates/opend-protocol",
+  "crates/opend-engine",
+  "crates/opend-decision-engine",
+  "crates/opend-orchestration-engine",
   "crates/opend-core",
+  "crates/opend-code-engine",
+  "crates/opend-data-engine",
   "crates/opend-model",
   "crates/opend-tools",
   "crates/opend-file-engine",

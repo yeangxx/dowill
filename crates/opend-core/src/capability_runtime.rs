@@ -1,6 +1,6 @@
 //! Observe-only capability manifest loading and validation.
 
-use opend_protocol::ToolDefinition;
+use opend_protocol::EngineActionDefinition;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -152,7 +152,10 @@ pub struct CapabilityLoadReport {
     pub diagnostics: Vec<CapabilityDiagnostic>,
 }
 
-pub fn load_capabilities(root: Option<&Path>, tools: &[ToolDefinition]) -> CapabilityLoadReport {
+pub fn load_capabilities(
+    root: Option<&Path>,
+    tools: &[EngineActionDefinition],
+) -> CapabilityLoadReport {
     let Some(root) = root else {
         return CapabilityLoadReport {
             root: None,
@@ -273,7 +276,7 @@ impl FileCapabilityRegistry {
         Self { report }
     }
 
-    pub fn load(root: Option<&Path>, tools: &[ToolDefinition]) -> Self {
+    pub fn load(root: Option<&Path>, tools: &[EngineActionDefinition]) -> Self {
         Self {
             report: load_capabilities(root, tools),
         }
@@ -432,11 +435,11 @@ mod tests {
     use serde_json::json;
     use tempfile::tempdir;
 
-    fn tool(name: &str) -> ToolDefinition {
-        ToolDefinition {
+    fn tool(name: &str) -> EngineActionDefinition {
+        EngineActionDefinition {
             name: name.to_owned(),
             description: String::new(),
-            parameters_schema: json!({"type": "object"}),
+            input_schema: json!({"type": "object"}),
             permission_level: PermissionLevel::Read,
         }
     }

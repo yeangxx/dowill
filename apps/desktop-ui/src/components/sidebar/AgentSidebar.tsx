@@ -93,7 +93,7 @@ export function AgentSidebar({
         <Panel title={t("agent")}>
           <div className="agent-identity">
             <span className="agent-logo">
-              <img src="/logo1.png" alt="" aria-hidden="true" />
+              <img src="/logo.svg" alt="" aria-hidden="true" />
             </span>
             <div>
               <strong>DoWill-1</strong>

@@ -19,6 +19,18 @@ import type {
   TaskPlan,
   UserActivityView,
 } from "../../../types";
+import {
+  engineCallCommand,
+  engineCallId,
+  engineCallName,
+  engineCallTarget,
+  engineResultCommand,
+  engineResultError,
+  engineResultExitCode,
+  engineResultOutput,
+  engineResultPath,
+  engineResultStatus,
+} from "../../../runtimeEventV2";
 import { isTerminalRuntimeEvent } from "../domain/runtime-event";
 import type { RuntimeProjectionState } from "../domain/run-state";
 import type { RunTraceView } from "../domain/run-trace";
@@ -354,36 +366,24 @@ function selectLastTool(events: RuntimeEvent[]): RuntimeDiagnosticTool | undefin
     const id = toolEventId(event) ?? event.id ?? `tool-${event.sequence ?? tools.size}`;
     const previous = tools.get(id);
     const payload = event.payload;
-    const result = objectAt(payload, "result");
     const command = firstNonEmptyString(
-      stringAt(payload, "tool_call.arguments.command"),
-      stringAt(payload, "tool_call_info.arguments.command"),
+      engineCallCommand(event),
+      engineResultCommand(event),
       stringAt(payload, "command"),
-      stringAt(payload, "result.command"),
       previous?.command,
     );
     const next: RuntimeDiagnosticTool = {
       id,
       name:
         firstNonEmptyString(
-          stringAt(payload, "tool_call.name"),
-          stringAt(payload, "tool_call_info.name"),
-          stringAt(payload, "result.tool_name"),
+          engineCallName(event),
           previous?.name,
         ) ?? "tool",
       status: toolEventStatus(event),
       target:
         firstNonEmptyString(
-          stringAt(payload, "tool_call.arguments.path"),
-          stringAt(payload, "tool_call.arguments.target"),
-          stringAt(payload, "tool_call.arguments.query"),
-          stringAt(payload, "tool_call.arguments.url"),
-          stringAt(payload, "tool_call_info.arguments.path"),
-          stringAt(payload, "tool_call_info.arguments.target"),
-          stringAt(payload, "tool_call_info.arguments.query"),
-          stringAt(payload, "tool_call_info.arguments.url"),
-          stringAt(payload, "result.path"),
-          stringAt(payload, "result.file"),
+          engineCallTarget(event),
+          engineResultPath(event),
           stringAt(payload, "target"),
           command,
           previous?.target,
@@ -391,7 +391,7 @@ function selectLastTool(events: RuntimeEvent[]): RuntimeDiagnosticTool | undefin
       command: command ?? undefined,
       error:
         firstNonEmptyString(
-          typeof result?.error === "string" ? result.error : undefined,
+          engineResultError(event),
           stringAt(payload, "error"),
           previous?.error,
         ) ?? undefined,
@@ -611,9 +611,8 @@ function isDiagnosticEvidenceEvent(event: RuntimeEvent): boolean {
   return (
     event.type === "agent_status" ||
     event.type === "run_activity" ||
-    event.type === "tool_call_start" ||
-    event.type === "tool_call_completed" ||
-    event.type === "tool_result" ||
+    event.type === "engine_call_started" ||
+    event.type === "engine_call_finished" ||
     event.type === "permission_request" ||
     event.type === "permission_resolved" ||
     isProjectionTerminalEvent(event)
@@ -636,9 +635,8 @@ function evidenceTitle(event: RuntimeEvent): string {
   return firstNonEmptyString(
     stringAt(event.payload, "title"),
     stringAt(event.payload, "summary"),
-    stringAt(event.payload, "tool_call.name"),
-    stringAt(event.payload, "tool_call_info.name"),
-    stringAt(event.payload, "result.tool_name"),
+    engineCallName(event),
+    stringAt(event.payload, "result.summary"),
     stringAt(event.payload, "reason"),
     event.type,
   )!;
@@ -651,12 +649,11 @@ function evidenceDetail(event: RuntimeEvent): string {
     stringAt(event.payload, "target"),
     stringAt(event.payload, "error"),
     stringAt(event.payload, "message.content"),
-    stringAt(event.payload, "result.error"),
-    stringAt(event.payload, "result.output"),
-    stringAt(event.payload, "tool_call.arguments.path"),
-    stringAt(event.payload, "tool_call.arguments.command"),
-    stringAt(event.payload, "tool_call_info.arguments.path"),
-    stringAt(event.payload, "tool_call_info.arguments.command"),
+    engineResultError(event),
+    engineResultOutput(event),
+    stringAt(event.payload, "result.summary"),
+    engineCallTarget(event),
+    engineCallCommand(event),
     stringAt(event.payload, "decision"),
     "",
   )!;
@@ -686,7 +683,7 @@ function eventStatus(event: RuntimeEvent): string | undefined {
     stringAt(event.payload, "diagnostics.status"),
     stringAt(event.payload, "status"),
     stringAt(event.payload, "phase"),
-    event.type === "tool_result" ? toolEventStatus(event) : undefined,
+    event.type === "engine_call_finished" ? toolEventStatus(event) : undefined,
   );
 }
 
@@ -703,40 +700,29 @@ function protocolDiagnosticsSummary(event: RuntimeEvent): string | undefined {
 
 function isToolEvent(event: RuntimeEvent): boolean {
   return (
-    event.type === "tool_call_start" ||
-    event.type === "tool_call_completed" ||
-    event.type === "tool_result"
+    event.type === "engine_call_started" ||
+    event.type === "engine_call_finished"
   );
 }
 
 function toolEventStatus(event: RuntimeEvent): RunActivityStatus | "running" {
-  if (event.type !== "tool_result") {
+  if (event.type !== "engine_call_finished") {
     return "running";
   }
-  const success = booleanAt(event.payload, "result.success");
-  const exitCode =
-    numberAt(event.payload, "exit_code") ??
-    numberAt(event.payload, "exitCode") ??
-    numberAt(event.payload, "result.exit_code") ??
-    numberAt(event.payload, "result.exitCode");
+  const status = engineResultStatus(event);
+  const exitCode = engineResultExitCode(event);
   const error = firstNonEmptyString(
-    stringAt(event.payload, "result.error"),
     stringAt(event.payload, "error"),
+    engineResultError(event),
   );
-  if (success === false || error || (exitCode !== undefined && exitCode !== 0)) {
+  if (status === "error" || status === "blocked" || status === "cancelled" || error || (exitCode !== undefined && exitCode !== 0)) {
     return "failed";
   }
   return "succeeded";
 }
 
 function toolEventId(event: RuntimeEvent): string | undefined {
-  return firstNonEmptyString(
-    stringAt(event.payload, "tool_call.id"),
-    stringAt(event.payload, "tool_call.call_id"),
-    stringAt(event.payload, "tool_call_info.id"),
-    stringAt(event.payload, "tool_call_info.call_id"),
-    stringAt(event.payload, "tool_call_id"),
-  );
+  return engineCallId(event);
 }
 
 function permissionEventId(event: RuntimeEvent): string | undefined {

@@ -1,5 +1,5 @@
-use crate::{BuiltInToolRegistry, ToolRuntimeConfig};
-use opend_core::ToolRegistry;
+use crate::{BuiltInToolRegistry, ProjectToolRegistry, ToolRuntimeConfig};
+use opend_engine::EngineRuntime;
 use opend_search::{
     allowed_by_domains, canonicalize_http_url, classify_fetch_error, extract_api_spec_from_page,
     parse_duckduckgo_html, parse_page, plan_queries, rank_links, source_id_from_url,
@@ -341,9 +341,12 @@ async fn web_open_page_reports_unsupported_js_rendering() {
         )
         .await;
 
-    assert!(!result.success);
-    assert!(result.error.unwrap().contains("render_js is not supported"));
-    assert_eq!(result.metadata["unsupported"], "render_js");
+    assert!(!result.is_success());
+    assert!(result
+        .error_message()
+        .unwrap()
+        .contains("render_js is not supported"));
+    assert_eq!(result.data["unsupported"], "render_js");
 }
 
 #[tokio::test]
@@ -375,8 +378,8 @@ async fn default_web_providers_do_not_include_static_official_source_provider() 
         .execute_named("web_provider_status", json!({}))
         .await;
 
-    assert!(status.success, "{status:?}");
-    let provider_ids = status.metadata["providers"]
+    assert!(status.is_success(), "{status:?}");
+    let provider_ids = status.data["providers"]
         .as_array()
         .unwrap()
         .iter()
@@ -406,10 +409,10 @@ async fn web_research_reports_structured_failure_when_providers_disabled() {
         )
         .await;
 
-    assert!(!result.success);
-    assert_eq!(result.metadata["error_kind"], "provider_disabled");
+    assert!(!result.is_success());
+    assert_eq!(result.data["error_kind"], "provider_disabled");
     assert_eq!(
-        result.metadata["failures"][0]["error_kind"],
+        result.data["failures"][0]["error_kind"],
         "provider_disabled"
     );
 }
@@ -447,17 +450,61 @@ async fn web_research_builds_compact_evidence_pack_from_provider_and_page() {
         )
         .await;
 
-    assert!(result.success, "{result:?}");
-    assert_eq!(result.metadata["tool"], "web_research");
-    assert_eq!(result.metadata["sources"].as_array().unwrap().len(), 1);
-    assert!(result.metadata["facts"].as_array().unwrap().len() <= 3);
-    assert!(result.metadata["sources"][0].get("raw_content").is_none());
+    assert!(result.is_success(), "{result:?}");
+    assert_eq!(result.data["tool"], "web_research");
+    assert_eq!(result.data["sources"].as_array().unwrap().len(), 1);
+    assert!(result.data["facts"].as_array().unwrap().len() <= 3);
+    assert!(result.data["sources"][0].get("raw_content").is_none());
     assert_eq!(
-        result.metadata["telemetry"]["provider_attempts"][0]["provider_id"],
+        result.data["telemetry"]["provider_attempts"][0]["provider_id"],
         "brave"
     );
-    let metadata = serde_json::to_string(&result.metadata).unwrap();
+    let metadata = serde_json::to_string(&result.data).unwrap();
     assert!(!metadata.contains("brave-secret-test"));
+}
+
+#[tokio::test]
+async fn project_registry_routes_web_research_through_data_engine() {
+    let server = TestWebServer::start().await;
+    let mut config = ToolRuntimeConfig::new(".");
+    config.web.allow_private_network = true;
+    config.web.providers = BTreeMap::new();
+    config.web.providers.insert(
+        "brave".to_owned(),
+        super::tool::WebSearchProviderRuntimeConfig {
+            enabled: true,
+            api_key: Some("brave-secret-test".to_owned()),
+            base_url: Some(server.url("/search")),
+            weight: 1.0,
+            timeout: Some(Duration::from_secs(2)),
+            provider_class: None,
+        },
+    );
+    config.web.max_fetch_time = Duration::from_secs(2);
+    config.web.rate_limit = Duration::from_millis(0);
+    let registry = ProjectToolRegistry::new(config).await.unwrap();
+
+    let result = registry
+        .execute_named(
+            "web_research",
+            json!({
+                "task": "OpenD pricing plan",
+                "query": "OpenD pricing",
+                "max_sources": 1,
+                "max_pages": 1
+            }),
+        )
+        .await;
+
+    assert!(result.is_success(), "{result:?}");
+    assert!(result.output_text().contains("# Web Research Evidence"));
+    assert!(result.output_text().contains("## Sources"));
+    assert!(result.output_text().contains("## Evidence"));
+    assert_eq!(result.data["data_engine"]["applied"], true);
+    assert_eq!(result.data["data_packet"]["input_kind"], "research_result");
+    assert!(result.data["data_packet"]["evidence"]
+        .as_array()
+        .is_some_and(|items| !items.is_empty()));
 }
 
 #[tokio::test]
@@ -493,12 +540,12 @@ async fn web_research_uses_configured_searxng_provider() {
         )
         .await;
 
-    assert!(result.success, "{result:?}");
+    assert!(result.is_success(), "{result:?}");
     assert_eq!(
-        result.metadata["telemetry"]["provider_attempts"][0]["provider_id"],
+        result.data["telemetry"]["provider_attempts"][0]["provider_id"],
         "searxng"
     );
-    assert_eq!(result.metadata["sources"][0]["provider_ids"][0], "searxng");
+    assert_eq!(result.data["sources"][0]["provider_ids"][0], "searxng");
 }
 
 #[tokio::test]
@@ -526,12 +573,12 @@ async fn web_search_delegates_to_web_research_engine() {
         .execute_named("web_search", json!({"query": "OpenD pricing", "top_k": 1}))
         .await;
 
-    assert!(result.success, "{result:?}");
-    assert_eq!(result.metadata["tool"], "web_search");
-    assert_eq!(result.metadata["delegated_tool"], "web_research");
-    assert_eq!(result.metadata["results"].as_array().unwrap().len(), 1);
+    assert!(result.is_success(), "{result:?}");
+    assert_eq!(result.data["tool"], "web_search");
+    assert_eq!(result.data["delegated_tool"], "web_research");
+    assert_eq!(result.data["results"].as_array().unwrap().len(), 1);
     assert_eq!(
-        result.metadata["research"]["telemetry"]["provider_attempts"][0]["provider_id"],
+        result.data["research"]["telemetry"]["provider_attempts"][0]["provider_id"],
         "searxng"
     );
 }
@@ -568,8 +615,8 @@ async fn web_research_circuits_timed_out_provider_across_query_plan() {
         )
         .await;
 
-    assert!(!result.success);
-    let attempts = result.metadata["telemetry"]["provider_attempts"]
+    assert!(!result.is_success());
+    let attempts = result.data["telemetry"]["provider_attempts"]
         .as_array()
         .unwrap();
     assert_eq!(attempts.len(), 1, "{attempts:?}");
@@ -610,14 +657,11 @@ async fn web_research_returns_candidate_only_sources_when_fetches_fail() {
         )
         .await;
 
-    assert!(result.success, "{result:?}");
-    assert_eq!(result.metadata["partial_success"], true);
+    assert!(result.is_success(), "{result:?}");
+    assert_eq!(result.data["partial_success"], true);
+    assert_eq!(result.data["sources"][0]["source_type"], "search_candidate");
     assert_eq!(
-        result.metadata["sources"][0]["source_type"],
-        "search_candidate"
-    );
-    assert_eq!(
-        result.metadata["sources"][0]["evidence"][0]["needs_verification"],
+        result.data["sources"][0]["evidence"][0]["needs_verification"],
         true
     );
 }
@@ -641,10 +685,10 @@ async fn web_open_page_truncates_large_responses_instead_of_failing() {
         )
         .await;
 
-    assert!(result.success, "{result:?}");
-    assert_eq!(result.metadata["page"]["body_truncated"], true);
-    assert_eq!(result.metadata["page"]["byte_limit"], 200_000);
-    assert!(result.metadata["page"]["bytes_read"]
+    assert!(result.is_success(), "{result:?}");
+    assert_eq!(result.data["page"]["body_truncated"], true);
+    assert_eq!(result.data["page"]["byte_limit"], 200_000);
+    assert!(result.data["page"]["bytes_read"]
         .as_u64()
         .is_some_and(|bytes| bytes > 200_000));
 }
@@ -661,12 +705,11 @@ async fn web_open_page_reports_dead_link_for_404() {
         .execute_named("web_open_page", json!({"url": server.url("/not-found")}))
         .await;
 
-    assert!(!result.success);
-    assert_eq!(result.metadata["error_kind"], "dead_link");
-    assert_eq!(result.metadata["failures"][0]["error_kind"], "dead_link");
+    assert!(!result.is_success());
+    assert_eq!(result.data["error_kind"], "dead_link");
+    assert_eq!(result.data["failures"][0]["error_kind"], "dead_link");
     assert!(result
-        .error
-        .as_deref()
+        .error_message()
         .is_some_and(|error| error.contains("http status 404")));
 }
 
@@ -690,8 +733,8 @@ async fn web_explore_records_dead_link_failures() {
         )
         .await;
 
-    assert!(result.success, "{result:?}");
-    assert_eq!(result.metadata["failures"][0]["error_kind"], "dead_link");
+    assert!(result.is_success(), "{result:?}");
+    assert_eq!(result.data["failures"][0]["error_kind"], "dead_link");
 }
 
 #[tokio::test]
@@ -721,18 +764,18 @@ async fn web_source_open_uses_source_id_and_provider_status_redacts_key() {
             json!({"source_id": source_id, "max_chars": 1000}),
         )
         .await;
-    assert!(opened.success, "{opened:?}");
-    assert_eq!(opened.metadata["tool"], "web_source_open");
-    assert!(opened.metadata["text"]
+    assert!(opened.is_success(), "{opened:?}");
+    assert_eq!(opened.data["tool"], "web_source_open");
+    assert!(opened.data["text"]
         .as_str()
         .is_some_and(|text| text.contains("free tier")));
 
     let status = registry
         .execute_named("web_provider_status", json!({}))
         .await;
-    assert!(status.success, "{status:?}");
-    assert_eq!(status.metadata["providers"][0]["has_api_key"], true);
-    let metadata = serde_json::to_string(&status.metadata).unwrap();
+    assert!(status.is_success(), "{status:?}");
+    assert_eq!(status.data["providers"][0]["has_api_key"], true);
+    let metadata = serde_json::to_string(&status.data).unwrap();
     assert!(!metadata.contains("brave-secret-test"));
 }
 
@@ -755,9 +798,9 @@ async fn search_extract_structured_returns_pricing_field_evidence() {
         )
         .await;
 
-    assert!(result.success, "{result:?}");
-    assert_eq!(result.metadata["tool"], "search_extract_structured");
-    assert!(!result.metadata["extraction"]["field_evidence"]
+    assert!(result.is_success(), "{result:?}");
+    assert_eq!(result.data["tool"], "search_extract_structured");
+    assert!(!result.data["extraction"]["field_evidence"]
         .as_array()
         .unwrap()
         .is_empty());
@@ -778,12 +821,12 @@ async fn web_explore_records_bad_start_url_without_network_when_query_is_missing
         )
         .await;
 
-    assert!(!result.success);
+    assert!(!result.is_success());
     assert_eq!(
-        result.metadata["error_kind"],
+        result.data["error_kind"],
         WebErrorKind::InvalidInput.as_str()
     );
-    assert!(result.metadata["failures"]
+    assert!(result.data["failures"]
         .as_array()
         .is_some_and(|failures| failures
             .iter()

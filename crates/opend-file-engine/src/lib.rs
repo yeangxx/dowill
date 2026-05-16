@@ -10,18 +10,20 @@ mod document;
 pub use document::{read_document_tool_schema, DocumentRuntimeConfig, DocumentTool};
 
 use opend_protocol::{
-    ChangeId, FileChange, MutationApplyRequest, MutationApplyResult, MutationOperation,
-    MutationPreview, ToolResult,
+    ArtifactRef, ChangeId, EngineArtifact, EngineResult, FileChange, MutationApplyRequest,
+    MutationApplyResult, MutationOperation, MutationPreview,
 };
 use regex::Regex;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     ffi::OsString,
-    fs::{self, File},
-    io::{self, BufRead, BufReader, Write},
+    fs::{self, File, OpenOptions},
+    io::{self, BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
 };
 use tempfile::NamedTempFile;
 use thiserror::Error;
@@ -30,6 +32,11 @@ pub type FileEngineResult<T> = Result<T, FileEngineError>;
 
 pub const DEFAULT_MAX_FILE_SIZE: u64 = 1_000_000;
 pub const DEFAULT_MAX_OUTPUT_LINES: usize = 200;
+pub const DEFAULT_ARTIFACT_READ_CHUNK_MAX_BYTES: usize = 1024 * 1024;
+pub const DEFAULT_ARTIFACT_APPEND_CHUNK_MAX_BYTES: usize = 1024 * 1024;
+pub const DEFAULT_SINGLE_ARTIFACT_MAX_BYTES: u64 = 50 * 1024 * 1024;
+pub const DEFAULT_SESSION_ARTIFACT_QUOTA_BYTES: u64 = 256 * 1024 * 1024;
+pub const DEFAULT_TOTAL_ARTIFACT_QUOTA_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 const DEFAULT_IGNORE_PATTERNS: &[&str] = &[
     ".git/",
@@ -237,6 +244,8 @@ pub struct FileEngineConfig {
     pub project_root: PathBuf,
     pub max_file_size: u64,
     pub max_output_lines: usize,
+    pub session_root: Option<PathBuf>,
+    pub artifacts: ArtifactRuntimeConfig,
 }
 
 impl FileEngineConfig {
@@ -245,8 +254,45 @@ impl FileEngineConfig {
             project_root: project_root.as_ref().to_path_buf(),
             max_file_size: DEFAULT_MAX_FILE_SIZE,
             max_output_lines: DEFAULT_MAX_OUTPUT_LINES,
+            session_root: None,
+            artifacts: ArtifactRuntimeConfig::default(),
         }
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArtifactRuntimeConfig {
+    pub read_chunk_max_bytes: usize,
+    pub append_chunk_max_bytes: usize,
+    pub single_artifact_max_bytes: u64,
+    pub per_session_quota_bytes: u64,
+    pub total_quota_bytes: u64,
+}
+
+impl Default for ArtifactRuntimeConfig {
+    fn default() -> Self {
+        Self {
+            read_chunk_max_bytes: DEFAULT_ARTIFACT_READ_CHUNK_MAX_BYTES,
+            append_chunk_max_bytes: DEFAULT_ARTIFACT_APPEND_CHUNK_MAX_BYTES,
+            single_artifact_max_bytes: DEFAULT_SINGLE_ARTIFACT_MAX_BYTES,
+            per_session_quota_bytes: DEFAULT_SESSION_ARTIFACT_QUOTA_BYTES,
+            total_quota_bytes: DEFAULT_TOTAL_ARTIFACT_QUOTA_BYTES,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct ArtifactManifest {
+    schema_version: u32,
+    session_id: String,
+    #[serde(default)]
+    artifacts: Vec<ArtifactManifestEntry>,
+    updated_at_unix_ms: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct ArtifactManifestEntry {
+    reference: ArtifactRef,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -292,6 +338,45 @@ impl FileEngine {
 
     pub fn display_path(&self, path: impl AsRef<Path>) -> String {
         self.policy.display_path(path)
+    }
+
+    fn write_artifact_bytes(
+        &self,
+        session_id: &opend_protocol::SessionId,
+        bytes: &[u8],
+        mime_type: &str,
+        preview: Option<String>,
+        origin: Option<String>,
+        trust: Option<String>,
+    ) -> Result<ArtifactRef, String> {
+        let session_root = self
+            .config
+            .session_root
+            .as_ref()
+            .ok_or_else(|| "artifact store is not configured".to_owned())?;
+        write_session_artifact(ArtifactWriteRequest {
+            session_root,
+            session_id,
+            bytes,
+            mime_type,
+            preview,
+            origin,
+            trust,
+            config: &self.config.artifacts,
+        })
+    }
+
+    fn read_artifact_bytes(
+        &self,
+        session_id: &opend_protocol::SessionId,
+        uri: &str,
+    ) -> Result<Vec<u8>, String> {
+        let session_root = self
+            .config
+            .session_root
+            .as_ref()
+            .ok_or_else(|| "artifact store is not configured".to_owned())?;
+        read_session_artifact(session_root, session_id, uri, &self.config.artifacts)
     }
 
     pub fn read_workspace_file(&self, path_arg: &str) -> Result<WorkspaceFileContent, String> {
@@ -397,7 +482,7 @@ impl FileEngine {
         Ok(results)
     }
 
-    pub fn read_file_tool(&self, arguments: &Value) -> ToolResult {
+    pub fn read_file_tool(&self, arguments: &Value) -> EngineResult {
         let path_arg = match required_str(arguments, "path") {
             Ok(value) => value,
             Err(result) => return *result,
@@ -407,7 +492,7 @@ impl FileEngine {
 
         let path = match self.policy.validate(path_arg, true) {
             Ok(path) => path,
-            Err(error) => return ToolResult::fail(format!("path safety check failed: {error}")),
+            Err(error) => return EngineResult::fail(format!("path safety check failed: {error}")),
         };
         if !path.exists() {
             return fail_with_kind("not_found", format!("file does not exist: {path_arg}"));
@@ -494,20 +579,20 @@ impl FileEngine {
         )
     }
 
-    pub fn list_directory_tool(&self, arguments: &Value) -> ToolResult {
+    pub fn list_directory_tool(&self, arguments: &Value) -> EngineResult {
         let path_arg = optional_str(arguments, "path").unwrap_or(".");
         let recursive = optional_bool(arguments, "recursive").unwrap_or(false);
         let max_entries = optional_usize(arguments, "max_entries").unwrap_or(200);
 
         let path = match self.policy.validate(path_arg, true) {
             Ok(path) => path,
-            Err(error) => return ToolResult::fail(format!("path safety check failed: {error}")),
+            Err(error) => return EngineResult::fail(format!("path safety check failed: {error}")),
         };
         if !path.exists() {
-            return ToolResult::fail(format!("directory does not exist: {path_arg}"));
+            return EngineResult::fail(format!("directory does not exist: {path_arg}"));
         }
         if !path.is_dir() {
-            return ToolResult::fail(format!("path is not a directory: {path_arg}"));
+            return EngineResult::fail(format!("path is not a directory: {path_arg}"));
         }
 
         let mut entries = Vec::new();
@@ -532,7 +617,7 @@ impl FileEngine {
         )
     }
 
-    pub fn find_files_tool(&self, arguments: &Value) -> ToolResult {
+    pub fn find_files_tool(&self, arguments: &Value) -> EngineResult {
         let pattern = match required_str(arguments, "pattern") {
             Ok(value) => value,
             Err(result) => return *result,
@@ -542,10 +627,10 @@ impl FileEngine {
 
         let root = match self.policy.validate(path_arg, false) {
             Ok(path) => path,
-            Err(error) => return ToolResult::fail(format!("path safety check failed: {error}")),
+            Err(error) => return EngineResult::fail(format!("path safety check failed: {error}")),
         };
         if !root.is_dir() {
-            return ToolResult::fail(format!("path is not a directory: {path_arg}"));
+            return EngineResult::fail(format!("path is not a directory: {path_arg}"));
         }
 
         let mut matches = Vec::new();
@@ -587,7 +672,7 @@ impl FileEngine {
         )
     }
 
-    pub fn search_files_tool(&self, arguments: &Value) -> ToolResult {
+    pub fn search_files_tool(&self, arguments: &Value) -> EngineResult {
         let pattern = match required_str(arguments, "pattern") {
             Ok(value) => value,
             Err(result) => return *result,
@@ -598,11 +683,11 @@ impl FileEngine {
 
         let regex = match Regex::new(pattern) {
             Ok(regex) => regex,
-            Err(error) => return ToolResult::fail(format!("invalid regex: {error}")),
+            Err(error) => return EngineResult::fail(format!("invalid regex: {error}")),
         };
         let root = match self.policy.validate(path_arg, true) {
             Ok(path) => path,
-            Err(error) => return ToolResult::fail(format!("path safety check failed: {error}")),
+            Err(error) => return EngineResult::fail(format!("path safety check failed: {error}")),
         };
 
         let mut files = Vec::new();
@@ -614,7 +699,7 @@ impl FileEngine {
                 true
             });
         } else {
-            return ToolResult::fail(format!("path does not exist: {path_arg}"));
+            return EngineResult::fail(format!("path does not exist: {path_arg}"));
         }
 
         let mut matches = Vec::new();
@@ -692,7 +777,7 @@ impl FileEngine {
         )
     }
 
-    pub fn show_diff_tool(&self, arguments: &Value) -> ToolResult {
+    pub fn show_diff_tool(&self, arguments: &Value) -> EngineResult {
         let path_arg = match required_str(arguments, "path") {
             Ok(value) => value,
             Err(result) => return *result,
@@ -704,11 +789,11 @@ impl FileEngine {
 
         let path = match self.policy.validate(path_arg, true) {
             Ok(path) => path,
-            Err(error) => return ToolResult::fail(format!("path safety check failed: {error}")),
+            Err(error) => return EngineResult::fail(format!("path safety check failed: {error}")),
         };
         let _old = match fs::read_to_string(&path) {
             Ok(content) => content,
-            Err(error) => return ToolResult::fail(format!("failed to read file: {error}")),
+            Err(error) => return EngineResult::fail(format!("failed to read file: {error}")),
         };
         let new_content = if let Some(new_text) = new_text {
             new_text.to_owned()
@@ -716,17 +801,17 @@ impl FileEngine {
             let new_path = match self.policy.validate(new_path_arg, true) {
                 Ok(path) => path,
                 Err(error) => {
-                    return ToolResult::fail(format!("path safety check failed: {error}"))
+                    return EngineResult::fail(format!("path safety check failed: {error}"))
                 }
             };
             match fs::read_to_string(&new_path) {
                 Ok(content) => content,
                 Err(error) => {
-                    return ToolResult::fail(format!("failed to read comparison file: {error}"))
+                    return EngineResult::fail(format!("failed to read comparison file: {error}"))
                 }
             }
         } else {
-            return ToolResult::fail("new_text or new_path is required");
+            return EngineResult::fail("new_text or new_path is required");
         };
         let request = MutationApplyRequest {
             path: path_arg.to_owned(),
@@ -737,7 +822,7 @@ impl FileEngine {
             context_lines: Some(context_lines),
         };
         match self.preview_mutation_request(&request) {
-            Ok(preview) if preview.diff.is_empty() => ToolResult::ok("no differences"),
+            Ok(preview) if preview.diff.is_empty() => EngineResult::ok("no differences"),
             Ok(preview) => {
                 let (added, removed) = diff_stats(&preview.diff);
                 ok_with_metadata(
@@ -752,11 +837,11 @@ impl FileEngine {
                     }),
                 )
             }
-            Err(error) => ToolResult::fail(error),
+            Err(error) => EngineResult::fail(error),
         }
     }
 
-    pub fn write_file_tool(&self, arguments: &Value) -> ToolResult {
+    pub fn write_file_tool(&self, arguments: &Value) -> EngineResult {
         let path_arg = match required_str(arguments, "path") {
             Ok(value) => value,
             Err(result) => return *result,
@@ -777,7 +862,276 @@ impl FileEngine {
         self.apply_mutation_tool_result(&request)
     }
 
-    pub fn edit_file_tool(&self, arguments: &Value) -> ToolResult {
+    pub fn append_file_tool(&self, arguments: &Value) -> EngineResult {
+        let path_arg = match required_str(arguments, "path") {
+            Ok(value) => value,
+            Err(result) => return *result,
+        };
+        let content = match required_str(arguments, "content") {
+            Ok(value) => value,
+            Err(result) => return *result,
+        };
+        let expected_hash =
+            optional_non_empty_str(arguments, "expected_hash").map(ToOwned::to_owned);
+        let reset = optional_bool(arguments, "reset").unwrap_or(false);
+        let path = match self.policy.validate_for_write(path_arg) {
+            Ok(path) => path,
+            Err(error) => {
+                return EngineResult::fail(format!("path safety check failed: {error}"));
+            }
+        };
+        if let Some(kind) = secret_scan_added_text(content) {
+            return EngineResult::fail(format!(
+                "secret_scan_blocked: refusing to write possible {kind}"
+            ));
+        }
+        let before_hash = if path.exists() {
+            match sha256_file_hex(&path) {
+                Ok(hash) => Some(hash),
+                Err(error) => return EngineResult::fail(format!("failed to hash file: {error}")),
+            }
+        } else {
+            None
+        };
+        if let Some(expected_hash) = expected_hash.as_deref() {
+            if before_hash.as_deref() != Some(expected_hash) {
+                return EngineResult::fail(format!(
+                    "hash mismatch for {path_arg}: expected {expected_hash}, found {}",
+                    before_hash.as_deref().unwrap_or("<missing>")
+                ));
+            }
+        }
+        if let Some(parent) = path.parent() {
+            if let Err(error) = fs::create_dir_all(parent) {
+                return EngineResult::fail(format!("failed to create parent directory: {error}"));
+            }
+        }
+        let write_result = if reset {
+            fs::write(&path, content)
+        } else {
+            OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+                .and_then(|mut file| file.write_all(content.as_bytes()))
+        };
+        if let Err(error) = write_result {
+            return EngineResult::fail(format!("failed to append file: {error}"));
+        }
+        let after_hash = match sha256_file_hex(&path) {
+            Ok(hash) => hash,
+            Err(error) => return EngineResult::fail(format!("failed to hash file: {error}")),
+        };
+        let display_path = self.policy.display_path(&path);
+        let changed = before_hash.as_deref() != Some(after_hash.as_str());
+        let preview = truncate_chars(content, 1_000);
+        let file_change = FileChange {
+            id: ChangeId::new(),
+            path: display_path.clone(),
+            before_hash: before_hash.clone(),
+            after_hash: Some(after_hash.clone()),
+            diff: None,
+            diff_ref: None,
+            diff_truncated: false,
+        };
+        EngineResult::ok(format!(
+            "appended {} bytes to {display_path}",
+            content.len()
+        ))
+        .with_data(json!({
+            "path": display_path,
+            "changed": changed,
+            "before_hash": before_hash,
+            "after_hash": after_hash,
+            "appended_bytes": content.len(),
+            "reset": reset,
+            "preview": preview,
+        }))
+        .with_file_change(file_change)
+    }
+
+    pub fn artifact_append_tool(
+        &self,
+        session_id: &opend_protocol::SessionId,
+        arguments: &Value,
+    ) -> EngineResult {
+        let content = match required_str(arguments, "content") {
+            Ok(value) => value,
+            Err(result) => return *result,
+        };
+        if content.len() > self.config.artifacts.append_chunk_max_bytes {
+            return EngineResult::fail(format!(
+                "artifact chunk exceeds append limit: requested {} bytes, limit {} bytes",
+                content.len(),
+                self.config.artifacts.append_chunk_max_bytes
+            ));
+        }
+        let reset = optional_bool(arguments, "reset").unwrap_or(false);
+        let finalize = optional_bool(arguments, "finalize").unwrap_or(false);
+        let mime_type = optional_non_empty_str(arguments, "mime_type").unwrap_or("text/plain");
+        let existing_uri = optional_non_empty_str(arguments, "artifact_uri")
+            .or_else(|| optional_non_empty_str(arguments, "uri"));
+        if reset || existing_uri.is_some_and(is_staging_artifact_uri) {
+            let session_root = match self.config.session_root.as_ref() {
+                Some(root) => root,
+                None => return EngineResult::fail("artifact store is not configured"),
+            };
+            let staging_uri = if reset {
+                let handle = staging_handle(content.as_bytes());
+                staging_artifact_uri(session_id, &handle)
+            } else {
+                existing_uri.unwrap_or_default().to_owned()
+            };
+            let handle = match staging_handle_for_session(session_id, &staging_uri) {
+                Ok(handle) => handle,
+                Err(error) => return EngineResult::fail(error),
+            };
+            let total_bytes = match append_staging_artifact(
+                session_root,
+                session_id,
+                &handle,
+                content.as_bytes(),
+                reset,
+                &self.config.artifacts,
+            ) {
+                Ok(total) => total,
+                Err(error) => return EngineResult::fail(error),
+            };
+            if finalize {
+                let bytes = match read_staging_artifact(session_root, session_id, &handle) {
+                    Ok(bytes) => bytes,
+                    Err(error) => return EngineResult::fail(error),
+                };
+                let preview_text = String::from_utf8_lossy(&bytes);
+                return match self.write_artifact_bytes(
+                    session_id,
+                    &bytes,
+                    mime_type,
+                    Some(truncate_chars(preview_text.as_ref(), 1_000)),
+                    Some("model".to_owned()),
+                    Some("trusted".to_owned()),
+                ) {
+                    Ok(reference) => {
+                        let _ = remove_staging_artifact(session_root, session_id, &handle);
+                        let artifact_uri = reference.uri.clone();
+                        let data = json!({
+                            "artifact_ref": artifact_ref_data(&reference),
+                            "artifact_uri": artifact_uri,
+                            "finalized": true,
+                            "total_bytes": total_bytes,
+                            "appended_bytes": content.len(),
+                        });
+                        artifact_result("artifact finalized", reference).with_data(data)
+                    }
+                    Err(error) => EngineResult::fail(error),
+                };
+            }
+
+            return EngineResult::ok("artifact chunk staged").with_data(json!({
+                "artifact_uri": staging_uri,
+                "append_handle": handle,
+                "finalized": false,
+                "total_bytes": total_bytes,
+                "appended_bytes": content.len(),
+            }));
+        }
+        let mut bytes = if reset {
+            Vec::new()
+        } else if let Some(uri) = existing_uri {
+            match self.read_artifact_bytes(session_id, uri) {
+                Ok(bytes) => bytes,
+                Err(error) => return EngineResult::fail(error),
+            }
+        } else {
+            return EngineResult::fail("artifact_uri is required unless reset=true");
+        };
+        bytes.extend_from_slice(content.as_bytes());
+        let preview_text = String::from_utf8_lossy(&bytes);
+        match self.write_artifact_bytes(
+            session_id,
+            &bytes,
+            mime_type,
+            Some(truncate_chars(preview_text.as_ref(), 1_000)),
+            Some("model".to_owned()),
+            Some("trusted".to_owned()),
+        ) {
+            Ok(reference) => artifact_result("artifact chunk stored", reference),
+            Err(error) => EngineResult::fail(error),
+        }
+    }
+
+    pub fn write_file_from_ref_tool(
+        &self,
+        session_id: &opend_protocol::SessionId,
+        arguments: &Value,
+    ) -> EngineResult {
+        let path_arg = match required_str(arguments, "path") {
+            Ok(value) => value,
+            Err(result) => return *result,
+        };
+        let uri = match content_ref_uri(arguments, "content_ref") {
+            Ok(uri) => uri,
+            Err(result) => return *result,
+        };
+        let bytes = match self.read_artifact_bytes(session_id, &uri) {
+            Ok(bytes) => bytes,
+            Err(error) => return EngineResult::fail(error),
+        };
+        let content = match String::from_utf8(bytes) {
+            Ok(content) => content,
+            Err(error) => return EngineResult::fail(format!("content_ref is not UTF-8: {error}")),
+        };
+        let request = MutationApplyRequest {
+            path: path_arg.to_owned(),
+            mutation: MutationOperation::Write { content },
+            expected_hash: optional_non_empty_str(arguments, "expected_hash")
+                .map(ToOwned::to_owned),
+            context_lines: Some(3),
+        };
+        self.apply_mutation_tool_result(&request)
+    }
+
+    pub fn register_file_artifact_tool(
+        &self,
+        session_id: &opend_protocol::SessionId,
+        arguments: &Value,
+    ) -> EngineResult {
+        let path_arg = match required_str(arguments, "path") {
+            Ok(value) => value,
+            Err(result) => return *result,
+        };
+        let path = match self.policy.validate(path_arg, false) {
+            Ok(path) => path,
+            Err(error) => return EngineResult::fail(format!("path safety check failed: {error}")),
+        };
+        if !path.is_file() {
+            return EngineResult::fail(format!("path is not a file: {path_arg}"));
+        }
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) => return EngineResult::fail(format!("failed to read file: {error}")),
+        };
+        let mime_type = optional_non_empty_str(arguments, "mime_type")
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| mime_type_for_path(&path).to_owned());
+        match self.write_artifact_bytes(
+            session_id,
+            &bytes,
+            &mime_type,
+            None,
+            Some("tool".to_owned()),
+            Some("trusted".to_owned()),
+        ) {
+            Ok(reference) => artifact_result("file artifact registered", reference).with_effect(
+                opend_protocol::EngineEffect::ReadPath {
+                    path: self.policy.display_path(&path),
+                },
+            ),
+            Err(error) => EngineResult::fail(error),
+        }
+    }
+
+    pub fn edit_file_tool(&self, arguments: &Value) -> EngineResult {
         let path_arg = match required_str(arguments, "path") {
             Ok(value) => value,
             Err(result) => return *result,
@@ -805,7 +1159,7 @@ impl FileEngine {
         self.apply_mutation_tool_result(&request)
     }
 
-    pub fn apply_patch_tool(&self, arguments: &Value) -> ToolResult {
+    pub fn apply_patch_tool(&self, arguments: &Value) -> EngineResult {
         let path_arg = match required_str(arguments, "path") {
             Ok(value) => value,
             Err(result) => return *result,
@@ -831,7 +1185,7 @@ impl FileEngine {
         self.apply_mutation_tool_result(&request)
     }
 
-    pub fn preview_mutation_tool(&self, arguments: &Value) -> ToolResult {
+    pub fn preview_mutation_tool(&self, arguments: &Value) -> EngineResult {
         let request = match mutation_request_from_value(arguments) {
             Ok(request) => request,
             Err(result) => return *result,
@@ -851,11 +1205,11 @@ impl FileEngine {
                     "diff": preview.diff,
                 }),
             ),
-            Err(error) => ToolResult::fail(error),
+            Err(error) => EngineResult::fail(error),
         }
     }
 
-    pub fn apply_mutation_tool(&self, arguments: &Value) -> ToolResult {
+    pub fn apply_mutation_tool(&self, arguments: &Value) -> EngineResult {
         let request = match mutation_request_from_value(arguments) {
             Ok(request) => request,
             Err(result) => return *result,
@@ -863,23 +1217,21 @@ impl FileEngine {
         self.apply_mutation_tool_result(&request)
     }
 
-    pub fn apply_mutation_tool_result(&self, request: &MutationApplyRequest) -> ToolResult {
+    pub fn apply_mutation_tool_result(&self, request: &MutationApplyRequest) -> EngineResult {
         match self.apply_mutation_request(request) {
-            Ok(result) => ToolResult {
-                success: true,
-                output: result.output,
-                error: None,
-                metadata: json!({
+            Ok(result) => {
+                let data = json!({
                     "path": result.preview.path,
                     "changed": result.preview.changed,
                     "before_hash": result.preview.before_hash,
                     "after_hash": result.preview.after_hash,
                     "diff": result.preview.diff,
-                }),
-                command: None,
-                file_changes: vec![result.file_change],
-            },
-            Err(error) => ToolResult::fail(error),
+                });
+                EngineResult::ok(result.output)
+                    .with_data(data)
+                    .with_file_change(result.file_change)
+            }
+            Err(error) => EngineResult::fail(error),
         }
     }
 
@@ -908,6 +1260,8 @@ impl FileEngine {
                 before_hash: Some(preview.before_hash.clone()),
                 after_hash: Some(preview.after_hash.clone()),
                 diff: Some(preview.diff.clone()),
+                diff_ref: None,
+                diff_truncated: false,
             },
         })
     }
@@ -972,6 +1326,8 @@ impl FileEngine {
                     before_hash: Some(before_entry.hash.clone()),
                     after_hash: Some(after_entry.hash.clone()),
                     diff: None,
+                    diff_ref: None,
+                    diff_truncated: false,
                 }),
                 None => changes.push(FileChange {
                     id: ChangeId::new(),
@@ -979,6 +1335,8 @@ impl FileEngine {
                     before_hash: None,
                     after_hash: Some(after_entry.hash.clone()),
                     diff: None,
+                    diff_ref: None,
+                    diff_truncated: false,
                 }),
             }
             if changes.len() >= 100 {
@@ -993,6 +1351,8 @@ impl FileEngine {
                     before_hash: Some(before_entry.hash.clone()),
                     after_hash: None,
                     diff: None,
+                    diff_ref: None,
+                    diff_truncated: false,
                 });
                 if changes.len() >= 100 {
                     break;
@@ -1217,9 +1577,9 @@ struct LineRangeRead {
     selected: String,
 }
 
-fn required_str<'a>(arguments: &'a Value, key: &str) -> Result<&'a str, Box<ToolResult>> {
+fn required_str<'a>(arguments: &'a Value, key: &str) -> Result<&'a str, Box<EngineResult>> {
     optional_str(arguments, key).ok_or_else(|| {
-        Box::new(ToolResult::fail(format!(
+        Box::new(EngineResult::fail(format!(
             "missing required argument: {key}"
         )))
     })
@@ -1247,10 +1607,39 @@ fn optional_usize(arguments: &Value, key: &str) -> Option<usize> {
     optional_u64(arguments, key).and_then(|value| usize::try_from(value).ok())
 }
 
-fn mutation_request_from_value(arguments: &Value) -> Result<MutationApplyRequest, Box<ToolResult>> {
+fn content_ref_uri(arguments: &Value, key: &str) -> Result<String, Box<EngineResult>> {
+    let Some(value) = arguments.get(key) else {
+        return Err(Box::new(EngineResult::fail(format!(
+            "missing required argument: {key}"
+        ))));
+    };
+    if let Some(uri) = value
+        .as_str()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        return Ok(uri.to_owned());
+    }
+    if let Some(uri) = value
+        .as_object()
+        .and_then(|object| object.get("uri"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        return Ok(uri.to_owned());
+    }
+    Err(Box::new(EngineResult::fail(format!(
+        "{key} must be an artifact URI string or object with uri"
+    ))))
+}
+
+fn mutation_request_from_value(
+    arguments: &Value,
+) -> Result<MutationApplyRequest, Box<EngineResult>> {
     let mut request: MutationApplyRequest =
         serde_json::from_value(arguments.clone()).map_err(|error| {
-            Box::new(ToolResult::fail(format!(
+            Box::new(EngineResult::fail(format!(
                 "invalid mutation request: {error}"
             )))
         })?;
@@ -1263,25 +1652,448 @@ fn mutation_request_from_value(arguments: &Value) -> Result<MutationApplyRequest
     Ok(request)
 }
 
-fn ok_with_metadata(output: String, metadata: Value) -> ToolResult {
-    ToolResult {
-        success: true,
-        output,
-        error: None,
-        metadata,
-        command: None,
-        file_changes: Vec::new(),
-    }
+fn ok_with_metadata(output: String, metadata: Value) -> EngineResult {
+    EngineResult::ok(output).with_data(metadata)
 }
 
-fn fail_with_kind(kind: &'static str, error: impl Into<String>) -> ToolResult {
-    ToolResult {
-        success: false,
-        output: String::new(),
-        error: Some(error.into()),
-        metadata: json!({"error_kind": kind}),
-        command: None,
-        file_changes: Vec::new(),
+fn fail_with_kind(kind: &'static str, error: impl Into<String>) -> EngineResult {
+    EngineResult::fail(error).with_data(json!({"error_kind": kind}))
+}
+
+fn artifact_result(summary: &str, reference: ArtifactRef) -> EngineResult {
+    EngineResult::ok(summary)
+        .with_data(json!({ "artifact_ref": reference }))
+        .with_artifact(EngineArtifact::ArtifactRef { reference })
+}
+
+fn artifact_ref_data(reference: &ArtifactRef) -> Value {
+    serde_json::to_value(reference).unwrap_or(Value::Null)
+}
+
+struct ArtifactWriteRequest<'a> {
+    session_root: &'a Path,
+    session_id: &'a opend_protocol::SessionId,
+    bytes: &'a [u8],
+    mime_type: &'a str,
+    preview: Option<String>,
+    origin: Option<String>,
+    trust: Option<String>,
+    config: &'a ArtifactRuntimeConfig,
+}
+
+fn write_session_artifact(request: ArtifactWriteRequest<'_>) -> Result<ArtifactRef, String> {
+    let ArtifactWriteRequest {
+        session_root,
+        session_id,
+        bytes,
+        mime_type,
+        preview,
+        origin,
+        trust,
+        config,
+    } = request;
+    check_artifact_size(bytes.len() as u64, config)?;
+    let sha256 = sha256_hex(bytes);
+    let dir = artifact_dir(session_root, session_id);
+    fs::create_dir_all(&dir).map_err(|error| format!("failed to create artifact dir: {error}"))?;
+    let blob_path = dir.join(&sha256);
+    if !blob_path.exists() {
+        check_artifact_quota(session_root, session_id, bytes.len() as u64, config)?;
+    }
+    if !blob_path.exists() {
+        write_atomic(&dir, &blob_path, bytes)?;
+    }
+    let reference = ArtifactRef::new(
+        artifact_uri(session_id, &sha256),
+        mime_type.to_owned(),
+        bytes.len() as u64,
+        sha256,
+        preview,
+        origin,
+        trust,
+    );
+    write_artifact_metadata(&dir, &reference)?;
+    upsert_artifact_manifest(&dir, session_id, reference.clone())?;
+    Ok(reference)
+}
+
+pub fn read_session_artifact(
+    session_root: &Path,
+    session_id: &opend_protocol::SessionId,
+    uri: &str,
+    config: &ArtifactRuntimeConfig,
+) -> Result<Vec<u8>, String> {
+    let sha256 = artifact_sha_for_session(session_id, uri)?;
+    let dir = artifact_dir(session_root, session_id);
+    let meta_path = dir.join(format!("{sha256}.meta.json"));
+    let metadata = fs::read_to_string(&meta_path)
+        .map_err(|error| format!("failed to read artifact metadata: {error}"))?;
+    let reference: ArtifactRef = serde_json::from_str(&metadata)
+        .map_err(|error| format!("failed to parse artifact metadata: {error}"))?;
+    let path = dir.join(sha256);
+    let bytes = fs::read(&path).map_err(|error| format!("failed to read artifact: {error}"))?;
+    if bytes.len() as u64 > config.single_artifact_max_bytes {
+        return Err(format!(
+            "artifact exceeds configured max size: {} bytes",
+            bytes.len()
+        ));
+    }
+    verify_artifact_bytes(&reference, &bytes)?;
+    Ok(bytes)
+}
+
+fn artifact_dir(session_root: &Path, session_id: &opend_protocol::SessionId) -> PathBuf {
+    session_root
+        .join("artifacts")
+        .join(safe_artifact_id(session_id.as_str()))
+}
+
+fn artifact_staging_dir(session_root: &Path, session_id: &opend_protocol::SessionId) -> PathBuf {
+    artifact_dir(session_root, session_id).join("staging")
+}
+
+fn append_staging_artifact(
+    session_root: &Path,
+    session_id: &opend_protocol::SessionId,
+    handle: &str,
+    bytes: &[u8],
+    reset: bool,
+    config: &ArtifactRuntimeConfig,
+) -> Result<u64, String> {
+    let dir = artifact_staging_dir(session_root, session_id);
+    fs::create_dir_all(&dir)
+        .map_err(|error| format!("failed to create artifact staging dir: {error}"))?;
+    let path = dir.join(handle);
+    let existing_size = if reset || !path.exists() {
+        0
+    } else {
+        path.metadata()
+            .map_err(|error| format!("failed to inspect artifact staging: {error}"))?
+            .len()
+    };
+    let total = existing_size.saturating_add(bytes.len() as u64);
+    check_artifact_size(total, config)?;
+    check_artifact_quota(session_root, session_id, total, config)?;
+    if reset {
+        let mut file = File::create(&path)
+            .map_err(|error| format!("failed to reset artifact staging: {error}"))?;
+        file.write_all(bytes)
+            .map_err(|error| format!("failed to append artifact staging: {error}"))?;
+        file.sync_all()
+            .map_err(|error| format!("failed to sync artifact staging: {error}"))?;
+    } else {
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .map_err(|error| format!("failed to open artifact staging: {error}"))?;
+        file.write_all(bytes)
+            .map_err(|error| format!("failed to append artifact staging: {error}"))?;
+        file.sync_all()
+            .map_err(|error| format!("failed to sync artifact staging: {error}"))?;
+    }
+    let total = path
+        .metadata()
+        .map_err(|error| format!("failed to inspect artifact staging: {error}"))?
+        .len();
+    Ok(total)
+}
+
+fn read_staging_artifact(
+    session_root: &Path,
+    session_id: &opend_protocol::SessionId,
+    handle: &str,
+) -> Result<Vec<u8>, String> {
+    let path = artifact_staging_dir(session_root, session_id).join(handle);
+    fs::read(&path).map_err(|error| format!("failed to read artifact staging: {error}"))
+}
+
+fn remove_staging_artifact(
+    session_root: &Path,
+    session_id: &opend_protocol::SessionId,
+    handle: &str,
+) -> Result<(), String> {
+    let path = artifact_staging_dir(session_root, session_id).join(handle);
+    if path.exists() {
+        fs::remove_file(&path)
+            .map_err(|error| format!("failed to remove artifact staging: {error}"))?;
+    }
+    Ok(())
+}
+
+fn artifact_manifest_path(dir: &Path) -> PathBuf {
+    dir.join("manifest.json")
+}
+
+fn write_artifact_metadata(dir: &Path, reference: &ArtifactRef) -> Result<(), String> {
+    let meta_path = dir.join(format!("{}.meta.json", reference.sha256));
+    let metadata = serde_json::to_vec_pretty(reference)
+        .map_err(|error| format!("failed to serialize artifact metadata: {error}"))?;
+    write_atomic(dir, &meta_path, &metadata)
+}
+
+fn upsert_artifact_manifest(
+    dir: &Path,
+    session_id: &opend_protocol::SessionId,
+    reference: ArtifactRef,
+) -> Result<(), String> {
+    let path = artifact_manifest_path(dir);
+    let mut manifest = if path.exists() {
+        let text = fs::read_to_string(&path)
+            .map_err(|error| format!("failed to read artifact manifest: {error}"))?;
+        serde_json::from_str::<ArtifactManifest>(&text)
+            .map_err(|error| format!("failed to parse artifact manifest: {error}"))?
+    } else {
+        ArtifactManifest {
+            schema_version: 1,
+            session_id: session_id.as_str().to_owned(),
+            artifacts: Vec::new(),
+            updated_at_unix_ms: now_unix_ms(),
+        }
+    };
+    manifest.session_id = session_id.as_str().to_owned();
+    manifest.updated_at_unix_ms = now_unix_ms();
+    let entry = ArtifactManifestEntry { reference };
+    if let Some(existing) = manifest
+        .artifacts
+        .iter_mut()
+        .find(|item| item.reference.sha256 == entry.reference.sha256)
+    {
+        *existing = entry;
+    } else {
+        manifest.artifacts.push(entry);
+    }
+    let bytes = serde_json::to_vec_pretty(&manifest)
+        .map_err(|error| format!("failed to serialize artifact manifest: {error}"))?;
+    write_atomic(dir, &path, &bytes)
+}
+
+fn write_atomic(dir: &Path, target: &Path, bytes: &[u8]) -> Result<(), String> {
+    fs::create_dir_all(dir).map_err(|error| format!("failed to create artifact dir: {error}"))?;
+    let target_name = target
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("artifact");
+    let temp_path = dir.join(format!(".tmp-{}-{target_name}", now_unix_ms()));
+    {
+        let mut file = File::create(&temp_path)
+            .map_err(|error| format!("failed to write temp artifact: {error}"))?;
+        file.write_all(bytes)
+            .map_err(|error| format!("failed to write temp artifact: {error}"))?;
+        file.sync_all()
+            .map_err(|error| format!("failed to sync temp artifact: {error}"))?;
+    }
+    fs::rename(&temp_path, target)
+        .map_err(|error| format!("failed to commit artifact atomically: {error}"))
+}
+
+fn check_artifact_size(size: u64, config: &ArtifactRuntimeConfig) -> Result<(), String> {
+    if size > config.single_artifact_max_bytes {
+        return Err(format!(
+            "artifact exceeds single artifact limit: requested {size} bytes, limit {} bytes",
+            config.single_artifact_max_bytes
+        ));
+    }
+    Ok(())
+}
+
+fn check_artifact_quota(
+    session_root: &Path,
+    session_id: &opend_protocol::SessionId,
+    new_size: u64,
+    config: &ArtifactRuntimeConfig,
+) -> Result<(), String> {
+    let session_total = artifact_blob_dir_size(&artifact_dir(session_root, session_id))?;
+    let requested_session = session_total.saturating_add(new_size);
+    if requested_session > config.per_session_quota_bytes {
+        return Err(format!(
+            "artifact session quota exceeded: requested {requested_session} bytes, limit {} bytes",
+            config.per_session_quota_bytes
+        ));
+    }
+
+    let total = artifact_blob_dir_size(&session_root.join("artifacts"))?;
+    let requested_total = total.saturating_add(new_size);
+    if requested_total > config.total_quota_bytes {
+        return Err(format!(
+            "artifact total quota exceeded: requested {requested_total} bytes, limit {} bytes",
+            config.total_quota_bytes
+        ));
+    }
+    Ok(())
+}
+
+fn artifact_blob_dir_size(path: &Path) -> Result<u64, String> {
+    if !path.exists() {
+        return Ok(0);
+    }
+    let mut total = 0u64;
+    for entry in
+        fs::read_dir(path).map_err(|error| format!("failed to read artifact dir: {error}"))?
+    {
+        let path = entry
+            .map_err(|error| format!("failed to read artifact entry: {error}"))?
+            .path();
+        if path.is_dir() {
+            if path.file_name().and_then(|name| name.to_str()) == Some("staging") {
+                continue;
+            }
+            total = total.saturating_add(artifact_blob_dir_size(&path)?);
+        } else if path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(is_sha256_hex)
+        {
+            total = total.saturating_add(
+                path.metadata()
+                    .map_err(|error| format!("failed to read artifact metadata: {error}"))?
+                    .len(),
+            );
+        }
+    }
+    Ok(total)
+}
+
+fn verify_artifact_bytes(reference: &ArtifactRef, bytes: &[u8]) -> Result<(), String> {
+    if bytes.len() as u64 != reference.size_bytes {
+        return Err(format!("artifact size mismatch: {}", reference.uri));
+    }
+    let actual = sha256_hex(bytes);
+    if actual != reference.sha256 {
+        return Err(format!("artifact hash mismatch: {}", reference.uri));
+    }
+    Ok(())
+}
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis().min(u128::from(u64::MAX)) as u64)
+        .unwrap_or_default()
+}
+
+fn artifact_uri(session_id: &opend_protocol::SessionId, sha256: &str) -> String {
+    format!("opend-artifact://session/{}/{sha256}", session_id.as_str())
+}
+
+fn staging_artifact_uri(session_id: &opend_protocol::SessionId, handle: &str) -> String {
+    format!(
+        "opend-artifact://session/{}/staging/{handle}",
+        session_id.as_str()
+    )
+}
+
+fn is_staging_artifact_uri(uri: &str) -> bool {
+    uri.strip_prefix("opend-artifact://session/")
+        .and_then(|rest| rest.rsplit_once("/staging/"))
+        .is_some()
+}
+
+fn staging_handle(content: &[u8]) -> String {
+    sha256_hex(format!("{}:{}", now_unix_ms(), sha256_hex(content)).as_bytes())
+}
+
+fn staging_handle_for_session(
+    session_id: &opend_protocol::SessionId,
+    uri: &str,
+) -> Result<String, String> {
+    let rest = uri
+        .strip_prefix("opend-artifact://session/")
+        .ok_or_else(|| format!("invalid artifact staging uri: {uri}"))?;
+    let Some((uri_session_id, handle)) = rest.rsplit_once("/staging/") else {
+        return Err(format!("invalid artifact staging uri: {uri}"));
+    };
+    if uri_session_id != session_id.as_str() || !is_sha256_hex(handle) {
+        return Err(format!("invalid artifact staging uri for session: {uri}"));
+    }
+    Ok(handle.to_owned())
+}
+
+fn artifact_sha_for_session(
+    session_id: &opend_protocol::SessionId,
+    uri: &str,
+) -> Result<String, String> {
+    let rest = uri
+        .strip_prefix("opend-artifact://session/")
+        .ok_or_else(|| format!("invalid artifact uri: {uri}"))?;
+    let Some((uri_session_id, sha256)) = rest.rsplit_once('/') else {
+        return Err(format!("invalid artifact uri: {uri}"));
+    };
+    if uri_session_id != session_id.as_str() || !is_sha256_hex(sha256) {
+        return Err(format!("invalid artifact uri for session: {uri}"));
+    }
+    Ok(sha256.to_owned())
+}
+
+fn safe_artifact_id(id: &str) -> String {
+    id.replace(['/', '\\'], "_").replace("..", "_")
+}
+
+fn is_sha256_hex(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_owned();
+    }
+    let mut output = text.chars().take(max_chars).collect::<String>();
+    output.push_str("\n... truncated ...");
+    output
+}
+
+fn sha256_file_hex(path: &Path) -> io::Result<String> {
+    let mut file = File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = [0u8; 8192];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+    }
+    Ok(hasher
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect())
+}
+
+fn secret_scan_added_text(text: &str) -> Option<&'static str> {
+    let diff = text
+        .lines()
+        .map(|line| format!("+{line}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    secret_scan_diff(&diff)
+}
+
+fn mime_type_for_path(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(|extension| extension.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("txt") | Some("log") => "text/plain",
+        Some("md") => "text/markdown",
+        Some("json") => "application/json",
+        Some("csv") => "text/csv",
+        Some("py") => "text/x-python",
+        Some("js") | Some("mjs") | Some("cjs") => "text/javascript",
+        Some("ts") | Some("tsx") => "text/typescript",
+        Some("html") => "text/html",
+        Some("css") => "text/css",
+        Some("pptx") => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        Some("xlsx") => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        Some("docx") => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        Some("pdf") => "application/pdf",
+        Some("png") => "image/png",
+        Some("jpg") | Some("jpeg") => "image/jpeg",
+        Some("gif") => "image/gif",
+        Some("svg") => "image/svg+xml",
+        _ => "application/octet-stream",
     }
 }
 
@@ -1941,6 +2753,173 @@ mod tests {
     }
 
     #[test]
+    fn append_file_tool_writes_chunks_and_reports_hashes() {
+        let dir = tempdir().unwrap();
+        let engine = FileEngine::new(FileEngineConfig::new(dir.path())).unwrap();
+
+        let first = engine.append_file_tool(&json!({
+            "path": "out/generated.txt",
+            "content": "one\n",
+            "reset": true
+        }));
+        assert!(first.is_success(), "{first:?}");
+        let first_hash = first.data_value()["after_hash"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let second = engine.append_file_tool(&json!({
+            "path": "out/generated.txt",
+            "content": "two\n",
+            "expected_hash": first_hash
+        }));
+
+        assert!(second.is_success(), "{second:?}");
+        assert_eq!(
+            fs::read_to_string(dir.path().join("out").join("generated.txt")).unwrap(),
+            "one\ntwo\n"
+        );
+        assert_eq!(second.file_changes().len(), 1);
+        assert_eq!(second.data_value()["appended_bytes"], json!(4));
+        assert_eq!(second.data_value()["reset"], json!(false));
+    }
+
+    #[test]
+    fn artifact_append_and_write_file_from_ref_write_large_content() {
+        let dir = tempdir().unwrap();
+        let session_root = tempdir().unwrap();
+        let mut config = FileEngineConfig::new(dir.path());
+        config.session_root = Some(session_root.path().to_path_buf());
+        let engine = FileEngine::new(config).unwrap();
+        let session_id = opend_protocol::SessionId::from("session-1");
+
+        let first = engine.artifact_append_tool(
+            &session_id,
+            &json!({
+                "content": "print('hello')\n",
+                "mime_type": "text/x-python",
+                "reset": true
+            }),
+        );
+        assert!(first.is_success(), "{first:?}");
+        let staging_uri = first.data_value()["artifact_uri"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(first.data_value()["finalized"], json!(false));
+
+        let second = engine.artifact_append_tool(
+            &session_id,
+            &json!({
+                "artifact_uri": staging_uri,
+                "content": "print('world')\n",
+                "finalize": true
+            }),
+        );
+        assert!(second.is_success(), "{second:?}");
+        let content_ref: ArtifactRef =
+            serde_json::from_value(second.data_value()["artifact_ref"].clone()).unwrap();
+
+        let written = engine.write_file_from_ref_tool(
+            &session_id,
+            &json!({
+                "path": "scripts/build_ppt.py",
+                "content_ref": {"uri": content_ref.uri}
+            }),
+        );
+        assert!(written.is_success(), "{written:?}");
+        assert_eq!(
+            fs::read_to_string(dir.path().join("scripts").join("build_ppt.py")).unwrap(),
+            "print('hello')\nprint('world')\n"
+        );
+        assert_eq!(written.file_changes().len(), 1);
+        assert!(written.file_changes()[0].diff.is_some());
+    }
+
+    #[test]
+    fn artifact_append_limit_failure_does_not_grow_staging_file() {
+        let dir = tempdir().unwrap();
+        let session_root = tempdir().unwrap();
+        let mut config = FileEngineConfig::new(dir.path());
+        config.session_root = Some(session_root.path().to_path_buf());
+        config.artifacts.single_artifact_max_bytes = 5;
+        let engine = FileEngine::new(config).unwrap();
+        let session_id = opend_protocol::SessionId::from("session-1");
+
+        let first = engine.artifact_append_tool(
+            &session_id,
+            &json!({
+                "content": "1234",
+                "reset": true
+            }),
+        );
+        assert!(first.is_success(), "{first:?}");
+        let handle = first.data_value()["append_handle"].as_str().unwrap();
+        let staging_path = session_root
+            .path()
+            .join("artifacts")
+            .join("session-1")
+            .join("staging")
+            .join(handle);
+        assert_eq!(fs::read(&staging_path).unwrap(), b"1234");
+
+        let too_large = engine.artifact_append_tool(
+            &session_id,
+            &json!({
+                "artifact_uri": first.data_value()["artifact_uri"],
+                "content": "56"
+            }),
+        );
+        assert!(too_large.is_failure(), "{too_large:?}");
+        assert_eq!(fs::read(&staging_path).unwrap(), b"1234");
+    }
+
+    #[test]
+    fn write_file_from_ref_preserves_hash_and_path_safety() {
+        let dir = tempdir().unwrap();
+        let session_root = tempdir().unwrap();
+        fs::write(dir.path().join("existing.txt"), "old\n").unwrap();
+        let mut config = FileEngineConfig::new(dir.path());
+        config.session_root = Some(session_root.path().to_path_buf());
+        let engine = FileEngine::new(config).unwrap();
+        let session_id = opend_protocol::SessionId::from("session-1");
+        let stored = engine.artifact_append_tool(
+            &session_id,
+            &json!({
+                "content": "new\n",
+                "reset": true,
+                "finalize": true
+            }),
+        );
+        let content_ref: ArtifactRef =
+            serde_json::from_value(stored.data_value()["artifact_ref"].clone()).unwrap();
+
+        let hash_mismatch = engine.write_file_from_ref_tool(
+            &session_id,
+            &json!({
+                "path": "existing.txt",
+                "content_ref": content_ref.uri,
+                "expected_hash": "not-the-current-hash"
+            }),
+        );
+        assert!(hash_mismatch.is_failure(), "{hash_mismatch:?}");
+        assert_eq!(
+            fs::read_to_string(dir.path().join("existing.txt")).unwrap(),
+            "old\n"
+        );
+
+        let traversal = engine.write_file_from_ref_tool(
+            &session_id,
+            &json!({
+                "path": "../outside.txt",
+                "content_ref": content_ref.uri
+            }),
+        );
+        assert!(traversal.is_failure(), "{traversal:?}");
+        assert!(!dir.path().join("..").join("outside.txt").exists());
+    }
+
+    #[test]
     fn read_file_range_streams_text() {
         let dir = tempdir().unwrap();
         fs::write(dir.path().join("large.txt"), "one\ntwo\nthree\nfour\n").unwrap();
@@ -1950,9 +2929,9 @@ mod tests {
         let result =
             engine.read_file_tool(&json!({"path": "large.txt", "start_line": 2, "end_line": 3}));
 
-        assert!(result.success);
-        assert!(result.output.contains("two\nthree"));
-        assert!(!result.output.contains("one\n"));
+        assert!(result.is_success());
+        assert!(result.output_text().contains("two\nthree"));
+        assert!(!result.output_text().contains("one\n"));
     }
 
     #[test]

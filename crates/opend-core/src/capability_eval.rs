@@ -52,16 +52,16 @@ pub fn evaluate_capabilities(report: &CapabilityLoadReport) -> CapabilityEvaluat
 mod tests {
     use super::*;
     use crate::{load_capabilities, CapabilityDiagnosticSeverity, CapabilityStatus};
-    use opend_protocol::{PermissionLevel, ToolDefinition};
+    use opend_protocol::{EngineActionDefinition, PermissionLevel};
     use serde_json::json;
     use std::fs;
     use tempfile::tempdir;
 
-    fn tool(name: &str) -> ToolDefinition {
-        ToolDefinition {
+    fn tool(name: &str) -> EngineActionDefinition {
+        EngineActionDefinition {
             name: name.to_owned(),
             description: String::new(),
-            parameters_schema: json!({"type": "object"}),
+            input_schema: json!({"type": "object"}),
             permission_level: PermissionLevel::Read,
         }
     }

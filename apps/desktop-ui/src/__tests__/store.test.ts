@@ -68,10 +68,10 @@ describe("workbench state", () => {
 
   it("marks realtime tool activity as an active run even when run_started is delayed", () => {
     const active = applyRuntimeEvent(createEmptyWorkspace(), {
-      type: "tool_call_start",
+      type: "engine_call_started",
       session_id: "session-1",
       payload: {
-        tool_call: {
+        engine_call: {
           id: "read-1",
           name: "read_file",
           arguments: { path: "src/App.tsx" },
@@ -296,10 +296,10 @@ describe("workbench state", () => {
     const toolStarted = workbenchReducer(streaming, {
       type: "runtime_event",
       event: {
-        type: "tool_call_start",
+        type: "engine_call_started",
         session_id: "session-1",
         payload: {
-          tool_call: {
+          engine_call: {
             id: "read-1",
             name: "read_file",
             arguments: { path: "src/App.tsx" },
@@ -518,7 +518,7 @@ describe("workbench state", () => {
           title: "Read file",
           target: "README.md",
           visibility: "user",
-          tool_call_id: "read-1",
+          engine_call_id: "read-1",
         },
       },
     });
@@ -635,7 +635,7 @@ describe("workbench state", () => {
           },
           {
             role: "user",
-            content: "openai有什么产品",
+            content: "what products does OpenAI have?",
             timestamp: "2026-05-01T00:01:00Z",
             tool_calls: 0,
           },
@@ -655,7 +655,7 @@ describe("workbench state", () => {
             session_id: "session-1",
             sequence: 1,
             timestamp: "2026-05-01T00:01:00Z",
-            payload: { input: "openai有什么产品" },
+            payload: { input: "what products does OpenAI have?" },
           },
           {
             id: "run-2-done",
@@ -964,7 +964,7 @@ describe("workbench state", () => {
         session_id: "session-1",
         payload: {
           phase: "queued",
-          summary: "请求已进入执行队列",
+          summary: "Request queued",
           source: "runtime",
           recoverable: false,
           stage: "queued",
@@ -992,7 +992,7 @@ describe("workbench state", () => {
             session_id: "session-1",
             payload: {
               phase: "queued",
-              summary: "请求已进入执行队列",
+              summary: "Request queued",
               source: "runtime",
               recoverable: false,
               stage: "queued",
@@ -1097,13 +1097,13 @@ describe("workbench state", () => {
         messages: [
           {
             role: "user",
-            content: "你知道openAI吗",
+            content: "Do you know OpenAI?",
             timestamp: "2026-05-01T00:00:00Z",
             tool_calls: 0,
           },
           {
             role: "assistant",
-            content: "知道。",
+            content: "Yes",
             timestamp: "2026-05-01T00:00:01Z",
             tool_calls: 0,
           },
@@ -1118,7 +1118,7 @@ describe("workbench state", () => {
     const submitted = workbenchReducer(initial, {
       type: "local_run_submitted",
       sessionId: "session-1",
-      message: "你知道openAI吗",
+      message: "Do you know OpenAI?",
     });
     const refreshed = workbenchReducer(submitted, {
       type: "set_snapshot",
@@ -1127,13 +1127,13 @@ describe("workbench state", () => {
         messages: [
           {
             role: "user",
-            content: "你知道openAI吗",
+            content: "Do you know OpenAI?",
             timestamp: "2026-05-01T00:00:00Z",
             tool_calls: 0,
           },
           {
             role: "assistant",
-            content: "知道。",
+            content: "Yes",
             timestamp: "2026-05-01T00:00:01Z",
             tool_calls: 0,
           },
@@ -1148,10 +1148,10 @@ describe("workbench state", () => {
       workspace?.messages.filter(
         (message) =>
           message.role === "user" &&
-          message.content.trim() === "你知道openAI吗",
+          message.content.trim() === "Do you know OpenAI?",
       ),
     ).toHaveLength(2);
-    expect(workspace?.submittedMessage?.content).toBe("你知道openAI吗");
+    expect(workspace?.submittedMessage?.content).toBe("Do you know OpenAI?");
   });
 
   it("drops optimistic submitted status after a newer terminal snapshot event", () => {

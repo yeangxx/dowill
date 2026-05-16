@@ -2964,6 +2964,7 @@ dependencies = [
  "serde_json",
  "serde_yaml",
  "tempfile",
+ "tokio",
 ]
 
 [[package]]
@@ -2988,6 +2989,15 @@ dependencies = [
  "tokio-util",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "opend-code-engine"
+version = "0.1.0"
+dependencies = [
+ "opend-protocol",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -3020,9 +3030,13 @@ dependencies = [
  "async-trait",
  "chrono",
  "futures-util",
+ "opend-code-engine",
  "opend-context",
  "opend-credentials",
+ "opend-decision-engine",
+ "opend-engine",
  "opend-model",
+ "opend-orchestration-engine",
  "opend-protocol",
  "serde",
  "serde_json",
@@ -3042,6 +3056,28 @@ dependencies = [
  "regex",
  "serde_json",
  "thiserror 1.0.69",
+]
+
+[[package]]
+name = "opend-data-engine"
+version = "0.1.0"
+dependencies = [
+ "scraper",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "opend-decision-engine"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "opend-code-engine",
+ "opend-engine",
+ "opend-protocol",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -3068,6 +3104,17 @@ dependencies = [
  "tauri-build",
  "tauri-plugin-dialog",
  "tempfile",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
+name = "opend-engine"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "opend-protocol",
+ "serde_json",
  "tokio",
  "tokio-util",
 ]
@@ -3108,6 +3155,18 @@ dependencies = [
  "thiserror 1.0.69",
  "tokio",
  "tokio-util",
+]
+
+[[package]]
+name = "opend-orchestration-engine"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "opend-decision-engine",
+ "opend-engine",
+ "opend-protocol",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -3179,8 +3238,9 @@ dependencies = [
  "chrono",
  "futures-util",
  "opend-config",
- "opend-core",
  "opend-credentials",
+ "opend-data-engine",
+ "opend-engine",
  "opend-file-engine",
  "opend-protocol",
  "opend-search",

@@ -1,11 +1,17 @@
 use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::{
-    CheckpointId, ErrorEnvelope, EventId, FileChange, Message, MessageAttachment,
+    CheckpointId, EngineCall, EngineResult, ErrorEnvelope, EventId, Message, MessageAttachment,
     PermissionDecision, PermissionDecisionRecord, PermissionRequest, ProtocolError, ProtocolResult,
-    RequestId, RunId, SessionId, TokenUsage, ToolCall, ToolCallId, ToolResult,
+    RequestId, RunId, SessionId, TokenUsage, ToolCallId,
 };
+
+pub const RUNTIME_EVENT_PROTOCOL_VERSION: u16 = 3;
+
+fn runtime_event_protocol_version() -> u16 {
+    RUNTIME_EVENT_PROTOCOL_VERSION
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -15,13 +21,11 @@ pub enum RuntimeEventType {
     TextDelta,
     AssistantMessageCompleted,
     RunActivity,
-    ToolCallStart,
-    ToolCallDelta,
-    ToolCallCompleted,
+    EngineCallStarted,
+    EngineCallDelta,
+    EngineCallFinished,
     PermissionRequest,
     PermissionResolved,
-    ToolResult,
-    FileChange,
     CheckpointCreated,
     ContextCompacted,
     UsageUpdated,
@@ -43,8 +47,10 @@ impl RuntimeEventType {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct RuntimeEvent {
+    #[serde(default = "runtime_event_protocol_version")]
+    pub protocol_version: u16,
     pub id: EventId,
     pub run_id: RunId,
     pub session_id: SessionId,
@@ -58,6 +64,7 @@ pub struct RuntimeEvent {
 impl RuntimeEvent {
     pub fn new(run_id: RunId, session_id: SessionId, sequence: u64, payload: EventPayload) -> Self {
         Self {
+            protocol_version: RUNTIME_EVENT_PROTOCOL_VERSION,
             id: EventId::new(),
             run_id,
             session_id,
@@ -80,6 +87,92 @@ impl RuntimeEvent {
     }
 }
 
+impl<'de> Deserialize<'de> for RuntimeEvent {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct RuntimeEventWire {
+            id: EventId,
+            run_id: RunId,
+            session_id: SessionId,
+            sequence: u64,
+            timestamp: DateTime<Utc>,
+            #[serde(rename = "type")]
+            event_type: RuntimeEventType,
+            payload: serde_json::Value,
+            #[serde(default = "runtime_event_protocol_version")]
+            protocol_version: u16,
+        }
+
+        let wire = RuntimeEventWire::deserialize(deserializer)?;
+        let payload = deserialize_event_payload(wire.event_type, wire.payload)
+            .map_err(serde::de::Error::custom)?;
+        Ok(Self {
+            protocol_version: wire.protocol_version,
+            id: wire.id,
+            run_id: wire.run_id,
+            session_id: wire.session_id,
+            sequence: wire.sequence,
+            timestamp: wire.timestamp,
+            event_type: wire.event_type,
+            payload,
+        })
+    }
+}
+
+fn deserialize_event_payload(
+    event_type: RuntimeEventType,
+    payload: serde_json::Value,
+) -> Result<EventPayload, serde_json::Error> {
+    match event_type {
+        RuntimeEventType::RunStarted => {
+            serde_json::from_value(payload).map(EventPayload::RunStarted)
+        }
+        RuntimeEventType::AgentStatus => {
+            serde_json::from_value(payload).map(EventPayload::AgentStatus)
+        }
+        RuntimeEventType::TextDelta => serde_json::from_value(payload).map(EventPayload::TextDelta),
+        RuntimeEventType::AssistantMessageCompleted => {
+            serde_json::from_value(payload).map(EventPayload::AssistantMessageCompleted)
+        }
+        RuntimeEventType::RunActivity => {
+            serde_json::from_value(payload).map(EventPayload::RunActivity)
+        }
+        RuntimeEventType::EngineCallStarted => {
+            serde_json::from_value(payload).map(EventPayload::EngineCallStarted)
+        }
+        RuntimeEventType::EngineCallDelta => {
+            serde_json::from_value(payload).map(EventPayload::EngineCallDelta)
+        }
+        RuntimeEventType::EngineCallFinished => {
+            serde_json::from_value(payload).map(EventPayload::EngineCallFinished)
+        }
+        RuntimeEventType::PermissionRequest => {
+            serde_json::from_value(payload).map(EventPayload::PermissionRequest)
+        }
+        RuntimeEventType::PermissionResolved => {
+            serde_json::from_value(payload).map(EventPayload::PermissionResolved)
+        }
+        RuntimeEventType::CheckpointCreated => {
+            serde_json::from_value(payload).map(EventPayload::CheckpointCreated)
+        }
+        RuntimeEventType::ContextCompacted => {
+            serde_json::from_value(payload).map(EventPayload::ContextCompacted)
+        }
+        RuntimeEventType::UsageUpdated => {
+            serde_json::from_value(payload).map(EventPayload::UsageUpdated)
+        }
+        RuntimeEventType::Done => serde_json::from_value(payload).map(EventPayload::Done),
+        RuntimeEventType::Cancelled => serde_json::from_value(payload).map(EventPayload::Cancelled),
+        RuntimeEventType::Interrupted => {
+            serde_json::from_value(payload).map(EventPayload::Interrupted)
+        }
+        RuntimeEventType::Error => serde_json::from_value(payload).map(EventPayload::Error),
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum EventPayload {
@@ -88,13 +181,11 @@ pub enum EventPayload {
     TextDelta(TextDeltaPayload),
     AssistantMessageCompleted(AssistantMessageCompletedPayload),
     RunActivity(RunActivityPayload),
-    ToolCallStart(ToolCallStartPayload),
-    ToolCallDelta(ToolCallDeltaPayload),
-    ToolCallCompleted(ToolCallCompletedPayload),
+    EngineCallStarted(EngineCallStartedPayload),
+    EngineCallDelta(EngineCallDeltaPayload),
+    EngineCallFinished(EngineCallFinishedPayload),
     PermissionRequest(PermissionRequestPayload),
     PermissionResolved(PermissionResolvedPayload),
-    ToolResult(ToolResultPayload),
-    FileChange(FileChangePayload),
     CheckpointCreated(CheckpointCreatedPayload),
     ContextCompacted(ContextCompactedPayload),
     UsageUpdated(UsageUpdatedPayload),
@@ -114,13 +205,11 @@ impl EventPayload {
                 RuntimeEventType::AssistantMessageCompleted
             }
             EventPayload::RunActivity(_) => RuntimeEventType::RunActivity,
-            EventPayload::ToolCallStart(_) => RuntimeEventType::ToolCallStart,
-            EventPayload::ToolCallDelta(_) => RuntimeEventType::ToolCallDelta,
-            EventPayload::ToolCallCompleted(_) => RuntimeEventType::ToolCallCompleted,
+            EventPayload::EngineCallStarted(_) => RuntimeEventType::EngineCallStarted,
+            EventPayload::EngineCallDelta(_) => RuntimeEventType::EngineCallDelta,
+            EventPayload::EngineCallFinished(_) => RuntimeEventType::EngineCallFinished,
             EventPayload::PermissionRequest(_) => RuntimeEventType::PermissionRequest,
             EventPayload::PermissionResolved(_) => RuntimeEventType::PermissionResolved,
-            EventPayload::ToolResult(_) => RuntimeEventType::ToolResult,
-            EventPayload::FileChange(_) => RuntimeEventType::FileChange,
             EventPayload::CheckpointCreated(_) => RuntimeEventType::CheckpointCreated,
             EventPayload::ContextCompacted(_) => RuntimeEventType::ContextCompacted,
             EventPayload::UsageUpdated(_) => RuntimeEventType::UsageUpdated,
@@ -138,13 +227,11 @@ impl EventPayload {
             EventPayload::TextDelta(_) => "TextDeltaPayload",
             EventPayload::AssistantMessageCompleted(_) => "AssistantMessageCompletedPayload",
             EventPayload::RunActivity(_) => "RunActivityPayload",
-            EventPayload::ToolCallStart(_) => "ToolCallStartPayload",
-            EventPayload::ToolCallDelta(_) => "ToolCallDeltaPayload",
-            EventPayload::ToolCallCompleted(_) => "ToolCallCompletedPayload",
+            EventPayload::EngineCallStarted(_) => "EngineCallStartedPayload",
+            EventPayload::EngineCallDelta(_) => "EngineCallDeltaPayload",
+            EventPayload::EngineCallFinished(_) => "EngineCallFinishedPayload",
             EventPayload::PermissionRequest(_) => "PermissionRequestPayload",
             EventPayload::PermissionResolved(_) => "PermissionResolvedPayload",
-            EventPayload::ToolResult(_) => "ToolResultPayload",
-            EventPayload::FileChange(_) => "FileChangePayload",
             EventPayload::CheckpointCreated(_) => "CheckpointCreatedPayload",
             EventPayload::ContextCompacted(_) => "ContextCompactedPayload",
             EventPayload::UsageUpdated(_) => "UsageUpdatedPayload",
@@ -298,7 +385,7 @@ pub struct RunActivityPayload {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub evidence_event_ids: Vec<EventId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tool_call_id: Option<ToolCallId>,
+    pub engine_call_id: Option<ToolCallId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission_request_id: Option<RequestId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -309,13 +396,13 @@ pub struct RunActivityPayload {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ToolCallStartPayload {
-    pub tool_call: ToolCall,
+pub struct EngineCallStartedPayload {
+    pub engine_call: EngineCall,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ToolCallDeltaPayload {
+pub struct EngineCallDeltaPayload {
     pub index: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
@@ -323,12 +410,6 @@ pub struct ToolCallDeltaPayload {
     pub name_delta: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub arguments_delta: Option<String>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ToolCallCompletedPayload {
-    pub tool_call_info: crate::ToolCallInfo,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -342,15 +423,9 @@ pub struct PermissionResolvedPayload {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct ToolResultPayload {
-    pub tool_call_id: ToolCallId,
-    pub result: ToolResult,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct FileChangePayload {
-    pub change: FileChange,
+pub struct EngineCallFinishedPayload {
+    pub engine_call_id: ToolCallId,
+    pub result: EngineResult,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

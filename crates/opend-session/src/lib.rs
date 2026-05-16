@@ -7,7 +7,7 @@ use opend_core::{CoreError, CoreResult, SessionStore};
 #[cfg(feature = "sqlite")]
 use opend_protocol::RuntimeEventType;
 use opend_protocol::{
-    CheckpointId, CheckpointSummary, CreateSession, Message, MessageAttachment,
+    ArtifactRef, CheckpointId, CheckpointSummary, CreateSession, Message, MessageAttachment,
     MessageAttachmentKind, MessageRole, RuntimeEvent, Session, SessionId, SessionMessage,
     SessionQuery, SessionSummary, TaskPlan, TaskPlanStatus, TokenUsage, ToolCallId, ToolCallInfo,
 };
@@ -19,7 +19,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
     fs::{self, OpenOptions},
-    io::{Read, Write},
+    io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
 };
 use thiserror::Error;
@@ -53,6 +53,12 @@ pub enum SessionError {
     InvalidLegacy(String),
     #[error("attachment is invalid: {0}")]
     InvalidAttachment(String),
+    #[error("artifact quota exceeded for {scope}: requested {requested} bytes exceeds limit {limit} bytes")]
+    ArtifactQuotaExceeded {
+        scope: String,
+        requested: u64,
+        limit: u64,
+    },
     #[error("workspace snapshot conflict: {0}")]
     WorkspaceSnapshotConflict(String),
     #[error(
@@ -205,12 +211,65 @@ pub struct SessionBundle {
     pub events: Vec<RuntimeEvent>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<SessionBundleAttachment>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub artifacts: Vec<SessionBundleArtifact>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_manifest: Option<ArtifactManifest>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionBundleAttachment {
     pub storage_path: String,
     pub data_base64: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionBundleArtifact {
+    pub reference: ArtifactRef,
+    pub data_base64: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtifactRead {
+    pub reference: ArtifactRef,
+    pub bytes_base64: String,
+    pub offset: u64,
+    pub bytes_read: usize,
+    pub eof: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtifactManifest {
+    pub schema_version: u32,
+    pub session_id: SessionId,
+    #[serde(default)]
+    pub artifacts: Vec<ArtifactManifestEntry>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtifactManifestEntry {
+    pub reference: ArtifactRef,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArtifactStoreConfig {
+    pub read_chunk_max_bytes: usize,
+    pub single_artifact_max_bytes: u64,
+    pub per_session_quota_bytes: u64,
+    pub total_quota_bytes: u64,
+}
+
+impl Default for ArtifactStoreConfig {
+    fn default() -> Self {
+        Self {
+            read_chunk_max_bytes: 1024 * 1024,
+            single_artifact_max_bytes: 50 * 1024 * 1024,
+            per_session_quota_bytes: 256 * 1024 * 1024,
+            total_quota_bytes: 2 * 1024 * 1024 * 1024,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -248,6 +307,7 @@ impl LocalCheckpoint {
 pub struct LocalSessionStore {
     root: PathBuf,
     max_checkpoints: usize,
+    artifact_config: ArtifactStoreConfig,
 }
 
 impl LocalSessionStore {
@@ -255,6 +315,7 @@ impl LocalSessionStore {
         let store = Self {
             root: root.as_ref().to_path_buf(),
             max_checkpoints: 10,
+            artifact_config: ArtifactStoreConfig::default(),
         };
         store.ensure_dirs()?;
         Ok(store)
@@ -262,6 +323,11 @@ impl LocalSessionStore {
 
     pub fn with_max_checkpoints(mut self, max_checkpoints: usize) -> Self {
         self.max_checkpoints = max_checkpoints;
+        self
+    }
+
+    pub fn with_artifact_config(mut self, artifact_config: ArtifactStoreConfig) -> Self {
+        self.artifact_config = artifact_config;
         self
     }
 
@@ -715,6 +781,8 @@ impl LocalSessionStore {
             checkpoints,
             events,
             attachments: self.bundle_attachments(session_id)?,
+            artifacts: self.bundle_artifacts(session_id)?,
+            artifact_manifest: self.read_artifact_manifest(session_id).ok(),
         })
     }
 
@@ -735,8 +803,10 @@ impl LocalSessionStore {
         let session_id = bundle.session.id.clone();
         if options.overwrite {
             self.remove_attachment_dir(&session_id)?;
+            self.remove_artifact_dir(&session_id)?;
         }
         self.write_bundle_attachments(&bundle.attachments)?;
+        self.write_bundle_artifacts(&session_id, &bundle.artifacts)?;
         self.save_session(&bundle.session)?;
         for checkpoint in bundle.checkpoints {
             self.save_checkpoint(&checkpoint)?;
@@ -777,6 +847,7 @@ impl LocalSessionStore {
         create_dir_all(&self.events_dir())?;
         create_dir_all(&self.checkpoints_root())?;
         create_dir_all(&self.attachments_root())?;
+        create_dir_all(&self.artifacts_root())?;
         Ok(())
     }
 
@@ -875,13 +946,279 @@ impl LocalSessionStore {
         self.root.join("attachments")
     }
 
+    fn artifacts_root(&self) -> PathBuf {
+        self.root.join("artifacts")
+    }
+
     fn attachment_dir(&self, session_id: &SessionId) -> PathBuf {
         self.attachments_root().join(safe_id(session_id.as_str()))
+    }
+
+    fn artifact_dir(&self, session_id: &SessionId) -> PathBuf {
+        self.artifacts_root().join(safe_id(session_id.as_str()))
+    }
+
+    fn artifact_blob_path(&self, session_id: &SessionId, sha256: &str) -> PathBuf {
+        self.artifact_dir(session_id).join(sha256)
+    }
+
+    fn artifact_meta_path(&self, session_id: &SessionId, sha256: &str) -> PathBuf {
+        self.artifact_dir(session_id)
+            .join(format!("{sha256}.meta.json"))
+    }
+
+    fn artifact_manifest_path(&self, session_id: &SessionId) -> PathBuf {
+        self.artifact_dir(session_id).join("manifest.json")
+    }
+
+    fn artifact_temp_path(&self, session_id: &SessionId) -> PathBuf {
+        self.artifact_dir(session_id)
+            .join(format!(".tmp-{}", Uuid::new_v4()))
     }
 
     pub fn attachment_path(&self, storage_path: &str) -> SessionResult<PathBuf> {
         let relative = storage_relative_path(storage_path)?;
         Ok(self.root.join(relative))
+    }
+
+    pub fn write_artifact(
+        &self,
+        session_id: &SessionId,
+        bytes: &[u8],
+        mime_type: impl Into<String>,
+        preview: Option<String>,
+        origin: Option<String>,
+        trust: Option<String>,
+    ) -> SessionResult<ArtifactRef> {
+        self.ensure_dirs()?;
+        self.check_artifact_size(bytes.len() as u64)?;
+        let sha256 = format!("{:x}", Sha256::digest(bytes));
+        let dir = self.artifact_dir(session_id);
+        create_dir_all(&dir)?;
+        let blob_path = self.artifact_blob_path(session_id, &sha256);
+        let is_new_blob = !blob_path.exists();
+        if is_new_blob {
+            self.check_artifact_quota(session_id, bytes.len() as u64)?;
+        }
+        if !blob_path.exists() {
+            self.write_blob_atomic(session_id, &blob_path, bytes)?;
+        }
+        let reference = ArtifactRef::new(
+            artifact_uri(session_id, &sha256),
+            mime_type,
+            bytes.len() as u64,
+            sha256,
+            preview,
+            origin,
+            trust,
+        );
+        self.write_artifact_metadata(session_id, &reference)?;
+        self.upsert_artifact_manifest(session_id, reference.clone())?;
+        Ok(reference)
+    }
+
+    pub fn read_artifact(
+        &self,
+        session_id: &SessionId,
+        uri: &str,
+        offset: u64,
+        limit: usize,
+    ) -> SessionResult<ArtifactRead> {
+        let sha256 = artifact_sha_for_session(session_id, uri)?;
+        let meta_path = self.artifact_meta_path(session_id, &sha256);
+        let reference = read_json::<ArtifactRef>(&meta_path)?;
+        let blob_path = self.artifact_blob_path(session_id, &sha256);
+        self.verify_artifact_blob(&blob_path, &reference)?;
+        let mut file = fs::File::open(&blob_path).map_err(|source| SessionError::Io {
+            path: blob_path.display().to_string(),
+            source,
+        })?;
+        let total = file
+            .metadata()
+            .map_err(|source| SessionError::Io {
+                path: blob_path.display().to_string(),
+                source,
+            })?
+            .len();
+        let offset = offset.min(total);
+        file.seek(SeekFrom::Start(offset))
+            .map_err(|source| SessionError::Io {
+                path: blob_path.display().to_string(),
+                source,
+            })?;
+        let mut bytes = vec![0; limit.min(self.artifact_config.read_chunk_max_bytes)];
+        let bytes_read = file.read(&mut bytes).map_err(|source| SessionError::Io {
+            path: blob_path.display().to_string(),
+            source,
+        })?;
+        bytes.truncate(bytes_read);
+        Ok(ArtifactRead {
+            reference,
+            bytes_base64: BASE64_STANDARD.encode(bytes),
+            offset,
+            bytes_read,
+            eof: offset + bytes_read as u64 >= total,
+        })
+    }
+
+    fn check_artifact_size(&self, size: u64) -> SessionResult<()> {
+        if size > self.artifact_config.single_artifact_max_bytes {
+            return Err(SessionError::ArtifactQuotaExceeded {
+                scope: "single_artifact".to_owned(),
+                limit: self.artifact_config.single_artifact_max_bytes,
+                requested: size,
+            });
+        }
+        Ok(())
+    }
+
+    fn check_artifact_quota(&self, session_id: &SessionId, new_size: u64) -> SessionResult<()> {
+        let session_total = self.artifact_dir_size(&self.artifact_dir(session_id))?;
+        let requested_session = session_total.saturating_add(new_size);
+        if requested_session > self.artifact_config.per_session_quota_bytes {
+            return Err(SessionError::ArtifactQuotaExceeded {
+                scope: "session".to_owned(),
+                limit: self.artifact_config.per_session_quota_bytes,
+                requested: requested_session,
+            });
+        }
+
+        let total = self.artifact_dir_size(&self.artifacts_root())?;
+        let requested_total = total.saturating_add(new_size);
+        if requested_total > self.artifact_config.total_quota_bytes {
+            return Err(SessionError::ArtifactQuotaExceeded {
+                scope: "total".to_owned(),
+                limit: self.artifact_config.total_quota_bytes,
+                requested: requested_total,
+            });
+        }
+        Ok(())
+    }
+
+    fn artifact_dir_size(&self, path: &Path) -> SessionResult<u64> {
+        if !path.exists() {
+            return Ok(0);
+        }
+        let mut total = 0u64;
+        for entry in read_dir(path)? {
+            let path = entry_to_path(entry, path)?;
+            if path.is_dir() {
+                total = total.saturating_add(self.artifact_dir_size(&path)?);
+                continue;
+            }
+            if is_artifact_blob_file(&path) {
+                total =
+                    total.saturating_add(path.metadata().map(|m| m.len()).map_err(|source| {
+                        SessionError::Io {
+                            path: path.display().to_string(),
+                            source,
+                        }
+                    })?);
+            }
+        }
+        Ok(total)
+    }
+
+    fn write_blob_atomic(
+        &self,
+        session_id: &SessionId,
+        blob_path: &Path,
+        bytes: &[u8],
+    ) -> SessionResult<()> {
+        let temp_path = self.artifact_temp_path(session_id);
+        {
+            let mut file = fs::File::create(&temp_path).map_err(|source| SessionError::Io {
+                path: temp_path.display().to_string(),
+                source,
+            })?;
+            file.write_all(bytes).map_err(|source| SessionError::Io {
+                path: temp_path.display().to_string(),
+                source,
+            })?;
+            file.sync_all().map_err(|source| SessionError::Io {
+                path: temp_path.display().to_string(),
+                source,
+            })?;
+        }
+        fs::rename(&temp_path, blob_path).map_err(|source| SessionError::Io {
+            path: blob_path.display().to_string(),
+            source,
+        })
+    }
+
+    fn write_artifact_metadata(
+        &self,
+        session_id: &SessionId,
+        reference: &ArtifactRef,
+    ) -> SessionResult<()> {
+        write_json(
+            &self.artifact_meta_path(session_id, &reference.sha256),
+            reference,
+        )
+    }
+
+    fn read_artifact_manifest(&self, session_id: &SessionId) -> SessionResult<ArtifactManifest> {
+        read_json(&self.artifact_manifest_path(session_id))
+    }
+
+    fn write_artifact_manifest(
+        &self,
+        session_id: &SessionId,
+        manifest: &ArtifactManifest,
+    ) -> SessionResult<()> {
+        write_json(&self.artifact_manifest_path(session_id), manifest)
+    }
+
+    fn upsert_artifact_manifest(
+        &self,
+        session_id: &SessionId,
+        reference: ArtifactRef,
+    ) -> SessionResult<()> {
+        let mut manifest =
+            self.read_artifact_manifest(session_id)
+                .unwrap_or_else(|_| ArtifactManifest {
+                    schema_version: 1,
+                    session_id: session_id.clone(),
+                    artifacts: Vec::new(),
+                    updated_at: Utc::now(),
+                });
+        manifest.session_id = session_id.clone();
+        manifest.updated_at = Utc::now();
+        let entry = ArtifactManifestEntry {
+            created_at: reference.created_at,
+            reference,
+        };
+        if let Some(existing) = manifest
+            .artifacts
+            .iter_mut()
+            .find(|item| item.reference.sha256 == entry.reference.sha256)
+        {
+            *existing = entry;
+        } else {
+            manifest.artifacts.push(entry);
+        }
+        self.write_artifact_manifest(session_id, &manifest)
+    }
+
+    fn verify_artifact_blob(&self, blob_path: &Path, reference: &ArtifactRef) -> SessionResult<()> {
+        let bytes = fs::read(blob_path).map_err(|source| SessionError::Io {
+            path: blob_path.display().to_string(),
+            source,
+        })?;
+        if bytes.len() as u64 != reference.size_bytes {
+            return Err(SessionError::InvalidAttachment(format!(
+                "artifact size mismatch: {}",
+                reference.uri
+            )));
+        }
+        let actual = format!("{:x}", Sha256::digest(&bytes));
+        if actual != reference.sha256 {
+            return Err(SessionError::InvalidAttachment(format!(
+                "artifact hash mismatch: {}",
+                reference.uri
+            )));
+        }
+        Ok(())
     }
 
     fn bundle_attachments(
@@ -913,6 +1250,61 @@ impl LocalSessionStore {
         Ok(attachments)
     }
 
+    fn bundle_artifacts(
+        &self,
+        session_id: &SessionId,
+    ) -> SessionResult<Vec<SessionBundleArtifact>> {
+        let dir = self.artifact_dir(session_id);
+        if !dir.exists() {
+            return Ok(Vec::new());
+        }
+        if let Ok(manifest) = self.read_artifact_manifest(session_id) {
+            let mut artifacts = Vec::new();
+            for entry in manifest.artifacts {
+                let reference = entry.reference;
+                let blob_path = self.artifact_blob_path(session_id, &reference.sha256);
+                if !blob_path.exists() {
+                    continue;
+                }
+                self.verify_artifact_blob(&blob_path, &reference)?;
+                let bytes = fs::read(&blob_path).map_err(|source| SessionError::Io {
+                    path: blob_path.display().to_string(),
+                    source,
+                })?;
+                artifacts.push(SessionBundleArtifact {
+                    reference,
+                    data_base64: BASE64_STANDARD.encode(bytes),
+                });
+            }
+            return Ok(artifacts);
+        }
+        let mut artifacts = Vec::new();
+        for entry in read_dir(&dir)? {
+            let path = entry_to_path(entry, &dir)?;
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            if !name.ends_with(".meta.json") {
+                continue;
+            }
+            let reference = read_json::<ArtifactRef>(&path)?;
+            let blob_path = self.artifact_blob_path(session_id, &reference.sha256);
+            if !blob_path.exists() {
+                continue;
+            }
+            self.verify_artifact_blob(&blob_path, &reference)?;
+            let bytes = fs::read(&blob_path).map_err(|source| SessionError::Io {
+                path: blob_path.display().to_string(),
+                source,
+            })?;
+            artifacts.push(SessionBundleArtifact {
+                reference,
+                data_base64: BASE64_STANDARD.encode(bytes),
+            });
+        }
+        Ok(artifacts)
+    }
+
     fn write_bundle_attachments(
         &self,
         attachments: &[SessionBundleAttachment],
@@ -938,8 +1330,68 @@ impl LocalSessionStore {
         Ok(())
     }
 
+    fn write_bundle_artifacts(
+        &self,
+        expected_session_id: &SessionId,
+        artifacts: &[SessionBundleArtifact],
+    ) -> SessionResult<()> {
+        for artifact in artifacts {
+            let session_id = session_id_from_artifact_uri(&artifact.reference.uri)?;
+            if &session_id != expected_session_id {
+                return Err(SessionError::InvalidAttachment(format!(
+                    "artifact session mismatch: {}",
+                    artifact.reference.uri
+                )));
+            }
+            let sha256 = artifact_sha_for_session(&session_id, &artifact.reference.uri)?;
+            let dir = self.artifact_dir(&session_id);
+            create_dir_all(&dir)?;
+            let bytes = BASE64_STANDARD
+                .decode(&artifact.data_base64)
+                .map_err(|source| {
+                    SessionError::InvalidAttachment(format!(
+                        "artifact {} is not valid base64: {source}",
+                        artifact.reference.uri
+                    ))
+                })?;
+            let actual = format!("{:x}", Sha256::digest(&bytes));
+            if actual != sha256 || actual != artifact.reference.sha256 {
+                return Err(SessionError::InvalidAttachment(format!(
+                    "artifact hash mismatch: {}",
+                    artifact.reference.uri
+                )));
+            }
+            if bytes.len() as u64 != artifact.reference.size_bytes {
+                return Err(SessionError::InvalidAttachment(format!(
+                    "artifact size mismatch: {}",
+                    artifact.reference.uri
+                )));
+            }
+            let blob_path = self.artifact_blob_path(&session_id, &sha256);
+            if !blob_path.exists() {
+                self.check_artifact_size(bytes.len() as u64)?;
+                self.check_artifact_quota(&session_id, bytes.len() as u64)?;
+                self.write_blob_atomic(&session_id, &blob_path, &bytes)?;
+            }
+            self.write_artifact_metadata(&session_id, &artifact.reference)?;
+            self.upsert_artifact_manifest(&session_id, artifact.reference.clone())?;
+        }
+        Ok(())
+    }
+
     fn remove_attachment_dir(&self, session_id: &SessionId) -> SessionResult<()> {
         let path = self.attachment_dir(session_id);
+        if path.exists() {
+            fs::remove_dir_all(&path).map_err(|source| SessionError::Io {
+                path: path.display().to_string(),
+                source,
+            })?;
+        }
+        Ok(())
+    }
+
+    fn remove_artifact_dir(&self, session_id: &SessionId) -> SessionResult<()> {
+        let path = self.artifact_dir(session_id);
         if path.exists() {
             fs::remove_dir_all(&path).map_err(|source| SessionError::Io {
                 path: path.display().to_string(),
@@ -981,6 +1433,7 @@ impl LocalSessionStore {
             })?;
         }
         self.remove_attachment_dir(id)?;
+        self.remove_artifact_dir(id)?;
         let mut index = self.read_index_or_scan()?;
         let before = index.len();
         index.retain(|s| &s.id != id);
@@ -1018,6 +1471,14 @@ impl ConfiguredSessionStore {
 
     pub fn json(root: impl AsRef<Path>) -> SessionResult<Self> {
         Ok(Self::Json(LocalSessionStore::new(root)?))
+    }
+
+    pub fn with_artifact_config(self, artifact_config: ArtifactStoreConfig) -> Self {
+        match self {
+            Self::Json(store) => Self::Json(store.with_artifact_config(artifact_config)),
+            #[cfg(feature = "sqlite")]
+            Self::Sqlite(store) => Self::Sqlite(store.with_artifact_config(artifact_config)),
+        }
     }
 
     pub fn backend(&self) -> SessionStorageBackend {
@@ -1372,6 +1833,40 @@ impl ConfiguredSessionStore {
             Self::Sqlite(store) => store.resolve_attachment_path(storage_path),
         }
     }
+
+    pub fn write_artifact(
+        &self,
+        session_id: &SessionId,
+        bytes: &[u8],
+        mime_type: impl Into<String>,
+        preview: Option<String>,
+        origin: Option<String>,
+        trust: Option<String>,
+    ) -> SessionResult<ArtifactRef> {
+        match self {
+            Self::Json(store) => {
+                store.write_artifact(session_id, bytes, mime_type, preview, origin, trust)
+            }
+            #[cfg(feature = "sqlite")]
+            Self::Sqlite(store) => store
+                .json
+                .write_artifact(session_id, bytes, mime_type, preview, origin, trust),
+        }
+    }
+
+    pub fn read_artifact(
+        &self,
+        session_id: &SessionId,
+        uri: &str,
+        offset: u64,
+        limit: usize,
+    ) -> SessionResult<ArtifactRead> {
+        match self {
+            Self::Json(store) => store.read_artifact(session_id, uri, offset, limit),
+            #[cfg(feature = "sqlite")]
+            Self::Sqlite(store) => store.json.read_artifact(session_id, uri, offset, limit),
+        }
+    }
 }
 
 #[async_trait]
@@ -1404,6 +1899,20 @@ impl SessionStore for ConfiguredSessionStore {
 
     async fn list_sessions(&self, query: SessionQuery) -> CoreResult<Vec<SessionSummary>> {
         ConfiguredSessionStore::list_sessions(self, query).await
+    }
+
+    async fn store_artifact(
+        &self,
+        session_id: SessionId,
+        bytes: Vec<u8>,
+        mime_type: String,
+        preview: Option<String>,
+        origin: Option<String>,
+        trust: Option<String>,
+    ) -> CoreResult<Option<ArtifactRef>> {
+        self.write_artifact(&session_id, &bytes, mime_type, preview, origin, trust)
+            .map(Some)
+            .map_err(CoreError::from)
     }
 
     async fn create_runtime_checkpoint(
@@ -1444,6 +1953,11 @@ impl SqliteSessionStore {
         store.ensure_schema()?;
         store.import_existing_json()?;
         Ok(store)
+    }
+
+    pub fn with_artifact_config(mut self, artifact_config: ArtifactStoreConfig) -> Self {
+        self.json = self.json.with_artifact_config(artifact_config);
+        self
     }
 
     pub fn save_session(&self, session: &Session) -> SessionResult<()> {
@@ -1808,6 +2322,8 @@ impl SqliteSessionStore {
             checkpoints,
             events,
             attachments: self.json.bundle_attachments(session_id)?,
+            artifacts: self.json.bundle_artifacts(session_id)?,
+            artifact_manifest: self.json.read_artifact_manifest(session_id).ok(),
         })
     }
 
@@ -2239,6 +2755,21 @@ impl SessionStore for SqliteSessionStore {
             .map_err(CoreError::from)
     }
 
+    async fn store_artifact(
+        &self,
+        session_id: SessionId,
+        bytes: Vec<u8>,
+        mime_type: String,
+        preview: Option<String>,
+        origin: Option<String>,
+        trust: Option<String>,
+    ) -> CoreResult<Option<ArtifactRef>> {
+        self.json
+            .write_artifact(&session_id, &bytes, mime_type, preview, origin, trust)
+            .map(Some)
+            .map_err(CoreError::from)
+    }
+
     async fn create_runtime_checkpoint(
         &self,
         id: SessionId,
@@ -2345,6 +2876,20 @@ impl SessionStore for LocalSessionStore {
             .map_err(CoreError::from)
     }
 
+    async fn store_artifact(
+        &self,
+        session_id: SessionId,
+        bytes: Vec<u8>,
+        mime_type: String,
+        preview: Option<String>,
+        origin: Option<String>,
+        trust: Option<String>,
+    ) -> CoreResult<Option<ArtifactRef>> {
+        self.write_artifact(&session_id, &bytes, mime_type, preview, origin, trust)
+            .map(Some)
+            .map_err(CoreError::from)
+    }
+
     async fn create_runtime_checkpoint(
         &self,
         id: SessionId,
@@ -2441,6 +2986,54 @@ fn attachment_storage_path(session_id: &SessionId, attachment_id: &str, name: &s
         safe_id(attachment_id),
         safe_file_name(name)
     )
+}
+
+fn artifact_uri(session_id: &SessionId, sha256: &str) -> String {
+    format!("opend-artifact://session/{}/{sha256}", session_id.as_str())
+}
+
+fn session_id_from_artifact_uri(uri: &str) -> SessionResult<SessionId> {
+    let rest = uri
+        .strip_prefix("opend-artifact://session/")
+        .ok_or_else(|| SessionError::InvalidAttachment(format!("invalid artifact uri: {uri}")))?;
+    let Some((session_id, _sha256)) = rest.rsplit_once('/') else {
+        return Err(SessionError::InvalidAttachment(format!(
+            "invalid artifact uri: {uri}"
+        )));
+    };
+    if session_id.trim().is_empty() {
+        return Err(SessionError::InvalidAttachment(format!(
+            "invalid artifact uri: {uri}"
+        )));
+    }
+    Ok(SessionId::from(session_id.to_owned()))
+}
+
+fn artifact_sha_for_session(session_id: &SessionId, uri: &str) -> SessionResult<String> {
+    let rest = uri
+        .strip_prefix("opend-artifact://session/")
+        .ok_or_else(|| SessionError::InvalidAttachment(format!("invalid artifact uri: {uri}")))?;
+    let Some((uri_session_id, sha256)) = rest.rsplit_once('/') else {
+        return Err(SessionError::InvalidAttachment(format!(
+            "invalid artifact uri: {uri}"
+        )));
+    };
+    if uri_session_id != session_id.as_str() || !is_sha256_hex(sha256) {
+        return Err(SessionError::InvalidAttachment(format!(
+            "invalid artifact uri for session: {uri}"
+        )));
+    }
+    Ok(sha256.to_owned())
+}
+
+fn is_sha256_hex(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn is_artifact_blob_file(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(is_sha256_hex)
 }
 
 fn storage_relative_path(storage_path: &str) -> SessionResult<PathBuf> {
@@ -3108,8 +3701,8 @@ fn parse_legacy_message(data: &Value) -> SessionResult<SessionMessage> {
                 .map(ToOwned::to_owned),
             attachments: Vec::new(),
             tool_calls,
-            tool_call_id: data
-                .get("tool_call_id")
+            engine_call_id: data
+                .get("engine_call_id")
                 .and_then(Value::as_str)
                 .map(ToolCallId::from),
         },
@@ -3196,13 +3789,11 @@ fn event_type_name(event_type: RuntimeEventType) -> &'static str {
         RuntimeEventType::TextDelta => "text_delta",
         RuntimeEventType::AssistantMessageCompleted => "assistant_message_completed",
         RuntimeEventType::RunActivity => "run_activity",
-        RuntimeEventType::ToolCallStart => "tool_call_start",
-        RuntimeEventType::ToolCallDelta => "tool_call_delta",
-        RuntimeEventType::ToolCallCompleted => "tool_call_completed",
+        RuntimeEventType::EngineCallStarted => "engine_call_started",
+        RuntimeEventType::EngineCallDelta => "engine_call_delta",
+        RuntimeEventType::EngineCallFinished => "engine_call_finished",
         RuntimeEventType::PermissionRequest => "permission_request",
         RuntimeEventType::PermissionResolved => "permission_resolved",
-        RuntimeEventType::ToolResult => "tool_result",
-        RuntimeEventType::FileChange => "file_change",
         RuntimeEventType::CheckpointCreated => "checkpoint_created",
         RuntimeEventType::ContextCompacted => "context_compacted",
         RuntimeEventType::UsageUpdated => "usage_updated",
@@ -3218,8 +3809,8 @@ mod tests {
     use super::*;
     use opend_core::SessionStore;
     use opend_protocol::{
-        EventPayload, RunId, RuntimeEvent, TextDeltaPayload, ToolCallCompletedPayload,
-        ToolCallDeltaPayload, ToolCallId, ToolCallInfo, ToolResult, ToolResultPayload,
+        EngineCall, EngineCallDeltaPayload, EngineCallFinishedPayload, EngineCallStartedPayload,
+        EngineResult, EventPayload, RunId, RuntimeEvent, TextDeltaPayload, ToolCallId,
     };
     use serde_json::json;
     use tempfile::tempdir;
@@ -3232,7 +3823,7 @@ mod tests {
                 reasoning_content: None,
                 attachments: Vec::new(),
                 tool_calls: Vec::new(),
-                tool_call_id: None,
+                engine_call_id: None,
             },
             timestamp: Utc::now(),
             metadata: Value::Null,
@@ -3307,8 +3898,8 @@ mod tests {
             })
             .await
             .unwrap();
-        let content = "现在我的工作流配置中有个自动抄送功能，现在是选择否就是不抄送，是就是抄送。下面是配置参与者，现在要改成选择否那么就给用户提交表单的时候弹出参与者让选择抄送这里面的哪些用户，提交的时候执行抄送，帮我修改。";
-        session.messages.push(user_message(content));
+        let content = "x".repeat(100);
+        session.messages.push(user_message(&content));
         store.save_session(&session).unwrap();
 
         let listed = store
@@ -3335,25 +3926,63 @@ mod tests {
             })
             .await
             .unwrap();
-
         store
             .append_event(RuntimeEvent::new(
                 RunId::from("run-1"),
                 session.id.clone(),
                 1,
                 EventPayload::TextDelta(TextDeltaPayload {
-                    text: "hi".to_owned(),
+                    text: "hello".to_owned(),
+                }),
+            ))
+            .await
+            .unwrap();
+        store
+            .append_event(RuntimeEvent::new(
+                RunId::from("run-1"),
+                session.id.clone(),
+                2,
+                EventPayload::EngineCallStarted(EngineCallStartedPayload {
+                    engine_call: EngineCall {
+                        id: ToolCallId::from("call-1"),
+                        name: "search_files".to_owned(),
+                        arguments: json!({ "pattern": "needle" }),
+                    },
+                }),
+            ))
+            .await
+            .unwrap();
+        store
+            .append_event(RuntimeEvent::new(
+                RunId::from("run-1"),
+                session.id.clone(),
+                3,
+                EventPayload::EngineCallFinished(EngineCallFinishedPayload {
+                    engine_call_id: ToolCallId::from("call-1"),
+                    result: EngineResult::ok("found 1 match"),
                 }),
             ))
             .await
             .unwrap();
 
         let log = fs::read_to_string(store.event_log_path(&session.id)).unwrap();
-        assert!(log.contains("\"type\":\"text_delta\""));
+        assert!(log.contains("engine_call_finished"));
+        let page = store
+            .session_events(SessionEventQuery {
+                session_id: session.id.clone(),
+                tail: Some(10),
+            })
+            .unwrap();
+        assert_eq!(page.events.len(), 3);
+        assert!(page.diagnostics.is_empty());
+        assert!(matches!(
+            &page.events[2].payload,
+            EventPayload::EngineCallFinished(EngineCallFinishedPayload { result, .. })
+                if result.output_text() == "found 1 match"
+        ));
     }
-
     #[tokio::test]
-    async fn event_log_round_trips_chinese_tool_events_as_utf8_jsonl() {
+    async fn event_log_round_trips_engine_events_as_utf8_jsonl() {
         let dir = tempdir().unwrap();
         let store = LocalSessionStore::new(dir.path()).unwrap();
         let session = store
@@ -3369,11 +3998,11 @@ mod tests {
                 RunId::from("run-1"),
                 session.id.clone(),
                 1,
-                EventPayload::ToolCallDelta(ToolCallDeltaPayload {
+                EventPayload::EngineCallDelta(EngineCallDeltaPayload {
                     index: 0,
                     id: Some("call-1".to_owned()),
                     name_delta: Some("search_files".to_owned()),
-                    arguments_delta: Some("{\"pattern\":\"抄送参与者\"}".to_owned()),
+                    arguments_delta: Some("{\"pattern\":\"needle\"}".to_owned()),
                 }),
             ))
             .await
@@ -3383,12 +4012,11 @@ mod tests {
                 RunId::from("run-1"),
                 session.id.clone(),
                 2,
-                EventPayload::ToolCallCompleted(ToolCallCompletedPayload {
-                    tool_call_info: ToolCallInfo {
+                EventPayload::EngineCallStarted(EngineCallStartedPayload {
+                    engine_call: EngineCall {
                         id: ToolCallId::from("call-1"),
-                        call_id: None,
                         name: "search_files".to_owned(),
-                        arguments: "{\"pattern\":\"抄送参与者\"}".to_owned(),
+                        arguments: json!({ "pattern": "needle" }),
                     },
                 }),
             ))
@@ -3399,23 +4027,18 @@ mod tests {
                 RunId::from("run-1"),
                 session.id.clone(),
                 3,
-                EventPayload::ToolResult(ToolResultPayload {
-                    tool_call_id: ToolCallId::from("call-1"),
-                    result: ToolResult {
-                        success: true,
-                        output: "找到抄送参与者配置".to_owned(),
-                        error: None,
-                        metadata: Value::Null,
-                        command: None,
-                        file_changes: Vec::new(),
-                    },
+                EventPayload::EngineCallFinished(EngineCallFinishedPayload {
+                    engine_call_id: ToolCallId::from("call-1"),
+                    result: EngineResult::ok("found 1 match"),
                 }),
             ))
             .await
             .unwrap();
 
         let log = fs::read_to_string(store.event_log_path(&session.id)).unwrap();
-        assert!(log.contains("抄送参与者"));
+        assert!(log.contains("engine_call_delta"));
+        assert!(log.contains("engine_call_started"));
+        assert!(log.contains("engine_call_finished"));
         let page = store
             .session_events(SessionEventQuery {
                 session_id: session.id.clone(),
@@ -3426,11 +4049,10 @@ mod tests {
         assert!(page.diagnostics.is_empty());
         assert!(matches!(
             &page.events[2].payload,
-            EventPayload::ToolResult(ToolResultPayload { result, .. })
-                if result.output.contains("抄送参与者")
+            EventPayload::EngineCallFinished(EngineCallFinishedPayload { result, .. })
+                if result.output_text() == "found 1 match"
         ));
     }
-
     #[tokio::test]
     async fn session_events_repair_corrupt_jsonl_and_report_diagnostics() {
         let dir = tempdir().unwrap();
@@ -3693,6 +4315,118 @@ mod tests {
             imported.messages[0].message.attachments[0].name,
             "notes.txt"
         );
+    }
+
+    #[tokio::test]
+    async fn artifacts_write_read_validate_uri_and_bundle_round_trip() {
+        let source = tempdir().unwrap();
+        let target = tempdir().unwrap();
+        let store = LocalSessionStore::new(source.path()).unwrap();
+        let session = store
+            .create_session(CreateSession {
+                project_path: "project-a".to_owned(),
+                model_name: "gpt-test".to_owned(),
+            })
+            .await
+            .unwrap();
+
+        let reference = store
+            .write_artifact(
+                &session.id,
+                b"0123456789",
+                "text/plain",
+                Some("0123".to_owned()),
+                Some("test".to_owned()),
+                Some("trusted".to_owned()),
+            )
+            .unwrap();
+        assert_eq!(reference.size_bytes, 10);
+        assert_eq!(
+            reference.sha256,
+            format!("{:x}", Sha256::digest(b"0123456789"))
+        );
+
+        let read = store
+            .read_artifact(&session.id, &reference.uri, 4, 3)
+            .unwrap();
+        assert_eq!(read.reference, reference);
+        assert_eq!(read.offset, 4);
+        assert_eq!(read.bytes_read, 3);
+        assert!(!read.eof);
+        assert_eq!(read.bytes_base64, BASE64_STANDARD.encode(b"456"));
+
+        let other_session = SessionId::from("session-other");
+        assert!(matches!(
+            store.read_artifact(&other_session, &reference.uri, 0, 10),
+            Err(SessionError::InvalidAttachment(_))
+        ));
+
+        let bundle = store.export_bundle(&session.id).unwrap();
+        assert_eq!(bundle.artifacts.len(), 1);
+        assert!(bundle.artifact_manifest.is_some());
+        assert_eq!(bundle.artifacts[0].reference.uri, reference.uri);
+        assert_eq!(
+            bundle.artifacts[0].data_base64,
+            BASE64_STANDARD.encode(b"0123456789")
+        );
+
+        let mismatch_target = tempdir().unwrap();
+        let mismatch_store = LocalSessionStore::new(mismatch_target.path()).unwrap();
+        let mut mismatched_bundle = bundle.clone();
+        mismatched_bundle.artifacts[0].reference.uri = format!(
+            "opend-artifact://session/session-other/{}",
+            mismatched_bundle.artifacts[0].reference.sha256
+        );
+        assert!(matches!(
+            mismatch_store.import_bundle(mismatched_bundle, ImportBundleOptions::default()),
+            Err(SessionError::InvalidAttachment(message)) if message.contains("artifact session mismatch")
+        ));
+
+        let imported_store = LocalSessionStore::new(target.path()).unwrap();
+        imported_store
+            .import_bundle(bundle, ImportBundleOptions::default())
+            .unwrap();
+        let imported = imported_store
+            .read_artifact(&session.id, &reference.uri, 0, 100)
+            .unwrap();
+        assert_eq!(imported.bytes_base64, BASE64_STANDARD.encode(b"0123456789"));
+        assert!(imported.eof);
+    }
+
+    #[tokio::test]
+    async fn artifacts_enforce_single_artifact_quota() {
+        let source = tempdir().unwrap();
+        let store = LocalSessionStore::new(source.path())
+            .unwrap()
+            .with_artifact_config(ArtifactStoreConfig {
+                single_artifact_max_bytes: 4,
+                ..ArtifactStoreConfig::default()
+            });
+        let session = store
+            .create_session(CreateSession {
+                project_path: "project-a".to_owned(),
+                model_name: "gpt-test".to_owned(),
+            })
+            .await
+            .unwrap();
+
+        let result = store.write_artifact(
+            &session.id,
+            b"01234",
+            "text/plain",
+            None,
+            Some("test".to_owned()),
+            Some("trusted".to_owned()),
+        );
+
+        assert!(matches!(
+            result,
+            Err(SessionError::ArtifactQuotaExceeded {
+                scope,
+                limit: 4,
+                requested: 5
+            }) if scope == "single_artifact"
+        ));
     }
 
     #[test]

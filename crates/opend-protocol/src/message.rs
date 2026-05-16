@@ -59,7 +59,7 @@ pub struct Message {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tool_calls: Vec<ToolCallInfo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tool_call_id: Option<ToolCallId>,
+    pub engine_call_id: Option<ToolCallId>,
 }
 
 #[cfg(test)]
@@ -89,7 +89,7 @@ mod tests {
             reasoning_content: None,
             attachments: Vec::new(),
             tool_calls: Vec::new(),
-            tool_call_id: None,
+            engine_call_id: None,
         })
         .unwrap();
 
@@ -105,7 +105,7 @@ mod tests {
             reasoning_content: Some("thinking state".to_owned()),
             attachments: Vec::new(),
             tool_calls: Vec::new(),
-            tool_call_id: None,
+            engine_call_id: None,
         })
         .unwrap();
 
@@ -132,7 +132,7 @@ mod tests {
                 local_path: Some("C:/tmp/photo.png".to_owned()),
             }],
             tool_calls: Vec::new(),
-            tool_call_id: None,
+            engine_call_id: None,
         };
 
         let encoded = serde_json::to_string(&message).unwrap();

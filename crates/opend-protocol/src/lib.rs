@@ -19,11 +19,12 @@ pub use cloud::{
 pub use error::{ErrorCode, ErrorEnvelope, ProtocolError, ProtocolResult};
 pub use event::{
     AgentStatusPayload, AgentStatusPhase, AgentStatusSource, AssistantMessageCompletedPayload,
-    CancelledPayload, CheckpointCreatedPayload, ContextCompactedPayload, DonePayload, ErrorPayload,
-    EventPayload, FileChangePayload, InterruptedPayload, PermissionResolvedPayload,
-    RunActivityKind, RunActivityPayload, RunActivityStatus, RunActivityVisibility, RunDiagnostics,
-    RunStartedPayload, RuntimeEvent, RuntimeEventType, TextDeltaPayload, ToolCallCompletedPayload,
-    ToolCallDeltaPayload, ToolCallStartPayload, ToolResultPayload, UsageUpdatedPayload,
+    CancelledPayload, CheckpointCreatedPayload, ContextCompactedPayload, DonePayload,
+    EngineCallDeltaPayload, EngineCallFinishedPayload, EngineCallStartedPayload, ErrorPayload,
+    EventPayload, InterruptedPayload, PermissionResolvedPayload, RunActivityKind,
+    RunActivityPayload, RunActivityStatus, RunActivityVisibility, RunDiagnostics,
+    RunStartedPayload, RuntimeEvent, RuntimeEventType, TextDeltaPayload, UsageUpdatedPayload,
+    RUNTIME_EVENT_PROTOCOL_VERSION,
 };
 pub use ids::{ChangeId, CheckpointId, EventId, RequestId, RunId, SessionId, ToolCallId};
 pub use mcp::{McpAdapterConfig, McpServerConfig};
@@ -43,13 +44,15 @@ pub use session::{
     TaskPlan, TaskPlanStatus, TaskPlanStep,
 };
 pub use tool::{
-    CapabilityGapReport, CleanupReport, CommandOutput, FileChange, GeneratedToolInstallStatus,
-    GeneratedToolKind, GeneratedToolManifest, GeneratedToolMetadata, GeneratedToolRiskLevel,
-    GeneratedToolSourceType, GeneratedToolStatus, GeneratedToolTestCase, GeneratedToolTests,
-    GeneratedToolValidationStatus, GeneratedToolsLoadMode, MutationApplyRequest,
-    MutationApplyResult, MutationOperation, MutationPreview, PermissionLevel, ReuseDecisionReport,
-    ReuseRecommendedAction, ToolAcquisitionStrategy, ToolCall, ToolContext, ToolDefinition,
-    ToolDiscoveryCandidate, ToolDiscoveryCandidateType, ToolDiscoverySource, ToolProposal,
-    ToolResult, ValidationReport,
+    ArtifactRef, CapabilityGapReport, CleanupReport, CommandOutput, EngineActionDefinition,
+    EngineActionSideEffect, EngineActionVisibility, EngineArtifact, EngineCall, EngineContext,
+    EngineEffect, EngineResult, EngineResultError, EngineResultStatus, FileChange,
+    GeneratedToolInstallStatus, GeneratedToolKind, GeneratedToolManifest, GeneratedToolMetadata,
+    GeneratedToolRiskLevel, GeneratedToolSourceType, GeneratedToolStatus, GeneratedToolTestCase,
+    GeneratedToolTests, GeneratedToolValidationStatus, GeneratedToolsLoadMode,
+    MutationApplyRequest, MutationApplyResult, MutationOperation, MutationPreview, PermissionLevel,
+    ReuseDecisionReport, ReuseRecommendedAction, ToolAcquisitionStrategy, ToolDiscoveryCandidate,
+    ToolDiscoveryCandidateType, ToolDiscoverySource, ToolProposal, ValidationReport,
+    ENGINE_RESULT_PROTOCOL_VERSION,
 };
 pub use usage::TokenUsage;

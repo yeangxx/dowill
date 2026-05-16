@@ -90,7 +90,7 @@ function stableMessageKey(
   const base = [
     message.role,
     message.timestamp,
-    message.tool_call_id ?? "",
+    message.engine_call_id ?? "",
     normalizeMessageText(message.content).slice(0, 80),
   ].join(":");
   let count = 0;
@@ -99,7 +99,7 @@ function stableMessageKey(
     const previousBase = [
       previous.role,
       previous.timestamp,
-      previous.tool_call_id ?? "",
+      previous.engine_call_id ?? "",
       normalizeMessageText(previous.content).slice(0, 80),
     ].join(":");
     if (previousBase === base) {

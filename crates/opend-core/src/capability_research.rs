@@ -1,7 +1,7 @@
 //! Structured capability gap research for safe fallback behavior.
 
 use crate::{CapabilityRuntimeConfig, FileCapabilityRegistry, PrimaryGoal, TaskCompilation};
-use opend_protocol::ToolDefinition;
+use opend_protocol::EngineActionDefinition;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -57,7 +57,7 @@ pub struct CapabilityResearchResult {
 
 pub struct CapabilityResearchInput<'a> {
     pub task: &'a TaskCompilation,
-    pub tools: &'a [ToolDefinition],
+    pub tools: &'a [EngineActionDefinition],
     pub registry: &'a FileCapabilityRegistry,
     pub config: &'a CapabilityRuntimeConfig,
 }
@@ -105,7 +105,7 @@ pub fn research_capability_gap(input: CapabilityResearchInput<'_>) -> Capability
                 "Ask for clarification or provide a fallback artifact without claiming execution."
                     .to_owned(),
             can_continue_without_tool: true,
-            fallback_artifact: Some("能力缺口报告：当前没有可确认的工具或能力。".to_owned()),
+            fallback_artifact: Some("capability gap report".to_owned()),
             risks: vec!["Cannot verify capability availability from current registry.".to_owned()],
         };
     }
@@ -122,9 +122,7 @@ pub fn research_capability_gap(input: CapabilityResearchInput<'_>) -> Capability
             "Produce a capability gap report and wait for user approval before creating a draft."
                 .to_owned(),
         can_continue_without_tool: true,
-        fallback_artifact: Some(
-            "能力缺口报告：可以继续输出接入方案、参数说明和风险清单。".to_owned(),
-        ),
+        fallback_artifact: Some("capability gap report".to_owned()),
         risks: vec!["External capability may require credentials or network access.".to_owned()],
     }
 }
@@ -142,7 +140,7 @@ fn missing_video_result(allow_tool_draft: bool) -> CapabilityResearchResult {
             "Return storyboard, shot prompts, asset list, and setup options instead of claiming a video file was generated."
                 .to_owned(),
         can_continue_without_tool: true,
-        fallback_artifact: Some("分镜脚本、镜头 prompt、素材清单和可接入工具建议。".to_owned()),
+        fallback_artifact: Some("storyboard and shot prompt plan".to_owned()),
         risks: vec![
             "Video generation usually needs network access, credentials, and file writes.".to_owned(),
         ],
@@ -161,7 +159,7 @@ fn missing_connector_result(allow_tool_draft: bool) -> CapabilityResearchResult 
         recommended_next_step: "Explain the missing connector and ask for setup approval."
             .to_owned(),
         can_continue_without_tool: false,
-        fallback_artifact: Some("外部系统接入方案和权限需求说明。".to_owned()),
+        fallback_artifact: None,
         risks: vec!["Connector setup may require credentials and write access.".to_owned()],
     }
 }
@@ -178,7 +176,7 @@ fn missing_credential_result(allow_tool_draft: bool) -> CapabilityResearchResult
         recommended_next_step: "Request credential setup through the existing credential flow."
             .to_owned(),
         can_continue_without_tool: false,
-        fallback_artifact: Some("缺少凭据，无法执行真实外部调用。".to_owned()),
+        fallback_artifact: None,
         risks: vec!["Never include secret values in research output or drafts.".to_owned()],
     }
 }
@@ -217,7 +215,7 @@ fn manual_fallback_option() -> CapabilityOption {
     }
 }
 
-fn existing_tool_options(tools: &[ToolDefinition]) -> Vec<CapabilityOption> {
+fn existing_tool_options(tools: &[EngineActionDefinition]) -> Vec<CapabilityOption> {
     tools
         .iter()
         .map(|tool| CapabilityOption {
@@ -284,7 +282,7 @@ mod tests {
 
     #[test]
     fn capability_research_non_extend_uses_existing_flow() {
-        let task = compile_task("修 bug");
+        let task = compile_task("unicode task");
         let registry = FileCapabilityRegistry::from_report(Default::default());
 
         let result = research_capability_gap(CapabilityResearchInput {

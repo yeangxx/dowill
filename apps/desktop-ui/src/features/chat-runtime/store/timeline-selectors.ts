@@ -1,4 +1,12 @@
 import type { RuntimeEvent, RunTimelineKind } from "../../../types";
+import {
+  engineCallArguments,
+  engineCallId,
+  engineCallName,
+  engineResultError,
+  engineResultFailed,
+  engineResultOutput,
+} from "../../../runtimeEventV2";
 import type { RuntimeProjectionState } from "../domain/run-state";
 
 export interface TimelineRow {
@@ -80,15 +88,12 @@ function createTimelineRow(event: RuntimeEvent, index: number): TimelineRow {
 
 function kindForEvent(event: RuntimeEvent): RunTimelineKind {
   switch (event.type) {
-    case "tool_call_start":
-    case "tool_call_completed":
-    case "tool_result":
+    case "engine_call_started":
+    case "engine_call_finished":
       return "tool";
     case "permission_request":
     case "permission_resolved":
       return "permission";
-    case "file_change":
-      return "file";
     case "run_started":
     case "agent_status":
     case "done":
@@ -111,18 +116,14 @@ function titleForEvent(event: RuntimeEvent): string {
       return "Streaming response";
     case "assistant_message_completed":
       return "Assistant message completed";
-    case "tool_call_start":
+    case "engine_call_started":
       return toolLabel(event, "Tool started");
-    case "tool_call_completed":
-      return toolLabel(event, "Tool prepared");
-    case "tool_result":
+    case "engine_call_finished":
       return toolResultTitle(event);
     case "permission_request":
       return permissionRequestTitle(event);
     case "permission_resolved":
       return permissionResolvedTitle(event);
-    case "file_change":
-      return `File changed · ${String((event.payload.change as { path?: string } | undefined)?.path ?? "unknown")}`;
     case "checkpoint_created":
       return "Checkpoint created";
     case "context_compacted":
@@ -152,22 +153,14 @@ function detailForEvent(event: RuntimeEvent): string {
       return String(event.payload.text ?? "").slice(0, 120);
     case "assistant_message_completed":
       return "Assistant finished composing the current response.";
-    case "tool_call_start":
+    case "engine_call_started":
       return summarizeToolArguments(event);
-    case "tool_call_completed":
-      return "Tool input finished streaming and is ready to execute.";
-    case "tool_result":
-      return String(
-        (event.payload.result as { error?: string; output?: string } | undefined)?.error ??
-          (event.payload.result as { output?: string } | undefined)?.output ??
-          "",
-      ).slice(0, 160);
+    case "engine_call_finished":
+      return String(engineResultError(event) ?? engineResultOutput(event) ?? "").slice(0, 160);
     case "permission_request":
       return String(event.payload.reason ?? event.payload.summary ?? "");
     case "permission_resolved":
       return String(event.payload.decision ?? "");
-    case "file_change":
-      return summarizeFileChange(event);
     case "checkpoint_created":
       return "A recoverable checkpoint was written for this run.";
     case "context_compacted":
@@ -206,18 +199,14 @@ function badgeForEvent(event: RuntimeEvent): string {
       return "Streaming";
     case "assistant_message_completed":
       return "Reply";
-    case "tool_call_start":
+    case "engine_call_started":
       return "Tool start";
-    case "tool_call_completed":
-      return "Tool ready";
-    case "tool_result":
+    case "engine_call_finished":
       return "Tool result";
     case "permission_request":
       return "Needs approval";
     case "permission_resolved":
       return "Resolved";
-    case "file_change":
-      return "File diff";
     case "checkpoint_created":
       return "Checkpoint";
     case "context_compacted":
@@ -251,14 +240,12 @@ function groupLabelForEvent(event: RuntimeEvent): string {
     case "usage_updated":
     case "context_compacted":
       return "Assistant";
-    case "tool_call_start":
-    case "tool_call_completed":
-    case "tool_result":
+    case "engine_call_started":
+    case "engine_call_finished":
       return "Tools";
     case "permission_request":
     case "permission_resolved":
       return "Permissions";
-    case "file_change":
     case "checkpoint_created":
       return "Workspace";
     default:
@@ -277,14 +264,12 @@ function stageLabelForEvent(event: RuntimeEvent): string {
     case "text_delta":
     case "assistant_message_completed":
       return "Responding";
-    case "tool_call_start":
-    case "tool_call_completed":
-    case "tool_result":
+    case "engine_call_started":
+    case "engine_call_finished":
       return "Using tools";
     case "permission_request":
     case "permission_resolved":
       return "Awaiting approval";
-    case "file_change":
     case "checkpoint_created":
       return "Updating workspace";
     case "usage_updated":
@@ -305,26 +290,15 @@ function stageLabelForEvent(event: RuntimeEvent): string {
 
 function metaForEvent(event: RuntimeEvent): string | undefined {
   switch (event.type) {
-    case "tool_call_start":
-    case "tool_call_completed":
-    case "tool_result": {
-      const toolName = String(
-        (event.payload.tool_call as { name?: string } | undefined)?.name ??
-          (event.payload.tool_call_info as { name?: string } | undefined)?.name ??
-          (event.payload.result as { tool_name?: string } | undefined)?.tool_name ??
-          "",
-      );
+    case "engine_call_started":
+    case "engine_call_finished": {
+      const toolName = engineCallName(event) ?? "";
       return toolName || undefined;
     }
     case "permission_request":
       return permissionSubject(event);
     case "permission_resolved":
       return firstNonEmptyString(permissionSubject(event), event.payload.decision, event.payload.summary);
-    case "file_change":
-      return firstNonEmptyString(
-        (event.payload.change as { path?: string } | undefined)?.path,
-        (event.payload.change as { summary?: string } | undefined)?.summary,
-      );
     case "usage_updated":
       return "Token accounting";
     case "done":
@@ -352,11 +326,12 @@ function statusForEvent(
       return "failed";
     case "done":
     case "permission_resolved":
-    case "tool_result":
     case "assistant_message_completed":
     case "checkpoint_created":
     case "usage_updated":
       return "done";
+    case "engine_call_finished":
+      return engineResultFailed(event) ? "failed" : "done";
     default:
       return "running";
   }
@@ -371,15 +346,14 @@ function accentForEvent(
     case "permission_resolved":
     case "done":
     case "assistant_message_completed":
-    case "file_change":
       return "success";
     case "error":
     case "cancelled":
     case "interrupted":
       return "danger";
-    case "tool_call_start":
-    case "tool_call_completed":
-    case "tool_result":
+    case "engine_call_finished":
+      return engineResultFailed(event) ? "danger" : "info";
+    case "engine_call_started":
     case "text_delta":
     case "agent_status":
       return "info";
@@ -399,9 +373,8 @@ function emphasisForEvent(
     case "interrupted":
     case "error":
       return "primary";
-    case "tool_call_start":
-    case "tool_call_completed":
-    case "tool_result":
+    case "engine_call_started":
+    case "engine_call_finished":
     case "permission_request":
     case "permission_resolved":
       return "secondary";
@@ -411,7 +384,7 @@ function emphasisForEvent(
 }
 
 function summarizeToolArguments(event: RuntimeEvent): string {
-  const args = (event.payload.tool_call as { arguments?: unknown } | undefined)?.arguments;
+  const args = engineCallArguments(event);
   if (typeof args === "string") {
     return args.slice(0, 160);
   }
@@ -481,26 +454,9 @@ function mergeToolChainRow(
     return false;
   }
 
-  if (event.type === "tool_call_completed") {
+  if (event.type === "engine_call_finished") {
     previous.type = event.type;
-    previous.title = toolLabel(event, "Tool prepared");
-    previous.badge = "Tool ready";
-    previous.meta = metaForEvent(event) ?? previous.meta;
-    previous.detail = appendTimelineDetail(previous.detail, detailForEvent(event));
-    previous.detailSummary = summarizeTimelineDetail(previous.detail, previous.emphasis);
-    previous.canExpand = shouldAllowDetailExpand(previous.detail, previous.emphasis);
-    previous.detailMode = previous.canExpand ? "summary" : "inline";
-    previous.timestamp = event.timestamp ?? previous.timestamp;
-    previous.stageLabel = stageLabelForEvent(event);
-    previous.status = "running";
-    previous.accent = accentForEvent(event);
-    previous.event = event;
-    return true;
-  }
-
-  if (event.type === "tool_result") {
-    previous.type = event.type;
-    previous.title = toolResultTitle(event);
+    previous.title = toolResultTitle(event, previous.meta);
     previous.badge = "Tool result";
     previous.meta = metaForEvent(event) ?? previous.meta;
     previous.detail = appendTimelineDetail(previous.detail, detailForEvent(event));
@@ -631,19 +587,12 @@ function mergeRunSpineRow(
 }
 
 function toolLabel(event: RuntimeEvent, prefix: string): string {
-  const toolName = firstNonEmptyString(
-    (event.payload.tool_call as { name?: string } | undefined)?.name,
-    (event.payload.tool_call_info as { name?: string } | undefined)?.name,
-  );
+  const toolName = engineCallName(event);
   return `${prefix} · ${toolName ?? "unknown"}`;
 }
 
-function toolResultTitle(event: RuntimeEvent): string {
-  const toolName = firstNonEmptyString(
-    (event.payload.tool_call as { name?: string } | undefined)?.name,
-    (event.payload.tool_call_info as { name?: string } | undefined)?.name,
-    (event.payload.result as { tool_name?: string } | undefined)?.tool_name,
-  );
+function toolResultTitle(event: RuntimeEvent, fallbackName?: string): string {
+  const toolName = engineCallName(event) ?? fallbackName;
   return toolName ? `Tool result · ${toolName}` : "Tool result";
 }
 
@@ -670,13 +619,7 @@ function permissionSubject(event: RuntimeEvent): string | undefined {
 }
 
 function toolEventId(event: RuntimeEvent): string | undefined {
-  return firstNonEmptyString(
-    (event.payload.tool_call as { id?: string; call_id?: string } | undefined)?.id,
-    (event.payload.tool_call as { id?: string; call_id?: string } | undefined)?.call_id,
-    (event.payload.tool_call_info as { id?: string; call_id?: string } | undefined)?.id,
-    (event.payload.tool_call_info as { id?: string; call_id?: string } | undefined)?.call_id,
-    event.payload.tool_call_id,
-  );
+  return engineCallId(event);
 }
 
 function permissionEventId(event: RuntimeEvent): string | undefined {

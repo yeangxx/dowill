@@ -162,6 +162,26 @@ export interface FileContent {
   hash: string;
 }
 
+export interface ArtifactRef {
+  uri: string;
+  mime_type: string;
+  size_bytes: number;
+  sha256: string;
+  preview?: string;
+  origin?: string;
+  trust?: string;
+  created_at?: string;
+  expires_at?: string;
+}
+
+export interface ArtifactRead {
+  reference: ArtifactRef;
+  bytes_base64: string;
+  offset: number;
+  bytes_read: number;
+  eof: boolean;
+}
+
 export type MessageAttachmentKind = "text" | "image" | "binary";
 
 export interface MessageAttachment {
@@ -191,7 +211,7 @@ export interface SessionMessage {
   timestamp: string;
   attachments?: MessageAttachment[];
   tool_calls: number;
-  tool_call_id?: string;
+  engine_call_id?: string;
 }
 
 export interface Checkpoint {
@@ -205,6 +225,7 @@ export interface Checkpoint {
 }
 
 export interface RuntimeEvent {
+  protocol_version?: number;
   id?: string;
   run_id?: string;
   type: string;
@@ -290,6 +311,8 @@ export interface MutationApplyResult {
     before_hash?: string;
     after_hash?: string;
     diff?: string;
+    diff_ref?: ArtifactRef;
+    diff_truncated?: boolean;
   };
 }
 
@@ -640,6 +663,7 @@ export interface RunTimelineItem {
   cwd?: string;
   exit_code?: number;
   duration_ms?: number;
+  artifact_refs?: ArtifactRef[];
   payload: Record<string, unknown>;
 }
 
@@ -697,7 +721,7 @@ export interface RunActivityPayload {
   target?: string;
   visibility: RunActivityVisibility;
   evidence_event_ids?: string[];
-  tool_call_id?: string;
+  engine_call_id?: string;
   permission_request_id?: string;
   duration_ms?: number;
   diagnostics?: RunDiagnostics;

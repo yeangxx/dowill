@@ -2,18 +2,26 @@
 
 mod web;
 
-use crate::{DynamicToolPolicy, DynamicToolRegistry, ToolFactory, ToolFactoryInstallRequest};
+use crate::{
+    is_dynamic_factory_tool_name, static_tool_definitions, ToolEngine, ToolFactoryExecutionInput,
+};
 use async_trait::async_trait;
-use opend_core::ToolRegistry;
 use opend_credentials::redact_text;
+use opend_data_engine::{
+    DataEngine, DataInput, DataInputKind, DataRefineOptions, DataRefineRequest, DataSource,
+};
+use opend_engine::{
+    EngineDescriptor, EngineHealth, EngineId, EngineKind, EngineLoadReport, EngineManager,
+    EngineRuntime, EngineSideEffect, RegisteredTool, WorkEngine,
+};
 use opend_file_engine::{
-    read_document_tool_schema, DocumentRuntimeConfig, DocumentTool, FileEngine, FileEngineConfig,
+    ArtifactRuntimeConfig, DocumentRuntimeConfig, DocumentTool, FileEngine, FileEngineConfig,
     FileEngineError,
 };
 use opend_protocol::{
-    path_escapes_project_root, CommandOutput, GeneratedToolKind, GeneratedToolRiskLevel,
-    McpAdapterConfig, McpServerConfig, MutationApplyRequest, PermissionLevel, PluginEntrypoint,
-    PluginManifest, ToolCall, ToolContext, ToolDefinition, ToolProposal, ToolResult,
+    path_escapes_project_root, CommandOutput, EngineActionDefinition, EngineCall, EngineContext,
+    EngineEffect, EngineResult, McpAdapterConfig, McpServerConfig, MutationApplyRequest,
+    PermissionLevel, PluginEntrypoint, PluginManifest,
 };
 use serde_json::{json, Value};
 use std::{
@@ -21,14 +29,12 @@ use std::{
     fs,
     io::{self},
     path::{Path, PathBuf},
-    sync::Arc,
     time::Duration,
 };
 use thiserror::Error;
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     process::Command,
-    sync::Mutex as AsyncMutex,
     time,
 };
 use tokio_util::sync::CancellationToken;
@@ -77,10 +83,12 @@ pub struct ToolRuntimeConfig {
     pub max_command_output_bytes: usize,
     pub default_command_timeout: Duration,
     pub denied_command_patterns: Vec<String>,
+    pub session_root: Option<PathBuf>,
     pub built_in_tools: BTreeMap<String, bool>,
     pub dynamic_tools: opend_config::DynamicToolSettings,
     pub web: web::WebRuntimeConfig,
     pub document: DocumentRuntimeConfig,
+    pub artifacts: ArtifactRuntimeConfig,
 }
 
 impl ToolRuntimeConfig {
@@ -92,343 +100,870 @@ impl ToolRuntimeConfig {
             max_command_output_bytes: DEFAULT_MAX_COMMAND_OUTPUT_BYTES,
             default_command_timeout: Duration::from_secs(DEFAULT_COMMAND_TIMEOUT_SECS),
             denied_command_patterns: opend_config::default_denied_command_patterns(),
+            session_root: None,
             built_in_tools: BTreeMap::new(),
             dynamic_tools: opend_config::DynamicToolSettings::default(),
             web: web::WebRuntimeConfig::default(),
             document: DocumentRuntimeConfig::new(project_root.as_ref()),
+            artifacts: ArtifactRuntimeConfig::default(),
         }
     }
 }
 
 #[derive(Clone, Debug)]
 pub struct ProjectToolRegistry {
+    manager: EngineManager,
     built_in: BuiltInToolRegistry,
-    plugin_tools: BTreeMap<String, LoadedPluginTool>,
-    mcp_servers: BTreeMap<String, LoadedMcpServer>,
-    dynamic_tools: Option<Arc<AsyncMutex<DynamicToolRegistry>>>,
-    definitions: BTreeMap<String, ToolDefinition>,
 }
 
 #[derive(Clone, Debug)]
 struct LoadedPluginTool {
     plugin_id: String,
-    definition: ToolDefinition,
+    definition: EngineActionDefinition,
 }
 
 #[derive(Clone, Debug)]
 struct LoadedMcpServer {
     config: McpServerConfig,
-    tools: BTreeMap<String, ToolDefinition>,
+    tools: BTreeMap<String, EngineActionDefinition>,
 }
 
 impl ProjectToolRegistry {
     pub async fn new(config: ToolRuntimeConfig) -> ToolsResult<Self> {
         let built_in = BuiltInToolRegistry::new(config.clone())?;
-        let mut definitions = built_in
-            .list_tools()
-            .into_iter()
-            .map(|definition| (definition.name.clone(), definition))
-            .collect::<BTreeMap<_, _>>();
-        if config.dynamic_tools.enable_dynamic_tool_creation {
-            for definition in dynamic_factory_tool_definitions() {
-                definitions.insert(definition.name.clone(), definition);
-            }
-        }
+        let tool_engine = ToolEngine::new(
+            built_in.file_engine.project_root(),
+            config.session_root.clone(),
+            config.artifacts.clone(),
+            config.dynamic_tools.clone(),
+        )?;
+        let built_in_tools = built_in.list_tools();
+        let dynamic_factory_tools = tool_engine.factory_tool_definitions();
         let plugin_tools = load_plugin_manifests(built_in.file_engine.project_root())?;
-        for tool in plugin_tools.values() {
-            definitions.insert(tool.definition.name.clone(), tool.definition.clone());
-        }
+        let plugin_tool_definitions = plugin_tools
+            .values()
+            .map(|tool| tool.definition.clone())
+            .collect::<Vec<_>>();
         let mcp_servers = load_mcp_servers(built_in.file_engine.project_root()).await?;
-        for server in mcp_servers.values() {
-            for definition in server.tools.values() {
-                definitions.insert(definition.name.clone(), definition.clone());
-            }
-        }
-        let dynamic_policy = DynamicToolPolicy::new(config.dynamic_tools.clone());
-        let dynamic_tools = if dynamic_policy.enabled()
-            && !dynamic_policy
-                .settings
-                .generated_tools_root_path
-                .trim()
-                .is_empty()
-        {
-            DynamicToolRegistry::load(built_in.file_engine.project_root(), dynamic_policy, true)?
-        } else {
-            None
-        };
-        if let Some(dynamic) = dynamic_tools.as_ref() {
-            for definition in dynamic.list_tools() {
-                definitions.insert(definition.name.clone(), definition);
-            }
-        }
-        let dynamic_tools = dynamic_tools.map(|registry| Arc::new(AsyncMutex::new(registry)));
-        Ok(Self {
-            built_in,
+        let mcp_tool_definitions = mcp_servers
+            .values()
+            .flat_map(|server| server.tools.values().cloned())
+            .collect::<Vec<_>>();
+        let generated_tool_definitions = tool_engine.list_generated_tools().await;
+        let available_tools = unique_tool_definitions(vec![
+            select_tool_definitions(&built_in_tools, FILE_TOOL_NAMES),
+            select_tool_definitions(&built_in_tools, COMMAND_TOOL_NAMES),
+            select_tool_definitions(&built_in_tools, DOCUMENT_TOOL_NAMES),
+            select_tool_definitions(&built_in_tools, SEARCH_TOOL_NAMES),
+            dynamic_factory_tools.clone(),
+            plugin_tool_definitions.clone(),
+            mcp_tool_definitions.clone(),
+            generated_tool_definitions.clone(),
+        ]);
+
+        let mut manager = EngineManager::new();
+        manager.register_engine(FileWorkEngine::new(built_in.clone()));
+        manager.register_engine(CodeWorkEngine);
+        manager.register_engine(DataWorkEngine::new());
+        manager.register_engine(SearchWorkEngine::new(built_in.clone()));
+        manager.register_engine(CommandWorkEngine::new(built_in.clone()));
+        manager.register_engine(DocumentWorkEngine::new(built_in.clone()));
+        manager.register_engine(ToolWorkEngine::new(
+            tool_engine,
+            dynamic_factory_tools,
+            generated_tool_definitions,
+            built_in_tools,
+            mcp_tool_definitions,
+            available_tools,
+        ));
+        manager.register_engine(PluginMcpWorkEngine::new(
             plugin_tools,
             mcp_servers,
-            dynamic_tools,
-            definitions,
-        })
+            built_in.file_engine.project_root().to_path_buf(),
+        ));
+        Ok(Self { manager, built_in })
     }
 
-    pub async fn execute_named(&self, name: &str, arguments: Value) -> ToolResult {
+    pub async fn execute_named(&self, name: &str, arguments: Value) -> EngineResult {
         if name.is_empty() {
-            return ToolResult::fail(
-                "tool name is empty 鈥?the model response may be malformed. \
+            return EngineResult::fail(
+                "tool name is empty - the model response may be malformed. \
                  This usually means the model provider did not include the function name in its tool call response."
             );
         }
-        if self.built_in.definitions.contains_key(name) {
-            return self.built_in.execute_named(name, arguments).await;
+        self.execute_project_call(
+            self.default_context(),
+            EngineCall {
+                id: opend_protocol::ToolCallId::new(),
+                name: name.to_owned(),
+                arguments,
+            },
+            None,
+        )
+        .await
+    }
+
+    pub fn engine_load_report(&self) -> EngineLoadReport {
+        self.manager.load_report()
+    }
+
+    pub fn preview_mutation_request(
+        &self,
+        request: &MutationApplyRequest,
+    ) -> Result<opend_protocol::MutationPreview, String> {
+        self.built_in.preview_mutation_request(request)
+    }
+
+    pub fn apply_mutation_request(
+        &self,
+        request: &MutationApplyRequest,
+    ) -> Result<opend_protocol::MutationApplyResult, String> {
+        self.built_in.apply_mutation_request(request)
+    }
+
+    pub fn read_workspace_file(
+        &self,
+        path_arg: &str,
+    ) -> Result<opend_file_engine::WorkspaceFileContent, String> {
+        self.built_in.read_workspace_file(path_arg)
+    }
+
+    pub fn list_workspace_files(
+        &self,
+        path_arg: Option<&str>,
+    ) -> Result<Vec<opend_file_engine::WorkspaceFileEntry>, String> {
+        self.built_in.list_workspace_files(path_arg)
+    }
+
+    pub fn search_workspace_entries(
+        &self,
+        query: &str,
+    ) -> Result<Vec<opend_file_engine::WorkspaceFileEntry>, String> {
+        self.built_in.search_workspace_entries(query)
+    }
+
+    fn default_context(&self) -> EngineContext {
+        EngineContext {
+            session_id: opend_protocol::SessionId::from("project-tool-registry"),
+            project_root: self
+                .built_in
+                .file_engine
+                .project_root()
+                .display()
+                .to_string(),
         }
-        if is_dynamic_factory_tool_name(name) {
-            if !self
+    }
+
+    async fn execute_project_call(
+        &self,
+        ctx: EngineContext,
+        call: EngineCall,
+        cancellation: Option<CancellationToken>,
+    ) -> EngineResult {
+        if is_dynamic_factory_tool_name(&call.name)
+            && self.manager.registry().owner_of(&call.name).is_none()
+            && !self
                 .built_in
                 .config
                 .dynamic_tools
                 .enable_dynamic_tool_creation
-            {
-                return ToolResult::fail("dynamic tool creation is disabled by settings");
+        {
+            return EngineResult::fail("dynamic tool creation is disabled by settings");
+        }
+
+        let route_ctx = ctx.clone();
+        let tool_name = call.name.clone();
+        match cancellation {
+            Some(cancellation) => {
+                let result = self
+                    .manager
+                    .execute_cancellable(ctx, call, cancellation)
+                    .await;
+                self.apply_data_routing(route_ctx, &tool_name, result).await
             }
-            return self.execute_factory_tool(name, arguments).await;
-        }
-        if let Some(tool) = self.plugin_tools.get(name) {
-            return ToolResult::fail(format!(
-                "plugin tool execution is not enabled yet: {} from {}",
-                tool.definition.name, tool.plugin_id
-            ));
-        }
-        if let Some(dynamic) = self.dynamic_tools.as_ref() {
-            let invocation = {
-                let dynamic = dynamic.lock().await;
-                dynamic.invocation(name)
-            };
-            if let Some((runtime, tool_dir, manifest)) = invocation {
-                let ctx = ToolContext {
-                    session_id: opend_protocol::SessionId::from("dynamic-tool"),
-                    project_root: self
-                        .built_in
-                        .file_engine
-                        .project_root()
-                        .display()
-                        .to_string(),
-                };
-                return runtime.invoke(tool_dir, manifest, ctx, arguments).await;
+            None => {
+                let result = self.manager.execute(ctx, call).await;
+                self.apply_data_routing(route_ctx, &tool_name, result).await
             }
         }
-        if let Some((server_name, tool_name)) = parse_mcp_tool_name(name) {
-            let Some(server) = self.mcp_servers.get(server_name) else {
-                return ToolResult::fail(format!("MCP server not loaded: {server_name}"));
-            };
-            return call_mcp_tool(
-                &server.config,
-                tool_name,
-                arguments,
-                self.built_in.file_engine.project_root(),
-            )
-            .await;
-        }
-        ToolResult::fail(format!("Tool not found: {name}"))
     }
 
-    async fn execute_with_context(
+    async fn apply_data_routing(
         &self,
-        ctx: ToolContext,
-        name: &str,
-        arguments: Value,
-    ) -> ToolResult {
-        if name.is_empty() {
-            return ToolResult::fail(
-                "tool name is empty - the model response may be malformed. \
-                 This usually means the model provider did not include the function name in its tool call response.",
+        ctx: EngineContext,
+        tool_name: &str,
+        result: EngineResult,
+    ) -> EngineResult {
+        let Some(decision) = DataRoutingPolicy::decide(tool_name, &result) else {
+            return result;
+        };
+        let request = DataRefineRequest {
+            input: decision.input,
+            options: decision.options,
+        };
+        let arguments = match serde_json::to_value(&request) {
+            Ok(value) => value,
+            Err(error) => {
+                return attach_data_refine_error(
+                    result,
+                    format!("failed to encode data input: {error}"),
+                );
+            }
+        };
+        let refined = self
+            .manager
+            .execute_internal_action(ctx, "data.refine", arguments)
+            .await;
+        if refined.is_failure() {
+            return attach_data_refine_error(
+                result,
+                refined
+                    .error_message()
+                    .unwrap_or("data refinement failed")
+                    .to_owned(),
             );
         }
-        if self.built_in.definitions.contains_key(name) {
-            return self.built_in.execute_named(name, arguments).await;
-        }
-        if is_dynamic_factory_tool_name(name) {
-            if !self
-                .built_in
-                .config
-                .dynamic_tools
-                .enable_dynamic_tool_creation
-            {
-                return ToolResult::fail("dynamic tool creation is disabled by settings");
-            }
-            return self.execute_factory_tool(name, arguments).await;
-        }
-        if let Some(tool) = self.plugin_tools.get(name) {
-            return ToolResult::fail(format!(
-                "plugin tool execution is not enabled yet: {} from {}",
-                tool.definition.name, tool.plugin_id
-            ));
-        }
-        if let Some(dynamic) = self.dynamic_tools.as_ref() {
-            let invocation = {
-                let dynamic = dynamic.lock().await;
-                dynamic.invocation(name)
-            };
-            if let Some((runtime, tool_dir, manifest)) = invocation {
-                return runtime.invoke(tool_dir, manifest, ctx, arguments).await;
-            }
-        }
-        if let Some((server_name, tool_name)) = parse_mcp_tool_name(name) {
-            let Some(server) = self.mcp_servers.get(server_name) else {
-                return ToolResult::fail(format!("MCP server not loaded: {server_name}"));
-            };
-            return call_mcp_tool(
-                &server.config,
-                tool_name,
-                arguments,
-                self.built_in.file_engine.project_root(),
-            )
-            .await;
-        }
-        ToolResult::fail(format!("Tool not found: {name}"))
-    }
-
-    async fn execute_with_context_cancellable(
-        &self,
-        ctx: ToolContext,
-        name: &str,
-        arguments: Value,
-        cancellation: CancellationToken,
-    ) -> ToolResult {
-        if self.built_in.definitions.contains_key(name) {
-            return self
-                .built_in
-                .execute_named_cancellable(name, arguments, cancellation)
-                .await;
-        }
-        tokio::select! {
-            _ = cancellation.cancelled() => ToolResult::fail("tool execution cancelled"),
-            result = self.execute_with_context(ctx, name, arguments) => result,
-        }
-    }
-
-    async fn execute_factory_tool(&self, name: &str, arguments: Value) -> ToolResult {
-        let Some(dynamic) = self.dynamic_tools.as_ref() else {
-            return ToolResult::fail("dynamic tool creation is not configured");
-        };
-        match name {
-            "tool_registry_list" => ToolResult::ok(
-                serde_json::to_string_pretty(
-                    &dynamic
-                        .lock()
-                        .await
-                        .list_tools()
-                        .into_iter()
-                        .map(|tool| {
-                            json!({
-                                "name": tool.name,
-                                "description": tool.description,
-                                "permission_level": tool.permission_level,
-                            })
-                        })
-                        .collect::<Vec<_>>(),
-                )
-                .unwrap_or_else(|_| "[]".to_owned()),
-            ),
-            "tool_discovery_analysis" => {
-                let task = arguments
-                    .get("task_description")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                let engine = crate::ToolDiscoveryEngine::new(
-                    self.built_in.list_tools(),
-                    dynamic.lock().await.list_tools(),
-                    self.mcp_servers
-                        .values()
-                        .flat_map(|server| server.tools.values().cloned())
-                        .collect(),
-                );
-                let candidates = engine.discover(task);
-                ToolResult::ok(serde_json::to_string_pretty(&candidates).unwrap_or_default())
-            }
-            "tool_factory_install" => {
-                let request = match parse_tool_factory_install_request(&arguments) {
-                    Ok(request) => request,
-                    Err(error) => return ToolResult::fail(error),
-                };
-                let policy = DynamicToolPolicy::new(self.built_in.config.dynamic_tools.clone());
-                let available_tools = self.definitions.values().cloned().collect();
-                let mut dynamic = dynamic.lock().await;
-                let mut factory = ToolFactory {
-                    registry: &mut dynamic,
-                    policy,
-                    available_tools,
-                };
-                match factory.install(request) {
-                    Ok(result) => ToolResult::ok(
-                        serde_json::to_string_pretty(&json!({
-                            "reuse": result.reuse,
-                            "validation": result.validation,
-                            "manifest": result.manifest,
-                            "registered": result.registered
-                        }))
-                        .unwrap_or_default(),
-                    ),
-                    Err(error) => ToolResult::fail(error.to_string()),
-                }
-            }
-            "tool_registry_invoke" => {
-                let tool_name = arguments
-                    .get("tool_name")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                let input = arguments.get("input").cloned().unwrap_or(Value::Null);
-                let ctx = ToolContext {
-                    session_id: opend_protocol::SessionId::from("dynamic-tool"),
-                    project_root: self
-                        .built_in
-                        .file_engine
-                        .project_root()
-                        .display()
-                        .to_string(),
-                };
-                let invocation = {
-                    let dynamic = dynamic.lock().await;
-                    dynamic.invocation(tool_name)
-                };
-                match invocation {
-                    Some((runtime, tool_dir, manifest)) => {
-                        runtime.invoke(tool_dir, manifest, ctx, input).await
-                    }
-                    None => ToolResult::fail(format!("generated tool not found: {tool_name}")),
-                }
-            }
-            _ => ToolResult::fail(format!("Tool not found: {name}")),
-        }
+        attach_data_packet(result, refined, decision.replace_output)
     }
 }
 
 #[async_trait]
-impl ToolRegistry for ProjectToolRegistry {
-    fn list_tools(&self) -> Vec<ToolDefinition> {
-        self.definitions.values().cloned().collect()
+impl EngineRuntime for ProjectToolRegistry {
+    fn list_tools(&self) -> Vec<EngineActionDefinition> {
+        self.manager.list_tools()
     }
 
-    async fn execute(&self, _ctx: ToolContext, call: ToolCall) -> ToolResult {
-        self.execute_with_context(_ctx, &call.name, call.arguments)
+    fn engine_descriptors(&self) -> Vec<EngineDescriptor> {
+        self.manager.engine_descriptors()
+    }
+
+    fn registered_tools(&self) -> Vec<RegisteredTool> {
+        self.manager.registered_tools()
+    }
+
+    fn list_internal_actions(&self) -> Vec<String> {
+        self.manager.list_internal_actions()
+    }
+
+    async fn execute(&self, ctx: EngineContext, call: EngineCall) -> EngineResult {
+        self.execute_project_call(ctx, call, None).await
+    }
+
+    async fn execute_internal_action(
+        &self,
+        ctx: EngineContext,
+        action_name: &str,
+        arguments: Value,
+    ) -> EngineResult {
+        self.manager
+            .execute_internal_action(ctx, action_name, arguments)
             .await
     }
 
     async fn execute_cancellable(
         &self,
-        ctx: ToolContext,
-        call: ToolCall,
+        ctx: EngineContext,
+        call: EngineCall,
         cancellation: CancellationToken,
-    ) -> ToolResult {
-        self.execute_with_context_cancellable(ctx, &call.name, call.arguments, cancellation)
+    ) -> EngineResult {
+        self.execute_project_call(ctx, call, Some(cancellation))
             .await
     }
+}
+
+const FILE_TOOL_NAMES: &[&str] = &[
+    "read_file",
+    "list_directory",
+    "find_files",
+    "search_files",
+    "show_diff",
+    "preview_mutation",
+    "apply_mutation",
+    "write_file",
+    "append_file",
+    "artifact_append",
+    "write_file_from_ref",
+    "register_file_artifact",
+    "edit_file",
+    "apply_patch",
+];
+
+const COMMAND_TOOL_NAMES: &[&str] = &["run_command"];
+const DOCUMENT_TOOL_NAMES: &[&str] = &["read_document"];
+const SEARCH_TOOL_NAMES: &[&str] = &[
+    "web_research",
+    "web_source_open",
+    "web_provider_status",
+    "search_research",
+    "search_open_source",
+    "search_provider_status",
+    "search_extract_structured",
+    "search_crawl_site",
+    "web_search",
+    "web_open_page",
+    "web_extract_links",
+    "web_explore",
+    "web_extract_api_spec",
+];
+
+#[derive(Clone, Debug)]
+struct FileWorkEngine {
+    built_in: BuiltInToolRegistry,
+    definitions: Vec<EngineActionDefinition>,
+}
+
+impl FileWorkEngine {
+    fn new(built_in: BuiltInToolRegistry) -> Self {
+        let definitions = select_tool_definitions(&built_in.list_tools(), FILE_TOOL_NAMES);
+        Self {
+            built_in,
+            definitions,
+        }
+    }
+}
+
+#[async_trait]
+impl WorkEngine for FileWorkEngine {
+    fn descriptor(&self) -> EngineDescriptor {
+        engine_descriptor(
+            "file",
+            EngineKind::File,
+            "File Engine",
+            vec![
+                "file.read",
+                "file.list",
+                "file.search",
+                "file.diff",
+                "file.mutate",
+            ],
+            vec![PermissionLevel::Read, PermissionLevel::Write],
+            vec![EngineSideEffect::Read, EngineSideEffect::Write],
+        )
+    }
+
+    fn tool_definitions(&self) -> Vec<EngineActionDefinition> {
+        self.definitions.clone()
+    }
+
+    async fn execute(&self, ctx: EngineContext, call: EngineCall) -> EngineResult {
+        let result = match call.name.as_str() {
+            "read_file" => self.built_in.read_file(&call.arguments),
+            "list_directory" => self.built_in.list_directory(&call.arguments),
+            "find_files" => self.built_in.find_files(&call.arguments),
+            "search_files" => self.built_in.search_files(&call.arguments),
+            "show_diff" => self.built_in.show_diff(&call.arguments),
+            "preview_mutation" => self.built_in.preview_mutation_tool(&call.arguments),
+            "apply_mutation" => self.built_in.apply_mutation_tool(&call.arguments),
+            "write_file" => self.built_in.write_file(&call.arguments),
+            "append_file" => self.built_in.append_file(&call.arguments),
+            "artifact_append" => self
+                .built_in
+                .artifact_append(&ctx.session_id, &call.arguments),
+            "write_file_from_ref" => self
+                .built_in
+                .write_file_from_ref(&ctx.session_id, &call.arguments),
+            "register_file_artifact" => self
+                .built_in
+                .register_file_artifact(&ctx.session_id, &call.arguments),
+            "edit_file" => self.built_in.edit_file(&call.arguments),
+            "apply_patch" => self.built_in.apply_patch(&call.arguments),
+            _ => fail_with_kind("tool_not_found", format!("Tool not found: {}", call.name)),
+        };
+        classify_tool_result(result)
+    }
+}
+
+#[derive(Clone, Debug)]
+struct CodeWorkEngine;
+
+#[async_trait]
+impl WorkEngine for CodeWorkEngine {
+    fn descriptor(&self) -> EngineDescriptor {
+        engine_descriptor(
+            "code",
+            EngineKind::Code,
+            "Code Engine",
+            vec!["code.stage", "code.plan", "code.verify"],
+            vec![PermissionLevel::Read],
+            vec![EngineSideEffect::Read],
+        )
+    }
+
+    fn tool_definitions(&self) -> Vec<EngineActionDefinition> {
+        Vec::new()
+    }
+
+    async fn execute(&self, _ctx: EngineContext, call: EngineCall) -> EngineResult {
+        EngineResult::fail(format!(
+            "code engine does not expose direct tool execution: {}",
+            call.name
+        ))
+    }
+}
+
+#[derive(Clone, Debug)]
+struct DataWorkEngine {
+    engine: DataEngine,
+}
+
+impl DataWorkEngine {
+    fn new() -> Self {
+        Self {
+            engine: DataEngine::new(),
+        }
+    }
+}
+
+#[async_trait]
+impl WorkEngine for DataWorkEngine {
+    fn descriptor(&self) -> EngineDescriptor {
+        engine_descriptor(
+            "data",
+            EngineKind::Data,
+            "Data Engine",
+            vec!["data.refine", "data.markdown", "data.evidence"],
+            vec![PermissionLevel::Read],
+            vec![EngineSideEffect::Read],
+        )
+    }
+
+    fn tool_definitions(&self) -> Vec<EngineActionDefinition> {
+        Vec::new()
+    }
+
+    fn internal_action_names(&self) -> Vec<String> {
+        vec!["data.refine".to_owned()]
+    }
+
+    async fn execute(&self, _ctx: EngineContext, call: EngineCall) -> EngineResult {
+        fail_with_kind(
+            "tool_not_found",
+            format!(
+                "data engine does not expose public tool execution: {}",
+                call.name
+            ),
+        )
+    }
+
+    async fn execute_internal_action(
+        &self,
+        _ctx: EngineContext,
+        action_name: &str,
+        arguments: Value,
+    ) -> EngineResult {
+        if action_name != "data.refine" {
+            return fail_with_kind(
+                "internal_action_not_found",
+                format!("internal action not found: {action_name}"),
+            );
+        }
+        let request = match serde_json::from_value::<DataRefineRequest>(arguments) {
+            Ok(request) => request,
+            Err(error) => {
+                return fail_with_kind(
+                    "invalid_input",
+                    format!("invalid data refinement request: {error}"),
+                )
+            }
+        };
+        let packet = self.engine.refine_request(request);
+        let metadata = json!({
+            "tool": "data.refine",
+            "data_packet": packet,
+        });
+        EngineResult::ok(
+            metadata["data_packet"]["markdown"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+        )
+        .with_data(metadata)
+    }
+}
+
+#[derive(Clone, Debug)]
+struct SearchWorkEngine {
+    built_in: BuiltInToolRegistry,
+    definitions: Vec<EngineActionDefinition>,
+}
+
+impl SearchWorkEngine {
+    fn new(built_in: BuiltInToolRegistry) -> Self {
+        let definitions = select_tool_definitions(&built_in.list_tools(), SEARCH_TOOL_NAMES);
+        Self {
+            built_in,
+            definitions,
+        }
+    }
+}
+
+#[async_trait]
+impl WorkEngine for SearchWorkEngine {
+    fn descriptor(&self) -> EngineDescriptor {
+        engine_descriptor(
+            "search",
+            EngineKind::Search,
+            "Search Engine",
+            vec!["search.web", "search.fetch", "search.extract"],
+            vec![PermissionLevel::Read],
+            vec![EngineSideEffect::Read, EngineSideEffect::Network],
+        )
+    }
+
+    fn tool_definitions(&self) -> Vec<EngineActionDefinition> {
+        self.definitions.clone()
+    }
+
+    async fn execute(&self, _ctx: EngineContext, call: EngineCall) -> EngineResult {
+        let result = match call.name.as_str() {
+            "web_research" => {
+                web::execute_web_research(&self.built_in.config.web, &call.arguments).await
+            }
+            "web_source_open" => {
+                web::execute_web_source_open(&self.built_in.config.web, &call.arguments).await
+            }
+            "web_provider_status" => {
+                web::execute_web_provider_status(&self.built_in.config.web, &call.arguments).await
+            }
+            "search_research" => {
+                web::execute_search_research(&self.built_in.config.web, &call.arguments).await
+            }
+            "search_open_source" => {
+                web::execute_search_open_source(&self.built_in.config.web, &call.arguments).await
+            }
+            "search_provider_status" => {
+                web::execute_search_provider_status(&self.built_in.config.web, &call.arguments)
+                    .await
+            }
+            "search_extract_structured" => {
+                web::execute_search_extract_structured(&self.built_in.config.web, &call.arguments)
+                    .await
+            }
+            "search_crawl_site" => {
+                web::execute_search_crawl_site(&self.built_in.config.web, &call.arguments).await
+            }
+            "web_search" => {
+                web::execute_web_search(&self.built_in.config.web, &call.arguments).await
+            }
+            "web_open_page" => {
+                web::execute_web_open_page(&self.built_in.config.web, &call.arguments).await
+            }
+            "web_extract_links" => {
+                web::execute_web_extract_links(&self.built_in.config.web, &call.arguments).await
+            }
+            "web_explore" => {
+                web::execute_web_explore(&self.built_in.config.web, &call.arguments).await
+            }
+            "web_extract_api_spec" => {
+                web::execute_web_extract_api_spec(&self.built_in.config.web, &call.arguments).await
+            }
+            _ => fail_with_kind("tool_not_found", format!("Tool not found: {}", call.name)),
+        };
+        classify_tool_result(result)
+    }
+}
+
+#[derive(Clone, Debug)]
+struct CommandWorkEngine {
+    built_in: BuiltInToolRegistry,
+    definitions: Vec<EngineActionDefinition>,
+}
+
+impl CommandWorkEngine {
+    fn new(built_in: BuiltInToolRegistry) -> Self {
+        let definitions = select_tool_definitions(&built_in.list_tools(), COMMAND_TOOL_NAMES);
+        Self {
+            built_in,
+            definitions,
+        }
+    }
+}
+
+#[async_trait]
+impl WorkEngine for CommandWorkEngine {
+    fn descriptor(&self) -> EngineDescriptor {
+        engine_descriptor(
+            "command",
+            EngineKind::Command,
+            "Command Engine",
+            vec!["command.execute"],
+            vec![PermissionLevel::Execute],
+            vec![
+                EngineSideEffect::Read,
+                EngineSideEffect::Write,
+                EngineSideEffect::Execute,
+            ],
+        )
+    }
+
+    fn tool_definitions(&self) -> Vec<EngineActionDefinition> {
+        self.definitions.clone()
+    }
+
+    async fn execute(&self, _ctx: EngineContext, call: EngineCall) -> EngineResult {
+        if call.name != "run_command" {
+            return fail_with_kind("tool_not_found", format!("Tool not found: {}", call.name));
+        }
+        classify_tool_result(self.built_in.run_command(&call.arguments, None).await)
+    }
+
+    async fn execute_cancellable(
+        &self,
+        _ctx: EngineContext,
+        call: EngineCall,
+        cancellation: CancellationToken,
+    ) -> EngineResult {
+        if call.name != "run_command" {
+            return fail_with_kind("tool_not_found", format!("Tool not found: {}", call.name));
+        }
+        classify_tool_result(
+            self.built_in
+                .run_command(&call.arguments, Some(cancellation))
+                .await,
+        )
+    }
+}
+
+#[derive(Clone, Debug)]
+struct DocumentWorkEngine {
+    built_in: BuiltInToolRegistry,
+    definitions: Vec<EngineActionDefinition>,
+}
+
+impl DocumentWorkEngine {
+    fn new(built_in: BuiltInToolRegistry) -> Self {
+        let definitions = select_tool_definitions(&built_in.list_tools(), DOCUMENT_TOOL_NAMES);
+        Self {
+            built_in,
+            definitions,
+        }
+    }
+}
+
+#[async_trait]
+impl WorkEngine for DocumentWorkEngine {
+    fn descriptor(&self) -> EngineDescriptor {
+        engine_descriptor(
+            "document",
+            EngineKind::Document,
+            "Document Engine",
+            vec!["document.read"],
+            vec![PermissionLevel::Read],
+            vec![EngineSideEffect::Read],
+        )
+    }
+
+    fn tool_definitions(&self) -> Vec<EngineActionDefinition> {
+        self.definitions.clone()
+    }
+
+    async fn execute(&self, _ctx: EngineContext, call: EngineCall) -> EngineResult {
+        if call.name != "read_document" {
+            return fail_with_kind("tool_not_found", format!("Tool not found: {}", call.name));
+        }
+        classify_tool_result(
+            self.built_in
+                .document_tool
+                .execute(&call.arguments, self.built_in.file_engine.project_root())
+                .await,
+        )
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ToolWorkEngine {
+    tool_engine: ToolEngine,
+    definitions: Vec<EngineActionDefinition>,
+    built_in_tools: Vec<EngineActionDefinition>,
+    mcp_tools: Vec<EngineActionDefinition>,
+    available_tools: Vec<EngineActionDefinition>,
+}
+
+impl ToolWorkEngine {
+    fn new(
+        tool_engine: ToolEngine,
+        dynamic_factory_tools: Vec<EngineActionDefinition>,
+        generated_tool_definitions: Vec<EngineActionDefinition>,
+        built_in_tools: Vec<EngineActionDefinition>,
+        mcp_tools: Vec<EngineActionDefinition>,
+        available_tools: Vec<EngineActionDefinition>,
+    ) -> Self {
+        let definitions = [dynamic_factory_tools, generated_tool_definitions].concat();
+        Self {
+            tool_engine,
+            definitions,
+            built_in_tools,
+            mcp_tools,
+            available_tools,
+        }
+    }
+
+    fn factory_execution_input(&self, ctx: &EngineContext) -> ToolFactoryExecutionInput {
+        ToolFactoryExecutionInput {
+            built_in_tools: self.built_in_tools.clone(),
+            mcp_tools: self.mcp_tools.clone(),
+            available_tools: self.available_tools.clone(),
+            invocation_context: ctx.clone(),
+        }
+    }
+}
+
+#[async_trait]
+impl WorkEngine for ToolWorkEngine {
+    fn descriptor(&self) -> EngineDescriptor {
+        engine_descriptor(
+            "tool",
+            EngineKind::Tool,
+            "Tool Engine",
+            vec!["tool.dynamic_factory", "tool.generated"],
+            vec![PermissionLevel::Read, PermissionLevel::Execute],
+            vec![EngineSideEffect::Read, EngineSideEffect::Execute],
+        )
+    }
+
+    fn tool_definitions(&self) -> Vec<EngineActionDefinition> {
+        self.definitions.clone()
+    }
+
+    async fn execute(&self, ctx: EngineContext, call: EngineCall) -> EngineResult {
+        if is_dynamic_factory_tool_name(&call.name) {
+            if !self.tool_engine.dynamic_creation_enabled() {
+                return EngineResult::fail("dynamic tool creation is disabled by settings");
+            }
+            return self
+                .tool_engine
+                .execute_factory_tool(
+                    &call.name,
+                    call.arguments,
+                    self.factory_execution_input(&ctx),
+                )
+                .await;
+        }
+        if let Some(result) = self
+            .tool_engine
+            .invoke_generated_tool(&call.name, ctx, call.arguments)
+            .await
+        {
+            return result;
+        }
+        EngineResult::fail(format!("Tool not found: {}", call.name))
+    }
+}
+
+#[derive(Clone, Debug)]
+struct PluginMcpWorkEngine {
+    plugin_tools: BTreeMap<String, LoadedPluginTool>,
+    mcp_servers: BTreeMap<String, LoadedMcpServer>,
+    root: PathBuf,
+    definitions: Vec<EngineActionDefinition>,
+}
+
+impl PluginMcpWorkEngine {
+    fn new(
+        plugin_tools: BTreeMap<String, LoadedPluginTool>,
+        mcp_servers: BTreeMap<String, LoadedMcpServer>,
+        root: PathBuf,
+    ) -> Self {
+        let definitions = [
+            plugin_tools
+                .values()
+                .map(|tool| tool.definition.clone())
+                .collect::<Vec<_>>(),
+            mcp_servers
+                .values()
+                .flat_map(|server| server.tools.values().cloned())
+                .collect::<Vec<_>>(),
+        ]
+        .concat();
+        Self {
+            plugin_tools,
+            mcp_servers,
+            root,
+            definitions,
+        }
+    }
+}
+
+#[async_trait]
+impl WorkEngine for PluginMcpWorkEngine {
+    fn descriptor(&self) -> EngineDescriptor {
+        engine_descriptor(
+            "plugin_mcp",
+            EngineKind::PluginMcp,
+            "Plugin/MCP Engine",
+            vec!["plugin.tool", "mcp.tool"],
+            vec![PermissionLevel::Read, PermissionLevel::Execute],
+            vec![EngineSideEffect::Read, EngineSideEffect::Execute],
+        )
+    }
+
+    fn tool_definitions(&self) -> Vec<EngineActionDefinition> {
+        self.definitions.clone()
+    }
+
+    async fn execute(&self, _ctx: EngineContext, call: EngineCall) -> EngineResult {
+        if let Some(tool) = self.plugin_tools.get(&call.name) {
+            return EngineResult::fail(format!(
+                "plugin tool execution is not enabled yet: {} from {}",
+                tool.definition.name, tool.plugin_id
+            ));
+        }
+        if let Some((server_name, tool_name)) = parse_mcp_tool_name(&call.name) {
+            let Some(server) = self.mcp_servers.get(server_name) else {
+                return EngineResult::fail(format!("MCP server not loaded: {server_name}"));
+            };
+            return call_mcp_tool(&server.config, tool_name, call.arguments, &self.root).await;
+        }
+        EngineResult::fail(format!("Tool not found: {}", call.name))
+    }
+}
+
+fn engine_descriptor(
+    id: &str,
+    kind: EngineKind,
+    display_name: &str,
+    capabilities: Vec<&str>,
+    permission_profile: Vec<PermissionLevel>,
+    side_effects: Vec<EngineSideEffect>,
+) -> EngineDescriptor {
+    EngineDescriptor {
+        id: EngineId::from(id),
+        kind,
+        display_name: display_name.to_owned(),
+        version: env!("CARGO_PKG_VERSION").to_owned(),
+        capabilities: capabilities.into_iter().map(ToOwned::to_owned).collect(),
+        permission_profile,
+        side_effects,
+        health: EngineHealth::Healthy,
+    }
+}
+
+fn select_tool_definitions(
+    source: &[EngineActionDefinition],
+    names: &[&str],
+) -> Vec<EngineActionDefinition> {
+    names
+        .iter()
+        .filter_map(|name| source.iter().find(|definition| definition.name == *name))
+        .cloned()
+        .collect()
+}
+
+fn unique_tool_definitions(
+    groups: Vec<Vec<EngineActionDefinition>>,
+) -> Vec<EngineActionDefinition> {
+    let mut tools = BTreeMap::new();
+    for definition in groups.into_iter().flatten() {
+        tools.entry(definition.name.clone()).or_insert(definition);
+    }
+    tools.into_values().collect()
 }
 
 #[derive(Clone, Debug)]
 pub struct BuiltInToolRegistry {
     file_engine: FileEngine,
     config: ToolRuntimeConfig,
-    definitions: BTreeMap<String, ToolDefinition>,
+    definitions: BTreeMap<String, EngineActionDefinition>,
     document_tool: DocumentTool,
 }
 
@@ -437,8 +972,10 @@ impl BuiltInToolRegistry {
         let mut file_config = FileEngineConfig::new(&config.project_root);
         file_config.max_file_size = config.max_file_size;
         file_config.max_output_lines = config.max_output_lines;
+        file_config.session_root = config.session_root.clone();
+        file_config.artifacts = config.artifacts.clone();
         let file_engine = FileEngine::new(file_config)?;
-        let definitions = core_tool_definitions()
+        let definitions = static_tool_definitions()
             .into_iter()
             .filter(|definition| built_in_tool_enabled(&config, &definition.name))
             .map(|definition| (definition.name.clone(), definition))
@@ -454,7 +991,7 @@ impl BuiltInToolRegistry {
         })
     }
 
-    pub async fn execute_named(&self, name: &str, arguments: Value) -> ToolResult {
+    pub async fn execute_named(&self, name: &str, arguments: Value) -> EngineResult {
         self.execute_named_with_cancellation(name, arguments, None)
             .await
     }
@@ -464,7 +1001,7 @@ impl BuiltInToolRegistry {
         name: &str,
         arguments: Value,
         cancellation: CancellationToken,
-    ) -> ToolResult {
+    ) -> EngineResult {
         self.execute_named_with_cancellation(name, arguments, Some(cancellation))
             .await
     }
@@ -474,7 +1011,7 @@ impl BuiltInToolRegistry {
         name: &str,
         arguments: Value,
         cancellation: Option<CancellationToken>,
-    ) -> ToolResult {
+    ) -> EngineResult {
         if !built_in_tool_enabled(&self.config, name) && is_core_tool_name(name) {
             return fail_with_kind(
                 "tool_disabled",
@@ -490,6 +1027,19 @@ impl BuiltInToolRegistry {
             "preview_mutation" => self.preview_mutation_tool(&arguments),
             "apply_mutation" => self.apply_mutation_tool(&arguments),
             "write_file" => self.write_file(&arguments),
+            "append_file" => self.append_file(&arguments),
+            "artifact_append" => self.artifact_append(
+                &opend_protocol::SessionId::from("project-tool-registry"),
+                &arguments,
+            ),
+            "write_file_from_ref" => self.write_file_from_ref(
+                &opend_protocol::SessionId::from("project-tool-registry"),
+                &arguments,
+            ),
+            "register_file_artifact" => self.register_file_artifact(
+                &opend_protocol::SessionId::from("project-tool-registry"),
+                &arguments,
+            ),
             "edit_file" => self.edit_file(&arguments),
             "apply_patch" => self.apply_patch(&arguments),
             "run_command" => self.run_command(&arguments, cancellation).await,
@@ -565,43 +1115,73 @@ impl BuiltInToolRegistry {
         self.file_engine.search_workspace_entries(query, 10, 50)
     }
 
-    fn read_file(&self, arguments: &Value) -> ToolResult {
+    fn read_file(&self, arguments: &Value) -> EngineResult {
         self.file_engine.read_file_tool(arguments)
     }
 
-    fn list_directory(&self, arguments: &Value) -> ToolResult {
+    fn list_directory(&self, arguments: &Value) -> EngineResult {
         self.file_engine.list_directory_tool(arguments)
     }
 
-    fn find_files(&self, arguments: &Value) -> ToolResult {
+    fn find_files(&self, arguments: &Value) -> EngineResult {
         self.file_engine.find_files_tool(arguments)
     }
 
-    fn search_files(&self, arguments: &Value) -> ToolResult {
+    fn search_files(&self, arguments: &Value) -> EngineResult {
         self.file_engine.search_files_tool(arguments)
     }
 
-    fn show_diff(&self, arguments: &Value) -> ToolResult {
+    fn show_diff(&self, arguments: &Value) -> EngineResult {
         self.file_engine.show_diff_tool(arguments)
     }
 
-    fn write_file(&self, arguments: &Value) -> ToolResult {
+    fn write_file(&self, arguments: &Value) -> EngineResult {
         self.file_engine.write_file_tool(arguments)
     }
 
-    fn edit_file(&self, arguments: &Value) -> ToolResult {
+    fn append_file(&self, arguments: &Value) -> EngineResult {
+        self.file_engine.append_file_tool(arguments)
+    }
+
+    fn artifact_append(
+        &self,
+        session_id: &opend_protocol::SessionId,
+        arguments: &Value,
+    ) -> EngineResult {
+        self.file_engine.artifact_append_tool(session_id, arguments)
+    }
+
+    fn write_file_from_ref(
+        &self,
+        session_id: &opend_protocol::SessionId,
+        arguments: &Value,
+    ) -> EngineResult {
+        self.file_engine
+            .write_file_from_ref_tool(session_id, arguments)
+    }
+
+    fn register_file_artifact(
+        &self,
+        session_id: &opend_protocol::SessionId,
+        arguments: &Value,
+    ) -> EngineResult {
+        self.file_engine
+            .register_file_artifact_tool(session_id, arguments)
+    }
+
+    fn edit_file(&self, arguments: &Value) -> EngineResult {
         self.file_engine.edit_file_tool(arguments)
     }
 
-    fn apply_patch(&self, arguments: &Value) -> ToolResult {
+    fn apply_patch(&self, arguments: &Value) -> EngineResult {
         self.file_engine.apply_patch_tool(arguments)
     }
 
-    fn preview_mutation_tool(&self, arguments: &Value) -> ToolResult {
+    fn preview_mutation_tool(&self, arguments: &Value) -> EngineResult {
         self.file_engine.preview_mutation_tool(arguments)
     }
 
-    fn apply_mutation_tool(&self, arguments: &Value) -> ToolResult {
+    fn apply_mutation_tool(&self, arguments: &Value) -> EngineResult {
         self.file_engine.apply_mutation_tool(arguments)
     }
 
@@ -609,7 +1189,7 @@ impl BuiltInToolRegistry {
         &self,
         arguments: &Value,
         cancellation: Option<CancellationToken>,
-    ) -> ToolResult {
+    ) -> EngineResult {
         let shell = optional_bool(arguments, "shell").unwrap_or(false);
         let timeout_secs = optional_u64(arguments, "timeout")
             .unwrap_or(self.config.default_command_timeout.as_secs());
@@ -617,7 +1197,7 @@ impl BuiltInToolRegistry {
 
         let cwd = match self.file_engine.resolve_cwd(cwd_arg) {
             Ok(cwd) => cwd,
-            Err(error) => return ToolResult::fail(error),
+            Err(error) => return EngineResult::fail(error),
         };
 
         let command_display = command_display(arguments);
@@ -626,23 +1206,23 @@ impl BuiltInToolRegistry {
                 .to_ascii_lowercase()
                 .contains(&pattern.to_ascii_lowercase())
             {
-                return ToolResult::fail(format!("command denied by pattern: {pattern}"));
+                return EngineResult::fail(format!("command denied by pattern: {pattern}"));
             }
         }
         #[cfg(windows)]
         if shell {
             if let Some(error) = windows_shell_compatibility_error(&command_display) {
-                return ToolResult::fail(error);
+                return EngineResult::fail(error);
             }
         }
         let before_effect_snapshot = self.file_engine.capture_workspace_effect_snapshot(&cwd);
 
         let mut command = match build_command(arguments, shell) {
             Ok(command) => command,
-            Err(error) => return ToolResult::fail(error),
+            Err(error) => return EngineResult::fail(error),
         };
         if let Err(error) = apply_command_env(&mut command, arguments) {
-            return ToolResult::fail(error);
+            return EngineResult::fail(error);
         }
         configure_process_group(&mut command);
         command.current_dir(&cwd);
@@ -653,7 +1233,7 @@ impl BuiltInToolRegistry {
 
         let child = match command.spawn() {
             Ok(child) => child,
-            Err(error) => return ToolResult::fail(format!("failed to execute command: {error}")),
+            Err(error) => return EngineResult::fail(format!("failed to execute command: {error}")),
         };
         let child_id = child.id();
         let output_task = tokio::spawn(async move { child.wait_with_output().await });
@@ -693,6 +1273,8 @@ impl BuiltInToolRegistry {
                 let command_output = CommandOutput {
                     stdout: stdout.clone(),
                     stderr: stderr.clone(),
+                    stdout_ref: None,
+                    stderr_ref: None,
                     exit_code,
                     timed_out: false,
                     truncated: stdout_truncated || stderr_truncated,
@@ -721,7 +1303,7 @@ impl BuiltInToolRegistry {
                 (success, text, error_hint, command_output)
             }
             CommandWait::Output(Err(error)) => {
-                return ToolResult::fail(format!("failed to execute command: {error}"));
+                return EngineResult::fail(format!("failed to execute command: {error}"));
             }
             CommandWait::Timeout => {
                 let kill_status = match child_id {
@@ -736,6 +1318,8 @@ impl BuiltInToolRegistry {
                 let command_output = CommandOutput {
                     stdout: String::new(),
                     stderr: stderr.clone(),
+                    stdout_ref: None,
+                    stderr_ref: None,
                     exit_code: None,
                     timed_out: true,
                     truncated: false,
@@ -762,6 +1346,8 @@ impl BuiltInToolRegistry {
                 let command_output = CommandOutput {
                     stdout: String::new(),
                     stderr: stderr.clone(),
+                    stdout_ref: None,
+                    stderr_ref: None,
                     exit_code: None,
                     timed_out: false,
                     truncated: false,
@@ -788,35 +1374,59 @@ impl BuiltInToolRegistry {
             }
         }
 
-        ToolResult {
-            success: result.0,
-            output,
-            error: result.2,
-            metadata: json!({
-                "cwd": self.file_engine.display_path(&cwd),
-                "shell": shell,
-                "command": command_display,
-                "timeout_secs": timeout_secs,
-                "file_effect_count": file_changes.len(),
-            }),
-            command: Some(result.3),
-            file_changes,
+        let command_output = result.3;
+        let mut engine_result = if result.0 {
+            EngineResult::ok(output.clone())
+        } else {
+            EngineResult::fail(result.2.clone().unwrap_or_else(|| output.clone())).with_artifact(
+                opend_protocol::EngineArtifact::Text {
+                    text: output.clone(),
+                    label: Some("command_output".to_owned()),
+                },
+            )
         }
+        .with_data(json!({
+            "cwd": self.file_engine.display_path(&cwd),
+            "shell": shell,
+            "command": command_display.clone(),
+            "timeout_secs": timeout_secs,
+            "file_effect_count": file_changes.len(),
+        }))
+        .with_command(command_output.clone())
+        .with_effect(EngineEffect::ExecuteCommand {
+            command: command_display,
+            exit_code: command_output.exit_code,
+            timed_out: command_output.timed_out,
+        });
+        for change in file_changes {
+            engine_result = engine_result.with_file_change(change);
+        }
+        engine_result
     }
 }
 
-pub fn core_built_in_tool_definitions() -> Vec<ToolDefinition> {
-    core_tool_definitions()
+pub fn core_built_in_tool_definitions() -> Vec<EngineActionDefinition> {
+    static_tool_definitions()
 }
 
 #[async_trait]
-impl ToolRegistry for BuiltInToolRegistry {
-    fn list_tools(&self) -> Vec<ToolDefinition> {
+impl EngineRuntime for BuiltInToolRegistry {
+    fn list_tools(&self) -> Vec<EngineActionDefinition> {
         self.definitions.values().cloned().collect()
     }
 
-    async fn execute(&self, _ctx: ToolContext, call: ToolCall) -> ToolResult {
+    async fn execute(&self, _ctx: EngineContext, call: EngineCall) -> EngineResult {
         self.execute_named(&call.name, call.arguments).await
+    }
+
+    async fn execute_cancellable(
+        &self,
+        _ctx: EngineContext,
+        call: EngineCall,
+        cancellation: CancellationToken,
+    ) -> EngineResult {
+        self.execute_named_cancellable(&call.name, call.arguments, cancellation)
+            .await
     }
 }
 
@@ -870,13 +1480,13 @@ fn load_plugin_manifests(root: &Path) -> ToolsResult<BTreeMap<String, LoadedPlug
                 name.clone(),
                 LoadedPluginTool {
                     plugin_id: manifest.id.clone(),
-                    definition: ToolDefinition {
+                    definition: EngineActionDefinition {
                         name,
                         description: tool.description,
-                        parameters_schema: if tool.parameters_schema.is_null() {
+                        input_schema: if tool.input_schema.is_null() {
                             json!({"type": "object"})
                         } else {
-                            tool.parameters_schema
+                            tool.input_schema
                         },
                         permission_level: tool.permission_level,
                     },
@@ -970,7 +1580,7 @@ async fn load_mcp_servers(root: &Path) -> ToolsResult<BTreeMap<String, LoadedMcp
 async fn list_mcp_tools(
     server: &McpServerConfig,
     root: &Path,
-) -> ToolsResult<BTreeMap<String, ToolDefinition>> {
+) -> ToolsResult<BTreeMap<String, EngineActionDefinition>> {
     let result = run_mcp_request(server, root, "tools/list", json!({})).await?;
     let mut definitions = BTreeMap::new();
     let Some(items) = result.get("tools").and_then(Value::as_array) else {
@@ -983,14 +1593,14 @@ async fn list_mcp_tools(
         let name = format!("mcp.{}.{}", server.name, raw_name);
         definitions.insert(
             name.clone(),
-            ToolDefinition {
+            EngineActionDefinition {
                 name,
                 description: item
                     .get("description")
                     .and_then(Value::as_str)
                     .unwrap_or("MCP tool")
                     .to_owned(),
-                parameters_schema: item
+                input_schema: item
                     .get("inputSchema")
                     .cloned()
                     .unwrap_or_else(|| json!({"type": "object"})),
@@ -1006,19 +1616,16 @@ async fn call_mcp_tool(
     tool_name: &str,
     arguments: Value,
     root: &Path,
-) -> ToolResult {
+) -> EngineResult {
     let params = json!({"name": tool_name, "arguments": arguments});
     match run_mcp_request(server, root, "tools/call", params).await {
         Ok(result) => {
             append_mcp_log(root, &server.name, &format!("called {tool_name}"));
-            ToolResult {
-                success: true,
-                output: mcp_result_text(&result),
-                error: None,
-                metadata: json!({"provider": "mcp", "server": server.name, "tool": tool_name}),
-                command: None,
-                file_changes: Vec::new(),
-            }
+            EngineResult::ok(mcp_result_text(&result)).with_data(json!({
+                "provider": "mcp",
+                "server": server.name,
+                "tool": tool_name
+            }))
         }
         Err(error) => {
             append_mcp_log(
@@ -1026,7 +1633,7 @@ async fn call_mcp_tool(
                 &server.name,
                 &format!("call {tool_name} failed: {error}"),
             );
-            ToolResult::fail(error.to_string())
+            EngineResult::fail(error.to_string())
         }
     }
 }
@@ -1247,30 +1854,217 @@ fn optional_u64(arguments: &Value, key: &str) -> Option<u64> {
     arguments.get(key).and_then(Value::as_u64)
 }
 
-fn fail_with_kind(kind: &'static str, error: impl Into<String>) -> ToolResult {
-    ToolResult {
-        success: false,
-        output: String::new(),
-        error: Some(error.into()),
-        metadata: json!({"error_kind": kind}),
-        command: None,
-        file_changes: Vec::new(),
+#[derive(Clone, Debug)]
+struct DataRoutingDecision {
+    input: DataInput,
+    options: DataRefineOptions,
+    replace_output: bool,
+}
+
+struct DataRoutingPolicy;
+
+impl DataRoutingPolicy {
+    fn decide(tool_name: &str, result: &EngineResult) -> Option<DataRoutingDecision> {
+        match tool_name {
+            "web_research" | "search_research" => {
+                let metadata = data_object_metadata(result)?;
+                if !metadata_has_any(
+                    metadata,
+                    &["sources", "facts", "failures", "open_questions"],
+                ) {
+                    return None;
+                }
+                let task = metadata
+                    .get("task")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned);
+                Some(DataRoutingDecision {
+                    input: DataInput::json(
+                        DataInputKind::ResearchResult,
+                        DataSource::untrusted(
+                            format!("{tool_name}:result"),
+                            tool_name.to_owned(),
+                            "research_result",
+                        )
+                        .with_title(task),
+                        result.data.clone(),
+                    ),
+                    options: DataRefineOptions::default(),
+                    replace_output: true,
+                })
+            }
+            "web_open_page" => {
+                let page = result.data.get("page")?.clone();
+                let source = web_page_source(&page, tool_name);
+                Some(DataRoutingDecision {
+                    input: DataInput::json(DataInputKind::WebPage, source, page),
+                    options: DataRefineOptions::default(),
+                    replace_output: true,
+                })
+            }
+            "web_source_open" | "search_open_source" => {
+                let metadata = data_object_metadata(result)?;
+                if !metadata_has_any(metadata, &["text", "headings", "tables", "code_blocks"]) {
+                    return None;
+                }
+                let page = result.data.clone();
+                let source = web_page_source(&page, tool_name);
+                Some(DataRoutingDecision {
+                    input: DataInput::json(DataInputKind::WebPage, source, page),
+                    options: DataRefineOptions::default(),
+                    replace_output: true,
+                })
+            }
+            "read_document" => {
+                if result.is_failure() || result.output_text().trim().is_empty() {
+                    return None;
+                }
+                Some(DataRoutingDecision {
+                    input: DataInput::text(
+                        DataInputKind::PlainText,
+                        document_source(&result.data),
+                        result.output_text().to_owned(),
+                    ),
+                    options: DataRefineOptions::default(),
+                    replace_output: false,
+                })
+            }
+            _ => None,
+        }
     }
 }
 
-fn classify_tool_result(mut result: ToolResult) -> ToolResult {
-    if result.success || result.metadata.get("error_kind").is_some() {
+fn data_object_metadata(result: &EngineResult) -> Option<&serde_json::Map<String, Value>> {
+    result.data.as_object()
+}
+
+fn metadata_has_any(metadata: &serde_json::Map<String, Value>, keys: &[&str]) -> bool {
+    keys.iter().any(|key| metadata.contains_key(*key))
+}
+
+fn document_source(metadata: &Value) -> DataSource {
+    let source = metadata.get("source");
+    let uri = source
+        .and_then(|value| value.get("uri"))
+        .and_then(Value::as_str)
+        .unwrap_or("read_document")
+        .to_owned();
+    let name = source
+        .and_then(|value| value.get("name"))
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    let kind = source
+        .and_then(|value| value.get("kind"))
+        .and_then(Value::as_str)
+        .unwrap_or("path");
+    let id = source
+        .and_then(|value| value.get("hash"))
+        .and_then(Value::as_str)
+        .map(|hash| format!("document:{hash}"))
+        .unwrap_or_else(|| format!("document:{uri}"));
+    let mut source = if kind == "url" {
+        DataSource::untrusted(id, uri, "document")
+    } else {
+        DataSource::trusted(id, uri, "document")
+    };
+    source.title = name;
+    source
+}
+
+fn web_page_source(value: &Value, tool_name: &str) -> DataSource {
+    let uri = value
+        .get("final_url")
+        .or_else(|| value.get("url"))
+        .and_then(Value::as_str)
+        .unwrap_or(tool_name)
+        .to_owned();
+    let title = value
+        .get("title")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    let id = value
+        .get("source_id")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| format!("{tool_name}:{uri}"));
+    DataSource::untrusted(id, uri, "web_page").with_title(title)
+}
+
+fn attach_data_packet(
+    mut result: EngineResult,
+    refined: EngineResult,
+    replace_output: bool,
+) -> EngineResult {
+    let data_packet = refined
+        .data
+        .get("data_packet")
+        .cloned()
+        .unwrap_or(Value::Null);
+    if replace_output && !refined.output_text().trim().is_empty() {
+        result.summary = refined.output_text().to_owned();
+        result.artifacts.retain(|artifact| {
+            !matches!(
+                artifact,
+                opend_protocol::EngineArtifact::Text {
+                    label: Some(label),
+                    ..
+                } if label == "summary"
+            )
+        });
+        result = result.with_artifact(opend_protocol::EngineArtifact::Text {
+            text: refined.output_text().to_owned(),
+            label: Some("summary".to_owned()),
+        });
+    }
+    let data_engine = json!({
+        "applied": true,
+        "action": "data.refine",
+        "replace_output": replace_output,
+    });
+    if let Some(metadata) = result.data.as_object_mut() {
+        metadata.insert("data_engine".to_owned(), data_engine);
+        metadata.insert("data_packet".to_owned(), data_packet);
+    } else {
+        result.data = json!({
+            "data_engine": data_engine,
+            "data_packet": data_packet,
+        });
+    }
+    result
+}
+
+fn attach_data_refine_error(mut result: EngineResult, error: String) -> EngineResult {
+    let data_engine = json!({
+        "applied": false,
+        "action": "data.refine",
+        "error": error,
+    });
+    if let Some(metadata) = result.data.as_object_mut() {
+        metadata.insert("data_engine".to_owned(), data_engine);
+    } else {
+        result.data = json!({"data_engine": data_engine});
+    }
+    result
+}
+
+fn fail_with_kind(kind: &'static str, error: impl Into<String>) -> EngineResult {
+    EngineResult::fail(error)
+        .with_error_code(kind)
+        .with_data(json!({"error_kind": kind}))
+}
+
+fn classify_tool_result(mut result: EngineResult) -> EngineResult {
+    if result.is_success() || result.data.get("error_kind").is_some() {
         return result;
     }
     let kind = result
-        .error
-        .as_deref()
+        .error_message()
         .map(classify_tool_error)
         .unwrap_or("tool_failed");
-    if let Some(metadata) = result.metadata.as_object_mut() {
+    if let Some(metadata) = result.data.as_object_mut() {
         metadata.insert("error_kind".to_owned(), json!(kind));
     } else {
-        result.metadata = json!({"error_kind": kind});
+        result.data = json!({"error_kind": kind});
     }
     result
 }
@@ -1561,590 +2355,14 @@ fn format_process_termination_stderr(
     parts.join("\n")
 }
 
-fn core_tool_definitions() -> Vec<ToolDefinition> {
-    vec![
-        tool_definition(
-            "read_file",
-            "Read a UTF-8 file, optionally by line range.",
-            PermissionLevel::Read,
-            json!({
-                "type": "object",
-                "properties": {
-                    "path": {"type": "string", "description": "Workspace-relative file path."},
-                    "start_line": {"type": "integer", "minimum": 1},
-                    "end_line": {"type": "integer", "minimum": 1}
-                },
-                "required": ["path"]
-            }),
-        ),
-        tool_definition(
-            "list_directory",
-            "List directory entries.",
-            PermissionLevel::Read,
-            json!({
-                "type": "object",
-                "properties": {
-                    "path": {"type": "string", "description": "Workspace-relative directory path."},
-                    "recursive": {"type": "boolean"}
-                }
-            }),
-        ),
-        tool_definition(
-            "find_files",
-            "Find files using a glob-like pattern.",
-            PermissionLevel::Read,
-            json!({
-                "type": "object",
-                "properties": {
-                    "pattern": {"type": "string"},
-                    "path": {"type": "string"}
-                },
-                "required": ["pattern"]
-            }),
-        ),
-        tool_definition(
-            "search_files",
-            "Search file contents using a regular expression.",
-            PermissionLevel::Read,
-            json!({
-                "type": "object",
-                "properties": {
-                    "pattern": {"type": "string"},
-                    "path": {"type": "string"}
-                },
-                "required": ["pattern"]
-            }),
-        ),
-        tool_definition(
-            "show_diff",
-            "Show a unified diff for a file and replacement text or file.",
-            PermissionLevel::Read,
-            json!({
-                "type": "object",
-                "properties": {
-                    "path": {"type": "string"},
-                    "new_text": {"type": "string"},
-                    "content": {"type": "string"},
-                    "new_path": {"type": "string"}
-                },
-                "required": ["path"]
-            }),
-        ),
-        tool_definition(
-            "preview_mutation",
-            "Preview a file mutation and return diff plus hashes without writing.",
-            PermissionLevel::Write,
-            json!({
-                "type": "object",
-                "properties": {
-                    "path": {"type": "string"},
-                    "mutation": {
-                        "type": "object",
-                        "description": "Tagged mutation request with write, replace, or patch operation."
-                    },
-                    "expected_hash": {"type": "string"},
-                    "context_lines": {"type": "integer", "minimum": 0}
-                },
-                "required": ["path", "mutation"]
-            }),
-        ),
-        tool_definition(
-            "apply_mutation",
-            "Apply a file mutation with hash validation and return diff plus hashes.",
-            PermissionLevel::Write,
-            json!({
-                "type": "object",
-                "properties": {
-                    "path": {"type": "string"},
-                    "mutation": {
-                        "type": "object",
-                        "description": "Tagged mutation request with write, replace, or patch operation."
-                    },
-                    "expected_hash": {"type": "string"},
-                    "context_lines": {"type": "integer", "minimum": 0}
-                },
-                "required": ["path", "mutation"]
-            }),
-        ),
-        tool_definition(
-            "write_file",
-            "Write a UTF-8 file and record file hashes and diff.",
-            PermissionLevel::Write,
-            json!({
-                "type": "object",
-                "properties": {
-                    "path": {"type": "string"},
-                    "content": {"type": "string"},
-                    "expected_hash": {"type": "string"}
-                },
-                "required": ["path", "content"]
-            }),
-        ),
-        tool_definition(
-            "edit_file",
-            "Replace exact text in a file and record file hashes.",
-            PermissionLevel::Write,
-            json!({
-                "type": "object",
-                "properties": {
-                    "path": {"type": "string"},
-                    "old_text": {"type": "string"},
-                    "new_text": {"type": "string"},
-                    "expected_hash": {"type": "string"}
-                },
-                "required": ["path", "old_text", "new_text"]
-            }),
-        ),
-        tool_definition(
-            "apply_patch",
-            "Apply a unified diff patch with hunk context checks and record file hashes.",
-            PermissionLevel::Write,
-            json!({
-                "type": "object",
-                "properties": {
-                    "path": {"type": "string"},
-                    "patch": {"type": "string", "description": "Unified diff patch text."},
-                    "dry_run": {"type": "boolean"},
-                    "expected_hash": {"type": "string"},
-                    "before_hash": {"type": "string"}
-                },
-                "required": ["path", "patch"]
-            }),
-        ),
-        tool_definition(
-            "read_document",
-            "Read a document through format routing, specialized parsers, fallback, cache, and a unified Markdown plus structured JSON output.",
-            PermissionLevel::Read,
-            read_document_tool_schema(),
-        ),
-        tool_definition(
-            "web_research",
-            "Research a web task through query planning, provider fanout, page fetching, ranking, compact evidence, failures, and telemetry.",
-            PermissionLevel::Read,
-            json!({
-                "type": "object",
-                "properties": {
-                    "task": {"type": "string", "description": "Research task or question."},
-                    "query": {"type": "string", "description": "Optional explicit search query."},
-                    "language": {"type": "string", "description": "Optional language hint such as auto, en, zh-CN."},
-                    "region": {"type": "string", "description": "Optional region hint such as auto, US, CN."},
-                    "freshness": {"type": "string", "description": "Optional freshness hint such as day, week, month, year."},
-                    "allowed_domains": {"type": "array", "items": {"type": "string"}, "description": "Allowed hostnames or parent domains."},
-                    "blocked_domains": {"type": "array", "items": {"type": "string"}, "description": "Blocked hostnames or parent domains."},
-                    "max_sources": {"type": "integer", "description": "Maximum selected sources to return."},
-                    "max_pages": {"type": "integer", "description": "Maximum candidate pages to open."},
-                    "search_depth": {"type": "string", "description": "Reserved search depth hint: quick, standard, deep."},
-                    "include_raw_content": {"type": "boolean", "description": "Include bounded raw content snippets. Defaults to false."},
-                    "render_js": {"type": "boolean", "description": "Reserved for browser-backed rendering; true is unsupported in the MVP."}
-                },
-                "required": ["task"]
-            }),
-        ),
-        tool_definition(
-            "web_source_open",
-            "Open a previously selected web source by source_id or URL and return bounded page content.",
-            PermissionLevel::Read,
-            json!({
-                "type": "object",
-                "properties": {
-                    "source_id": {"type": "string", "description": "Stable source handle from web_research."},
-                    "url": {"type": "string", "description": "HTTP or HTTPS URL to open when source_id is unavailable."},
-                    "allowed_domains": {"type": "array", "items": {"type": "string"}, "description": "Allowed hostnames or parent domains."},
-                    "timeout_ms": {"type": "integer", "description": "Request timeout in milliseconds."},
-                    "max_bytes": {"type": "integer", "description": "Maximum retained response body bytes; larger pages are truncated before parsing."},
-                    "max_chars": {"type": "integer", "description": "Maximum returned text characters."},
-                    "render_js": {"type": "boolean", "description": "Reserved for browser-backed rendering; true is unsupported in the MVP."}
-                }
-            }),
-        ),
-        tool_definition(
-            "web_provider_status",
-            "Report web search provider configuration status without exposing provider secrets.",
-            PermissionLevel::Read,
-            json!({
-                "type": "object",
-                "properties": {
-                    "include_disabled": {"type": "boolean", "description": "Reserved; status currently reports all configured providers."}
-                }
-            }),
-        ),
-        tool_definition(
-            "search_research",
-            "Research a web task through the reusable opend-search engine and return compact evidence, failures, and telemetry.",
-            PermissionLevel::Read,
-            json!({
-                "type": "object",
-                "properties": {
-                    "task": {"type": "string"},
-                    "query": {"type": "string"},
-                    "mode": {"type": "string", "description": "quick, research, deep_docs, verify, discover_projects, or extract_structured."},
-                    "language": {"type": "string"},
-                    "region": {"type": "string"},
-                    "freshness": {"type": "string"},
-                    "allowed_domains": {"type": "array", "items": {"type": "string"}},
-                    "blocked_domains": {"type": "array", "items": {"type": "string"}},
-                    "max_sources": {"type": "integer"},
-                    "max_pages": {"type": "integer"},
-                    "include_raw_content": {"type": "boolean"}
-                },
-                "required": ["task"]
-            }),
-        ),
-        tool_definition(
-            "search_open_source",
-            "Open a source returned by search_research or a URL and return bounded untrusted page evidence.",
-            PermissionLevel::Read,
-            json!({
-                "type": "object",
-                "properties": {
-                    "source_id": {"type": "string"},
-                    "url": {"type": "string"},
-                    "allowed_domains": {"type": "array", "items": {"type": "string"}},
-                    "timeout_ms": {"type": "integer"},
-                    "max_bytes": {"type": "integer"},
-                    "max_chars": {"type": "integer"}
-                }
-            }),
-        ),
-        tool_definition(
-            "search_provider_status",
-            "Report opend-search provider configuration and diagnostics without exposing secrets.",
-            PermissionLevel::Read,
-            json!({
-                "type": "object",
-                "properties": {
-                    "include_disabled": {"type": "boolean", "description": "Reserved; status currently reports all configured providers."}
-                }
-            }),
-        ),
-        tool_definition(
-            "search_extract_structured",
-            "Open a source and run schema-constrained structured extraction with field-level evidence.",
-            PermissionLevel::Read,
-            json!({
-                "type": "object",
-                "properties": {
-                    "source_id": {"type": "string"},
-                    "url": {"type": "string"},
-                    "schema_id": {"type": "string", "description": "pricing or api_endpoint."},
-                    "strict": {"type": "boolean"},
-                    "allowed_domains": {"type": "array", "items": {"type": "string"}},
-                    "timeout_ms": {"type": "integer"},
-                    "max_bytes": {"type": "integer"}
-                }
-            }),
-        ),
-        tool_definition(
-            "search_crawl_site",
-            "Run controlled site exploration for DeepDocs-style discovery with budgets, failures, and evidence.",
-            PermissionLevel::Read,
-            json!({
-                "type": "object",
-                "properties": {
-                    "task": {"type": "string"},
-                    "start_url": {"type": "string"},
-                    "query": {"type": "string"},
-                    "allowed_domains": {"type": "array", "items": {"type": "string"}},
-                    "max_pages": {"type": "integer"},
-                    "max_depth": {"type": "integer"},
-                    "top_k_sources": {"type": "integer"}
-                },
-                "required": ["task"]
-            }),
-        ),
-        tool_definition(
-            "web_search",
-            "Compatibility search wrapper backed by web_research. Results are candidates only; open pages before citing them.",
-            PermissionLevel::Read,
-            json!({
-                "type": "object",
-                "properties": {
-                    "query": {"type": "string", "description": "Search query."},
-                    "site": {"type": "string", "description": "Optional site/domain restriction."},
-                    "top_k": {"type": "integer", "description": "Maximum number of candidates to return."},
-                    "language": {"type": "string", "description": "Optional language hint such as auto, en, zh-CN."},
-                    "region": {"type": "string", "description": "Optional region hint such as auto, US, CN."},
-                    "freshness": {"type": "string", "description": "Optional freshness hint such as day, week, month, year."}
-                },
-                "required": ["query"]
-            }),
-        ),
-        tool_definition(
-            "web_open_page",
-            "Open a web page with static HTTP fetching, parse text, headings, code blocks, tables, links, and documentation signals.",
-            PermissionLevel::Read,
-            json!({
-                "type": "object",
-                "properties": {
-                    "url": {"type": "string", "description": "HTTP or HTTPS URL to open."},
-                    "render_js": {"type": "boolean", "description": "Reserved for browser-backed rendering; true is unsupported in the MVP."},
-                    "timeout_ms": {"type": "integer", "description": "Request timeout in milliseconds."},
-                    "allowed_domains": {"type": "array", "items": {"type": "string"}, "description": "Allowed hostnames or parent domains."},
-                    "max_bytes": {"type": "integer", "description": "Maximum retained response body bytes; larger pages are truncated before parsing."}
-                },
-                "required": ["url"]
-            }),
-        ),
-        tool_definition(
-            "web_extract_links",
-            "Open a page and return links, optionally ranked against a task.",
-            PermissionLevel::Read,
-            json!({
-                "type": "object",
-                "properties": {
-                    "url": {"type": "string", "description": "HTTP or HTTPS URL to inspect."},
-                    "task": {"type": "string", "description": "Optional task used for relevance ranking."},
-                    "allowed_domains": {"type": "array", "items": {"type": "string"}, "description": "Allowed hostnames or parent domains."},
-                    "top_k": {"type": "integer", "description": "Maximum number of links to return."}
-                },
-                "required": ["url"]
-            }),
-        ),
-        tool_definition(
-            "web_explore",
-            "Run a controlled web exploration from a URL or search query, with budgets, dedupe, relevance ranking, trace, and source evidence.",
-            PermissionLevel::Read,
-            json!({
-                "type": "object",
-                "properties": {
-                    "task": {"type": "string", "description": "Information goal for the exploration."},
-                    "start_url": {"type": "string", "description": "Optional starting URL."},
-                    "query": {"type": "string", "description": "Optional web search query used when start_url is absent."},
-                    "allowed_domains": {"type": "array", "items": {"type": "string"}, "description": "Allowed hostnames or parent domains."},
-                    "max_depth": {"type": "integer", "description": "Maximum link depth to explore."},
-                    "max_pages": {"type": "integer", "description": "Maximum pages to open."},
-                    "top_k_sources": {"type": "integer", "description": "Maximum source pages to return."},
-                    "timeout_ms": {"type": "integer", "description": "Request timeout in milliseconds."},
-                    "render_js": {"type": "boolean", "description": "Reserved for browser-backed rendering; true is unsupported in the MVP."}
-                },
-                "required": ["task"]
-            }),
-        ),
-        tool_definition(
-            "web_extract_api_spec",
-            "Extract API documentation details from an OpenAPI/Swagger document or an API reference HTML page.",
-            PermissionLevel::Read,
-            json!({
-                "type": "object",
-                "properties": {
-                    "url": {"type": "string", "description": "HTTP or HTTPS URL to an API document or spec."},
-                    "allowed_domains": {"type": "array", "items": {"type": "string"}, "description": "Allowed hostnames or parent domains."},
-                    "timeout_ms": {"type": "integer", "description": "Request timeout in milliseconds."}
-                },
-                "required": ["url"]
-            }),
-        ),
-        tool_definition(
-            "run_command",
-            "Run a non-interactive command with timeout, cwd boundary, and captured output. Prefer an argv array with shell=false. On Windows, shell=true runs through cmd.exe; POSIX heredocs are unsupported.",
-            PermissionLevel::Execute,
-            json!({
-                "type": "object",
-                "properties": {
-                    "command": {
-                        "description": "Shell command text or an argv array.",
-                        "anyOf": [
-                            {"type": "string"},
-                            {"type": "array", "items": {"type": "string"}}
-                        ]
-                    },
-                    "shell": {"type": "boolean"},
-                    "cwd": {"type": "string"},
-                    "env": {
-                        "type": "object",
-                        "additionalProperties": {"type": ["string", "null"]},
-                        "description": "Optional per-command environment overrides. Null removes a variable."
-                    },
-                    "timeout": {"type": "integer", "minimum": 1}
-                },
-                "required": ["command"]
-            }),
-        ),
-    ]
-}
-
-fn dynamic_factory_tool_definitions() -> Vec<ToolDefinition> {
-    vec![
-        tool_definition(
-            "tool_discovery_analysis",
-            "Analyze existing built-in, generated, and MCP tools before creating any dynamic tool.",
-            PermissionLevel::Read,
-            json!({
-                "type": "object",
-                "properties": {
-                    "task_description": {"type": "string"}
-                },
-                "required": ["task_description"]
-            }),
-        ),
-        tool_definition(
-            "tool_factory_install",
-            "Install a generated Node.js JSON-RPC tool after reuse and capability-gap analysis, manifest generation, validation, and registry registration. The entrypoint must be a .js file that reads one JSON-RPC request from stdin and writes JSON to stdout.",
-            PermissionLevel::Execute,
-            json!({
-                "type": "object",
-                "properties": {
-                    "task_description": {"type": "string"},
-                    "tool_name": {"type": "string"},
-                    "version": {"type": "string"},
-                    "tool_kind": {"type": "string", "enum": ["temporary", "persistent"]},
-                    "session_id": {"type": "string"},
-                    "entrypoint": {"type": "string", "description": "Node.js entrypoint filename, usually index.js. Python, shell, and other runtime entrypoints are not supported by generated tools."},
-                    "source_code": {"type": "string", "description": "Complete Node.js JSON-RPC source code. It must read stdin, parse the JSON-RPC request, and print a JSON-RPC response."},
-                    "proposal": {
-                        "type": "object",
-                        "description": "Optional creation rationale. If omitted, OpenD derives a conservative low-risk proposal.",
-                        "properties": {
-                            "reason": {"type": "string"},
-                            "expected_benefit": {"type": "string"},
-                            "why_existing_tools_are_insufficient": {"type": "string"},
-                            "expected_reusability": {"type": "string"},
-                            "estimated_risk": {"type": "string", "enum": ["low", "medium", "high", "critical"]},
-                            "proposed_category": {"type": "string"}
-                        }
-                    },
-                    "input_schema": {"type": "object"},
-                    "output_schema": {"type": "object"}
-                },
-                "required": ["task_description", "tool_name", "version", "tool_kind", "entrypoint", "source_code"]
-            }),
-        ),
-        tool_definition(
-            "tool_registry_list",
-            "List registered generated tools from the dynamic tool registry.",
-            PermissionLevel::Read,
-            json!({"type": "object", "properties": {}}),
-        ),
-        tool_definition(
-            "tool_registry_invoke",
-            "Invoke a registered generated tool through the dynamic tool registry.",
-            PermissionLevel::Execute,
-            json!({
-                "type": "object",
-                "properties": {
-                    "tool_name": {"type": "string"},
-                    "input": {"type": "object"}
-                },
-                "required": ["tool_name"]
-            }),
-        ),
-    ]
-}
-
 fn built_in_tool_enabled(config: &ToolRuntimeConfig, name: &str) -> bool {
     config.built_in_tools.get(name).copied().unwrap_or(true)
 }
 
 fn is_core_tool_name(name: &str) -> bool {
-    core_tool_definitions()
+    static_tool_definitions()
         .iter()
         .any(|definition| definition.name == name)
-}
-
-fn is_dynamic_factory_tool_name(name: &str) -> bool {
-    matches!(
-        name,
-        "tool_discovery_analysis"
-            | "tool_factory_install"
-            | "tool_registry_list"
-            | "tool_registry_invoke"
-    )
-}
-
-fn parse_tool_factory_install_request(
-    arguments: &Value,
-) -> Result<ToolFactoryInstallRequest, String> {
-    let task_description = required_string(arguments, "task_description")?;
-    let tool_name = required_string(arguments, "tool_name")?;
-    let version = required_string(arguments, "version")?;
-    let entrypoint = required_string(arguments, "entrypoint")?;
-    if !entrypoint.to_ascii_lowercase().ends_with(".js") {
-        return Err(
-            "tool_factory_install supports node-json-rpc tools only; entrypoint must be a .js file"
-                .to_owned(),
-        );
-    }
-    let source_code = required_string(arguments, "source_code")?;
-    let tool_kind = match required_string(arguments, "tool_kind")?.as_str() {
-        "temporary" => GeneratedToolKind::Temporary,
-        "persistent" => GeneratedToolKind::Persistent,
-        other => return Err(format!("unsupported tool_kind: {other}")),
-    };
-    let proposal = match arguments.get("proposal").cloned() {
-        Some(value) => parse_tool_proposal(value)?,
-        None => default_tool_proposal(&task_description, &tool_name),
-    };
-    let session_id = arguments
-        .get("session_id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(ToOwned::to_owned)
-        .or_else(|| {
-            if matches!(tool_kind, GeneratedToolKind::Temporary) {
-                Some("session".to_owned())
-            } else {
-                None
-            }
-        });
-    Ok(ToolFactoryInstallRequest {
-        task_description,
-        proposal,
-        tool_kind,
-        session_id,
-        tool_name,
-        version,
-        source_code,
-        entrypoint,
-        input_schema: arguments
-            .get("input_schema")
-            .cloned()
-            .unwrap_or_else(|| json!({"type": "object"})),
-        output_schema: arguments
-            .get("output_schema")
-            .cloned()
-            .unwrap_or_else(|| json!({"type": "object"})),
-    })
-}
-
-fn default_tool_proposal(task_description: &str, tool_name: &str) -> ToolProposal {
-    ToolProposal {
-        reason: format!("Generated tool for {tool_name}"),
-        expected_benefit: "Provide a reusable tool for the requested workflow".to_owned(),
-        why_existing_tools_are_insufficient: format!(
-            "No existing registered generated tool was selected for: {}",
-            task_description.trim()
-        ),
-        expected_reusability: "Reusable for similar local tasks".to_owned(),
-        estimated_risk: GeneratedToolRiskLevel::Low,
-        proposed_category: "general".to_owned(),
-    }
-}
-
-fn parse_tool_proposal(value: Value) -> Result<ToolProposal, String> {
-    let risk = value
-        .get("estimated_risk")
-        .and_then(Value::as_str)
-        .unwrap_or("low");
-    let estimated_risk = match risk {
-        "low" => GeneratedToolRiskLevel::Low,
-        "medium" => GeneratedToolRiskLevel::Medium,
-        "high" => GeneratedToolRiskLevel::High,
-        "critical" => GeneratedToolRiskLevel::Critical,
-        other => return Err(format!("unsupported estimated_risk: {other}")),
-    };
-    Ok(ToolProposal {
-        reason: value_string(&value, "reason", "Generated tool"),
-        expected_benefit: value_string(&value, "expected_benefit", ""),
-        why_existing_tools_are_insufficient: value_string(
-            &value,
-            "why_existing_tools_are_insufficient",
-            "",
-        ),
-        expected_reusability: value_string(&value, "expected_reusability", ""),
-        estimated_risk,
-        proposed_category: value_string(&value, "proposed_category", "general"),
-    })
 }
 
 fn command_failure_hint(exit_code: Option<i32>, stdout: &str, stderr: &str) -> String {
@@ -2183,55 +2401,99 @@ fn windows_shell_compatibility_error(command: &str) -> Option<String> {
     None
 }
 
-fn value_string(value: &Value, key: &str, default: &str) -> String {
-    value
-        .get(key)
-        .and_then(Value::as_str)
-        .unwrap_or(default)
-        .to_owned()
-}
-
-fn required_string(arguments: &Value, key: &str) -> Result<String, String> {
-    arguments
-        .get(key)
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(ToOwned::to_owned)
-        .ok_or_else(|| format!("{key} is required"))
-}
-
-fn tool_definition(
-    name: &str,
-    description: &str,
-    permission_level: PermissionLevel,
-    parameters_schema: Value,
-) -> ToolDefinition {
-    ToolDefinition {
-        name: name.to_owned(),
-        description: description.to_owned(),
-        parameters_schema,
-        permission_level,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::Utc;
+    use opend_config::DynamicToolSettings;
+    use opend_protocol::{
+        GeneratedToolInstallStatus, GeneratedToolKind, GeneratedToolManifest,
+        GeneratedToolMetadata, GeneratedToolRiskLevel, GeneratedToolSourceType,
+        GeneratedToolStatus, GeneratedToolTests, GeneratedToolValidationStatus,
+        GeneratedToolsLoadMode, ToolAcquisitionStrategy,
+    };
     use tempfile::tempdir;
 
     fn registry(root: &Path) -> BuiltInToolRegistry {
         BuiltInToolRegistry::new(ToolRuntimeConfig::new(root)).unwrap()
     }
 
+    fn generated_tool_settings(root: &Path) -> DynamicToolSettings {
+        DynamicToolSettings {
+            enable_dynamic_tool_creation: true,
+            generated_tools_root_path: root.display().to_string(),
+            generated_tools_load_mode: GeneratedToolsLoadMode::AutoLowRisk,
+            allow_temporary_tools: true,
+            allow_persistent_tools: true,
+            temporary_tool_ttl_hours: 24,
+            cleanup_temporary_tools_on_exit: true,
+            require_validation_before_load: true,
+        }
+    }
+
+    fn write_generated_tool(root: &Path, name: &str, version: &str, output: &str) {
+        let tool_dir = root.join("persistent").join(name).join(version);
+        fs::create_dir_all(&tool_dir).unwrap();
+        let now = Utc::now();
+        crate::write_manifest(
+            &tool_dir,
+            &GeneratedToolManifest {
+                name: name.to_owned(),
+                version: version.to_owned(),
+                description: format!("{name} generated tool"),
+                category: "test".to_owned(),
+                risk_level: GeneratedToolRiskLevel::Low,
+                entrypoint: "index.js".to_owned(),
+                input_schema: json!({"type": "object"}),
+                output_schema: json!({"type": "object"}),
+                permissions: Vec::new(),
+                runtime: "node".to_owned(),
+                created_at: now,
+                updated_at: now,
+                tool_kind: GeneratedToolKind::Persistent,
+                session_id: None,
+                source_type: GeneratedToolSourceType::Generated,
+                acquisition_strategy: ToolAcquisitionStrategy::BuildFromScratch,
+            },
+        )
+        .unwrap();
+        crate::write_metadata(
+            &tool_dir,
+            &GeneratedToolMetadata {
+                created_by: "test".to_owned(),
+                created_from_task: "test".to_owned(),
+                generated_at: now,
+                session_id: None,
+                status: GeneratedToolStatus::Validated,
+                validation_status: GeneratedToolValidationStatus::Passed,
+                install_status: GeneratedToolInstallStatus::Registered,
+                based_on_candidate: None,
+                discovery_report_ref: None,
+            },
+        )
+        .unwrap();
+        crate::write_tests(&tool_dir, &GeneratedToolTests::default()).unwrap();
+        fs::write(
+            tool_dir.join("index.js"),
+            format!(
+                r#"const fs = require("fs");
+const request = JSON.parse(fs.readFileSync(0, "utf8"));
+console.log(JSON.stringify({{ jsonrpc: "2.0", id: request.id, result: {{ output: "{}" }} }}));
+"#,
+                output
+            ),
+        )
+        .unwrap();
+    }
+
     #[test]
     fn built_in_tool_schemas_include_properties() {
-        let definitions = core_tool_definitions();
+        let definitions = static_tool_definitions();
         for definition in &definitions {
-            assert_eq!(definition.parameters_schema["type"], "object");
+            assert_eq!(definition.input_schema["type"], "object");
             assert!(
                 definition
-                    .parameters_schema
+                    .input_schema
                     .get("properties")
                     .and_then(Value::as_object)
                     .is_some_and(|properties| !properties.is_empty()),
@@ -2244,48 +2506,12 @@ mod tests {
             .iter()
             .find(|definition| definition.name == "run_command")
             .unwrap();
-        let command_schema = &run_command.parameters_schema["properties"]["command"];
+        let command_schema = &run_command.input_schema["properties"]["command"];
         let variants = command_schema["anyOf"].as_array().unwrap();
         assert_eq!(variants.len(), 2);
         assert_eq!(variants[0]["type"], "string");
         assert_eq!(variants[1]["type"], "array");
         assert_eq!(variants[1]["items"]["type"], "string");
-    }
-
-    #[test]
-    fn tool_factory_install_defaults_missing_proposal_and_temporary_session() {
-        let request = parse_tool_factory_install_request(&json!({
-            "task_description": "Create a reusable JSON helper for a local workflow",
-            "tool_name": "json_helper",
-            "version": "0.1.0",
-            "tool_kind": "temporary",
-            "entrypoint": "index.js",
-            "source_code": "process.stdin.resume();"
-        }))
-        .unwrap();
-
-        assert_eq!(request.session_id.as_deref(), Some("session"));
-        assert_eq!(request.proposal.estimated_risk, GeneratedToolRiskLevel::Low);
-        assert!(request
-            .proposal
-            .why_existing_tools_are_insufficient
-            .contains("Create a reusable JSON helper"));
-    }
-
-    #[test]
-    fn tool_factory_install_rejects_non_node_entrypoint() {
-        let error = parse_tool_factory_install_request(&json!({
-            "task_description": "Create a Python helper",
-            "tool_name": "python_helper",
-            "version": "0.1.0",
-            "tool_kind": "temporary",
-            "entrypoint": "helper.py",
-            "source_code": "print('ok')"
-        }))
-        .unwrap_err();
-
-        assert!(error.contains("node-json-rpc"));
-        assert!(error.contains(".js"));
     }
 
     #[cfg(windows)]
@@ -2305,8 +2531,8 @@ mod tests {
             )
             .await;
 
-        assert!(result.success, "{result:?}");
-        assert!(result.output.contains("opend-shell-quote"));
+        assert!(result.is_success(), "{result:?}");
+        assert!(result.output_text().contains("opend-shell-quote"));
     }
 
     #[cfg(windows)]
@@ -2326,10 +2552,9 @@ mod tests {
             )
             .await;
 
-        assert!(!result.success);
+        assert!(!result.is_success());
         assert!(result
-            .error
-            .as_deref()
+            .error_message()
             .is_some_and(|error| error.contains("POSIX shell heredoc")));
     }
 
@@ -2348,8 +2573,11 @@ mod tests {
             .execute_named("read_file", json!({"path": "README.md"}))
             .await;
 
-        assert!(!result.success);
-        assert!(result.error.unwrap().contains("built-in tool is disabled"));
+        assert!(!result.is_success());
+        assert!(result
+            .error_message()
+            .unwrap()
+            .contains("built-in tool is disabled"));
     }
 
     #[tokio::test]
@@ -2373,11 +2601,49 @@ mod tests {
             )
             .await;
 
-        assert!(!result.success);
+        assert!(!result.is_success());
         assert!(result
-            .error
-            .as_deref()
+            .error_message()
             .is_some_and(|error| error.contains("disabled")));
+    }
+
+    #[tokio::test]
+    async fn data_engine_registers_internal_action_without_public_tool() {
+        let project = tempdir().unwrap();
+        let registry = ProjectToolRegistry::new(ToolRuntimeConfig::new(project.path()))
+            .await
+            .unwrap();
+
+        assert!(registry
+            .engine_descriptors()
+            .iter()
+            .any(|descriptor| descriptor.kind == EngineKind::Data));
+        assert!(registry
+            .list_internal_actions()
+            .contains(&"data.refine".to_owned()));
+        assert!(!registry
+            .list_tools()
+            .iter()
+            .any(|tool| tool.name == "data.refine"));
+    }
+
+    #[tokio::test]
+    async fn read_document_metadata_includes_data_packet_without_replacing_output() {
+        let project = tempdir().unwrap();
+        fs::write(project.path().join("doc.md"), "# Title\n\nBody text\n").unwrap();
+        let registry = ProjectToolRegistry::new(ToolRuntimeConfig::new(project.path()))
+            .await
+            .unwrap();
+
+        let result = registry
+            .execute_named("read_document", json!({"path": "doc.md"}))
+            .await;
+
+        assert!(result.is_success(), "{result:?}");
+        assert!(result.output_text().contains("# Title"));
+        assert_eq!(result.data["data_engine"]["applied"], true);
+        assert_eq!(result.data["data_engine"]["replace_output"], false);
+        assert_eq!(result.data["data_packet"]["input_kind"], "plain_text");
     }
 
     #[cfg(windows)]
@@ -2399,8 +2665,8 @@ mod tests {
             .execute_named("read_file", json!({"path": ".env"}))
             .await;
 
-        assert!(!result.success);
-        assert!(result.error.unwrap().contains("ignored"));
+        assert!(!result.is_success());
+        assert!(result.error_message().unwrap().contains("ignored"));
     }
 
     #[tokio::test]
@@ -2416,14 +2682,14 @@ mod tests {
             )
             .await;
 
-        assert!(result.success, "{result:?}");
+        assert!(result.is_success(), "{result:?}");
         assert_eq!(
             fs::read_to_string(dir.path().join("a.txt")).unwrap(),
             "world\n"
         );
-        assert_eq!(result.file_changes.len(), 1);
-        assert!(result.file_changes[0].before_hash.is_some());
-        assert!(result.file_changes[0].after_hash.is_some());
+        assert_eq!(result.file_changes().len(), 1);
+        assert!(result.file_changes()[0].before_hash.is_some());
+        assert!(result.file_changes()[0].after_hash.is_some());
     }
 
     #[tokio::test]
@@ -2438,19 +2704,52 @@ mod tests {
             )
             .await;
 
-        assert!(result.success, "{result:?}");
+        assert!(result.is_success(), "{result:?}");
         assert_eq!(
             fs::read_to_string(dir.path().join("nested").join("a.txt")).unwrap(),
             "hello\n"
         );
-        assert_eq!(result.file_changes.len(), 1);
-        assert!(result.file_changes[0].before_hash.is_some());
-        assert!(result.file_changes[0].after_hash.is_some());
-        assert!(result.file_changes[0]
+        assert_eq!(result.file_changes().len(), 1);
+        assert!(result.file_changes()[0].before_hash.is_some());
+        assert!(result.file_changes()[0].after_hash.is_some());
+        assert!(result.file_changes()[0]
             .diff
             .as_ref()
             .unwrap()
             .contains("+hello"));
+    }
+
+    #[tokio::test]
+    async fn append_file_records_hashes_and_supports_reset_first_chunk() {
+        let dir = tempdir().unwrap();
+        let registry = registry(dir.path());
+
+        let first = registry
+            .execute_named(
+                "append_file",
+                json!({"path": "nested/a.txt", "content": "hello\n", "reset": true}),
+            )
+            .await;
+        assert!(first.is_success(), "{first:?}");
+        let first_hash = first.data_value()["after_hash"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let second = registry
+            .execute_named(
+                "append_file",
+                json!({"path": "nested/a.txt", "content": "world\n", "expected_hash": first_hash}),
+            )
+            .await;
+
+        assert!(second.is_success(), "{second:?}");
+        assert_eq!(
+            fs::read_to_string(dir.path().join("nested").join("a.txt")).unwrap(),
+            "hello\nworld\n"
+        );
+        assert_eq!(second.file_changes().len(), 1);
+        assert_eq!(second.data_value()["appended_bytes"], json!(6));
     }
 
     #[tokio::test]
@@ -2462,8 +2761,8 @@ mod tests {
             .execute_named("write_file", json!({"path": ".env", "content": "secret"}))
             .await;
 
-        assert!(!result.success);
-        assert!(result.error.unwrap().contains("ignored"));
+        assert!(!result.is_success());
+        assert!(result.error_message().unwrap().contains("ignored"));
         assert!(!dir.path().join(".env").exists());
     }
 
@@ -2497,8 +2796,11 @@ mod tests {
             )
             .await;
 
-        assert!(!result.success);
-        assert!(result.error.unwrap().contains("outside project root"));
+        assert!(!result.is_success());
+        assert!(result
+            .error_message()
+            .unwrap()
+            .contains("outside project root"));
         assert!(!dir.path().parent().unwrap().join("outside.txt").exists());
     }
 
@@ -2514,9 +2816,9 @@ mod tests {
             .execute_named("list_directory", json!({"path": ".", "recursive": true}))
             .await;
 
-        assert!(result.success, "{result:?}");
-        assert!(result.output.contains("visible.txt"));
-        assert!(!result.output.contains(".git"));
+        assert!(result.is_success(), "{result:?}");
+        assert!(result.output_text().contains("visible.txt"));
+        assert!(!result.output_text().contains(".git"));
     }
 
     #[tokio::test]
@@ -2530,8 +2832,8 @@ mod tests {
         let found = registry
             .execute_named("find_files", json!({"pattern": "*.rs", "path": "src"}))
             .await;
-        assert!(found.success, "{found:?}");
-        assert!(found.output.contains("main.rs"));
+        assert!(found.is_success(), "{found:?}");
+        assert!(found.output_text().contains("main.rs"));
 
         let searched = registry
             .execute_named(
@@ -2539,8 +2841,8 @@ mod tests {
                 json!({"pattern": "main", "include": "*.rs"}),
             )
             .await;
-        assert!(searched.success, "{searched:?}");
-        assert!(searched.output.contains("src/main.rs:1"));
+        assert!(searched.is_success(), "{searched:?}");
+        assert!(searched.output_text().contains("src/main.rs:1"));
     }
 
     #[tokio::test]
@@ -2553,9 +2855,9 @@ mod tests {
             .execute_named("show_diff", json!({"path": "a.txt", "new_text": "world\n"}))
             .await;
 
-        assert!(result.success, "{result:?}");
-        assert!(result.output.contains("-hello"));
-        assert!(result.output.contains("+world"));
+        assert!(result.is_success(), "{result:?}");
+        assert!(result.output_text().contains("-hello"));
+        assert!(result.output_text().contains("+world"));
     }
 
     #[tokio::test]
@@ -2577,11 +2879,11 @@ mod tests {
             )
             .await;
 
-        assert!(result.success, "{result:?}");
-        assert!(result.output.contains("-hello"));
-        assert!(result.output.contains("+world"));
-        assert!(result.metadata["before_hash"].is_string());
-        assert!(result.metadata["after_hash"].is_string());
+        assert!(result.is_success(), "{result:?}");
+        assert!(result.output_text().contains("-hello"));
+        assert!(result.output_text().contains("+world"));
+        assert!(result.data["before_hash"].is_string());
+        assert!(result.data["after_hash"].is_string());
         assert_eq!(
             fs::read_to_string(dir.path().join("a.txt")).unwrap(),
             "hello\n"
@@ -2598,11 +2900,10 @@ mod tests {
             .execute_named("read_file", json!({"path": "image.bin"}))
             .await;
 
-        assert!(!result.success);
-        assert_eq!(result.metadata["error_kind"], json!("binary_file"));
+        assert!(!result.is_success());
+        assert_eq!(result.data["error_kind"], json!("binary_file"));
         assert!(result
-            .error
-            .as_deref()
+            .error_message()
             .is_some_and(|error| error.contains("binary")));
     }
 
@@ -2626,8 +2927,8 @@ mod tests {
             )
             .await;
 
-        assert!(!result.success);
-        assert_eq!(result.metadata["error_kind"], json!("non_utf8_text"));
+        assert!(!result.is_success());
+        assert_eq!(result.data["error_kind"], json!("non_utf8_text"));
     }
 
     #[tokio::test]
@@ -2650,13 +2951,13 @@ mod tests {
             )
             .await;
 
-        assert!(result.success, "{result:?}");
+        assert!(result.is_success(), "{result:?}");
         assert_eq!(
             fs::read_to_string(dir.path().join("a.txt")).unwrap(),
             "world\n"
         );
-        assert_eq!(result.file_changes.len(), 1);
-        assert!(result.output.contains("replaced 1 occurrence"));
+        assert_eq!(result.file_changes().len(), 1);
+        assert!(result.output_text().contains("replaced 1 occurrence"));
     }
 
     #[tokio::test]
@@ -2670,14 +2971,14 @@ mod tests {
             .execute_named("apply_patch", json!({"path": "a.txt", "patch": patch}))
             .await;
 
-        assert!(result.success, "{result:?}");
+        assert!(result.is_success(), "{result:?}");
         assert_eq!(
             fs::read_to_string(dir.path().join("a.txt")).unwrap(),
             "world\n"
         );
-        assert_eq!(result.file_changes.len(), 1);
-        assert!(result.file_changes[0].before_hash.is_some());
-        assert!(result.file_changes[0].after_hash.is_some());
+        assert_eq!(result.file_changes().len(), 1);
+        assert!(result.file_changes()[0].before_hash.is_some());
+        assert!(result.file_changes()[0].after_hash.is_some());
     }
 
     #[tokio::test]
@@ -2691,7 +2992,7 @@ mod tests {
             .execute_named("apply_patch", json!({"path": "a.txt", "patch": patch}))
             .await;
 
-        assert!(result.success, "{result:?}");
+        assert!(result.is_success(), "{result:?}");
         assert_eq!(
             fs::read_to_string(dir.path().join("a.txt")).unwrap(),
             "same\nkeep\nchanged\nend\n"
@@ -2709,8 +3010,8 @@ mod tests {
             .execute_named("apply_patch", json!({"path": "a.txt", "patch": patch}))
             .await;
 
-        assert!(!result.success);
-        assert!(result.error.unwrap().contains("patch_conflict"));
+        assert!(!result.is_success());
+        assert!(result.error_message().unwrap().contains("patch_conflict"));
         assert_eq!(
             fs::read_to_string(dir.path().join("a.txt")).unwrap(),
             "alpha\nbeta\n"
@@ -2731,8 +3032,8 @@ mod tests {
             )
             .await;
 
-        assert!(result.success, "{result:?}");
-        assert!(result.file_changes.is_empty());
+        assert!(result.is_success(), "{result:?}");
+        assert!(result.file_changes().is_empty());
         assert_eq!(
             fs::read_to_string(dir.path().join("a.txt")).unwrap(),
             "hello\n"
@@ -2753,8 +3054,8 @@ mod tests {
             )
             .await;
 
-        assert!(!result.success);
-        assert!(result.error.unwrap().contains("hash mismatch"));
+        assert!(!result.is_success());
+        assert!(result.error_message().unwrap().contains("hash mismatch"));
         assert_eq!(
             fs::read_to_string(dir.path().join("a.txt")).unwrap(),
             "hello\n"
@@ -2774,7 +3075,7 @@ mod tests {
             )
             .await;
 
-        assert!(result.success, "{result:?}");
+        assert!(result.is_success(), "{result:?}");
         assert_eq!(
             fs::read_to_string(dir.path().join("a.txt")).unwrap(),
             "updated"
@@ -2792,7 +3093,7 @@ mod tests {
             .execute_named("apply_patch", json!({"path": "a.txt", "patch": patch}))
             .await;
 
-        assert!(result.success, "{result:?}");
+        assert!(result.is_success(), "{result:?}");
         assert_eq!(
             fs::read_to_string(dir.path().join("a.txt")).unwrap(),
             "one\r\nTWO\r\nthree\r\nFOUR\r\n"
@@ -2813,9 +3114,9 @@ mod tests {
             )
             .await;
 
-        assert!(result.success, "{result:?}");
-        assert_eq!(result.file_changes[0].path, "a.txt");
-        assert_eq!(result.metadata["path"], json!("a.txt"));
+        assert!(result.is_success(), "{result:?}");
+        assert_eq!(result.file_changes()[0].path, "a.txt");
+        assert_eq!(result.data["path"], json!("a.txt"));
     }
 
     #[tokio::test]
@@ -2833,8 +3134,8 @@ mod tests {
             )
             .await;
 
-        assert!(!result.success);
-        assert_eq!(result.metadata["error_kind"], json!("secret_scan"));
+        assert!(!result.is_success());
+        assert_eq!(result.data["error_kind"], json!("secret_scan"));
         assert!(!dir.path().join("id.txt").exists());
     }
 
@@ -2853,9 +3154,9 @@ mod tests {
             )
             .await;
 
-        assert!(result.success, "{result:?}");
-        assert!(result.output.contains("two\nthree"));
-        assert!(!result.output.contains("four"));
+        assert!(result.is_success(), "{result:?}");
+        assert!(result.output_text().contains("two\nthree"));
+        assert!(!result.output_text().contains("four"));
     }
 
     #[tokio::test]
@@ -2878,8 +3179,8 @@ mod tests {
             )
             .await;
 
-        assert!(!result.success);
-        assert_eq!(result.metadata["error_kind"], json!("mutation_conflict"));
+        assert!(!result.is_success());
+        assert_eq!(result.data["error_kind"], json!("mutation_conflict"));
     }
 
     #[tokio::test]
@@ -2896,9 +3197,9 @@ mod tests {
             .execute_named("run_command", json!({"command": command, "timeout": 5}))
             .await;
 
-        assert!(result.success, "{result:?}");
-        assert!(result.output.contains("hello"));
-        assert_eq!(result.command.unwrap().exit_code, Some(0));
+        assert!(result.is_success(), "{result:?}");
+        assert!(result.output_text().contains("hello"));
+        assert_eq!(result.command_output().unwrap().exit_code, Some(0));
     }
 
     #[tokio::test]
@@ -2924,8 +3225,8 @@ mod tests {
             )
             .await;
 
-        assert!(result.success, "{result:?}");
-        assert!(result.output.contains("from-hook-env"));
+        assert!(result.is_success(), "{result:?}");
+        assert!(result.output_text().contains("from-hook-env"));
     }
 
     #[tokio::test]
@@ -2942,12 +3243,12 @@ mod tests {
             .execute_named("run_command", json!({"command": command, "timeout": 5}))
             .await;
 
-        assert!(result.success, "{result:?}");
-        assert!(result.output.contains("[file effects]"));
-        assert_eq!(result.file_changes.len(), 1);
-        assert_eq!(result.file_changes[0].path, "generated.txt");
-        assert!(result.file_changes[0].before_hash.is_none());
-        assert!(result.file_changes[0].after_hash.is_some());
+        assert!(result.is_success(), "{result:?}");
+        assert!(result.output_text().contains("[file effects]"));
+        assert_eq!(result.file_changes().len(), 1);
+        assert_eq!(result.file_changes()[0].path, "generated.txt");
+        assert!(result.file_changes()[0].before_hash.is_none());
+        assert!(result.file_changes()[0].after_hash.is_some());
     }
 
     #[tokio::test]
@@ -2969,17 +3270,15 @@ mod tests {
             .execute_named("run_command", json!({"command": command, "timeout": 1}))
             .await;
 
-        assert!(!result.success);
-        assert!(result.command.as_ref().unwrap().timed_out);
+        assert!(!result.is_success());
+        assert!(result.command_output().unwrap().timed_out);
         assert!(result
-            .command
-            .as_ref()
+            .command_output()
             .unwrap()
             .stderr
             .contains("process tree"));
         assert!(result
-            .error
-            .as_deref()
+            .error_message()
             .is_some_and(|error| error.contains("process tree")));
     }
 
@@ -2992,8 +3291,11 @@ mod tests {
             .execute_named("read_file", json!({"path": "../outside.txt"}))
             .await;
 
-        assert!(!result.success);
-        assert!(result.error.unwrap().contains("outside project root"));
+        assert!(!result.is_success());
+        assert!(result
+            .error_message()
+            .unwrap()
+            .contains("outside project root"));
     }
 
     #[tokio::test]
@@ -3012,7 +3314,7 @@ mod tests {
                 "tools": [{
                     "name": "echo",
                     "description": "Echo input",
-                    "parameters_schema": {"type": "object"},
+                    "input_schema": {"type": "object"},
                     "permission_level": "read"
                 }]
             }))
@@ -3029,8 +3331,98 @@ mod tests {
         let result = registry
             .execute_named("example.plugin.echo", json!({"text": "hello"}))
             .await;
-        assert!(!result.success);
-        assert!(result.error.unwrap().contains("plugin tool execution"));
+        assert!(!result.is_success());
+        assert!(result
+            .error_message()
+            .unwrap()
+            .contains("plugin tool execution"));
+    }
+
+    #[tokio::test]
+    async fn generated_tool_conflict_with_core_file_tool_is_skipped() {
+        let project = tempdir().unwrap();
+        let generated = tempdir().unwrap();
+        fs::write(project.path().join("README.md"), "hello from file engine").unwrap();
+        write_generated_tool(generated.path(), "read_file", "0.1.0", "ok");
+
+        let mut config = ToolRuntimeConfig::new(project.path());
+        config.dynamic_tools = generated_tool_settings(generated.path());
+        let registry = ProjectToolRegistry::new(config).await.unwrap();
+        let tools = registry.list_tools();
+
+        assert_eq!(
+            tools.iter().filter(|tool| tool.name == "read_file").count(),
+            1
+        );
+        let report = registry.engine_load_report();
+        assert!(report.conflicts.iter().any(|conflict| {
+            conflict.tool_name == "read_file"
+                && conflict.existing_owner.as_str() == "file"
+                && conflict.skipped_owner.as_str() == "tool"
+        }));
+
+        let result = registry
+            .execute_named("read_file", json!({"path": "README.md"}))
+            .await;
+        assert!(result.is_success(), "{result:?}");
+        assert!(result.output_text().contains("hello from file engine"));
+    }
+
+    #[tokio::test]
+    async fn generated_tool_conflict_with_factory_tool_is_reported() {
+        let project = tempdir().unwrap();
+        let generated = tempdir().unwrap();
+        write_generated_tool(
+            generated.path(),
+            "tool_factory_install",
+            "0.1.0",
+            "generated-output",
+        );
+
+        let mut config = ToolRuntimeConfig::new(project.path());
+        config.dynamic_tools = generated_tool_settings(generated.path());
+        let registry = ProjectToolRegistry::new(config).await.unwrap();
+        let tools = registry.list_tools();
+
+        assert_eq!(
+            tools
+                .iter()
+                .filter(|tool| tool.name == "tool_factory_install")
+                .count(),
+            1
+        );
+        let report = registry.engine_load_report();
+        assert!(report.conflicts.iter().any(|conflict| {
+            conflict.tool_name == "tool_factory_install"
+                && conflict.existing_owner.as_str() == "tool"
+                && conflict.skipped_owner.as_str() == "tool"
+        }));
+    }
+
+    #[tokio::test]
+    async fn project_registry_invokes_unique_generated_tool_through_tool_engine() {
+        let project = tempdir().unwrap();
+        let generated = tempdir().unwrap();
+        write_generated_tool(
+            generated.path(),
+            "generated_echo",
+            "0.1.0",
+            "generated-output",
+        );
+
+        let mut config = ToolRuntimeConfig::new(project.path());
+        config.dynamic_tools = generated_tool_settings(generated.path());
+        let registry = ProjectToolRegistry::new(config).await.unwrap();
+
+        assert!(registry
+            .list_tools()
+            .iter()
+            .any(|tool| tool.name == "generated_echo"));
+        let result = registry
+            .execute_named("generated_echo", json!({"message": "hello"}))
+            .await;
+        assert!(result.is_success(), "{result:?}");
+        assert!(result.output_text().contains("generated-output"));
     }
 
     #[tokio::test]

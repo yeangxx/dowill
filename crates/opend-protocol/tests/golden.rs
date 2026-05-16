@@ -1,17 +1,20 @@
 use chrono::{TimeZone, Utc};
 use opend_protocol::{
-    AgentStatusPayload, AgentStatusPhase, AgentStatusSource, ErrorCode, ErrorEnvelope,
-    ErrorPayload, EventId, EventPayload, PermissionDecision, PermissionDecisionRecord,
-    PermissionResolvedPayload, PermissionRuleScope, RequestId, RunActivityKind, RunActivityPayload,
-    RunActivityStatus, RunActivityVisibility, RunDiagnostics, RunId, RuntimeEvent,
-    RuntimeEventType, SessionId, TextDeltaPayload, ToolCallCompletedPayload, ToolCallId,
-    ToolCallInfo,
+    AgentStatusPayload, AgentStatusPhase, AgentStatusSource, ChangeId, CommandOutput,
+    EngineActionDefinition, EngineArtifact, EngineCall, EngineCallFinishedPayload,
+    EngineCallStartedPayload, EngineEffect, EngineResult, ErrorCode, ErrorEnvelope, ErrorPayload,
+    EventId, EventPayload, FileChange, PermissionDecision, PermissionDecisionRecord,
+    PermissionLevel, PermissionResolvedPayload, PermissionRuleScope, RequestId, RunActivityKind,
+    RunActivityPayload, RunActivityStatus, RunActivityVisibility, RunDiagnostics, RunId,
+    RuntimeEvent, RuntimeEventType, SessionId, TextDeltaPayload, ToolCallId,
+    RUNTIME_EVENT_PROTOCOL_VERSION,
 };
 use serde_json::json;
 
 #[test]
 fn serializes_text_delta_event_envelope() {
     let event = RuntimeEvent {
+        protocol_version: RUNTIME_EVENT_PROTOCOL_VERSION,
         id: EventId::from("event-1"),
         run_id: RunId::from("run-1"),
         session_id: SessionId::from("session-1"),
@@ -32,6 +35,7 @@ fn serializes_text_delta_event_envelope() {
 #[test]
 fn serializes_permission_resolved_event_with_audit_record() {
     let event = RuntimeEvent {
+        protocol_version: RUNTIME_EVENT_PROTOCOL_VERSION,
         id: EventId::from("event-2"),
         run_id: RunId::from("run-1"),
         session_id: SessionId::from("session-1"),
@@ -77,6 +81,7 @@ fn serializes_permission_resolved_event_with_audit_record() {
 #[test]
 fn serializes_run_activity_event() {
     let event = RuntimeEvent {
+        protocol_version: RUNTIME_EVENT_PROTOCOL_VERSION,
         id: EventId::from("event-3"),
         run_id: RunId::from("run-1"),
         session_id: SessionId::from("session-1"),
@@ -84,7 +89,7 @@ fn serializes_run_activity_event() {
         timestamp: Utc.with_ymd_and_hms(2026, 4, 30, 0, 0, 2).unwrap(),
         event_type: RuntimeEventType::RunActivity,
         payload: EventPayload::RunActivity(RunActivityPayload {
-            activity_id: "tool-call-1".to_owned(),
+            activity_id: "engine-call-1".to_owned(),
             kind: RunActivityKind::FileRead,
             status: RunActivityStatus::Running,
             title: "Reading file".to_owned(),
@@ -92,7 +97,7 @@ fn serializes_run_activity_event() {
             target: Some("src/main.rs".to_owned()),
             visibility: RunActivityVisibility::User,
             evidence_event_ids: vec![EventId::from("event-2")],
-            tool_call_id: Some(ToolCallId::from("call-1")),
+            engine_call_id: Some(ToolCallId::from("call-1")),
             permission_request_id: None,
             duration_ms: Some(42),
             diagnostics: None,
@@ -103,6 +108,226 @@ fn serializes_run_activity_event() {
         serde_json::from_str(include_str!("golden/run_activity_event.json")).unwrap();
 
     assert_eq!(serde_json::to_value(event).unwrap(), golden);
+}
+
+#[test]
+fn serializes_engine_action_definition_with_v2_contract() {
+    let definition = EngineActionDefinition {
+        name: "read_file".to_owned(),
+        description: "Read a UTF-8 file".to_owned(),
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "path": { "type": "string" }
+            },
+            "required": ["path"]
+        }),
+        permission_level: PermissionLevel::Read,
+    };
+
+    assert_eq!(
+        serde_json::to_value(definition).unwrap(),
+        json!({
+            "name": "read_file",
+            "description": "Read a UTF-8 file",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" }
+                },
+                "required": ["path"]
+            },
+            "output_schema": { "type": "object" },
+            "permission_level": "read",
+            "visibility": "user",
+            "side_effects": ["read"]
+        })
+    );
+}
+
+#[test]
+fn serializes_engine_call_started_event() {
+    let event = RuntimeEvent {
+        protocol_version: RUNTIME_EVENT_PROTOCOL_VERSION,
+        id: EventId::from("event-4"),
+        run_id: RunId::from("run-1"),
+        session_id: SessionId::from("session-1"),
+        sequence: 4,
+        timestamp: Utc.with_ymd_and_hms(2026, 4, 30, 0, 0, 3).unwrap(),
+        event_type: RuntimeEventType::EngineCallStarted,
+        payload: EventPayload::EngineCallStarted(EngineCallStartedPayload {
+            engine_call: EngineCall {
+                id: ToolCallId::from("call-1"),
+                name: "read_file".to_owned(),
+                arguments: json!({ "path": "README.md" }),
+            },
+        }),
+    };
+
+    assert_eq!(
+        serde_json::to_value(event).unwrap(),
+        json!({
+            "protocol_version": 3,
+            "id": "event-4",
+            "run_id": "run-1",
+            "session_id": "session-1",
+            "sequence": 4,
+            "timestamp": "2026-04-30T00:00:03Z",
+            "type": "engine_call_started",
+            "payload": {
+                "engine_call": {
+                    "id": "call-1",
+                    "name": "read_file",
+                    "arguments": { "path": "README.md" }
+                }
+            }
+        })
+    );
+}
+
+#[test]
+fn serializes_engine_call_finished_with_artifacts_and_effects() {
+    let change = FileChange {
+        id: ChangeId::from("change-1"),
+        path: "src/main.rs".to_owned(),
+        before_hash: Some("old".to_owned()),
+        after_hash: Some("new".to_owned()),
+        diff: Some("@@ -1 +1 @@\n-old\n+new".to_owned()),
+        diff_ref: None,
+        diff_truncated: false,
+    };
+    let result = EngineResult::ok("Applied src/main.rs")
+        .with_command(CommandOutput {
+            stdout: "ok\n".to_owned(),
+            stderr: String::new(),
+            stdout_ref: None,
+            stderr_ref: None,
+            exit_code: Some(0),
+            timed_out: false,
+            truncated: false,
+        })
+        .with_file_change(change.clone())
+        .with_effect(EngineEffect::ExecuteCommand {
+            command: String::new(),
+            exit_code: Some(0),
+            timed_out: false,
+        })
+        .with_data(json!({ "path": "src/main.rs", "after_hash": "new" }));
+
+    let payload = EngineCallFinishedPayload {
+        engine_call_id: ToolCallId::from("call-1"),
+        result,
+    };
+
+    assert_eq!(
+        serde_json::to_value(payload).unwrap(),
+        json!({
+            "engine_call_id": "call-1",
+            "result": {
+                "protocol_version": 3,
+                "status": "ok",
+                "summary": "Applied src/main.rs",
+                "data": { "path": "src/main.rs", "after_hash": "new" },
+                "artifacts": [
+                    {
+                        "kind": "text",
+                        "text": "Applied src/main.rs",
+                        "label": "summary"
+                    },
+                    {
+                        "kind": "command",
+                        "output": {
+                            "stdout": "ok\n",
+                            "stderr": "",
+                            "exit_code": 0,
+                            "timed_out": false,
+                            "truncated": false
+                        }
+                    },
+                    {
+                        "kind": "file_change",
+                        "change": {
+                            "id": "change-1",
+                            "path": "src/main.rs",
+                            "before_hash": "old",
+                            "after_hash": "new",
+                            "diff": "@@ -1 +1 @@\n-old\n+new"
+                        }
+                    }
+                ],
+                "effects": [
+                    {
+                        "kind": "write_file",
+                        "change": {
+                            "id": "change-1",
+                            "path": "src/main.rs",
+                            "before_hash": "old",
+                            "after_hash": "new",
+                            "diff": "@@ -1 +1 @@\n-old\n+new"
+                        }
+                    },
+                    {
+                        "kind": "execute_command",
+                        "command": "",
+                        "exit_code": 0,
+                        "timed_out": false
+                    }
+                ]
+            }
+        })
+    );
+}
+
+#[test]
+fn serializes_engine_result_error_blocked_cancelled_and_web_evidence() {
+    let error = EngineResult::fail("search failed")
+        .with_diagnostics(json!({ "timeout": true }))
+        .with_artifact(EngineArtifact::WebSource {
+            source_id: "source-1".to_owned(),
+            url: "https://example.test".to_owned(),
+            title: Some("Example".to_owned()),
+            untrusted: true,
+        })
+        .with_effect(EngineEffect::Network {
+            url: "https://example.test".to_owned(),
+        });
+
+    assert_eq!(
+        serde_json::to_value(error).unwrap(),
+        json!({
+            "protocol_version": 3,
+            "status": "error",
+            "summary": "search failed",
+            "artifacts": [
+                {
+                    "kind": "web_source",
+                    "source_id": "source-1",
+                    "url": "https://example.test",
+                    "title": "Example",
+                    "untrusted": true
+                }
+            ],
+            "effects": [
+                {
+                    "kind": "network",
+                    "url": "https://example.test"
+                }
+            ],
+            "diagnostics": { "timeout": true },
+            "error": {
+                "message": "search failed"
+            }
+        })
+    );
+
+    assert_eq!(
+        serde_json::to_value(EngineResult::blocked("approval required")).unwrap()["status"],
+        "blocked"
+    );
+    assert_eq!(
+        serde_json::to_value(EngineResult::cancelled("cancelled by user")).unwrap()["status"],
+        "cancelled"
+    );
 }
 
 #[test]
@@ -118,20 +343,20 @@ fn terminal_event_detection_matches_protocol() {
 #[test]
 fn serializes_error_envelope_with_stable_code() {
     let payload = ErrorPayload {
-        error: "permission denied for tool call run_command".to_owned(),
+        error: "permission denied for engine call run_command".to_owned(),
         envelope: Some(ErrorEnvelope::new(
             ErrorCode::PermissionDenied,
-            "permission denied for tool call run_command",
+            "permission denied for engine call run_command",
         )),
     };
 
     assert_eq!(
         serde_json::to_value(payload).unwrap(),
         json!({
-            "error": "permission denied for tool call run_command",
+            "error": "permission denied for engine call run_command",
             "envelope": {
                 "code": "permission_denied",
-                "message": "permission denied for tool call run_command"
+                "message": "permission denied for engine call run_command"
             }
         })
     );
@@ -141,7 +366,7 @@ fn serializes_error_envelope_with_stable_code() {
 fn serializes_agent_status_with_lifecycle_metadata() {
     let payload = AgentStatusPayload {
         phase: AgentStatusPhase::Queued,
-        summary: "请求已进入执行队列".to_owned(),
+        summary: "queued for model submission".to_owned(),
         recoverable: false,
         source: AgentStatusSource::Runtime,
         stage: Some("queued".to_owned()),
@@ -155,7 +380,7 @@ fn serializes_agent_status_with_lifecycle_metadata() {
         serde_json::to_value(payload).unwrap(),
         json!({
             "phase": "queued",
-            "summary": "请求已进入执行队列",
+            "summary": "queued for model submission",
             "recoverable": false,
             "source": "runtime",
             "stage": "queued",
@@ -187,6 +412,30 @@ fn deserializes_text_delta_payload_without_falling_back_to_run_started() {
 }
 
 #[test]
+fn deserializes_error_event_as_error_payload() {
+    let value = json!({
+        "id": "event-1",
+        "run_id": "run-1",
+        "session_id": "session-1",
+        "sequence": 1,
+        "timestamp": "2026-04-30T00:00:00Z",
+        "type": "error",
+        "payload": {
+            "error": "model error: tool call arguments are not valid JSON",
+            "envelope": {
+                "code": "model",
+                "message": "model error: tool call arguments are not valid JSON"
+            }
+        }
+    });
+
+    let event: RuntimeEvent = serde_json::from_value(value).unwrap();
+    assert_eq!(event.event_type, RuntimeEventType::Error);
+    assert!(matches!(event.payload, EventPayload::Error(_)));
+    event.validate().unwrap();
+}
+
+#[test]
 fn deserializes_run_activity_without_diagnostics() {
     let payload: RunActivityPayload = serde_json::from_value(json!({
         "activity_id": "activity-1",
@@ -211,7 +460,7 @@ fn serializes_run_activity_with_diagnostics() {
         target: Some("verify".to_owned()),
         visibility: RunActivityVisibility::Summary,
         evidence_event_ids: Vec::new(),
-        tool_call_id: None,
+        engine_call_id: None,
         permission_request_id: None,
         duration_ms: None,
         diagnostics: Some(RunDiagnostics {
@@ -261,29 +510,31 @@ fn deserializes_permission_resolved_payload_without_audit_record() {
 }
 
 #[test]
-fn deserializes_tool_call_completed_payload_without_start_ambiguity() {
+fn deserializes_engine_call_started_payload_without_start_ambiguity() {
     let value = json!({
         "id": "event-1",
         "run_id": "run-1",
         "session_id": "session-1",
         "sequence": 1,
         "timestamp": "2026-04-30T00:00:00Z",
-        "type": "tool_call_completed",
+        "type": "engine_call_started",
         "payload": {
-            "tool_call_info": {
+            "engine_call": {
                 "id": "call-1",
                 "name": "read_file",
-                "arguments": "{\"path\":\"README.md\"}"
+                "arguments": {
+                    "path": "README.md"
+                }
             }
         }
     });
 
     let event: RuntimeEvent = serde_json::from_value(value).unwrap();
-    assert_eq!(event.event_type, RuntimeEventType::ToolCallCompleted);
+    assert_eq!(event.event_type, RuntimeEventType::EngineCallStarted);
     assert!(matches!(
         event.payload,
-        EventPayload::ToolCallCompleted(ToolCallCompletedPayload {
-            tool_call_info: ToolCallInfo { ref id, .. },
+        EventPayload::EngineCallStarted(EngineCallStartedPayload {
+            engine_call: EngineCall { ref id, .. },
         }) if *id == ToolCallId::from("call-1")
     ));
     event.validate().unwrap();

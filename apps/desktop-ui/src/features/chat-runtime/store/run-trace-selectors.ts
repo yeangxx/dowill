@@ -231,7 +231,7 @@ function stepFromRunActivity(event: RuntimeEvent): RunTraceStep | undefined {
     timestamp: event.timestamp,
     durationMs: payload.duration_ms,
     eventIds: evidenceIds(event, payload.evidence_event_ids),
-    toolCallId: payload.tool_call_id,
+    toolCallId: payload.engine_call_id,
     permissionRequestId: payload.permission_request_id,
     canAct: false,
     actions: actionsForStep(kind, payload.permission_request_id),
@@ -325,20 +325,20 @@ function runningActivityNarration(
   if (zh) {
     switch (kind) {
       case "read":
-        return `我正在查看 ${target}，接下来会根据内容继续定位相关实现。`;
+        return `我正在查�?${target}，接下来会根据内容继续定位相关实现。`;
       case "search":
-        return `我正在搜索 ${target}，接下来会根据匹配结果继续分析。`;
+        return `我正在搜�?${target}，接下来会根据匹配结果继续分析。`;
       case "web":
-        return `我正在读取网络信息 ${target}，接下来会提取和任务相关的结论。`;
+        return `我正在读取网络信�?${target}，接下来会提取和任务相关的结论。`;
       case "edit":
       case "write":
-        return `我正在修改 ${target}，接下来会检查改动并做必要验证。`;
+        return `我正在修�?${target}，接下来会检查改动并做必要验证。`;
       case "command":
-        return `我正在运行 ${target}，接下来会根据输出判断下一步处理。`;
+        return `我正在运�?${target}，接下来会根据输出判断下一步处理。`;
       case "verify":
-        return `我正在验证 ${target}，接下来会根据结果决定是否继续调整。`;
+        return `我正在验�?${target}，接下来会根据结果决定是否继续调整。`;
       default:
-        return `我正在处理 ${target}，接下来会继续推进任务。`;
+        return `我正在处�?${target}，接下来会继续推进任务。`;
     }
   }
   switch (kind) {
@@ -538,13 +538,11 @@ function isPostAssistantWorkEvidence(event: RuntimeEvent): boolean {
     event.type === "agent_status" ||
     event.type === "text_delta" ||
     event.type === "run_activity" ||
-    event.type === "tool_call_start" ||
-    event.type === "tool_call_delta" ||
-    event.type === "tool_call_completed" ||
-    event.type === "tool_result" ||
+    event.type === "engine_call_started" ||
+    event.type === "engine_call_delta" ||
+    event.type === "engine_call_finished" ||
     event.type === "permission_request" ||
     event.type === "permission_resolved" ||
-    event.type === "file_change" ||
     event.type === "checkpoint_created" ||
     event.type === "context_compacted"
   );
@@ -954,7 +952,7 @@ function publicStatusSummary(event: RuntimeEvent): string {
   if (!detail || detail === "agent_status") {
     return "";
   }
-  if (/tool_call_id|stdout|stderr|payload|run id|sequence|reasoning_content/i.test(detail)) {
+  if (/engine_call_id|stdout|stderr|payload|run id|sequence|reasoning_content/i.test(detail)) {
     return "";
   }
   return detail.length > 600 ? `${detail.slice(0, 600)}...` : detail;

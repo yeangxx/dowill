@@ -5,8 +5,8 @@ use super::{
 };
 use crate::ToolsResult;
 use opend_protocol::{
-    GeneratedToolInstallStatus, GeneratedToolKind, GeneratedToolManifest,
-    GeneratedToolValidationStatus, ToolDefinition, ValidationReport,
+    EngineActionDefinition, GeneratedToolInstallStatus, GeneratedToolKind, GeneratedToolManifest,
+    GeneratedToolValidationStatus, ValidationReport,
 };
 use serde_json::json;
 use std::{
@@ -95,13 +95,13 @@ impl DynamicToolRegistry {
         &self.workspace
     }
 
-    pub fn list_tools(&self) -> Vec<ToolDefinition> {
+    pub fn list_tools(&self) -> Vec<EngineActionDefinition> {
         self.tools
             .values()
-            .map(|tool| ToolDefinition {
+            .map(|tool| EngineActionDefinition {
                 name: tool.manifest.name.clone(),
                 description: tool.manifest.description.clone(),
-                parameters_schema: if tool.manifest.input_schema.is_null() {
+                input_schema: if tool.manifest.input_schema.is_null() {
                     json!({"type": "object"})
                 } else {
                     tool.manifest.input_schema.clone()
@@ -153,11 +153,11 @@ impl DynamicToolRegistry {
     pub async fn invoke(
         &self,
         name: &str,
-        ctx: opend_protocol::ToolContext,
+        ctx: opend_protocol::EngineContext,
         input: serde_json::Value,
-    ) -> opend_protocol::ToolResult {
+    ) -> opend_protocol::EngineResult {
         let Some(tool) = self.tools.get(name) else {
-            return opend_protocol::ToolResult::fail(format!("generated tool not found: {name}"));
+            return opend_protocol::EngineResult::fail(format!("generated tool not found: {name}"));
         };
         self.runtime
             .invoke(tool.tool_dir.clone(), tool.manifest.clone(), ctx, input)

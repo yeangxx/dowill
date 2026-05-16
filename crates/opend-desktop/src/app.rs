@@ -3,11 +3,11 @@
 use anyhow::{Context, Result};
 use futures_util::{FutureExt, StreamExt};
 use opend_app::{
-    action_summary, build_model_provider as build_shared_model_provider, capability_runtime_config,
-    credential_source as shared_credential_source, desktop_error_envelope as to_error_envelope,
-    dynamic_tool_policy_input, parse_config_cli_value, resolve_project_root_with_env,
-    runtime_config as build_runtime_config, session_store as build_session_store, set_nested_value,
-    tool_runtime_config, CredentialScopeMode, PROJECT_ROOT_ENV,
+    action_summary, build_engine_manager, build_model_gateway as build_shared_model_gateway,
+    capability_runtime_config, credential_source as shared_credential_source,
+    desktop_error_envelope as to_error_envelope, dynamic_tool_policy_input, parse_config_cli_value,
+    resolve_project_root_with_env, runtime_config as build_runtime_config,
+    session_store as build_session_store, set_nested_value, CredentialScopeMode, PROJECT_ROOT_ENV,
 };
 use opend_config::{
     diagnose_model_config, evaluate_permission_rules, explain_error_text, load_project_config,
@@ -21,32 +21,33 @@ use opend_core::{
     validate_compiled_intent, AgentRuntime, CapabilityDiagnostic, CapabilityLoadReport,
     CapabilityManifest, CapabilityMapInput, CapabilityPromotionDecision, CapabilityStatus,
     CapabilityTrustLevel, CoreError, CoreResult, EventTransport, ExecutionGraphPlanInput,
-    ExecutionGraphTriggerInput, FileCapabilityRegistry, IntentCompilerInput, NextActionKind,
-    PermissionEngine, PermissionResolution, PrimaryGoal, RunAgentRequest, StepRunnerTriggerInput,
-    TaskConstraintKind, TaskTargetKind, ToolExposureInput, ToolRegistry,
+    ExecutionGraphRuntimeConfig, ExecutionGraphTriggerInput, FileCapabilityRegistry,
+    IntentCompilerInput, NextActionKind, PermissionEngine, PermissionResolution, PrimaryGoal,
+    RunAgentRequest, StepRunnerTriggerInput, TaskConstraintKind, TaskTargetKind, ToolExposureInput,
+    ToolRegistry,
 };
 use opend_credentials::{redact_json, redact_text};
-use opend_model::{ModelEvent, ModelProbeReport, ModelProvider, ModelRequest, ToolSchemaMode};
+use opend_model::{
+    ModelCallContext, ModelCallPurpose, ModelEvent, ModelGateway, ModelProbeReport, ModelRequest,
+    ToolSchemaMode,
+};
 use opend_protocol::{
     path_risk_reason, Action, AgentStatusPayload, AgentStatusPhase, AgentStatusSource,
     AuthorizationLevel, CheckpointCreatedPayload, CheckpointId, CleanupReport, CreateSession,
-    ErrorCode, ErrorEnvelope, ErrorPayload, EventPayload, FileChangePayload,
-    GeneratedToolsLoadMode, InterruptedPayload, MessageAttachment, MessageRole,
-    MutationApplyRequest, MutationApplyResult, MutationOperation, MutationPreview,
+    EngineActionDefinition, EngineCallFinishedPayload, EngineResult, ErrorCode, ErrorEnvelope,
+    ErrorPayload, EventPayload, GeneratedToolsLoadMode, InterruptedPayload, MessageAttachment,
+    MessageRole, MutationApplyRequest, MutationApplyResult, MutationOperation, MutationPreview,
     PermissionDecision, PermissionLevel, PermissionMode, PermissionRequest,
     PermissionResolvedPayload, PermissionRisk, PermissionRule, PermissionRuleScope, RequestId,
     RunActivityKind, RunActivityPayload, RunActivityStatus, RunActivityVisibility, RunId,
     RuntimeEvent, RuntimeEventType, SessionId, SessionQuery, TaskPlan, TaskPlanStatus,
-    TaskPlanStep, ToolDefinition,
+    TaskPlanStep, ToolCallId,
 };
 use opend_session::{
-    CheckpointTrigger, ConfiguredSessionStore, SessionEventDiagnostic, SessionEventLogRepair,
-    SessionEventQuery, WorkspaceSnapshotRequest,
+    ArtifactRead, CheckpointTrigger, ConfiguredSessionStore, SessionEventDiagnostic,
+    SessionEventLogRepair, SessionEventQuery, WorkspaceSnapshotRequest,
 };
-use opend_tools::{
-    cleanup_expired_temporary_tools, BuiltInToolRegistry, GeneratedToolsPathValidator, GitService,
-    ProjectToolRegistry,
-};
+use opend_tools::{cleanup_expired_temporary_tools, GeneratedToolsPathValidator, GitService};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::{
@@ -384,6 +385,7 @@ pub fn run() {
             list_files,
             search_project_files,
             read_file,
+            read_artifact,
             preview_mutation,
             apply_mutation,
             preview_diff,
@@ -485,6 +487,15 @@ pub struct FileContentDto {
 }
 
 #[derive(Clone, Debug, Serialize)]
+pub struct ArtifactReadDto {
+    pub reference: opend_protocol::ArtifactRef,
+    pub bytes_base64: String,
+    pub offset: u64,
+    pub bytes_read: usize,
+    pub eof: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
 pub struct DiffPreviewDto {
     pub path: String,
     pub diff: String,
@@ -517,7 +528,7 @@ pub struct SessionMessageDto {
     pub timestamp: String,
     pub attachments: Vec<MessageAttachment>,
     pub tool_calls: usize,
-    pub tool_call_id: Option<String>,
+    pub engine_call_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -1025,6 +1036,17 @@ pub struct SessionScopedReadInput {
 }
 
 #[derive(Clone, Debug, Deserialize)]
+pub struct SessionScopedArtifactReadInput {
+    #[serde(default)]
+    pub session_id: Option<String>,
+    pub uri: String,
+    #[serde(default)]
+    pub offset: u64,
+    #[serde(default = "default_artifact_read_limit")]
+    pub limit: usize,
+}
+
+#[derive(Clone, Debug, Deserialize)]
 pub struct SessionScopedSaveInput {
     #[serde(default)]
     pub session_id: Option<String>,
@@ -1107,6 +1129,10 @@ pub struct SetActiveModelInput {
     pub session_id: Option<String>,
     pub provider: String,
     pub model: String,
+}
+
+fn default_artifact_read_limit() -> usize {
+    64 * 1024
 }
 
 #[tauri::command]
@@ -1330,6 +1356,7 @@ async fn list_files(
     );
     state
         .list_files(session_id.as_deref(), path.as_deref())
+        .await
         .map_err(to_error)
 }
 
@@ -1341,6 +1368,7 @@ async fn search_project_files(
 ) -> Result<Vec<FileEntryDto>, String> {
     state
         .search_files(session_id.as_deref(), &query)
+        .await
         .map_err(to_error)
 }
 
@@ -1351,6 +1379,23 @@ async fn read_file(
 ) -> Result<FileContentDto, ErrorEnvelope> {
     state
         .read_file(input.session_id.as_deref(), &input.path)
+        .await
+        .map_err(to_error_envelope)
+}
+
+#[tauri::command]
+async fn read_artifact(
+    input: SessionScopedArtifactReadInput,
+    state: State<'_, DesktopState>,
+) -> Result<ArtifactReadDto, ErrorEnvelope> {
+    state
+        .read_artifact(
+            input.session_id.as_deref(),
+            &input.uri,
+            input.offset,
+            input.limit,
+        )
+        .await
         .map_err(to_error_envelope)
 }
 
@@ -1389,7 +1434,7 @@ async fn preview_diff(
 
 /// Save a file from the file panel editor through the shared mutation,
 /// checkpoint, and runtime event pipeline. This is a plain
-/// text-editor-style write — the user explicitly chose to edit the
+// unicode trigger removed
 /// file, so no permission dialog is needed.
 ///
 /// Path safety (traversal check) and optional hash validation are
@@ -2134,7 +2179,10 @@ impl DesktopState {
                     timestamp: entry.timestamp.to_rfc3339(),
                     attachments: entry.message.attachments,
                     tool_calls: entry.message.tool_calls.len(),
-                    tool_call_id: entry.message.tool_call_id.map(|id| id.as_str().to_owned()),
+                    engine_call_id: entry
+                        .message
+                        .engine_call_id
+                        .map(|id| id.as_str().to_owned()),
                 })
                 .collect(),
             checkpoints: checkpoints.into_iter().map(checkpoint_dto).collect(),
@@ -2222,10 +2270,9 @@ impl DesktopState {
         input: RequestControlPreviewInput,
     ) -> Result<RequestControlPreviewDto> {
         let (_, binding) = self.binding_for_scope(input.session_id.as_deref())?;
-        let tools =
-            ProjectToolRegistry::new(tool_runtime_config(&binding.project_path, &binding.config))
-                .await?
-                .list_tools();
+        let tools = build_engine_manager(&binding.project_path, &binding.config)
+            .await?
+            .list_tools();
         Ok(request_control_preview_for_tools(
             &input.message,
             &binding.project_path,
@@ -2245,10 +2292,9 @@ impl DesktopState {
 
     async fn inspect_capability(&self, input: CapabilityIdInput) -> Result<CapabilityInspectDto> {
         let binding = self.capability_binding(input.session_id.as_deref())?;
-        let tools =
-            ProjectToolRegistry::new(tool_runtime_config(&binding.project_path, &binding.config))
-                .await?
-                .list_tools();
+        let tools = build_engine_manager(&binding.project_path, &binding.config)
+            .await?
+            .list_tools();
         let registry =
             FileCapabilityRegistry::load(binding.config.capabilities.directory.as_deref(), &tools);
         let capability = registry
@@ -2323,10 +2369,9 @@ impl DesktopState {
     ) -> Result<CapabilityLibraryDto> {
         let binding = self.capability_binding(input.session_id.as_deref())?;
         let root = capability_root_required(&binding.config)?;
-        let tools =
-            ProjectToolRegistry::new(tool_runtime_config(&binding.project_path, &binding.config))
-                .await?
-                .list_tools();
+        let tools = build_engine_manager(&binding.project_path, &binding.config)
+            .await?
+            .list_tools();
         let registry = FileCapabilityRegistry::load(Some(&root), &tools);
         let capability = registry
             .inspect(&input.id)
@@ -2391,10 +2436,9 @@ impl DesktopState {
     }
 
     async fn capability_report(&self, binding: &SessionBinding) -> Result<CapabilityLoadReport> {
-        let tools =
-            ProjectToolRegistry::new(tool_runtime_config(&binding.project_path, &binding.config))
-                .await?
-                .list_tools();
+        let tools = build_engine_manager(&binding.project_path, &binding.config)
+            .await?
+            .list_tools();
         Ok(
             FileCapabilityRegistry::load(binding.config.capabilities.directory.as_deref(), &tools)
                 .report()
@@ -2413,10 +2457,9 @@ impl DesktopState {
     ) -> Result<CapabilityMutationDto> {
         let binding = self.capability_binding(session_query)?;
         let root = capability_root_required(&binding.config)?;
-        let tools =
-            ProjectToolRegistry::new(tool_runtime_config(&binding.project_path, &binding.config))
-                .await?
-                .list_tools();
+        let tools = build_engine_manager(&binding.project_path, &binding.config)
+            .await?
+            .list_tools();
         let registry = FileCapabilityRegistry::load(Some(&root), &tools);
         let capability = registry
             .inspect(id)
@@ -2521,7 +2564,7 @@ impl DesktopState {
                 None,
             )
             .await?;
-            let model = build_model_provider(&binding.project_path, &binding.config).await?;
+            let model = build_model_gateway(&binding.project_path, &binding.config).await?;
 
             self.emit_agent_status(
                 &binding.session_store,
@@ -2537,13 +2580,8 @@ impl DesktopState {
                 None,
             )
             .await?;
-            let tools = Arc::new(
-                ProjectToolRegistry::new(tool_runtime_config(
-                    &binding.project_path,
-                    &binding.config,
-                ))
-                .await?,
-            );
+            let tools =
+                Arc::new(build_engine_manager(&binding.project_path, &binding.config).await?);
             let _prepared_model_name = prepared_run.model_name;
             let _prepared_tool_count_hint = prepared_run.tool_count_hint;
 
@@ -2695,14 +2733,13 @@ impl DesktopState {
         Ok(SessionId::from(id.as_str()))
     }
 
-    fn list_files(
+    async fn list_files(
         &self,
         session_query: Option<&str>,
         path: Option<&str>,
     ) -> Result<Vec<FileEntryDto>> {
         let (_, binding) = self.binding_for_scope(session_query)?;
-        let tools =
-            BuiltInToolRegistry::new(tool_runtime_config(&binding.project_path, &binding.config))?;
+        let tools = build_engine_manager(&binding.project_path, &binding.config).await?;
         let entries = tools
             .list_workspace_files(path)
             .map_err(|error| anyhow::anyhow!(error))?;
@@ -2716,13 +2753,16 @@ impl DesktopState {
             .collect())
     }
 
-    fn search_files(&self, session_query: Option<&str>, query: &str) -> Result<Vec<FileEntryDto>> {
+    async fn search_files(
+        &self,
+        session_query: Option<&str>,
+        query: &str,
+    ) -> Result<Vec<FileEntryDto>> {
         if query.len() < 2 {
             return Ok(Vec::new());
         }
         let (_, binding) = self.binding_for_scope(session_query)?;
-        let tools =
-            BuiltInToolRegistry::new(tool_runtime_config(&binding.project_path, &binding.config))?;
+        let tools = build_engine_manager(&binding.project_path, &binding.config).await?;
         let entries = tools
             .search_workspace_entries(query)
             .map_err(|error| anyhow::anyhow!(error))?;
@@ -2736,10 +2776,9 @@ impl DesktopState {
             .collect())
     }
 
-    fn read_file(&self, session_query: Option<&str>, path: &str) -> Result<FileContentDto> {
+    async fn read_file(&self, session_query: Option<&str>, path: &str) -> Result<FileContentDto> {
         let (_, binding) = self.binding_for_scope(session_query)?;
-        let tools =
-            BuiltInToolRegistry::new(tool_runtime_config(&binding.project_path, &binding.config))?;
+        let tools = build_engine_manager(&binding.project_path, &binding.config).await?;
         let content = tools
             .read_workspace_file(path)
             .map_err(|error| anyhow::anyhow!(error))?;
@@ -2748,6 +2787,20 @@ impl DesktopState {
             content: content.content,
             hash: content.hash,
         })
+    }
+
+    async fn read_artifact(
+        &self,
+        session_query: Option<&str>,
+        uri: &str,
+        offset: u64,
+        limit: usize,
+    ) -> Result<ArtifactReadDto> {
+        let (session_id, binding) = self.require_session_binding(session_query)?;
+        let read = binding
+            .session_store
+            .read_artifact(&session_id, uri, offset, limit)?;
+        Ok(artifact_read_dto(read))
     }
 
     async fn preview_diff(
@@ -2777,8 +2830,7 @@ impl DesktopState {
         request: &MutationApplyRequest,
     ) -> Result<MutationPreview> {
         let (_, binding) = self.binding_for_scope(session_query)?;
-        let tools =
-            BuiltInToolRegistry::new(tool_runtime_config(&binding.project_path, &binding.config))?;
+        let tools = build_engine_manager(&binding.project_path, &binding.config).await?;
         tools
             .preview_mutation_request(request)
             .map_err(|error| anyhow::anyhow!(error))
@@ -2790,8 +2842,7 @@ impl DesktopState {
         request: &MutationApplyRequest,
     ) -> Result<MutationApplyResult> {
         let (session_id, binding) = self.require_session_binding(session_query)?;
-        let tools =
-            BuiltInToolRegistry::new(tool_runtime_config(&binding.project_path, &binding.config))?;
+        let tools = build_engine_manager(&binding.project_path, &binding.config).await?;
         let preview = tools
             .preview_mutation_request(request)
             .map_err(|error| anyhow::anyhow!(error))?;
@@ -2914,8 +2965,10 @@ impl DesktopState {
             &run_id,
             &session_id,
             &mut sequence,
-            EventPayload::FileChange(FileChangePayload {
-                change: result.file_change.clone(),
+            EventPayload::EngineCallFinished(EngineCallFinishedPayload {
+                engine_call_id: ToolCallId::new(),
+                result: EngineResult::ok(result.output.clone())
+                    .with_file_change(result.file_change.clone()),
             }),
         )
         .await?;
@@ -2965,8 +3018,7 @@ impl DesktopState {
             context_lines: Some(3),
         };
 
-        let tools =
-            BuiltInToolRegistry::new(tool_runtime_config(&binding.project_path, &binding.config))?;
+        let tools = build_engine_manager(&binding.project_path, &binding.config).await?;
         let preview = tools
             .preview_mutation_request(&request)
             .map_err(|error| anyhow::anyhow!(error))?;
@@ -3007,12 +3059,13 @@ impl DesktopState {
             &run_id,
             &session_id,
             &mut sequence,
-            EventPayload::FileChange(FileChangePayload {
-                change: result.file_change,
+            EventPayload::EngineCallFinished(EngineCallFinishedPayload {
+                engine_call_id: ToolCallId::new(),
+                result: EngineResult::ok(result.output).with_file_change(result.file_change),
             }),
         )
         .await?;
-        self.read_file(Some(session_id.as_str()), path)
+        self.read_file(Some(session_id.as_str()), path).await
     }
 
     async fn emit_runtime_event(
@@ -3213,9 +3266,10 @@ impl DesktopState {
         let project_path = binding.project_path;
         let mut config = binding.config;
         apply_provider_settings(&mut config, &input);
-        let provider = build_model_provider(&project_path, &config).await?;
-        let tools =
-            BuiltInToolRegistry::new(tool_runtime_config(&project_path, &config))?.list_tools();
+        let provider = build_model_gateway(&project_path, &config).await?;
+        let tools = build_engine_manager(&project_path, &config)
+            .await?
+            .list_tools();
         let resolved = config.model.resolved();
         let provider_name = input
             .active_provider
@@ -3251,8 +3305,9 @@ impl DesktopState {
         let project_path = self.inner.project_path.lock().unwrap().clone();
         let config = self.inner.config.lock().unwrap().clone();
         let credential_source = credential_source(&project_path, &config).await;
-        let tools =
-            BuiltInToolRegistry::new(tool_runtime_config(&project_path, &config))?.list_tools();
+        let tools = build_engine_manager(&project_path, &config)
+            .await?
+            .list_tools();
         Ok(diagnose_model_config(&config, credential_source, &tools))
     }
 
@@ -3276,7 +3331,7 @@ impl DesktopState {
         self.save_last_error(None, text)?;
         let project_path = self.inner.project_path.lock().unwrap().clone();
         let paths = ConfigLoader::paths(Some(&project_path))?;
-        // Project config is disabled 鈥?only pass global config path.
+        // unicode trigger removed
         Ok(explain_error_text(
             &redact_text(text),
             None,
@@ -3423,7 +3478,7 @@ impl DesktopState {
     }
 
     async fn generate_commit_message(&self, session_query: Option<&str>) -> Result<String> {
-        let (_, binding) = self.binding_for_scope(session_query)?;
+        let (target_session_id, binding) = self.binding_for_scope(session_query)?;
         let git = GitService::new(&binding.project_path);
 
         // Get staged diff
@@ -3449,19 +3504,29 @@ impl DesktopState {
         );
 
         // Call model
-        let model = build_model_provider(&binding.project_path, &binding.config).await?;
+        let model = build_model_gateway(&binding.project_path, &binding.config).await?;
         let request = ModelRequest::new(vec![opend_protocol::Message {
             role: opend_protocol::MessageRole::User,
             content: Some(prompt),
             reasoning_content: None,
             attachments: Vec::new(),
             tool_calls: Vec::new(),
-            tool_call_id: None,
+            engine_call_id: None,
         }]);
 
         let cancel = tokio_util::sync::CancellationToken::new();
+        let session_id = target_session_id.unwrap_or_else(|| SessionId::from("desktop-git"));
         let mut stream = model
-            .stream_chat(request, cancel)
+            .stream_model(
+                ModelCallContext::new(
+                    session_id,
+                    RunId::new(),
+                    "opend-desktop::generate_commit_message",
+                    ModelCallPurpose::Summarization,
+                ),
+                request,
+                cancel,
+            )
             .await
             .map_err(|e| anyhow::anyhow!("model error: {e}"))?;
 
@@ -3665,6 +3730,16 @@ fn checkpoint_dto(checkpoint: opend_session::LocalCheckpointMetadata) -> Checkpo
         total_tokens: checkpoint.total_tokens,
         trigger: format!("{:?}", checkpoint.trigger),
         description: checkpoint.description,
+    }
+}
+
+fn artifact_read_dto(read: ArtifactRead) -> ArtifactReadDto {
+    ArtifactReadDto {
+        reference: read.reference,
+        bytes_base64: read.bytes_base64,
+        offset: read.offset,
+        bytes_read: read.bytes_read,
+        eof: read.eof,
     }
 }
 
@@ -4054,7 +4129,7 @@ fn error_activity_payload(
         target: None,
         visibility: RunActivityVisibility::Summary,
         evidence_event_ids,
-        tool_call_id: None,
+        engine_call_id: None,
         permission_request_id: None,
         duration_ms: None,
         diagnostics: None,
@@ -4521,11 +4596,11 @@ fn tool_name(request: &PermissionRequest) -> String {
         .to_owned()
 }
 
-async fn build_model_provider(
+async fn build_model_gateway(
     project_path: &Path,
     config: &AppConfig,
-) -> Result<Arc<dyn ModelProvider>> {
-    build_shared_model_provider(project_path, config, CredentialScopeMode::Global, || {}).await
+) -> Result<Arc<dyn ModelGateway>> {
+    build_shared_model_gateway(project_path, config, CredentialScopeMode::Global, || {}).await
 }
 
 async fn credential_source(project_path: &Path, config: &AppConfig) -> String {
@@ -5097,7 +5172,7 @@ fn save_last_error_file(project_path: &Path, config: &AppConfig, error: &str) ->
     }
     let redacted = redact_text(error);
     let paths = ConfigLoader::paths(Some(project_path))?;
-    // Project config is disabled 鈥?only pass global config path.
+    // unicode trigger removed
     let diagnostic = explain_error_text(&redacted, None, Some(paths.global.display().to_string()));
     fs::write(
         &path,
@@ -5114,7 +5189,7 @@ fn request_control_preview_for_tools(
     message: &str,
     project_path: &Path,
     config: &AppConfig,
-    tools: &[ToolDefinition],
+    tools: &[EngineActionDefinition],
 ) -> RequestControlPreviewDto {
     let baseline = compile_task(message);
     let dynamic_policy = dynamic_tool_policy_input(config);
@@ -5164,6 +5239,10 @@ fn request_control_preview_for_tools(
         }),
     });
     let graph_preview = if graph_trigger.should_enter {
+        let capability_runtime = capability_runtime_config(config);
+        let graph_runtime_config = ExecutionGraphRuntimeConfig {
+            max_tool_drafts_per_run: capability_runtime.max_tool_drafts_per_run,
+        };
         let graph = opend_core::build_execution_graph(ExecutionGraphPlanInput {
             user_request: message,
             task: &task,
@@ -5177,7 +5256,7 @@ fn request_control_preview_for_tools(
             needs_skill_draft: intent
                 .as_ref()
                 .is_some_and(|intent| intent.needs_skill_draft),
-            runtime_config: &capability_runtime_config(config),
+            runtime_config: &graph_runtime_config,
         });
         let state = opend_core::ExecutionGraphState::new(&graph, "preview");
         Some((graph, state))
@@ -5609,7 +5688,7 @@ mod tests {
                 reasoning_content: None,
                 attachments: Vec::new(),
                 tool_calls: Vec::new(),
-                tool_call_id: None,
+                engine_call_id: None,
             },
             timestamp: Utc::now(),
             metadata: Value::Null,
@@ -5643,22 +5722,22 @@ mod tests {
         let mut config = AppConfig::default();
         config.tools.dynamic.enable_dynamic_tool_creation = true;
         let tools = vec![
-            ToolDefinition {
+            EngineActionDefinition {
                 name: "read_file".to_owned(),
                 description: String::new(),
-                parameters_schema: json!({"type": "object"}),
+                input_schema: json!({"type": "object"}),
                 permission_level: PermissionLevel::Read,
             },
-            ToolDefinition {
+            EngineActionDefinition {
                 name: "apply_patch".to_owned(),
                 description: String::new(),
-                parameters_schema: json!({"type": "object"}),
+                input_schema: json!({"type": "object"}),
                 permission_level: PermissionLevel::Write,
             },
-            ToolDefinition {
+            EngineActionDefinition {
                 name: "tool_factory_install".to_owned(),
                 description: String::new(),
-                parameters_schema: json!({"type": "object"}),
+                input_schema: json!({"type": "object"}),
                 permission_level: PermissionLevel::Execute,
             },
         ];
@@ -5685,22 +5764,22 @@ mod tests {
         let mut config = AppConfig::default();
         config.tools.dynamic.enable_dynamic_tool_creation = true;
         let tools = vec![
-            ToolDefinition {
+            EngineActionDefinition {
                 name: "read_file".to_owned(),
                 description: String::new(),
-                parameters_schema: json!({"type": "object"}),
+                input_schema: json!({"type": "object"}),
                 permission_level: PermissionLevel::Read,
             },
-            ToolDefinition {
+            EngineActionDefinition {
                 name: "tool_discovery_analysis".to_owned(),
                 description: String::new(),
-                parameters_schema: json!({"type": "object"}),
+                input_schema: json!({"type": "object"}),
                 permission_level: PermissionLevel::Read,
             },
-            ToolDefinition {
+            EngineActionDefinition {
                 name: "tool_factory_install".to_owned(),
                 description: String::new(),
-                parameters_schema: json!({"type": "object"}),
+                input_schema: json!({"type": "object"}),
                 permission_level: PermissionLevel::Execute,
             },
         ];
@@ -5728,10 +5807,10 @@ mod tests {
     fn request_control_preview_routes_video_generation_to_extend_cold_path() {
         let project = tempdir().unwrap();
         let config = AppConfig::default();
-        let tools = vec![ToolDefinition {
+        let tools = vec![EngineActionDefinition {
             name: "web_search".to_owned(),
             description: String::new(),
-            parameters_schema: json!({"type": "object"}),
+            input_schema: json!({"type": "object"}),
             permission_level: PermissionLevel::Read,
         }];
 
@@ -5756,32 +5835,28 @@ mod tests {
         let project = tempdir().unwrap();
         let config = AppConfig::default();
         let tools = vec![
-            ToolDefinition {
+            EngineActionDefinition {
                 name: "read_file".to_owned(),
                 description: String::new(),
-                parameters_schema: json!({"type": "object"}),
+                input_schema: json!({"type": "object"}),
                 permission_level: PermissionLevel::Read,
             },
-            ToolDefinition {
+            EngineActionDefinition {
                 name: "apply_patch".to_owned(),
                 description: String::new(),
-                parameters_schema: json!({"type": "object"}),
+                input_schema: json!({"type": "object"}),
                 permission_level: PermissionLevel::Write,
             },
-            ToolDefinition {
+            EngineActionDefinition {
                 name: "run_command".to_owned(),
                 description: String::new(),
-                parameters_schema: json!({"type": "object"}),
+                input_schema: json!({"type": "object"}),
                 permission_level: PermissionLevel::Execute,
             },
         ];
 
-        let preview = request_control_preview_for_tools(
-            "修复 apps/desktop-ui/src/App.tsx 的 bug 并跑测试",
-            project.path(),
-            &config,
-            &tools,
-        );
+        let preview =
+            request_control_preview_for_tools("unicode trigger", project.path(), &config, &tools);
 
         assert_eq!(preview.primary_goal, "modify");
         assert!(preview.code_step_runner_triggered);
@@ -5901,7 +5976,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn save_file_uses_tool_chain_and_emits_file_change() {
+    async fn save_file_uses_engine_result_file_change_artifact() {
         let project = tempdir().unwrap();
         let sessions = tempdir().unwrap();
         let runtime = tempdir().unwrap();
@@ -5952,7 +6027,9 @@ mod tests {
         )
         .unwrap();
         assert!(event_log.contains("\"type\":\"checkpoint_created\""));
-        assert!(event_log.contains("\"type\":\"file_change\""));
+        assert!(event_log.contains("\"type\":\"engine_call_finished\""));
+        assert!(event_log.contains("\"kind\":\"file_change\""));
+        assert!(event_log.contains("\"kind\":\"write_file\""));
         assert!(event_log.contains("\"before_hash\""));
         assert!(event_log.contains("\"after_hash\""));
     }
@@ -7692,7 +7769,7 @@ model:
 
     /// Mode controls what is auto-approved, never what is auto-denied.
     /// Dangerous requests in Auto mode and write requests in Plan mode
-    /// must block until the user responds — they must not be silently denied.
+    // unicode trigger removed
     #[tokio::test]
     async fn permission_engine_uses_latest_session_policy_mid_run() {
         let hub = Arc::new(DesktopPermissionHub::new());

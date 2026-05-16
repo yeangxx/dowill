@@ -256,14 +256,17 @@
     place-items: center;
     width: 30px;
     height: 30px;
-    border: 1px solid color-mix(in srgb, var(--accent) 22%, var(--border));
+    border: 1px solid transparent;
     border-radius: 50%;
-    background: linear-gradient(180deg, color-mix(in srgb, var(--accent) 18%, var(--panel)) 0%, color-mix(in srgb, var(--accent) 10%, var(--panel-muted)) 100%);
-    box-shadow: 0 6px 18px color-mix(in srgb, var(--accent) 10%, transparent);
-    color: var(--text);
-    font-size: 11px;
-    font-weight: 700;
-    letter-spacing: 0.01em;
+    background: transparent;
+    box-shadow: none;
+}
+
+.run-summary-avatar img {
+    display: block;
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
 }
 
 .run-summary-avatar.is-breathing {
@@ -592,6 +595,34 @@
 
 .debug-timeline-row small {
     color: var(--muted);
+    overflow-wrap: anywhere;
+}
+
+.artifact-ref-actions {
+    display: grid;
+    gap: 6px;
+    margin-top: 6px;
+}
+
+.artifact-ref-loader {
+    display: grid;
+    gap: 4px;
+}
+
+.artifact-ref-loader button {
+    justify-self: start;
+}
+
+.artifact-ref-preview {
+    max-height: 180px;
+    overflow: auto;
+    margin: 0;
+    padding: 8px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: var(--panel);
+    color: var(--text);
+    white-space: pre-wrap;
     overflow-wrap: anywhere;
 }
 

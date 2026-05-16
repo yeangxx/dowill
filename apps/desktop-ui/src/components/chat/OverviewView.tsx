@@ -5,10 +5,11 @@ import { t } from "../../i18n";
 import { Panel } from "../common/Panel";
 import { TaskProgress } from "../inspector/TaskProgress";
 import { Button, IconButton, Input, Textarea } from "../ui";
-import { ChatMessage } from "./ChatMessage";
+import { AgentAvatar, ChatMessage } from "./ChatMessage";
 import { MessageBookmarks } from "./MessageBookmarks";
 import { StreamingText } from "./StreamingText";
 import { RunTraceInline } from "../../features/chat-runtime";
+import { api as defaultApi } from "../../ipc";
 import {
   streamingTextLooksLikeFinalAnswer,
   streamingTextLooksLikeRunProgress,
@@ -20,6 +21,7 @@ import type {
 } from "../../features/chat-runtime";
 import type {
   AgentRunView,
+  ArtifactRef,
   ErrorDiagnostic,
   PendingAttachment,
   RunTimelineItem,
@@ -217,9 +219,9 @@ export function OverviewView({
           <summary>
             <span className="run-summary-avatar-wrap" aria-hidden="true">
               <span className={`run-status-dot run-status-${runView.status}`} />
-              <span className={`run-summary-avatar ${runInProgress ? "is-breathing" : ""}`}>
-                D
-              </span>
+              <AgentAvatar
+                className={`run-summary-avatar ${runInProgress ? "is-breathing" : ""}`}
+              />
             </span>
             <span className="run-summary-main">
               <strong>{summaryTitle}</strong>
@@ -318,6 +320,7 @@ export function OverviewView({
                       <div key={item.id} className="debug-timeline-row">
                         <strong>{item.title}</strong>
                         <small>{debugItemDetail(item)}</small>
+                        <ArtifactRefActions refs={item.artifact_refs ?? []} />
                       </div>
                     ))}
                 </div>
@@ -418,12 +421,9 @@ export function OverviewView({
                 {showSeparateStreamingAnswer && (
                   <article className="content-card content-card-assistant content-card-streaming">
                     <div className="content-card-header">
-                      <div
+                      <AgentAvatar
                         className="content-card-agent-avatar"
-                        aria-hidden="true"
-                      >
-                        D
-                      </div>
+                      />
                       <span className="content-card-agent-name">DoWill</span>
                     </div>
                     <div className="content-card-body">
@@ -716,12 +716,9 @@ function RunLiveCard({
       className={`content-card content-card-assistant content-card-running ${trace.active ? "is-active" : ""}`}
     >
       <div className="content-card-header">
-        <div
+        <AgentAvatar
           className={`content-card-agent-avatar ${trace.active ? "is-breathing" : ""}`}
-          aria-hidden="true"
-        >
-          D
-        </div>
+        />
         <span className="content-card-agent-name">DoWill</span>
       </div>
       <div className="content-card-body">
@@ -1001,7 +998,7 @@ function stableMessageKeys(messages: SessionMessage[]): string[] {
     const base = [
       message.role,
       message.timestamp,
-      message.tool_call_id ?? "",
+      message.engine_call_id ?? "",
       normalizeTraceInput(message.content).slice(0, 80),
     ].join(":");
     const count = seen.get(base) ?? 0;
@@ -1019,8 +1016,8 @@ function safeRuntimeEventDetail(event: { payload: Record<string, unknown>; type:
     stringValue(payload, "summary"),
     stringValue(payload, "error"),
     stringValue(payload, "message.content"),
-    stringValue(payload, "result.error"),
-    stringValue(payload, "result.command.exit_code"),
+    stringValue(payload, "result.error.message"),
+    stringValue(payload, "result.exit_code"),
   ].filter(Boolean).join(" - ");
   return detail || event.type;
 }
@@ -1047,4 +1044,74 @@ function debugItemDetail(item: RunTimelineItem) {
   ]
     .filter(Boolean)
     .join(" - ");
+}
+
+function ArtifactRefActions({ refs }: { refs: ArtifactRef[] }) {
+  if (refs.length === 0) return null;
+  return (
+    <div className="artifact-ref-actions">
+      {refs.map((reference) => (
+        <ArtifactRefLoader key={reference.uri} reference={reference} />
+      ))}
+    </div>
+  );
+}
+
+function ArtifactRefLoader({ reference }: { reference: ArtifactRef }) {
+  const [state, setState] = useState<{
+    status: "idle" | "loading" | "loaded" | "failed";
+    text: string;
+  }>({ status: "idle", text: "" });
+
+  async function load() {
+    if (state.status === "loading") return;
+    setState({ status: "loading", text: "" });
+    try {
+      const read = await defaultApi.readArtifact(
+        reference.uri,
+        sessionIdFromArtifactUri(reference.uri),
+        0,
+        1024 * 1024,
+      );
+      const text = decodeArtifactChunk(read.bytes_base64);
+      setState({
+        status: "loaded",
+        text: read.eof ? text : `${text}\n... truncated ...`,
+      });
+    } catch {
+      setState({ status: "failed", text: t("artifactLoadFailed") });
+    }
+  }
+
+  return (
+    <div className="artifact-ref-loader">
+      <Button type="button" variant="secondary" onClick={() => void load()}>
+        {state.status === "loading" ? t("loading") : t("loadArtifact")}
+      </Button>
+      <small>
+        {[reference.mime_type, `${reference.size_bytes} bytes`, shortHash(reference.sha256)]
+          .filter(Boolean)
+          .join(" - ")}
+      </small>
+      {state.status === "loaded" || state.status === "failed" ? (
+        <pre className="artifact-ref-preview">{state.text}</pre>
+      ) : null}
+    </div>
+  );
+}
+
+function sessionIdFromArtifactUri(uri: string) {
+  const rest = uri.replace(/^opend-artifact:\/\/session\//, "");
+  const [sessionId] = rest.split("/");
+  return sessionId || undefined;
+}
+
+function decodeArtifactChunk(base64: string) {
+  const binary = atob(base64);
+  const bytes = Uint8Array.from(binary, (char) => char.charCodeAt(0));
+  return new TextDecoder().decode(bytes);
+}
+
+function shortHash(hash: string) {
+  return hash ? hash.slice(0, 12) : "";
 }

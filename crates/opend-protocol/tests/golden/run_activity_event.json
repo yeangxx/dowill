@@ -1,4 +1,5 @@
 {
+  "protocol_version": 3,
   "id": "event-3",
   "run_id": "run-1",
   "session_id": "session-1",
@@ -6,7 +7,7 @@
   "timestamp": "2026-04-30T00:00:02Z",
   "type": "run_activity",
   "payload": {
-    "activity_id": "tool-call-1",
+    "activity_id": "engine-call-1",
     "kind": "file_read",
     "status": "running",
     "title": "Reading file",
@@ -16,7 +17,7 @@
     "evidence_event_ids": [
       "event-2"
     ],
-    "tool_call_id": "call-1",
+    "engine_call_id": "call-1",
     "duration_ms": 42
   }
 }

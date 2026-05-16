@@ -1,0 +1,20 @@
+[package]
+name = "opend-orchestration-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+
+[dependencies]
+chrono.workspace = true
+opend-decision-engine = { path = "../opend-decision-engine" }
+opend-engine = { path = "../opend-engine" }
+opend-protocol = { path = "../opend-protocol" }
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+
+[lints]
+workspace = true

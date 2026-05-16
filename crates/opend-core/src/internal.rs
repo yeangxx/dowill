@@ -1,45 +1,57 @@
 //! Runtime boundary traits and the first Rust agent loop.
 
 use crate::{
-    build_capability_map, compile_task, completion_decision, deterministic_compiled_intent,
-    evidence_record, exposed_tools_for_task, final_guard_decision, final_guard_outcome_name,
-    graph_error_code_name, guard_final_answer, is_dynamic_factory_tool_name, node_result,
-    research_capability_gap, should_use_intent_compiler, tool_draft_spec,
-    tool_evidence_followup_message, trigger_execution_graph, validate_compiled_intent,
-    validate_execution_graph, BlockerRecord, CapabilityMap, CapabilityMapInput,
-    CapabilityResearchInput, CapabilityResearchResult, CapabilityRuntimeConfig, CompletionDecision,
-    CompletionEvidence, DraftRecord, DynamicToolPolicyInput, EvidenceKind, EvidenceValidity,
-    ExecutionGraphPlanInput, ExecutionGraphState, ExecutionGraphStatus, ExecutionGraphTriggerInput,
-    FinalGuardOutcome, GraphErrorCode, GraphNodeKind, GraphValidationInput, GraphValidationResult,
-    IntentCompilationOutcome, IntentCompilerInput, NodeResultStatus, PrimaryGoal,
-    StepRunnerTriggerInput, ToolExposureInput,
+    compile_task, completion_decision, deterministic_compiled_intent, evidence_record,
+    final_guard_decision, final_guard_outcome_name, graph_error_code_name, guard_final_answer,
+    is_dynamic_factory_tool_name, node_result, research_capability_gap, should_use_intent_compiler,
+    tool_draft_spec, tool_evidence_followup_message, validate_compiled_intent,
+    validate_execution_graph, BlockerRecord, CapabilityMap, CapabilityResearchInput,
+    CapabilityResearchResult, CapabilityRuntimeConfig, CompletionDecision, CompletionEvidence,
+    DecisionEngine, DecisionInput, DraftRecord, DynamicToolPolicyInput, EvidenceKind,
+    EvidenceValidity, ExecutionGraphPlanInput, ExecutionGraphRuntimeConfig, ExecutionGraphState,
+    ExecutionGraphStatus, FinalGuardOutcome, GraphErrorCode, GraphNodeKind, GraphValidationInput,
+    GraphValidationResult, IntentCompilationOutcome, IntentCompilerInput, NodeResultStatus,
+    PrimaryGoal,
 };
 use async_trait::async_trait;
 use chrono::Utc;
-use futures_util::StreamExt;
+use futures_util::{
+    future::{join_all, BoxFuture},
+    FutureExt, StreamExt,
+};
 use opend_context::{
     ContextAssembler, ContextAssemblerOptions, ContextAssemblyRequest, ContextTrimStrategy,
 };
 use opend_credentials::{redact_json, redact_text};
 use opend_model::{
-    ModelCompletion, ModelError, ModelEvent, ModelProvider, ModelRequest, ToolChoice,
+    ModelCallContext, ModelCallPurpose, ModelCompletion, ModelError, ModelEvent, ModelGateway,
+    ModelRequest, ToolChoice,
+};
+use opend_orchestration_engine::{
+    blocker as orchestration_blocker, evidence_record as orchestration_evidence_record,
+    final_decision as orchestration_final_decision, patch_proposal_from_preview,
+    NodeExecutionResult, NodeExecutionStatus, OrchestrationBlocker, OrchestrationBlockerCode,
+    OrchestrationEngine, OrchestrationEvidenceKind, OrchestrationFinalOutcome, OrchestrationInput,
+    OrchestrationMode, OrchestrationPlan, OrchestrationRuntimeConfig, OrchestrationRuntimeMode,
+    OrchestrationState, OrchestrationStatus, PatchProposalStatus, ScheduleParallelism, TaskNode,
+    TaskNodeKind, WorkerKind, WorkerResult, WorkerResultStatus, WorkerSpec,
 };
 use opend_protocol::{
-    path_risk_reason, Action, AgentStatusPayload, AgentStatusPhase, AgentStatusSource,
-    AssistantMessageCompletedPayload, CancelledPayload, CheckpointCreatedPayload,
-    ContextCompactedPayload, CreateSession, DonePayload, ErrorCode, ErrorEnvelope, ErrorPayload,
-    EventId, EventPayload, FileChangePayload, InterruptedPayload, Message, MessageAttachment,
-    MessageRole, PermissionContext, PermissionDecision, PermissionDecisionRecord, PermissionLevel,
+    path_risk_reason, Action, AgentStatusPayload, AgentStatusPhase, AgentStatusSource, ArtifactRef,
+    AssistantMessageCompletedPayload, CancelledPayload, CheckpointCreatedPayload, CommandOutput,
+    ContextCompactedPayload, CreateSession, DonePayload, EngineActionDefinition, EngineArtifact,
+    EngineCall, EngineCallDeltaPayload, EngineCallFinishedPayload, EngineCallStartedPayload,
+    EngineContext, EngineEffect, EngineResult, ErrorCode, ErrorEnvelope, ErrorPayload, EventId,
+    EventPayload, FileChange, InterruptedPayload, Message, MessageAttachment, MessageRole,
+    PermissionContext, PermissionDecision, PermissionDecisionRecord, PermissionLevel,
     PermissionMode, PermissionRequest, PermissionResolvedPayload, PermissionRisk,
     PermissionRuleScope, RemoteEndpoint, RemoteEventTransportKind, RequestId, RunActivityKind,
     RunActivityPayload, RunActivityStatus, RunActivityVisibility, RunDiagnostics, RunId,
     RunStartedPayload, RuntimeEvent, Session, SessionId, SessionMessage, SessionQuery,
-    SessionSummary, TextDeltaPayload, ToolCall, ToolCallCompletedPayload, ToolCallDeltaPayload,
-    ToolCallId, ToolCallStartPayload, ToolContext, ToolDefinition, ToolProviderKind, ToolResult,
-    ToolResultPayload, UsageUpdatedPayload,
+    SessionSummary, TextDeltaPayload, ToolCallId, ToolProviderKind, UsageUpdatedPayload,
 };
-use serde_json::{json, Value};
-use std::collections::{BTreeMap, VecDeque};
+use serde_json::{json, Map, Value};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
@@ -76,6 +88,18 @@ pub trait SessionStore: Send + Sync {
     async fn append_event(&self, event: RuntimeEvent) -> CoreResult<()>;
     async fn list_sessions(&self, query: SessionQuery) -> CoreResult<Vec<SessionSummary>>;
 
+    async fn store_artifact(
+        &self,
+        _session_id: SessionId,
+        _bytes: Vec<u8>,
+        _mime_type: String,
+        _preview: Option<String>,
+        _origin: Option<String>,
+        _trust: Option<String>,
+    ) -> CoreResult<Option<ArtifactRef>> {
+        Ok(None)
+    }
+
     async fn create_runtime_checkpoint(
         &self,
         _id: SessionId,
@@ -92,30 +116,14 @@ pub trait SessionStore: Send + Sync {
     }
 }
 
-#[async_trait]
-pub trait ToolRegistry: Send + Sync {
-    fn list_tools(&self) -> Vec<ToolDefinition>;
-    async fn execute(&self, ctx: ToolContext, call: ToolCall) -> ToolResult;
-
-    async fn execute_cancellable(
-        &self,
-        ctx: ToolContext,
-        call: ToolCall,
-        cancellation: CancellationToken,
-    ) -> ToolResult {
-        tokio::select! {
-            _ = cancellation.cancelled() => ToolResult::fail("tool execution cancelled"),
-            result = self.execute(ctx, call) => result,
-        }
-    }
-}
+pub use opend_engine::EngineRuntime as ToolRegistry;
 
 #[async_trait]
 pub trait ToolProvider: Send + Sync {
     fn provider_id(&self) -> &str;
     fn provider_kind(&self) -> ToolProviderKind;
-    fn list_tools(&self) -> Vec<ToolDefinition>;
-    async fn execute(&self, ctx: ToolContext, call: ToolCall) -> ToolResult;
+    fn list_tools(&self) -> Vec<EngineActionDefinition>;
+    async fn execute(&self, ctx: EngineContext, call: EngineCall) -> EngineResult;
 }
 
 #[async_trait]
@@ -243,12 +251,12 @@ pub mod mcp {
             ToolProviderKind::Mcp
         }
 
-        fn list_tools(&self) -> Vec<ToolDefinition> {
+        fn list_tools(&self) -> Vec<EngineActionDefinition> {
             Vec::new()
         }
 
-        async fn execute(&self, _ctx: ToolContext, call: ToolCall) -> ToolResult {
-            ToolResult::fail(format!(
+        async fn execute(&self, _ctx: EngineContext, call: EngineCall) -> EngineResult {
+            EngineResult::fail(format!(
                 "MCP adapter is reserved for M10 follow-up: {}",
                 call.name
             ))
@@ -291,14 +299,34 @@ pub struct RuntimeConfig {
     pub capability_runtime: CapabilityRuntimeConfig,
     pub hooks: RuntimeHookConfig,
     pub denied_command_patterns: Vec<String>,
+    pub event_budget: EventBudgetConfig,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RuntimeHookConfig {
-    pub pre_tool_call: Vec<String>,
-    pub post_tool_call: Vec<String>,
+    pub pre_engine_call: Vec<String>,
+    pub post_engine_call: Vec<String>,
     pub pre_response: Vec<String>,
     pub post_response: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EventBudgetConfig {
+    pub inline_string_threshold_bytes: usize,
+    pub argument_delta_threshold_bytes: usize,
+    pub preview_bytes: usize,
+    pub event_jsonl_max_bytes: usize,
+}
+
+impl Default for EventBudgetConfig {
+    fn default() -> Self {
+        Self {
+            inline_string_threshold_bytes: EVENT_INLINE_STRING_LIMIT,
+            argument_delta_threshold_bytes: TOOL_ARGUMENT_DELTA_LIMIT,
+            preview_bytes: EVENT_PREVIEW_LIMIT,
+            event_jsonl_max_bytes: 256 * 1024,
+        }
+    }
 }
 
 const SYSTEM_PROMPT: &str = concat!(
@@ -312,6 +340,7 @@ const SYSTEM_PROMPT: &str = concat!(
     "When a tool fails, carefully read the error message and adjust your approach before retrying. ",
     "For commands that may require interactive input (e.g., npm create, npm init), always use non-interactive flags like --yes, -y, or provide a template. ",
     "If a file or directory does not exist, create it before trying to use it. ",
+    "For large generated files or large replacement content, split the output across bounded append_file chunks instead of placing the entire artifact in one write_file argument. ",
     "Avoid calling the same tool with identical arguments consecutively. ",
     "If you have already run a verification command (e.g. a build or test) and it succeeded, do not run it again unless you changed something since the last run. ",
     "Once verification passes and there is nothing left to do, finish with a plain-text summary instead of looping."
@@ -325,6 +354,11 @@ const IDENTICAL_TOOL_CALL_THRESHOLD: usize = 3;
 const IDENTICAL_CONSECUTIVE_THRESHOLD: usize = 3;
 const SEMANTIC_NO_PROGRESS_THRESHOLD: usize = 4;
 const PROGRESS_NARRATION_RETRY_LIMIT: usize = 4;
+const TOOL_ARGUMENT_REPAIR_RETRY_LIMIT: usize = 1;
+const ENGINE_RESULT_OBSERVATION_LIMIT: usize = 6_000;
+const EVENT_INLINE_STRING_LIMIT: usize = 64 * 1024;
+const EVENT_PREVIEW_LIMIT: usize = 8 * 1024;
+const TOOL_ARGUMENT_DELTA_LIMIT: usize = 16 * 1024;
 
 /// Tracks tool call history to detect repetitive failed calls.
 #[derive(Clone, Debug)]
@@ -413,6 +447,7 @@ impl Default for RuntimeConfig {
             capability_runtime: CapabilityRuntimeConfig::default(),
             hooks: RuntimeHookConfig::default(),
             denied_command_patterns: Vec::new(),
+            event_budget: EventBudgetConfig::default(),
         }
     }
 }
@@ -483,7 +518,7 @@ pub struct SessionCompactSummary {
 }
 
 pub struct AgentRuntime {
-    model: Arc<dyn ModelProvider>,
+    model: Arc<dyn ModelGateway>,
     sessions: Arc<dyn SessionStore>,
     tools: Arc<dyn ToolRegistry>,
     permissions: Arc<dyn PermissionEngine>,
@@ -496,7 +531,7 @@ struct ExtendWebResearchInput<'a> {
     session_id: &'a SessionId,
     project_root: &'a str,
     user_request: &'a str,
-    tools: &'a [ToolDefinition],
+    tools: &'a [EngineActionDefinition],
     sequence: &'a mut u64,
     cancellation: CancellationToken,
 }
@@ -507,7 +542,7 @@ struct ExecutionGraphRunInput<'a> {
     project_root: &'a str,
     user_request: &'a str,
     task: &'a crate::TaskCompilation,
-    tools: &'a [ToolDefinition],
+    tools: &'a [EngineActionDefinition],
     capability_map: &'a CapabilityMap,
     intent: Option<&'a crate::CompiledIntent>,
     sequence: &'a mut u64,
@@ -517,8 +552,96 @@ struct ExecutionGraphRunInput<'a> {
 struct ExecutionGraphRunOutput {
     state: ExecutionGraphState,
     research: Option<CapabilityResearchResult>,
-    web_research_result: Option<ToolResult>,
+    web_research_result: Option<EngineResult>,
     validation: GraphValidationResult,
+}
+
+struct OrchestrationRunInput<'a> {
+    run_id: &'a RunId,
+    session_id: &'a SessionId,
+    project_root: &'a str,
+    user_request: &'a str,
+    task: &'a crate::TaskCompilation,
+    runtime_decision: &'a crate::RuntimeDecision,
+    tools: &'a [EngineActionDefinition],
+    engine_descriptors: &'a [opend_engine::EngineDescriptor],
+    registered_tools: &'a [opend_engine::RegisteredTool],
+    model_name: &'a str,
+    sequence: &'a mut u64,
+    cancellation: CancellationToken,
+}
+
+#[derive(Clone)]
+struct RunEventSequencer {
+    sequence: Arc<tokio::sync::Mutex<u64>>,
+}
+
+impl RunEventSequencer {
+    fn new(sequence: u64) -> Self {
+        Self {
+            sequence: Arc::new(tokio::sync::Mutex::new(sequence)),
+        }
+    }
+
+    async fn sync_back(&self, sequence: &mut u64) {
+        *sequence = *self.sequence.lock().await;
+    }
+}
+
+struct WorkerRunContext<'a> {
+    run_id: &'a RunId,
+    session_id: &'a SessionId,
+    project_root: &'a str,
+    user_request: &'a str,
+    task: &'a crate::TaskCompilation,
+    plan: &'a OrchestrationPlan,
+    tools: &'a [EngineActionDefinition],
+    worker: &'a WorkerSpec,
+    model_name: &'a str,
+    sequencer: &'a RunEventSequencer,
+    cancellation: CancellationToken,
+}
+
+struct OrchestrationToolExecutionRequest<'a> {
+    run_id: &'a RunId,
+    session_id: &'a SessionId,
+    project_root: &'a str,
+    sequencer: &'a RunEventSequencer,
+    call: &'a EngineCall,
+    allowed_tools: &'a [EngineActionDefinition],
+    cancellation: CancellationToken,
+}
+
+struct OrchestrationCheckpointRequest<'a> {
+    run_id: &'a RunId,
+    session_id: &'a SessionId,
+    sequencer: &'a RunEventSequencer,
+    label: &'a str,
+    trigger: &'a str,
+    description: &'a str,
+    state: &'a OrchestrationState,
+}
+
+struct OrchestrationActivityRequest<'a> {
+    run_id: &'a RunId,
+    session_id: &'a SessionId,
+    sequencer: &'a RunEventSequencer,
+    activity_id: &'a str,
+    status: RunActivityStatus,
+    title: &'a str,
+    detail: Option<String>,
+    target: Option<String>,
+    diagnostics: RunDiagnostics,
+}
+
+#[derive(Clone, Debug)]
+struct WorkerExecution {
+    worker_result: WorkerResult,
+    node_result: NodeExecutionResult,
+    evidence: Vec<opend_orchestration_engine::OrchestrationEvidence>,
+    blockers: Vec<OrchestrationBlocker>,
+    patch_proposals: Vec<opend_orchestration_engine::PatchProposal>,
+    final_text: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -553,8 +676,8 @@ struct ToolHookRequest<'a> {
     project_root: &'a str,
     sequence: &'a mut u64,
     phase: HookPhase,
-    call: &'a ToolCall,
-    result: Option<&'a ToolResult>,
+    call: &'a EngineCall,
+    result: Option<&'a EngineResult>,
     cancellation: CancellationToken,
 }
 
@@ -563,7 +686,7 @@ struct ToolExecutionRequest<'a> {
     session_id: &'a SessionId,
     project_root: &'a str,
     sequence: &'a mut u64,
-    call: &'a ToolCall,
+    call: &'a EngineCall,
     cancellation: CancellationToken,
 }
 
@@ -579,7 +702,7 @@ struct ResponseHookRequest<'a> {
 
 impl AgentRuntime {
     pub fn new(
-        model: Arc<dyn ModelProvider>,
+        model: Arc<dyn ModelGateway>,
         sessions: Arc<dyn SessionStore>,
         tools: Arc<dyn ToolRegistry>,
         permissions: Arc<dyn PermissionEngine>,
@@ -619,7 +742,7 @@ impl AgentRuntime {
             reasoning_content: None,
             attachments: request.attachments.clone(),
             tool_calls: Vec::new(),
-            tool_call_id: None,
+            engine_call_id: None,
         };
         messages.push(user_message.clone());
         resolve_message_attachment_paths(&mut messages, self.sessions.as_ref());
@@ -633,6 +756,8 @@ impl AgentRuntime {
         let available_tools = self.tools.list_tools();
         let intent_outcome = self
             .compile_runtime_intent(
+                &run_id,
+                &request.session_id,
                 &request.input,
                 &baseline_task_compilation,
                 &available_tools,
@@ -640,19 +765,23 @@ impl AgentRuntime {
             )
             .await;
         let task_compilation = intent_outcome.task;
-        let capability_map = build_capability_map(CapabilityMapInput {
+        let engine_descriptors = self.tools.engine_descriptors();
+        let registered_tools = self.tools.registered_tools();
+        let mut completion_evidence = CompletionEvidence::default();
+        let runtime_decision = DecisionEngine::new().decide_runtime(DecisionInput {
+            user_request: &request.input,
+            task: &task_compilation,
             tools: &available_tools,
+            engine_descriptors: &engine_descriptors,
+            registered_tools: &registered_tools,
             dynamic_policy: &self.config.dynamic_tool_policy,
             project_root: Some(std::path::Path::new(&request.project_root)),
-            task: &task_compilation,
+            intent: intent_outcome.intent.as_ref(),
+            evidence: &completion_evidence,
         });
-        let tool_exposure = exposed_tools_for_task(ToolExposureInput {
-            tools: &available_tools,
-            task: &task_compilation,
-            capability_map: &capability_map,
-        });
+        let capability_map = runtime_decision.capability_map.clone();
+        let tool_exposure = runtime_decision.tool_exposure.clone();
         let exposed_tools = tool_exposure.tools;
-        let mut completion_evidence = CompletionEvidence::default();
         let mut tool_evidence_retries = 0usize;
         let mut code_step_evidence_retries = 0usize;
         let mut code_step_state: Option<crate::CodeRunState> = None;
@@ -682,7 +811,7 @@ impl AgentRuntime {
                 target: None,
                 visibility: RunActivityVisibility::Summary,
                 evidence_event_ids: vec![run_started_event.id.clone()],
-                tool_call_id: None,
+                engine_call_id: None,
                 permission_request_id: None,
                 duration_ms: None,
                 diagnostics: None,
@@ -695,18 +824,39 @@ impl AgentRuntime {
             run_id.as_str()
         );
 
-        let graph_trigger = trigger_execution_graph(ExecutionGraphTriggerInput {
-            user_request: &request.input,
-            task: &task_compilation,
-            capability_map: &capability_map,
-            needs_web_research: intent_outcome
-                .intent
-                .as_ref()
-                .is_some_and(|intent| intent.needs_web_research),
-            needs_draft_or_replan: intent_outcome.intent.as_ref().is_some_and(|intent| {
-                intent.needs_tool_draft || intent.needs_skill_draft || intent.capability_gap
-            }),
-        });
+        let orchestration_config = self.orchestration_runtime_config();
+        if orchestration_config.enabled_for_multi_worker() {
+            let orchestration_plan = OrchestrationEngine::new().plan(OrchestrationInput {
+                user_request: &request.input,
+                task: &task_compilation,
+                runtime_decision: &runtime_decision,
+                tools: &available_tools,
+                engine_descriptors: &engine_descriptors,
+                registered_tools: &registered_tools,
+                dynamic_policy: &self.config.dynamic_tool_policy,
+                runtime_config: orchestration_config,
+            });
+            if orchestration_plan.mode == OrchestrationMode::MultiWorker {
+                return self
+                    .run_orchestration_graph(OrchestrationRunInput {
+                        run_id: &run_id,
+                        session_id: &request.session_id,
+                        project_root: &request.project_root,
+                        user_request: &request.input,
+                        task: &task_compilation,
+                        runtime_decision: &runtime_decision,
+                        tools: &available_tools,
+                        engine_descriptors: &engine_descriptors,
+                        registered_tools: &registered_tools,
+                        model_name: &session.model_name,
+                        sequence: &mut sequence,
+                        cancellation: cancellation.clone(),
+                    })
+                    .await;
+            }
+        }
+
+        let graph_trigger = runtime_decision.execution_graph;
         if graph_trigger.should_enter
             && (task_compilation.primary_goal == PrimaryGoal::Extend
                 || intent_outcome.intent.as_ref().is_some_and(|intent| {
@@ -742,7 +892,7 @@ impl AgentRuntime {
                 reasoning_content: None,
                 attachments: Vec::new(),
                 tool_calls: Vec::new(),
-                tool_call_id: None,
+                engine_call_id: None,
             };
             self.emit_buffered_text_delta(&run_id, &request.session_id, &mut sequence, &content)
                 .await?;
@@ -807,7 +957,7 @@ impl AgentRuntime {
                     target: None,
                     visibility: RunActivityVisibility::Summary,
                     evidence_event_ids: vec![done_event.id.clone()],
-                    tool_call_id: None,
+                    engine_call_id: None,
                     permission_request_id: None,
                     duration_ms: None,
                     diagnostics: None,
@@ -824,12 +974,7 @@ impl AgentRuntime {
             });
         }
 
-        let step_trigger = crate::trigger_code_step_runner(StepRunnerTriggerInput {
-            user_request: &request.input,
-            task: &task_compilation,
-            tools: &available_tools,
-            execution_graph_triggered: graph_trigger.should_enter,
-        });
+        let step_trigger = runtime_decision.code_step;
         if let Some(state) = restored_code_step_state {
             messages.push(code_step_restore_context_message(&state));
             self.emit_code_step_activity(
@@ -890,6 +1035,8 @@ impl AgentRuntime {
 
         let mut tool_call_history = ToolCallHistory::new();
         let mut progress_narration_retries = 0usize;
+        let mut tool_argument_repair_retries = 0usize;
+        let mut tool_argument_repair_pending = false;
         // Counts only productive rounds - those that executed at least one tool call.
         // Narration retries and invalid-tool-only rounds are overhead; they do not
         // consume this budget so that the configured limit reflects real agent progress.
@@ -953,6 +1100,7 @@ impl AgentRuntime {
                 tool_choice: if progress_narration_retries > 0
                     || tool_evidence_retries > 0
                     || code_step_evidence_retries > 0
+                    || tool_argument_repair_pending
                 {
                     ToolChoice::Required
                 } else {
@@ -961,7 +1109,16 @@ impl AgentRuntime {
             };
             let mut stream = match self
                 .model
-                .stream_chat(model_request, cancellation.clone())
+                .stream_model(
+                    ModelCallContext::new(
+                        request.session_id.clone(),
+                        run_id.clone(),
+                        "opend-core::agent_runtime",
+                        ModelCallPurpose::AgentTurn,
+                    ),
+                    model_request,
+                    cancellation.clone(),
+                )
                 .await
             {
                 Ok(stream) => stream,
@@ -1015,6 +1172,9 @@ impl AgentRuntime {
             let mut round_usage = None;
             let mut round_text = String::new();
             let mut text_since_status = 0usize;
+            let mut tool_argument_delta_budget = ToolArgumentDeltaBudget::new(
+                self.config.event_budget.argument_delta_threshold_bytes,
+            );
             while let Some(event) = stream.next().await {
                 match event {
                     Ok(ModelEvent::TextDelta(text)) => {
@@ -1066,26 +1226,39 @@ impl AgentRuntime {
                         break;
                     }
                     Ok(ModelEvent::ToolCallDelta(delta)) => {
+                        let arguments_delta =
+                            tool_argument_delta_budget.filter(delta.index, delta.arguments_delta);
                         self.emit(
                             &run_id,
                             &request.session_id,
                             &mut sequence,
-                            EventPayload::ToolCallDelta(ToolCallDeltaPayload {
+                            EventPayload::EngineCallDelta(EngineCallDeltaPayload {
                                 index: delta.index,
                                 id: delta.id,
                                 name_delta: delta.name_delta,
-                                arguments_delta: delta.arguments_delta,
+                                arguments_delta,
                             }),
                         )
                         .await?;
                     }
                     Ok(ModelEvent::ToolCallCompleted(tool_call)) => {
+                        let arguments = if tool_call.arguments.trim().is_empty() {
+                            json!({})
+                        } else {
+                            serde_json::from_str(&tool_call.arguments).unwrap_or_else(
+                                |_| json!({ "raw_arguments": tool_call.arguments.clone() }),
+                            )
+                        };
                         self.emit(
                             &run_id,
                             &request.session_id,
                             &mut sequence,
-                            EventPayload::ToolCallCompleted(ToolCallCompletedPayload {
-                                tool_call_info: tool_call,
+                            EventPayload::EngineCallStarted(EngineCallStartedPayload {
+                                engine_call: EngineCall {
+                                    id: tool_call.id,
+                                    name: tool_call.name,
+                                    arguments,
+                                },
                             }),
                         )
                         .await?;
@@ -1169,9 +1342,72 @@ impl AgentRuntime {
                         .await?;
                 }
             }
-            let tool_calls = completion
-                .tool_calls_as_calls()
-                .map_err(|error| CoreError::Model(error.to_string()))?;
+            let tool_calls = match completion.tool_calls_as_calls() {
+                Ok(tool_calls) => tool_calls,
+                Err(error) => {
+                    let detail =
+                        model_completion_error_detail(&error, &completion, self.config.max_tokens);
+                    if tool_argument_error_is_recoverable(
+                        &error,
+                        &completion,
+                        self.config.max_tokens,
+                    ) && tool_argument_repair_retries < TOOL_ARGUMENT_REPAIR_RETRY_LIMIT
+                    {
+                        tool_argument_repair_retries += 1;
+                        tool_argument_repair_pending = true;
+                        self.emit(
+                            &run_id,
+                            &request.session_id,
+                            &mut sequence,
+                            EventPayload::AgentStatus(AgentStatusPayload {
+                                phase: AgentStatusPhase::RecoverableInterrupted,
+                                summary: "Model tool arguments were truncated; retrying with chunked file writes."
+                                    .to_owned(),
+                                recoverable: true,
+                                source: AgentStatusSource::Runtime,
+                                stage: Some("tool_argument_repair".to_owned()),
+                                run_id: Some(run_id.clone()),
+                                session_id: Some(request.session_id.clone()),
+                                elapsed_ms: None,
+                                details: Some(trim_activity_detail(&detail)),
+                            }),
+                        )
+                        .await?;
+                        messages.push(tool_argument_repair_followup_message(&detail));
+                        continue 'run;
+                    }
+                    let message = CoreError::Model(detail.clone()).to_string();
+                    let error_event = self
+                        .emit(
+                            &run_id,
+                            &request.session_id,
+                            &mut sequence,
+                            EventPayload::Error(ErrorPayload {
+                                error: message.clone(),
+                                envelope: Some(ErrorEnvelope::new(
+                                    ErrorCode::Model,
+                                    message.clone(),
+                                )),
+                            }),
+                        )
+                        .await?;
+                    self.emit_run_activity(
+                        &run_id,
+                        &request.session_id,
+                        &mut sequence,
+                        terminal_activity(
+                            &run_id,
+                            RunActivityStatus::Failed,
+                            "Run failed",
+                            &message,
+                            vec![error_event.id.clone()],
+                        ),
+                    )
+                    .await?;
+                    return Err(CoreError::Model(detail));
+                }
+            };
+            tool_argument_repair_pending = false;
             // Build a lookup from ToolCallId to call_id for correlation
             let call_id_lookup: std::collections::HashMap<_, _> = completion
                 .message
@@ -1204,7 +1440,7 @@ impl AgentRuntime {
                             reasoning_content: None,
                             attachments: Vec::new(),
                             tool_calls: Vec::new(),
-                            tool_call_id: None,
+                            engine_call_id: None,
                         });
                         continue 'run;
                     }
@@ -1267,7 +1503,7 @@ impl AgentRuntime {
                                 reasoning_content: None,
                                 attachments: Vec::new(),
                                 tool_calls: Vec::new(),
-                                tool_call_id: None,
+                                engine_call_id: None,
                             });
                             continue 'run;
                         }
@@ -1489,7 +1725,7 @@ impl AgentRuntime {
                         target: None,
                         visibility: RunActivityVisibility::Summary,
                         evidence_event_ids: vec![done_event.id.clone()],
-                        tool_call_id: None,
+                        engine_call_id: None,
                         permission_request_id: None,
                         duration_ms: None,
                         diagnostics: None,
@@ -1543,7 +1779,7 @@ impl AgentRuntime {
             // error result without entering the permission/execution pipeline.
             let registered_tool_names: Vec<String> =
                 exposed_tools.iter().map(|t| t.name.clone()).collect();
-            let mut validated_calls: Vec<ToolCall> = Vec::new();
+            let mut validated_calls: Vec<EngineCall> = Vec::new();
 
             for call in tool_calls {
                 if call.name.is_empty() {
@@ -1557,8 +1793,8 @@ impl AgentRuntime {
                             &run_id,
                             &request.session_id,
                             &mut sequence,
-                            EventPayload::ToolCallStart(ToolCallStartPayload {
-                                tool_call: call.clone(),
+                            EventPayload::EngineCallStarted(EngineCallStartedPayload {
+                                engine_call: call.clone(),
                             }),
                         )
                         .await?;
@@ -1574,14 +1810,14 @@ impl AgentRuntime {
                         ),
                     )
                     .await?;
-                    let result = ToolResult::fail(&error_msg);
+                    let result = EngineResult::fail(&error_msg);
                     let result_event = self
                         .emit(
                             &run_id,
                             &request.session_id,
                             &mut sequence,
-                            EventPayload::ToolResult(ToolResultPayload {
-                                tool_call_id: call.id.clone(),
+                            EventPayload::EngineCallFinished(EngineCallFinishedPayload {
+                                engine_call_id: call.id.clone(),
                                 result: result.clone(),
                             }),
                         )
@@ -1610,7 +1846,7 @@ impl AgentRuntime {
                         reasoning_content: None,
                         attachments: Vec::new(),
                         tool_calls: Vec::new(),
-                        tool_call_id: Some(call.id.clone()),
+                        engine_call_id: Some(call.id.clone()),
                     };
                     messages.push(tool_message.clone());
                     self.sessions
@@ -1633,8 +1869,8 @@ impl AgentRuntime {
                             &run_id,
                             &request.session_id,
                             &mut sequence,
-                            EventPayload::ToolCallStart(ToolCallStartPayload {
-                                tool_call: call.clone(),
+                            EventPayload::EngineCallStarted(EngineCallStartedPayload {
+                                engine_call: call.clone(),
                             }),
                         )
                         .await?;
@@ -1650,14 +1886,14 @@ impl AgentRuntime {
                         ),
                     )
                     .await?;
-                    let result = ToolResult::fail(&error_msg);
+                    let result = EngineResult::fail(&error_msg);
                     let result_event = self
                         .emit(
                             &run_id,
                             &request.session_id,
                             &mut sequence,
-                            EventPayload::ToolResult(ToolResultPayload {
-                                tool_call_id: call.id.clone(),
+                            EventPayload::EngineCallFinished(EngineCallFinishedPayload {
+                                engine_call_id: call.id.clone(),
                                 result: result.clone(),
                             }),
                         )
@@ -1686,7 +1922,7 @@ impl AgentRuntime {
                         reasoning_content: None,
                         attachments: Vec::new(),
                         tool_calls: Vec::new(),
-                        tool_call_id: Some(call.id.clone()),
+                        engine_call_id: Some(call.id.clone()),
                     };
                     messages.push(tool_message.clone());
                     self.sessions
@@ -1714,8 +1950,8 @@ impl AgentRuntime {
                             &run_id,
                             &request.session_id,
                             &mut sequence,
-                            EventPayload::ToolCallStart(ToolCallStartPayload {
-                                tool_call: call.clone(),
+                            EventPayload::EngineCallStarted(EngineCallStartedPayload {
+                                engine_call: call.clone(),
                             }),
                         )
                         .await?;
@@ -1731,14 +1967,14 @@ impl AgentRuntime {
                         ),
                     )
                     .await?;
-                    let result = ToolResult::fail(&error_msg);
+                    let result = EngineResult::fail(&error_msg);
                     let result_event = self
                         .emit(
                             &run_id,
                             &request.session_id,
                             &mut sequence,
-                            EventPayload::ToolResult(ToolResultPayload {
-                                tool_call_id: call.id.clone(),
+                            EventPayload::EngineCallFinished(EngineCallFinishedPayload {
+                                engine_call_id: call.id.clone(),
                                 result: result.clone(),
                             }),
                         )
@@ -1767,7 +2003,7 @@ impl AgentRuntime {
                         reasoning_content: None,
                         attachments: Vec::new(),
                         tool_calls: Vec::new(),
-                        tool_call_id: Some(call.id.clone()),
+                        engine_call_id: Some(call.id.clone()),
                     };
                     messages.push(tool_message.clone());
                     self.sessions
@@ -1796,8 +2032,8 @@ impl AgentRuntime {
                         &run_id,
                         &request.session_id,
                         &mut sequence,
-                        EventPayload::ToolCallStart(ToolCallStartPayload {
-                            tool_call: call.clone(),
+                        EventPayload::EngineCallStarted(EngineCallStartedPayload {
+                            engine_call: call.clone(),
                         }),
                     )
                     .await?;
@@ -1990,7 +2226,7 @@ impl AgentRuntime {
                     })
                     .await?
                 };
-                if cancellation.is_cancelled() && !result.success {
+                if cancellation.is_cancelled() && result.is_failure() {
                     if let Some(state) = code_step_state.as_ref() {
                         self.create_runtime_checkpoint(RuntimeCheckpointRequest {
                             run_id: &run_id,
@@ -2012,8 +2248,8 @@ impl AgentRuntime {
                         &run_id,
                         &request.session_id,
                         &mut sequence,
-                        EventPayload::ToolResult(ToolResultPayload {
-                            tool_call_id: call.id.clone(),
+                        EventPayload::EngineCallFinished(EngineCallFinishedPayload {
+                            engine_call_id: call.id.clone(),
                             result: result.clone(),
                         }),
                     )
@@ -2024,7 +2260,7 @@ impl AgentRuntime {
                     &mut sequence,
                     tool_activity_payload(
                         &call,
-                        if result.success {
+                        if result.is_success() {
                             RunActivityStatus::Succeeded
                         } else {
                             RunActivityStatus::Failed
@@ -2041,7 +2277,7 @@ impl AgentRuntime {
                         state.record_tool_result(stage, &call.name, tool_definition, &result);
                         self.advance_code_step_state_after_tool(state, &call, &result)?;
                     }
-                    let (label, trigger, description) = if !result.file_changes.is_empty() {
+                    let (label, trigger, description) = if !result.file_changes().is_empty() {
                         (
                             "mutation committed",
                             "post_mutation",
@@ -2081,18 +2317,6 @@ impl AgentRuntime {
                     )
                     .await?;
                 }
-                for change in &result.file_changes {
-                    self.emit(
-                        &run_id,
-                        &request.session_id,
-                        &mut sequence,
-                        EventPayload::FileChange(FileChangePayload {
-                            change: change.clone(),
-                        }),
-                    )
-                    .await?;
-                }
-
                 // Record tool call in history for pattern detection
                 let call_permission_level = exposed_tools
                     .iter()
@@ -2102,7 +2326,7 @@ impl AgentRuntime {
                 tool_call_history.record(
                     call.name.clone(),
                     call.arguments.clone(),
-                    result.success,
+                    result.is_success(),
                     call_permission_level.clone(),
                 );
                 completion_evidence.record_tool_result(&call, &exposed_tools, &result);
@@ -2165,11 +2389,11 @@ impl AgentRuntime {
                     .unwrap_or_else(|| call.id.as_str().to_owned());
                 let tool_message = Message {
                     role: MessageRole::Tool,
-                    content: Some(tool_message_content(&result)),
+                    content: Some(engine_result_for_model(&result)),
                     reasoning_content: None,
                     attachments: Vec::new(),
                     tool_calls: Vec::new(),
-                    tool_call_id: Some(ToolCallId::from(correlation_id.clone())),
+                    engine_call_id: Some(ToolCallId::from(correlation_id.clone())),
                 };
                 messages.push(tool_message.clone());
                 self.sessions
@@ -2267,9 +2491,11 @@ impl AgentRuntime {
 
     async fn compile_runtime_intent(
         &self,
+        run_id: &RunId,
+        session_id: &SessionId,
         user_request: &str,
         baseline: &crate::TaskCompilation,
-        tools: &[ToolDefinition],
+        tools: &[EngineActionDefinition],
         cancellation: CancellationToken,
     ) -> IntentCompilationOutcome {
         let input = IntentCompilerInput {
@@ -2279,9 +2505,18 @@ impl AgentRuntime {
             dynamic_policy: &self.config.dynamic_tool_policy,
         };
         if should_use_intent_compiler(&input) {
-            let model_outcome =
-                crate::compile_intent_with_model(self.model.clone(), input.clone(), cancellation)
-                    .await;
+            let model_outcome = crate::compile_intent_with_model(
+                self.model.clone(),
+                ModelCallContext::new(
+                    session_id.clone(),
+                    run_id.clone(),
+                    "opend-core::intent_compiler",
+                    ModelCallPurpose::IntentCompile,
+                ),
+                input.clone(),
+                cancellation,
+            )
+            .await;
             if model_outcome.intent.is_some() {
                 return model_outcome;
             }
@@ -2307,13 +2542,50 @@ impl AgentRuntime {
                 fallback_reason: decision.reasons.into_iter().next(),
             };
         }
-        crate::compile_intent_with_model(self.model.clone(), input, cancellation).await
+        crate::compile_intent_with_model(
+            self.model.clone(),
+            ModelCallContext::new(
+                session_id.clone(),
+                run_id.clone(),
+                "opend-core::intent_compiler",
+                ModelCallPurpose::IntentCompile,
+            ),
+            input,
+            cancellation,
+        )
+        .await
+    }
+
+    fn orchestration_runtime_config(&self) -> OrchestrationRuntimeConfig {
+        let runtime_mode = match self.config.capability_runtime.runtime_mode {
+            crate::CapabilityRuntimeMode::Off => OrchestrationRuntimeMode::Off,
+            crate::CapabilityRuntimeMode::Observe => OrchestrationRuntimeMode::Observe,
+            crate::CapabilityRuntimeMode::Assist => OrchestrationRuntimeMode::Assist,
+            crate::CapabilityRuntimeMode::Orchestrate => OrchestrationRuntimeMode::Orchestrate,
+        };
+        let max_workers_per_run =
+            if self.config.capability_runtime.max_generated_agents_per_run == 0 {
+                opend_orchestration_engine::DEFAULT_MAX_WORKERS_PER_RUN
+            } else {
+                self.config.capability_runtime.max_generated_agents_per_run
+            };
+        OrchestrationRuntimeConfig {
+            enabled: self.config.capability_runtime.enabled,
+            runtime_mode,
+            budgets: opend_orchestration_engine::OrchestrationBudgets {
+                max_workers_per_run,
+                max_parallel_read_workers:
+                    opend_orchestration_engine::DEFAULT_MAX_PARALLEL_READ_WORKERS,
+                max_worker_iterations: opend_orchestration_engine::DEFAULT_MAX_WORKER_ITERATIONS,
+                max_retries_per_worker: opend_orchestration_engine::DEFAULT_MAX_RETRIES_PER_WORKER,
+            },
+        }
     }
 
     async fn run_extend_web_research(
         &self,
         input: ExtendWebResearchInput<'_>,
-    ) -> CoreResult<Option<ToolResult>> {
+    ) -> CoreResult<Option<EngineResult>> {
         let ExtendWebResearchInput {
             run_id,
             session_id,
@@ -2328,7 +2600,7 @@ impl AgentRuntime {
             .find(|tool| tool.name == "web_research")
             .or_else(|| tools.iter().find(|tool| tool.name == "web_search"))
         else {
-            return Ok(Some(ToolResult::fail(
+            return Ok(Some(EngineResult::fail(
                 "needs_web_research=true but no web_research or web_search tool is registered",
             )));
         };
@@ -2345,7 +2617,7 @@ impl AgentRuntime {
                 "top_k": 5
             })
         };
-        let call = ToolCall {
+        let call = EngineCall {
             id: ToolCallId::new(),
             name: tool.name.clone(),
             arguments,
@@ -2355,8 +2627,8 @@ impl AgentRuntime {
                 run_id,
                 session_id,
                 sequence,
-                EventPayload::ToolCallStart(ToolCallStartPayload {
-                    tool_call: call.clone(),
+                EventPayload::EngineCallStarted(EngineCallStartedPayload {
+                    engine_call: call.clone(),
                 }),
             )
             .await?;
@@ -2376,7 +2648,7 @@ impl AgentRuntime {
         let result = self
             .tools
             .execute_cancellable(
-                ToolContext {
+                EngineContext {
                     session_id: session_id.clone(),
                     project_root: project_root.to_owned(),
                 },
@@ -2384,7 +2656,7 @@ impl AgentRuntime {
                 cancellation.clone(),
             )
             .await;
-        if cancellation.is_cancelled() && !result.success {
+        if cancellation.is_cancelled() && result.is_failure() {
             return Ok(Some(result));
         }
         let result_event = self
@@ -2392,8 +2664,8 @@ impl AgentRuntime {
                 run_id,
                 session_id,
                 sequence,
-                EventPayload::ToolResult(ToolResultPayload {
-                    tool_call_id: call.id.clone(),
+                EventPayload::EngineCallFinished(EngineCallFinishedPayload {
+                    engine_call_id: call.id.clone(),
                     result: result.clone(),
                 }),
             )
@@ -2404,7 +2676,7 @@ impl AgentRuntime {
             sequence,
             tool_activity_payload(
                 &call,
-                if result.success {
+                if result.is_success() {
                     RunActivityStatus::Succeeded
                 } else {
                     RunActivityStatus::Failed
@@ -2417,11 +2689,11 @@ impl AgentRuntime {
 
         let tool_message = Message {
             role: MessageRole::Tool,
-            content: Some(tool_message_content(&result)),
+            content: Some(engine_result_for_model(&result)),
             reasoning_content: None,
             attachments: Vec::new(),
             tool_calls: Vec::new(),
-            tool_call_id: Some(call.id.clone()),
+            engine_call_id: Some(call.id.clone()),
         };
         self.sessions
             .append_message(
@@ -2433,6 +2705,1287 @@ impl AgentRuntime {
         Ok(Some(result))
     }
 
+    async fn run_orchestration_graph(
+        &self,
+        input: OrchestrationRunInput<'_>,
+    ) -> CoreResult<RunOutcome> {
+        let engine = OrchestrationEngine::new();
+        let runtime_config = self.orchestration_runtime_config();
+        let plan = engine.plan(OrchestrationInput {
+            user_request: input.user_request,
+            task: input.task,
+            runtime_decision: input.runtime_decision,
+            tools: input.tools,
+            engine_descriptors: input.engine_descriptors,
+            registered_tools: input.registered_tools,
+            dynamic_policy: &self.config.dynamic_tool_policy,
+            runtime_config,
+        });
+        let validation = engine.validate(&plan, input.tools);
+        let mut state = engine.initial_state(&plan, input.run_id.as_str().to_owned());
+        let sequencer = RunEventSequencer::new(*input.sequence);
+
+        self.emit_orchestration_activity(OrchestrationActivityRequest {
+            run_id: input.run_id,
+            session_id: input.session_id,
+            sequencer: &sequencer,
+            activity_id: "orchestration:plan",
+            status: RunActivityStatus::Running,
+            title: "Orchestration plan created",
+            detail: Some(plan.reasons.join(",")),
+            target: None,
+            diagnostics: orchestration_diagnostics(&state, &plan.reasons),
+        })
+        .await?;
+
+        if validation.valid {
+            state
+                .transition(OrchestrationStatus::Validated)
+                .map_err(CoreError::Runtime)?;
+        } else {
+            for error in validation.errors {
+                state.add_blocker(orchestration_blocker(
+                    error.code,
+                    error.message,
+                    error.node_id.unwrap_or_else(|| "validator".to_owned()),
+                ));
+            }
+            state.status = OrchestrationStatus::Blocked;
+            self.create_orchestration_checkpoint(OrchestrationCheckpointRequest {
+                run_id: input.run_id,
+                session_id: input.session_id,
+                sequencer: &sequencer,
+                label: "orchestration blocked",
+                trigger: "orchestration_validation",
+                description: "orchestration plan failed validation",
+                state: &state,
+            })
+            .await?;
+            sequencer.sync_back(input.sequence).await;
+            let content = deterministic_orchestration_answer(input.task, &plan, &state, None);
+            return self
+                .finish_orchestration_run(input, state, "orchestration_blocked", content)
+                .await;
+        }
+
+        state
+            .transition(OrchestrationStatus::Running)
+            .map_err(CoreError::Runtime)?;
+        self.create_orchestration_checkpoint(OrchestrationCheckpointRequest {
+            run_id: input.run_id,
+            session_id: input.session_id,
+            sequencer: &sequencer,
+            label: "orchestration entered",
+            trigger: "auto",
+            description: "entered controlled multi-worker orchestration",
+            state: &state,
+        })
+        .await?;
+
+        let mut synthesis_text = None;
+        for wave in &plan.schedules {
+            if input.cancellation.is_cancelled() {
+                state.status = OrchestrationStatus::Cancelled;
+                state.add_blocker(orchestration_blocker(
+                    OrchestrationBlockerCode::Cancelled,
+                    "orchestration cancelled",
+                    format!("wave-{}", wave.id),
+                ));
+                self.create_orchestration_checkpoint(OrchestrationCheckpointRequest {
+                    run_id: input.run_id,
+                    session_id: input.session_id,
+                    sequencer: &sequencer,
+                    label: "orchestration cancelled",
+                    trigger: "cancelled",
+                    description: "cancelled during orchestration",
+                    state: &state,
+                })
+                .await?;
+                sequencer.sync_back(input.sequence).await;
+                return self
+                    .cancelled(input.run_id, input.session_id, input.sequence)
+                    .await;
+            }
+
+            match wave.parallelism {
+                ScheduleParallelism::ParallelRead => {
+                    let futures = wave
+                        .node_ids
+                        .iter()
+                        .filter_map(|node_id| find_node(&plan, node_id))
+                        .map(|node| {
+                            self.run_orchestration_node(&input, &plan, &state, node, &sequencer)
+                        })
+                        .collect::<Vec<_>>();
+                    let results = join_all(futures).await;
+                    for result in results {
+                        let execution = result?;
+                        if let Some(text) = execution.final_text.clone() {
+                            synthesis_text = Some(text);
+                        }
+                        apply_worker_execution(&mut state, execution);
+                    }
+                }
+                ScheduleParallelism::Serial => {
+                    for node_id in &wave.node_ids {
+                        let Some(node) = find_node(&plan, node_id) else {
+                            continue;
+                        };
+                        let execution = match node.kind {
+                            TaskNodeKind::ApplyProposals => {
+                                self.apply_orchestration_patch_proposals(
+                                    &input, &mut state, node, &sequencer,
+                                )
+                                .await?
+                            }
+                            TaskNodeKind::Worker | TaskNodeKind::ValidationGate => {
+                                self.run_orchestration_node(&input, &plan, &state, node, &sequencer)
+                                    .await?
+                            }
+                        };
+                        if let Some(text) = execution.final_text.clone() {
+                            synthesis_text = Some(text);
+                        }
+                        apply_worker_execution(&mut state, execution);
+                        if !state.blockers.is_empty() {
+                            break;
+                        }
+                    }
+                }
+            }
+            if orchestration_has_cancelled(&state) {
+                state.status = OrchestrationStatus::Cancelled;
+                self.create_orchestration_checkpoint(OrchestrationCheckpointRequest {
+                    run_id: input.run_id,
+                    session_id: input.session_id,
+                    sequencer: &sequencer,
+                    label: "orchestration cancelled",
+                    trigger: "cancelled",
+                    description: "cancelled during orchestration",
+                    state: &state,
+                })
+                .await?;
+                sequencer.sync_back(input.sequence).await;
+                return self
+                    .cancelled(input.run_id, input.session_id, input.sequence)
+                    .await;
+            }
+            self.create_orchestration_checkpoint(OrchestrationCheckpointRequest {
+                run_id: input.run_id,
+                session_id: input.session_id,
+                sequencer: &sequencer,
+                label: "orchestration progress",
+                trigger: "auto",
+                description: "after orchestration schedule wave",
+                state: &state,
+            })
+            .await?;
+            if !state.blockers.is_empty() {
+                break;
+            }
+        }
+
+        let final_decision = orchestration_final_decision(input.task, &state);
+        state.status = match final_decision.outcome {
+            OrchestrationFinalOutcome::Complete => OrchestrationStatus::Completed,
+            OrchestrationFinalOutcome::Blocked => OrchestrationStatus::Blocked,
+            OrchestrationFinalOutcome::Incomplete => OrchestrationStatus::Failed,
+        };
+        self.create_orchestration_checkpoint(OrchestrationCheckpointRequest {
+            run_id: input.run_id,
+            session_id: input.session_id,
+            sequencer: &sequencer,
+            label: "orchestration completed",
+            trigger: "auto",
+            description: "orchestration reached final guard",
+            state: &state,
+        })
+        .await?;
+        sequencer.sync_back(input.sequence).await;
+
+        let finish_reason = match final_decision.outcome {
+            OrchestrationFinalOutcome::Complete => "orchestrated",
+            OrchestrationFinalOutcome::Blocked => "orchestration_blocked",
+            OrchestrationFinalOutcome::Incomplete => "orchestration_incomplete",
+        };
+        let content = deterministic_orchestration_answer(
+            input.task,
+            &plan,
+            &state,
+            synthesis_text.as_deref(),
+        );
+        self.finish_orchestration_run(input, state, finish_reason, content)
+            .await
+    }
+
+    async fn run_orchestration_node(
+        &self,
+        input: &OrchestrationRunInput<'_>,
+        plan: &OrchestrationPlan,
+        state: &OrchestrationState,
+        node: &TaskNode,
+        sequencer: &RunEventSequencer,
+    ) -> CoreResult<WorkerExecution> {
+        let Some(worker) = node
+            .worker_id
+            .as_deref()
+            .and_then(|worker_id| plan.workers.iter().find(|worker| worker.id == worker_id))
+        else {
+            let blocker = orchestration_blocker(
+                OrchestrationBlockerCode::InvalidPlan,
+                format!("node '{}' has no worker", node.id),
+                node.id.clone(),
+            );
+            return Ok(blocked_worker_execution(node, None, blocker));
+        };
+
+        if worker.kind == WorkerKind::ValidationGate {
+            return Ok(self.run_orchestration_validation_gate(node, worker, state));
+        }
+
+        let activity_id = format!("orchestration:worker:{}", worker.id);
+        self.emit_orchestration_activity(OrchestrationActivityRequest {
+            run_id: input.run_id,
+            session_id: input.session_id,
+            sequencer,
+            activity_id: &activity_id,
+            status: RunActivityStatus::Running,
+            title: &worker.title,
+            detail: Some(worker.goal.clone()),
+            target: Some(worker.id.clone()),
+            diagnostics: orchestration_diagnostics(state, std::slice::from_ref(&worker.goal)),
+        })
+        .await?;
+
+        let ctx = WorkerRunContext {
+            run_id: input.run_id,
+            session_id: input.session_id,
+            project_root: input.project_root,
+            user_request: input.user_request,
+            task: input.task,
+            plan,
+            tools: input.tools,
+            worker,
+            model_name: input.model_name,
+            sequencer,
+            cancellation: input.cancellation.clone(),
+        };
+        let execution = self.run_orchestration_worker_loop(ctx, state, node).await?;
+        let status = if execution.worker_result.status == WorkerResultStatus::Success {
+            RunActivityStatus::Succeeded
+        } else {
+            RunActivityStatus::Blocked
+        };
+        self.emit_orchestration_activity(OrchestrationActivityRequest {
+            run_id: input.run_id,
+            session_id: input.session_id,
+            sequencer,
+            activity_id: &activity_id,
+            status,
+            title: &worker.title,
+            detail: Some(execution.worker_result.summary.clone()),
+            target: Some(worker.id.clone()),
+            diagnostics: orchestration_diagnostics(state, &execution.worker_result.evidence_refs),
+        })
+        .await?;
+        Ok(execution)
+    }
+
+    async fn run_orchestration_worker_loop(
+        &self,
+        ctx: WorkerRunContext<'_>,
+        state: &OrchestrationState,
+        node: &TaskNode,
+    ) -> CoreResult<WorkerExecution> {
+        let allowed_tools = worker_allowed_tool_definitions(ctx.worker, ctx.tools);
+        let mut messages = vec![
+            Message {
+                role: MessageRole::System,
+                content: Some(SYSTEM_PROMPT.to_owned()),
+                reasoning_content: None,
+                attachments: Vec::new(),
+                tool_calls: Vec::new(),
+                engine_call_id: None,
+            },
+            Message {
+                role: MessageRole::System,
+                content: Some(orchestration_worker_prompt(
+                    ctx.worker, ctx.task, ctx.plan, state,
+                )),
+                reasoning_content: None,
+                attachments: Vec::new(),
+                tool_calls: Vec::new(),
+                engine_call_id: None,
+            },
+            Message {
+                role: MessageRole::User,
+                content: Some(ctx.user_request.to_owned()),
+                reasoning_content: None,
+                attachments: Vec::new(),
+                tool_calls: Vec::new(),
+                engine_call_id: None,
+            },
+        ];
+        let mut worker_results = Vec::new();
+        let mut evidence = Vec::new();
+        let mut blockers = Vec::new();
+        let mut patch_proposals = Vec::new();
+        let mut attempts = 0u32;
+        let mut forbidden_failures = 0u32;
+        let mut final_text = None;
+
+        while attempts <= ctx.worker.retry_budget {
+            attempts += 1;
+            for iteration in 0..ctx.worker.max_iterations {
+                if ctx.cancellation.is_cancelled() {
+                    let blocker = orchestration_blocker(
+                        OrchestrationBlockerCode::Cancelled,
+                        "worker cancelled",
+                        ctx.worker.id.clone(),
+                    );
+                    return Ok(blocked_worker_execution(node, Some(ctx.worker), blocker));
+                }
+
+                let request = ModelRequest {
+                    messages: messages.clone(),
+                    tools: allowed_tools.clone(),
+                    temperature: self.config.temperature,
+                    max_tokens: self.config.max_tokens,
+                    tool_choice: ToolChoice::Auto,
+                };
+                let mut stream = match self
+                    .model
+                    .stream_model(
+                        ModelCallContext::new(
+                            ctx.session_id.clone(),
+                            ctx.run_id.clone(),
+                            format!("opend-core::orchestration_worker:{}", ctx.worker.id),
+                            ModelCallPurpose::Evaluation,
+                        ),
+                        request,
+                        ctx.cancellation.clone(),
+                    )
+                    .await
+                {
+                    Ok(stream) => stream,
+                    Err(ModelError::Cancelled) => {
+                        let blocker = orchestration_blocker(
+                            OrchestrationBlockerCode::Cancelled,
+                            "worker model request was cancelled",
+                            ctx.worker.id.clone(),
+                        );
+                        return Ok(blocked_worker_execution(node, Some(ctx.worker), blocker));
+                    }
+                    Err(error) if error.is_transient() && attempts <= ctx.worker.retry_budget => {
+                        continue;
+                    }
+                    Err(error) => {
+                        let blocker = orchestration_blocker(
+                            OrchestrationBlockerCode::ModelError,
+                            error.to_string(),
+                            ctx.worker.id.clone(),
+                        );
+                        return Ok(blocked_worker_execution(node, Some(ctx.worker), blocker));
+                    }
+                };
+
+                let mut completion = None;
+                let mut round_text = String::new();
+                let mut round_usage = None;
+                while let Some(event) = stream.next().await {
+                    match event {
+                        Ok(ModelEvent::TextDelta(text)) => round_text.push_str(&text),
+                        Ok(ModelEvent::Usage(usage)) => {
+                            round_usage = Some(usage);
+                        }
+                        Ok(ModelEvent::Done(done)) => {
+                            completion = Some(done);
+                            break;
+                        }
+                        Ok(ModelEvent::ToolCallDelta(_)) | Ok(ModelEvent::ToolCallCompleted(_)) => {
+                        }
+                        Err(ModelError::Cancelled) => {
+                            let blocker = orchestration_blocker(
+                                OrchestrationBlockerCode::Cancelled,
+                                "worker model stream was cancelled",
+                                ctx.worker.id.clone(),
+                            );
+                            return Ok(blocked_worker_execution(node, Some(ctx.worker), blocker));
+                        }
+                        Err(error)
+                            if error.is_transient() && attempts <= ctx.worker.retry_budget =>
+                        {
+                            continue;
+                        }
+                        Err(error) => {
+                            let blocker = orchestration_blocker(
+                                OrchestrationBlockerCode::ModelError,
+                                error.to_string(),
+                                ctx.worker.id.clone(),
+                            );
+                            return Ok(blocked_worker_execution(node, Some(ctx.worker), blocker));
+                        }
+                    }
+                }
+
+                let Some(completion) = completion else {
+                    let blocker = orchestration_blocker(
+                        OrchestrationBlockerCode::ModelError,
+                        "worker model stream ended without completion",
+                        ctx.worker.id.clone(),
+                    );
+                    return Ok(blocked_worker_execution(node, Some(ctx.worker), blocker));
+                };
+                if let Some(usage) = completion.usage.clone().or(round_usage) {
+                    self.record_orchestration_usage(
+                        ctx.run_id,
+                        ctx.session_id,
+                        ctx.model_name,
+                        ctx.sequencer,
+                        usage,
+                    )
+                    .await?;
+                }
+
+                let tool_calls = completion
+                    .tool_calls_as_calls()
+                    .map_err(|error| CoreError::Model(error.to_string()))?;
+                let call_id_lookup: std::collections::HashMap<_, _> = completion
+                    .message
+                    .tool_calls
+                    .iter()
+                    .map(|info| (info.id.clone(), info.call_id.clone()))
+                    .collect();
+
+                if tool_calls.is_empty() {
+                    let text = completion
+                        .message
+                        .content
+                        .as_deref()
+                        .filter(|content| !content.trim().is_empty())
+                        .unwrap_or(round_text.as_str());
+                    let guarded = guard_final_answer(text);
+                    final_text = Some(guarded.answer.clone());
+                    let kind = orchestration_evidence_kind(ctx.worker.kind);
+                    let evidence_id =
+                        format!("orch-evidence-{}-{}", ctx.worker.id, evidence.len() + 1);
+                    evidence.push(orchestration_evidence_record(
+                        evidence_id.clone(),
+                        kind,
+                        ctx.worker.id.clone(),
+                        json!({
+                            "summary": guarded.answer,
+                            "iteration": iteration,
+                        }),
+                    ));
+                    if ctx.worker.kind == WorkerKind::PatchProposalWorker
+                        && patch_proposals.is_empty()
+                    {
+                        blockers.push(orchestration_blocker(
+                            OrchestrationBlockerCode::InsufficientEvidence,
+                            "patch proposal worker completed without preview_mutation evidence",
+                            ctx.worker.id.clone(),
+                        ));
+                    }
+                    worker_results.push(WorkerResult {
+                        worker_id: ctx.worker.id.clone(),
+                        kind: ctx.worker.kind,
+                        status: if blockers.is_empty() {
+                            WorkerResultStatus::Success
+                        } else {
+                            WorkerResultStatus::Blocked
+                        },
+                        summary: final_text.clone().unwrap_or_default(),
+                        tool_results: Vec::new(),
+                        evidence_refs: vec![evidence_id],
+                        attempts,
+                    });
+                    return Ok(worker_execution_from_parts(
+                        node,
+                        ctx.worker,
+                        worker_results,
+                        evidence,
+                        blockers,
+                        patch_proposals,
+                        final_text,
+                    ));
+                }
+
+                messages.push(completion.message.clone());
+                let allowed_tool_names = allowed_tools
+                    .iter()
+                    .map(|tool| tool.name.as_str())
+                    .collect::<BTreeSet<_>>();
+                let mut tool_values = Vec::new();
+                let mut evidence_refs = Vec::new();
+                for call in tool_calls {
+                    if !allowed_tool_names.contains(call.name.as_str()) {
+                        forbidden_failures += 1;
+                        let error_msg = format!(
+                            "worker '{}' attempted forbidden tool '{}'",
+                            ctx.worker.id, call.name
+                        );
+                        let result = EngineResult::fail(&error_msg);
+                        messages.push(Message {
+                            role: MessageRole::Tool,
+                            content: Some(engine_result_for_model(&result)),
+                            reasoning_content: None,
+                            attachments: Vec::new(),
+                            tool_calls: Vec::new(),
+                            engine_call_id: Some(call.id.clone()),
+                        });
+                        if forbidden_failures > ctx.worker.retry_budget {
+                            let blocker = orchestration_blocker(
+                                OrchestrationBlockerCode::ForbiddenTool,
+                                error_msg,
+                                ctx.worker.id.clone(),
+                            );
+                            return Ok(blocked_worker_execution(node, Some(ctx.worker), blocker));
+                        }
+                        continue;
+                    }
+
+                    let result = match self
+                        .execute_orchestration_tool_call(OrchestrationToolExecutionRequest {
+                            run_id: ctx.run_id,
+                            session_id: ctx.session_id,
+                            project_root: ctx.project_root,
+                            sequencer: ctx.sequencer,
+                            call: &call,
+                            allowed_tools: &allowed_tools,
+                            cancellation: ctx.cancellation.clone(),
+                        })
+                        .await?
+                    {
+                        Ok(result) => result,
+                        Err(blocker) => {
+                            return Ok(blocked_worker_execution(node, Some(ctx.worker), blocker));
+                        }
+                    };
+                    let result_value = serde_json::to_value(&result).unwrap_or(Value::Null);
+                    tool_values.push(result_value.clone());
+                    let evidence_id =
+                        format!("orch-evidence-{}-{}", ctx.worker.id, evidence.len() + 1);
+                    let kind = if ctx.worker.kind == WorkerKind::PatchProposalWorker
+                        && call.name == "preview_mutation"
+                        && result.is_success()
+                    {
+                        OrchestrationEvidenceKind::PatchPreview
+                    } else {
+                        orchestration_evidence_kind(ctx.worker.kind)
+                    };
+                    evidence.push(orchestration_evidence_record(
+                        evidence_id.clone(),
+                        kind,
+                        ctx.worker.id.clone(),
+                        json!({
+                            "tool": call.name,
+                            "success": result.is_success(),
+                            "result": result_value,
+                        }),
+                    ));
+                    evidence_refs.push(evidence_id);
+                    if ctx.worker.kind == WorkerKind::PatchProposalWorker
+                        && call.name == "preview_mutation"
+                        && result.is_success()
+                    {
+                        patch_proposals.push(patch_proposal_from_preview(
+                            &ctx.worker.id,
+                            call.id.as_str(),
+                            call.arguments.clone(),
+                            result.data.clone(),
+                        ));
+                    }
+                    if result.is_failure() {
+                        blockers.push(orchestration_blocker(
+                            OrchestrationBlockerCode::ToolError,
+                            result
+                                .error_message()
+                                .map(ToOwned::to_owned)
+                                .unwrap_or_else(|| format!("tool '{}' failed", call.name)),
+                            ctx.worker.id.clone(),
+                        ));
+                    }
+                    let correlation_id = call_id_lookup
+                        .get(&call.id)
+                        .cloned()
+                        .flatten()
+                        .unwrap_or_else(|| call.id.as_str().to_owned());
+                    messages.push(Message {
+                        role: MessageRole::Tool,
+                        content: Some(engine_result_for_model(&result)),
+                        reasoning_content: None,
+                        attachments: Vec::new(),
+                        tool_calls: Vec::new(),
+                        engine_call_id: Some(ToolCallId::from(correlation_id)),
+                    });
+                }
+
+                if !blockers.is_empty() {
+                    return Ok(worker_execution_from_parts(
+                        node,
+                        ctx.worker,
+                        vec![WorkerResult {
+                            worker_id: ctx.worker.id.clone(),
+                            kind: ctx.worker.kind,
+                            status: WorkerResultStatus::Blocked,
+                            summary: blockers
+                                .iter()
+                                .map(|blocker| blocker.message.clone())
+                                .collect::<Vec<_>>()
+                                .join("; "),
+                            tool_results: tool_values,
+                            evidence_refs,
+                            attempts,
+                        }],
+                        evidence,
+                        blockers,
+                        patch_proposals,
+                        final_text,
+                    ));
+                }
+            }
+        }
+
+        let blocker = orchestration_blocker(
+            OrchestrationBlockerCode::BudgetExceeded,
+            format!(
+                "worker '{}' exceeded iteration budget {}",
+                ctx.worker.id, ctx.worker.max_iterations
+            ),
+            ctx.worker.id.clone(),
+        );
+        Ok(blocked_worker_execution(node, Some(ctx.worker), blocker))
+    }
+
+    fn run_orchestration_validation_gate(
+        &self,
+        node: &TaskNode,
+        worker: &WorkerSpec,
+        state: &OrchestrationState,
+    ) -> WorkerExecution {
+        if let Some(blocker) = state.blockers.first().cloned() {
+            return blocked_worker_execution(node, Some(worker), blocker);
+        }
+        let evidence_id = format!("orch-evidence-{}-validation", worker.id);
+        let evidence = orchestration_evidence_record(
+            evidence_id.clone(),
+            OrchestrationEvidenceKind::Verification,
+            worker.id.clone(),
+            json!({
+                "worker_results": state.worker_results.len(),
+                "patch_proposals": state.patch_proposals.len(),
+                "blockers": state.blockers.len(),
+            }),
+        );
+        WorkerExecution {
+            worker_result: WorkerResult {
+                worker_id: worker.id.clone(),
+                kind: worker.kind,
+                status: WorkerResultStatus::Success,
+                summary: "orchestration evidence passed validation gate".to_owned(),
+                tool_results: Vec::new(),
+                evidence_refs: vec![evidence_id.clone()],
+                attempts: 1,
+            },
+            node_result: NodeExecutionResult {
+                node_id: node.id.clone(),
+                status: NodeExecutionStatus::Success,
+                output: json!({"validation": "passed"}),
+                evidence_refs: vec![evidence_id],
+                blocker: None,
+            },
+            evidence: vec![evidence],
+            blockers: Vec::new(),
+            patch_proposals: Vec::new(),
+            final_text: None,
+        }
+    }
+
+    async fn apply_orchestration_patch_proposals(
+        &self,
+        input: &OrchestrationRunInput<'_>,
+        state: &mut OrchestrationState,
+        node: &TaskNode,
+        sequencer: &RunEventSequencer,
+    ) -> CoreResult<WorkerExecution> {
+        let Some(apply_tool) = input
+            .tools
+            .iter()
+            .find(|tool| tool.name == "apply_mutation")
+        else {
+            let blocker = orchestration_blocker(
+                OrchestrationBlockerCode::UnknownTool,
+                "apply_mutation is required to apply orchestration patch proposals",
+                node.id.clone(),
+            );
+            return Ok(blocked_worker_execution(node, None, blocker));
+        };
+        let allowed_tools = vec![apply_tool.clone()];
+        let mut evidence = Vec::new();
+        let mut blockers = Vec::new();
+        let mut tool_results = Vec::new();
+        let mut evidence_refs = Vec::new();
+        let proposal_indices = state
+            .patch_proposals
+            .iter()
+            .enumerate()
+            .filter_map(|(index, proposal)| {
+                (proposal.status == PatchProposalStatus::Proposed).then_some(index)
+            })
+            .collect::<Vec<_>>();
+
+        if proposal_indices.is_empty() {
+            let blocker = orchestration_blocker(
+                OrchestrationBlockerCode::InsufficientEvidence,
+                "no patch proposals were available to apply",
+                node.id.clone(),
+            );
+            return Ok(blocked_worker_execution(node, None, blocker));
+        }
+
+        for index in proposal_indices {
+            let arguments = state.patch_proposals[index].arguments.clone();
+            let call = EngineCall {
+                id: ToolCallId::new(),
+                name: "apply_mutation".to_owned(),
+                arguments,
+            };
+            let result = match self
+                .execute_orchestration_tool_call(OrchestrationToolExecutionRequest {
+                    run_id: input.run_id,
+                    session_id: input.session_id,
+                    project_root: input.project_root,
+                    sequencer,
+                    call: &call,
+                    allowed_tools: &allowed_tools,
+                    cancellation: input.cancellation.clone(),
+                })
+                .await?
+            {
+                Ok(result) => result,
+                Err(blocker) => {
+                    blockers.push(blocker);
+                    break;
+                }
+            };
+            let result_value = serde_json::to_value(&result).unwrap_or(Value::Null);
+            tool_results.push(result_value.clone());
+            let evidence_id = format!("orch-evidence-apply-{}", evidence.len() + 1);
+            if result.is_success() {
+                state.patch_proposals[index].status = PatchProposalStatus::Applied;
+                evidence.push(orchestration_evidence_record(
+                    evidence_id.clone(),
+                    OrchestrationEvidenceKind::PatchApplied,
+                    node.id.clone(),
+                    json!({
+                        "proposal_id": state.patch_proposals[index].id,
+                        "result": result_value,
+                    }),
+                ));
+            } else {
+                state.patch_proposals[index].status = PatchProposalStatus::Conflict;
+                evidence.push(orchestration_evidence_record(
+                    evidence_id.clone(),
+                    OrchestrationEvidenceKind::Blocker,
+                    node.id.clone(),
+                    json!({
+                        "proposal_id": state.patch_proposals[index].id,
+                        "result": result_value,
+                    }),
+                ));
+                blockers.push(orchestration_blocker(
+                    OrchestrationBlockerCode::MutationConflict,
+                    result
+                        .error_message()
+                        .map(ToOwned::to_owned)
+                        .unwrap_or_else(|| "patch proposal failed to apply".to_owned()),
+                    node.id.clone(),
+                ));
+            }
+            evidence_refs.push(evidence_id);
+            if !blockers.is_empty() {
+                break;
+            }
+        }
+
+        let status = if blockers.is_empty() {
+            WorkerResultStatus::Success
+        } else {
+            WorkerResultStatus::Blocked
+        };
+        let summary = if blockers.is_empty() {
+            "patch proposals applied through the main runtime".to_owned()
+        } else {
+            blockers
+                .iter()
+                .map(|blocker| blocker.message.clone())
+                .collect::<Vec<_>>()
+                .join("; ")
+        };
+        Ok(WorkerExecution {
+            worker_result: WorkerResult {
+                worker_id: "apply_proposals".to_owned(),
+                kind: WorkerKind::PatchProposalWorker,
+                status,
+                summary: summary.clone(),
+                tool_results,
+                evidence_refs: evidence_refs.clone(),
+                attempts: 1,
+            },
+            node_result: NodeExecutionResult {
+                node_id: node.id.clone(),
+                status: if blockers.is_empty() {
+                    NodeExecutionStatus::Success
+                } else {
+                    NodeExecutionStatus::Blocked
+                },
+                output: json!({"summary": summary}),
+                evidence_refs,
+                blocker: blockers.first().cloned(),
+            },
+            evidence,
+            blockers,
+            patch_proposals: Vec::new(),
+            final_text: None,
+        })
+    }
+
+    async fn execute_orchestration_tool_call(
+        &self,
+        request: OrchestrationToolExecutionRequest<'_>,
+    ) -> CoreResult<Result<EngineResult, OrchestrationBlocker>> {
+        let run_id = request.run_id;
+        let session_id = request.session_id;
+        let project_root = request.project_root;
+        let sequencer = request.sequencer;
+        let call = request.call;
+        let allowed_tools = request.allowed_tools;
+        let cancellation = request.cancellation;
+
+        let start_event = {
+            let mut sequence = sequencer.sequence.lock().await;
+            self.emit(
+                run_id,
+                session_id,
+                &mut sequence,
+                EventPayload::EngineCallStarted(EngineCallStartedPayload {
+                    engine_call: call.clone(),
+                }),
+            )
+            .await?
+        };
+        {
+            let mut sequence = sequencer.sequence.lock().await;
+            self.emit_run_activity(
+                run_id,
+                session_id,
+                &mut sequence,
+                tool_activity_payload(
+                    call,
+                    RunActivityStatus::Running,
+                    None,
+                    vec![start_event.id.clone()],
+                ),
+            )
+            .await?;
+        }
+
+        let permission_request = self.permission_request(call, allowed_tools);
+        let prompt_needed = self.permissions.needs_user_prompt(&permission_request);
+        if prompt_needed {
+            let permission_event = {
+                let mut sequence = sequencer.sequence.lock().await;
+                self.emit(
+                    run_id,
+                    session_id,
+                    &mut sequence,
+                    EventPayload::PermissionRequest(permission_request.clone()),
+                )
+                .await?
+            };
+            let mut sequence = sequencer.sequence.lock().await;
+            self.emit_run_activity(
+                run_id,
+                session_id,
+                &mut sequence,
+                permission_activity_payload(
+                    &permission_request,
+                    RunActivityStatus::Blocked,
+                    vec![permission_event.id.clone()],
+                ),
+            )
+            .await?;
+        }
+
+        let resolution = self
+            .permissions
+            .check_action(
+                permission_request.clone(),
+                permission_request.action.clone(),
+            )
+            .await;
+        let decision = resolution.decision;
+        let record =
+            permission_decision_record(&permission_request, &resolution, run_id, session_id);
+        let permission_resolved_event = {
+            let mut sequence = sequencer.sequence.lock().await;
+            self.emit(
+                run_id,
+                session_id,
+                &mut sequence,
+                EventPayload::PermissionResolved(PermissionResolvedPayload {
+                    request_id: permission_request.id.clone(),
+                    decision,
+                    record: Some(record),
+                }),
+            )
+            .await?
+        };
+        if prompt_needed {
+            let mut sequence = sequencer.sequence.lock().await;
+            self.emit_run_activity(
+                run_id,
+                session_id,
+                &mut sequence,
+                permission_activity_payload(
+                    &permission_request,
+                    if decision == PermissionDecision::Deny {
+                        RunActivityStatus::Failed
+                    } else {
+                        RunActivityStatus::Succeeded
+                    },
+                    vec![permission_resolved_event.id.clone()],
+                ),
+            )
+            .await?;
+        }
+
+        if decision == PermissionDecision::Deny {
+            let reason_text = resolution
+                .reason
+                .unwrap_or_else(|| "no reason provided".to_owned());
+            let message = format!(
+                "permission denied for orchestration tool {}: {reason_text}",
+                call.name
+            );
+            let error_event = {
+                let mut sequence = sequencer.sequence.lock().await;
+                self.emit(
+                    run_id,
+                    session_id,
+                    &mut sequence,
+                    EventPayload::Error(ErrorPayload {
+                        error: message.clone(),
+                        envelope: Some(ErrorEnvelope::new(
+                            ErrorCode::PermissionDenied,
+                            message.clone(),
+                        )),
+                    }),
+                )
+                .await?
+            };
+            let mut sequence = sequencer.sequence.lock().await;
+            self.emit_run_activity(
+                run_id,
+                session_id,
+                &mut sequence,
+                terminal_activity(
+                    run_id,
+                    RunActivityStatus::Blocked,
+                    "Orchestration blocked",
+                    &message,
+                    vec![error_event.id.clone()],
+                ),
+            )
+            .await?;
+            return Ok(Err(orchestration_blocker(
+                OrchestrationBlockerCode::PermissionDenied,
+                message,
+                call.name.clone(),
+            )));
+        }
+
+        if cancellation.is_cancelled() {
+            return Ok(Err(orchestration_blocker(
+                OrchestrationBlockerCode::Cancelled,
+                "orchestration cancelled before tool execution",
+                call.name.clone(),
+            )));
+        }
+
+        let result = {
+            let mut sequence = sequencer.sequence.lock().await;
+            self.execute_tool_call_with_hooks(ToolExecutionRequest {
+                run_id,
+                session_id,
+                project_root,
+                sequence: &mut sequence,
+                call,
+                cancellation,
+            })
+            .await?
+        };
+
+        let result_event = {
+            let mut sequence = sequencer.sequence.lock().await;
+            self.emit(
+                run_id,
+                session_id,
+                &mut sequence,
+                EventPayload::EngineCallFinished(EngineCallFinishedPayload {
+                    engine_call_id: call.id.clone(),
+                    result: result.clone(),
+                }),
+            )
+            .await?
+        };
+        let mut sequence = sequencer.sequence.lock().await;
+        self.emit_run_activity(
+            run_id,
+            session_id,
+            &mut sequence,
+            tool_activity_payload(
+                call,
+                if result.is_success() {
+                    RunActivityStatus::Succeeded
+                } else {
+                    RunActivityStatus::Failed
+                },
+                Some(&result),
+                vec![result_event.id.clone()],
+            ),
+        )
+        .await?;
+        Ok(Ok(result))
+    }
+
+    async fn record_orchestration_usage(
+        &self,
+        run_id: &RunId,
+        session_id: &SessionId,
+        model_name: &str,
+        sequencer: &RunEventSequencer,
+        usage: opend_protocol::TokenUsage,
+    ) -> CoreResult<()> {
+        self.sessions
+            .add_usage(session_id.clone(), usage.clone())
+            .await?;
+        let estimate = self.config.cost_ledger.estimate(model_name, &usage);
+        if estimate.cost_usd > 0.0 {
+            self.sessions
+                .add_cost(session_id.clone(), estimate.cost_usd)
+                .await?;
+        }
+        let mut sequence = sequencer.sequence.lock().await;
+        self.emit(
+            run_id,
+            session_id,
+            &mut sequence,
+            EventPayload::UsageUpdated(UsageUpdatedPayload { usage }),
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn create_orchestration_checkpoint(
+        &self,
+        request: OrchestrationCheckpointRequest<'_>,
+    ) -> CoreResult<Option<RuntimeEvent>> {
+        let run_id = request.run_id;
+        let session_id = request.session_id;
+        let sequencer = request.sequencer;
+        let label = request.label;
+        let trigger = request.trigger;
+        let description = request.description;
+        let state = request.state;
+
+        let runtime_state = json!({
+            "run_id": run_id.as_str(),
+            "orchestration": state,
+        });
+        let checkpoint_id = self
+            .sessions
+            .create_runtime_checkpoint(
+                session_id.clone(),
+                label.to_owned(),
+                trigger.to_owned(),
+                description.to_owned(),
+                runtime_state,
+            )
+            .await?;
+        let Some(checkpoint_id) = checkpoint_id else {
+            return Ok(None);
+        };
+        let event = {
+            let mut sequence = sequencer.sequence.lock().await;
+            self.emit(
+                run_id,
+                session_id,
+                &mut sequence,
+                EventPayload::CheckpointCreated(CheckpointCreatedPayload { checkpoint_id }),
+            )
+            .await?
+        };
+        let mut sequence = sequencer.sequence.lock().await;
+        self.emit_run_activity(
+            run_id,
+            session_id,
+            &mut sequence,
+            RunActivityPayload {
+                activity_id: format!(
+                    "run:{}:orchestration-checkpoint:{}",
+                    run_id.as_str(),
+                    event.sequence
+                ),
+                kind: RunActivityKind::Checkpoint,
+                status: RunActivityStatus::Succeeded,
+                title: "Orchestration checkpoint saved".to_owned(),
+                detail: Some(description.to_owned()),
+                target: Some(label.to_owned()),
+                visibility: RunActivityVisibility::Debug,
+                evidence_event_ids: vec![event.id.clone()],
+                engine_call_id: None,
+                permission_request_id: None,
+                duration_ms: None,
+                diagnostics: Some(orchestration_diagnostics(state, &[trigger.to_owned()])),
+            },
+        )
+        .await?;
+        Ok(Some(event))
+    }
+
+    async fn emit_orchestration_activity(
+        &self,
+        request: OrchestrationActivityRequest<'_>,
+    ) -> CoreResult<RuntimeEvent> {
+        let run_id = request.run_id;
+        let session_id = request.session_id;
+        let sequencer = request.sequencer;
+
+        let mut sequence = sequencer.sequence.lock().await;
+        self.emit_run_activity(
+            run_id,
+            session_id,
+            &mut sequence,
+            RunActivityPayload {
+                activity_id: format!("run:{}:{}", run_id.as_str(), request.activity_id),
+                kind: RunActivityKind::Thinking,
+                status: request.status,
+                title: request.title.to_owned(),
+                detail: request.detail,
+                target: request.target,
+                visibility: RunActivityVisibility::Summary,
+                evidence_event_ids: Vec::new(),
+                engine_call_id: None,
+                permission_request_id: None,
+                duration_ms: None,
+                diagnostics: Some(request.diagnostics),
+            },
+        )
+        .await
+    }
+
+    async fn finish_orchestration_run(
+        &self,
+        input: OrchestrationRunInput<'_>,
+        state: OrchestrationState,
+        finish_reason: &str,
+        content: String,
+    ) -> CoreResult<RunOutcome> {
+        let final_message = Message {
+            role: MessageRole::Assistant,
+            content: Some(content.clone()),
+            reasoning_content: None,
+            attachments: Vec::new(),
+            tool_calls: Vec::new(),
+            engine_call_id: None,
+        };
+        self.emit_buffered_text_delta(input.run_id, input.session_id, input.sequence, &content)
+            .await?;
+        self.run_pre_response_hooks(ResponseHookRequest {
+            run_id: input.run_id,
+            session_id: input.session_id,
+            project_root: input.project_root,
+            sequence: input.sequence,
+            message: &final_message,
+            finish_reason: Some(finish_reason),
+            cancellation: input.cancellation.clone(),
+        })
+        .await?;
+        self.sessions
+            .append_message(
+                input.session_id.clone(),
+                session_message(redacted_message(final_message.clone())),
+            )
+            .await?;
+        let completion = ModelCompletion {
+            message: final_message.clone(),
+            finish_reason: Some(finish_reason.to_owned()),
+            usage: None,
+        };
+        self.emit_completion(input.run_id, input.session_id, input.sequence, &completion)
+            .await?;
+        let mut hook_request = ResponseHookRequest {
+            run_id: input.run_id,
+            session_id: input.session_id,
+            project_root: input.project_root,
+            sequence: input.sequence,
+            message: &final_message,
+            finish_reason: Some(finish_reason),
+            cancellation: input.cancellation,
+        };
+        self.run_response_hooks(HookPhase::PostResponse, &mut hook_request)
+            .await?;
+        let done_event = self
+            .emit(
+                input.run_id,
+                input.session_id,
+                input.sequence,
+                EventPayload::Done(DonePayload {
+                    message: Some(final_message.clone()),
+                    usage: None,
+                    finish_reason: Some(finish_reason.to_owned()),
+                }),
+            )
+            .await?;
+        self.emit_run_activity(
+            input.run_id,
+            input.session_id,
+            input.sequence,
+            RunActivityPayload {
+                activity_id: run_activity_final_id(input.run_id),
+                kind: RunActivityKind::FinalResponse,
+                status: if state.status == OrchestrationStatus::Completed {
+                    RunActivityStatus::Succeeded
+                } else {
+                    RunActivityStatus::Blocked
+                },
+                title: "Orchestrated response ready".to_owned(),
+                detail: Some(finish_reason.to_owned()),
+                target: None,
+                visibility: RunActivityVisibility::Summary,
+                evidence_event_ids: vec![done_event.id.clone()],
+                engine_call_id: None,
+                permission_request_id: None,
+                duration_ms: None,
+                diagnostics: Some(orchestration_diagnostics(
+                    &state,
+                    &[finish_reason.to_owned()],
+                )),
+            },
+        )
+        .await?;
+        Ok(RunOutcome {
+            run_id: input.run_id.clone(),
+            session_id: input.session_id.clone(),
+            message: Some(final_message),
+            finish_reason: Some(finish_reason.to_owned()),
+            cancelled: false,
+            interrupted: false,
+        })
+    }
+
     async fn run_execution_graph_mvp(
         &self,
         input: ExecutionGraphRunInput<'_>,
@@ -2440,6 +3993,9 @@ impl AgentRuntime {
         let needs_web_research = input.intent.is_some_and(|intent| intent.needs_web_research);
         let needs_tool_draft = input.intent.is_some_and(|intent| intent.needs_tool_draft);
         let needs_skill_draft = input.intent.is_some_and(|intent| intent.needs_skill_draft);
+        let graph_runtime_config = ExecutionGraphRuntimeConfig {
+            max_tool_drafts_per_run: self.config.capability_runtime.max_tool_drafts_per_run,
+        };
         let graph = crate::build_execution_graph(ExecutionGraphPlanInput {
             user_request: input.user_request,
             task: input.task,
@@ -2447,7 +4003,7 @@ impl AgentRuntime {
             needs_web_research,
             needs_tool_draft,
             needs_skill_draft,
-            runtime_config: &self.config.capability_runtime,
+            runtime_config: &graph_runtime_config,
         });
         let validation = validate_execution_graph(GraphValidationInput {
             graph: &graph,
@@ -2596,30 +4152,30 @@ impl AgentRuntime {
                             cancellation: input.cancellation.clone(),
                         })
                         .await?
-                        .unwrap_or_else(|| ToolResult::fail("web research did not run"));
+                        .unwrap_or_else(|| EngineResult::fail("web research did not run"));
                     let evidence_id = format!("evidence-{}", state.evidence_pool.len() + 1);
-                    let status = if result.success {
+                    let status = if result.is_success() {
                         NodeResultStatus::Success
                     } else {
                         NodeResultStatus::Blocked
                     };
-                    let error = result.error.clone();
+                    let error = result.error_message().map(ToOwned::to_owned);
                     state.add_evidence(evidence_record(
                         evidence_id.clone(),
-                        if result.success {
+                        if result.is_success() {
                             EvidenceKind::ToolEvidence
                         } else {
                             EvidenceKind::BlockerEvidence
                         },
                         node.id.clone(),
                         json!({
-                            "success": result.success,
-                            "output": result.output,
-                            "error": result.error,
+                            "success": result.is_success(),
+                            "output": result.output_text(),
+                            "error": error,
                         }),
                         EvidenceValidity::Valid,
                     ));
-                    if !result.success {
+                    if result.is_failure() {
                         state.add_blocker(BlockerRecord {
                             code: GraphErrorCode::ToolNotFound,
                             message: error
@@ -2632,12 +4188,12 @@ impl AgentRuntime {
                         node.id.clone(),
                         status,
                         json!({
-                            "success": result.success,
-                            "output": result.output,
-                            "error": result.error,
+                            "success": result.is_success(),
+                            "output": result.output_text(),
+                            "error": error,
                         }),
                         vec![evidence_id],
-                        if result.success {
+                        if result.is_success() {
                             None
                         } else {
                             Some(GraphErrorCode::ToolNotFound)
@@ -2776,7 +4332,7 @@ impl AgentRuntime {
                         false,
                     ));
                 }
-                GraphNodeKind::ToolCall | GraphNodeKind::Replan => {
+                GraphNodeKind::EngineCall | GraphNodeKind::Replan => {
                     state.record_node_result(node_result(
                         node.id.clone(),
                         NodeResultStatus::Skipped,
@@ -2806,7 +4362,11 @@ impl AgentRuntime {
         })
     }
 
-    fn permission_request(&self, call: &ToolCall, tools: &[ToolDefinition]) -> PermissionRequest {
+    fn permission_request(
+        &self,
+        call: &EngineCall,
+        tools: &[EngineActionDefinition],
+    ) -> PermissionRequest {
         let classification =
             classify_tool_call_with_patterns(call, tools, &self.config.denied_command_patterns);
         PermissionRequest {
@@ -2929,7 +4489,7 @@ impl AgentRuntime {
                 target: Some(crate::code_stage_name(state.current_stage).to_owned()),
                 visibility: RunActivityVisibility::Summary,
                 evidence_event_ids: Vec::new(),
-                tool_call_id: None,
+                engine_call_id: None,
                 permission_request_id: None,
                 duration_ms: None,
                 diagnostics: Some(code_step_run_diagnostics(state, &diagnostics_reasons)),
@@ -2984,7 +4544,7 @@ impl AgentRuntime {
                 target: Some(request.label.to_owned()),
                 visibility: RunActivityVisibility::Debug,
                 evidence_event_ids: vec![event.id.clone()],
-                tool_call_id: None,
+                engine_call_id: None,
                 permission_request_id: None,
                 duration_ms: None,
                 diagnostics: request
@@ -2999,7 +4559,7 @@ impl AgentRuntime {
     async fn execute_tool_call_with_hooks(
         &self,
         request: ToolExecutionRequest<'_>,
-    ) -> CoreResult<ToolResult> {
+    ) -> CoreResult<EngineResult> {
         let pre_hook = self
             .run_tool_hooks(ToolHookRequest {
                 run_id: request.run_id,
@@ -3014,14 +4574,14 @@ impl AgentRuntime {
             .await?;
 
         let result = if let Some(pre_hook) = pre_hook.filter(|summary| summary.failed > 0) {
-            ToolResult::fail(format!(
+            EngineResult::fail(format!(
                 "pre_tool_call hook blocked tool '{}': {}",
                 request.call.name, pre_hook.summary
             ))
         } else {
             self.tools
                 .execute_cancellable(
-                    ToolContext {
+                    EngineContext {
                         session_id: request.session_id.clone(),
                         project_root: request.project_root.to_owned(),
                     },
@@ -3108,8 +4668,8 @@ impl AgentRuntime {
         request: ToolHookRequest<'_>,
     ) -> CoreResult<Option<HookRunSummary>> {
         let hooks = match request.phase {
-            HookPhase::PreToolCall => &self.config.hooks.pre_tool_call,
-            HookPhase::PostToolCall => &self.config.hooks.post_tool_call,
+            HookPhase::PreToolCall => &self.config.hooks.pre_engine_call,
+            HookPhase::PostToolCall => &self.config.hooks.post_engine_call,
             HookPhase::PreResponse => &self.config.hooks.pre_response,
             HookPhase::PostResponse => &self.config.hooks.post_response,
         };
@@ -3120,7 +4680,7 @@ impl AgentRuntime {
         let mut summaries = Vec::new();
         let mut failed = 0usize;
         for (index, hook) in hooks.iter().enumerate() {
-            let hook_call = ToolCall {
+            let hook_call = EngineCall {
                 id: ToolCallId::new(),
                 name: "run_command".to_owned(),
                 arguments: json!({
@@ -3136,8 +4696,8 @@ impl AgentRuntime {
                     request.run_id,
                     request.session_id,
                     request.sequence,
-                    EventPayload::ToolCallStart(ToolCallStartPayload {
-                        tool_call: hook_call.clone(),
+                    EventPayload::EngineCallStarted(EngineCallStartedPayload {
+                        engine_call: hook_call.clone(),
                     }),
                 )
                 .await?;
@@ -3163,7 +4723,7 @@ impl AgentRuntime {
                     target: Some(hook.clone()),
                     visibility: RunActivityVisibility::Debug,
                     evidence_event_ids: vec![start_event.id.clone()],
-                    tool_call_id: Some(hook_call.id.clone()),
+                    engine_call_id: Some(hook_call.id.clone()),
                     permission_request_id: None,
                     duration_ms: None,
                     diagnostics: None,
@@ -3173,7 +4733,7 @@ impl AgentRuntime {
             let hook_result = self
                 .tools
                 .execute_cancellable(
-                    ToolContext {
+                    EngineContext {
                         session_id: request.session_id.clone(),
                         project_root: request.project_root.to_owned(),
                     },
@@ -3186,8 +4746,8 @@ impl AgentRuntime {
                     request.run_id,
                     request.session_id,
                     request.sequence,
-                    EventPayload::ToolResult(ToolResultPayload {
-                        tool_call_id: hook_call.id.clone(),
+                    EventPayload::EngineCallFinished(EngineCallFinishedPayload {
+                        engine_call_id: hook_call.id.clone(),
                         result: hook_result.clone(),
                     }),
                 )
@@ -3203,14 +4763,14 @@ impl AgentRuntime {
                         phase = hook_phase_name(request.phase)
                     ),
                     kind: RunActivityKind::Command,
-                    status: if hook_result.success {
+                    status: if hook_result.is_success() {
                         RunActivityStatus::Succeeded
                     } else {
                         RunActivityStatus::Failed
                     },
                     title: hook_activity_title(
                         request.phase,
-                        if hook_result.success {
+                        if hook_result.is_success() {
                             RunActivityStatus::Succeeded
                         } else {
                             RunActivityStatus::Failed
@@ -3219,27 +4779,30 @@ impl AgentRuntime {
                     .to_owned(),
                     detail: Some(trim_activity_detail(
                         hook_result
-                            .error
-                            .as_deref()
-                            .unwrap_or(hook_result.output.as_str()),
+                            .error_message()
+                            .unwrap_or_else(|| hook_result.output_text()),
                     )),
                     target: Some(hook.clone()),
                     visibility: RunActivityVisibility::Debug,
                     evidence_event_ids: vec![result_event.id.clone()],
-                    tool_call_id: Some(hook_call.id.clone()),
+                    engine_call_id: Some(hook_call.id.clone()),
                     permission_request_id: None,
                     duration_ms: None,
                     diagnostics: None,
                 },
             )
             .await?;
-            if !hook_result.success {
+            if hook_result.is_failure() {
                 failed += 1;
             }
             summaries.push(format!(
                 "{}:{}",
                 hook,
-                if hook_result.success { "ok" } else { "failed" }
+                if hook_result.is_success() {
+                    "ok"
+                } else {
+                    "failed"
+                }
             ));
         }
 
@@ -3250,7 +4813,7 @@ impl AgentRuntime {
             summaries.join(", ")
         );
         let summary = if let Some(result) = request.result {
-            format!("{}; tool_success={}", summary, result.success)
+            format!("{}; tool_success={}", summary, result.is_success())
         } else {
             summary
         };
@@ -3265,8 +4828,8 @@ impl AgentRuntime {
     fn advance_code_step_state_after_tool(
         &self,
         state: &mut crate::CodeRunState,
-        call: &ToolCall,
-        result: &ToolResult,
+        call: &EngineCall,
+        result: &EngineResult,
     ) -> CoreResult<()> {
         let stage = code_stage_for_tool_call(call);
         if !code_step_tool_allowed(state.current_stage, call) {
@@ -3285,7 +4848,7 @@ impl AgentRuntime {
                 .map_err(CoreError::Runtime)?;
             return Ok(());
         }
-        if !result.success {
+        if result.is_failure() {
             if matches!(stage, crate::CodeRunStage::Verify) {
                 state.remaining_budget.max_verify_retries =
                     state.remaining_budget.max_verify_retries.saturating_sub(1);
@@ -3295,13 +4858,13 @@ impl AgentRuntime {
             }
             return Ok(());
         }
-        if !result.file_changes.is_empty() {
+        if !result.file_changes().is_empty() {
             state.remaining_budget.max_edit_rounds =
                 state.remaining_budget.max_edit_rounds.saturating_sub(1);
         }
-        let next = if !result.file_changes.is_empty() {
+        let next = if !result.file_changes().is_empty() {
             crate::CodeRunStage::Verify
-        } else if result.command.is_some() {
+        } else if result.command_output().is_some() {
             crate::CodeRunStage::SummarizeOrContinue
         } else {
             crate::CodeRunStage::PlanNextStep
@@ -3323,15 +4886,9 @@ impl AgentRuntime {
             return Ok(());
         }
         let (summary, stage) = if matches!(error, ModelError::Timeout) {
-            (
-                "模型请求超时，已保留当前进度，可以继续执行。",
-                "model_timeout",
-            )
+            ("unicode trigger", "model_timeout")
         } else {
-            (
-                "模型服务暂时不可用，已保留当前进度，可以继续执行。",
-                "model_transient_error",
-            )
+            ("unicode trigger", "model_transient_error")
         };
         self.emit(
             run_id,
@@ -3470,9 +5027,739 @@ impl AgentRuntime {
         let event = RuntimeEvent::new(run_id.clone(), session_id.clone(), *sequence, payload);
         *sequence += 1;
         let event = redacted_event(event);
+        let event = self.budget_runtime_event(event).await?;
         self.sessions.append_event(event.clone()).await?;
         self.events.publish(event.clone()).await?;
         Ok(event)
+    }
+
+    async fn budget_runtime_event(&self, mut event: RuntimeEvent) -> CoreResult<RuntimeEvent> {
+        match &mut event.payload {
+            EventPayload::EngineCallStarted(payload) => {
+                budget_engine_call_arguments(
+                    self.sessions.as_ref(),
+                    &event.session_id,
+                    &mut payload.engine_call.arguments,
+                    &self.config.event_budget,
+                )
+                .await?;
+            }
+            EventPayload::EngineCallFinished(payload) => {
+                budget_engine_result(
+                    self.sessions.as_ref(),
+                    &event.session_id,
+                    &mut payload.result,
+                    &self.config.event_budget,
+                )
+                .await?;
+            }
+            _ => {}
+        }
+        let event_json_bytes = if matches!(event.payload, EventPayload::EngineCallFinished(_)) {
+            serde_json::to_vec(&event).ok().map(|bytes| bytes.len())
+        } else {
+            None
+        };
+        if let (Some(serialized_bytes), EventPayload::EngineCallFinished(payload)) =
+            (event_json_bytes, &mut event.payload)
+        {
+            if serialized_bytes > self.config.event_budget.event_jsonl_max_bytes {
+                insert_diagnostic_value(
+                    &mut payload.result.diagnostics,
+                    "event_jsonl_budget",
+                    json!({
+                        "truncated": true,
+                        "serialized_bytes": serialized_bytes,
+                        "limit_bytes": self.config.event_budget.event_jsonl_max_bytes,
+                    }),
+                );
+            }
+        }
+        Ok(event)
+    }
+}
+
+struct ToolArgumentDeltaBudget {
+    seen: HashMap<u64, usize>,
+    omitted: BTreeSet<u64>,
+    limit: usize,
+}
+
+impl ToolArgumentDeltaBudget {
+    fn new(limit: usize) -> Self {
+        Self {
+            seen: HashMap::new(),
+            omitted: BTreeSet::new(),
+            limit,
+        }
+    }
+
+    fn filter(&mut self, index: u64, delta: Option<String>) -> Option<String> {
+        let delta = delta?;
+        let seen = self.seen.entry(index).or_default();
+        if *seen >= self.limit {
+            if self.omitted.insert(index) {
+                return Some(format!(
+                    "... arguments_delta omitted after {} bytes ...",
+                    self.limit
+                ));
+            }
+            return None;
+        }
+
+        let remaining = self.limit - *seen;
+        if delta.len() <= remaining {
+            *seen += delta.len();
+            return Some(delta);
+        }
+
+        *seen = self.limit;
+        let mut preview = take_utf8_prefix(&delta, remaining);
+        if self.omitted.insert(index) {
+            preview.push_str(&format!(
+                "\n... arguments_delta omitted after {} bytes ...",
+                self.limit
+            ));
+        }
+        Some(preview)
+    }
+}
+
+impl Default for ToolArgumentDeltaBudget {
+    fn default() -> Self {
+        Self::new(TOOL_ARGUMENT_DELTA_LIMIT)
+    }
+}
+
+fn budget_json_value<'a>(
+    store: &'a dyn SessionStore,
+    session_id: &'a SessionId,
+    value: &'a mut Value,
+    origin: &'a str,
+    budget: &'a EventBudgetConfig,
+) -> BoxFuture<'a, CoreResult<()>> {
+    async move {
+        match value {
+            Value::Object(map) => {
+                let keys = map.keys().cloned().collect::<Vec<_>>();
+                for key in keys {
+                    let large_text = map
+                        .get(&key)
+                        .and_then(Value::as_str)
+                        .filter(|text| text.len() > budget.inline_string_threshold_bytes)
+                        .map(ToOwned::to_owned);
+                    if let Some(text) = large_text {
+                        let preview = truncate_chars(&text, budget.preview_bytes);
+                        if let Some(reference) = store_text_artifact(
+                            store,
+                            session_id,
+                            &text,
+                            "text/plain",
+                            origin,
+                            Some(preview.clone()),
+                        )
+                        .await?
+                        {
+                            map.remove(&key);
+                            map.insert(format!("{key}_ref"), artifact_ref_json(&reference));
+                            map.insert(format!("{key}_preview"), Value::String(preview));
+                        } else if let Some(entry) = map.get_mut(&key) {
+                            *entry = Value::String(preview);
+                        }
+                        continue;
+                    }
+                    let Some(entry) = map.get_mut(&key) else {
+                        continue;
+                    };
+                    budget_json_value(store, session_id, entry, origin, budget).await?;
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    budget_json_value(store, session_id, item, origin, budget).await?;
+                }
+            }
+            Value::String(text) if text.len() > budget.inline_string_threshold_bytes => {
+                let original = text.clone();
+                let preview = truncate_chars(&original, budget.preview_bytes);
+                if let Some(reference) = store_text_artifact(
+                    store,
+                    session_id,
+                    &original,
+                    "text/plain",
+                    origin,
+                    Some(preview.clone()),
+                )
+                .await?
+                {
+                    *value = artifact_ref_json(&reference);
+                } else {
+                    *text = preview;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+    .boxed()
+}
+
+async fn budget_engine_call_arguments(
+    store: &dyn SessionStore,
+    session_id: &SessionId,
+    arguments: &mut Value,
+    budget: &EventBudgetConfig,
+) -> CoreResult<()> {
+    budget_json_value(store, session_id, arguments, "tool_argument", budget).await
+}
+
+async fn budget_engine_result(
+    store: &dyn SessionStore,
+    session_id: &SessionId,
+    result: &mut EngineResult,
+    budget: &EventBudgetConfig,
+) -> CoreResult<()> {
+    if result.summary.len() > budget.inline_string_threshold_bytes {
+        let original = result.summary.clone();
+        let preview = truncate_chars(&original, budget.preview_bytes);
+        if let Some(reference) = store_text_artifact(
+            store,
+            session_id,
+            &original,
+            "text/plain",
+            "engine_result_summary",
+            Some(preview.clone()),
+        )
+        .await?
+        {
+            result.summary = preview;
+            insert_diagnostic_ref(&mut result.diagnostics, "summary_ref", reference);
+        } else {
+            result.summary = preview;
+        }
+    }
+
+    budget_json_value(
+        store,
+        session_id,
+        &mut result.data,
+        "engine_result_data",
+        budget,
+    )
+    .await?;
+
+    let mut additional_artifacts = Vec::new();
+    for artifact in &mut result.artifacts {
+        budget_engine_artifact(
+            store,
+            session_id,
+            artifact,
+            &mut additional_artifacts,
+            budget,
+        )
+        .await?;
+    }
+    result.artifacts.extend(additional_artifacts);
+
+    for effect in &mut result.effects {
+        if let EngineEffect::WriteFile { change } = effect {
+            budget_file_change(store, session_id, change, budget).await?;
+        }
+    }
+
+    Ok(())
+}
+
+async fn budget_engine_artifact(
+    store: &dyn SessionStore,
+    session_id: &SessionId,
+    artifact: &mut EngineArtifact,
+    additional_artifacts: &mut Vec<EngineArtifact>,
+    budget: &EventBudgetConfig,
+) -> CoreResult<()> {
+    match artifact {
+        EngineArtifact::ArtifactRef { .. } => {}
+        EngineArtifact::Text { text, .. } if text.len() > budget.inline_string_threshold_bytes => {
+            let original = text.clone();
+            let preview = truncate_chars(&original, budget.preview_bytes);
+            if let Some(reference) = store_text_artifact(
+                store,
+                session_id,
+                &original,
+                "text/plain",
+                "engine_text_artifact",
+                Some(preview.clone()),
+            )
+            .await?
+            {
+                *text = preview;
+                additional_artifacts.push(EngineArtifact::ArtifactRef { reference });
+            } else {
+                *text = preview;
+            }
+        }
+        EngineArtifact::Text { .. } => {}
+        EngineArtifact::Json { value, .. } => {
+            budget_json_value(store, session_id, value, "engine_json_artifact", budget).await?;
+        }
+        EngineArtifact::Command { output } => {
+            budget_command_output(store, session_id, output, budget).await?;
+        }
+        EngineArtifact::FileChange { change } => {
+            budget_file_change(store, session_id, change, budget).await?;
+        }
+        EngineArtifact::Diff {
+            diff,
+            diff_ref,
+            diff_truncated,
+            ..
+        } => {
+            budget_diff_string(store, session_id, diff, diff_ref, diff_truncated, budget).await?;
+        }
+        EngineArtifact::WebSource { .. } | EngineArtifact::Table { .. } => {}
+    }
+    Ok(())
+}
+
+async fn budget_command_output(
+    store: &dyn SessionStore,
+    session_id: &SessionId,
+    output: &mut CommandOutput,
+    budget: &EventBudgetConfig,
+) -> CoreResult<()> {
+    budget_string_with_ref(
+        store,
+        session_id,
+        &mut output.stdout,
+        &mut output.stdout_ref,
+        "text/plain",
+        "command_stdout",
+        budget,
+    )
+    .await?;
+    budget_string_with_ref(
+        store,
+        session_id,
+        &mut output.stderr,
+        &mut output.stderr_ref,
+        "text/plain",
+        "command_stderr",
+        budget,
+    )
+    .await?;
+    if output.stdout_ref.is_some() || output.stderr_ref.is_some() {
+        output.truncated = true;
+    }
+    Ok(())
+}
+
+async fn budget_file_change(
+    store: &dyn SessionStore,
+    session_id: &SessionId,
+    change: &mut FileChange,
+    budget: &EventBudgetConfig,
+) -> CoreResult<()> {
+    let Some(diff) = &mut change.diff else {
+        return Ok(());
+    };
+    budget_diff_string(
+        store,
+        session_id,
+        diff,
+        &mut change.diff_ref,
+        &mut change.diff_truncated,
+        budget,
+    )
+    .await
+}
+
+async fn budget_diff_string(
+    store: &dyn SessionStore,
+    session_id: &SessionId,
+    diff: &mut String,
+    diff_ref: &mut Option<ArtifactRef>,
+    diff_truncated: &mut bool,
+    budget: &EventBudgetConfig,
+) -> CoreResult<()> {
+    budget_string_with_ref(
+        store,
+        session_id,
+        diff,
+        diff_ref,
+        "text/x-diff",
+        "diff",
+        budget,
+    )
+    .await?;
+    if diff_ref.is_some() {
+        *diff_truncated = true;
+    }
+    Ok(())
+}
+
+async fn budget_string_with_ref(
+    store: &dyn SessionStore,
+    session_id: &SessionId,
+    value: &mut String,
+    reference_slot: &mut Option<ArtifactRef>,
+    mime_type: &str,
+    origin: &str,
+    budget: &EventBudgetConfig,
+) -> CoreResult<()> {
+    if value.len() <= budget.inline_string_threshold_bytes || reference_slot.is_some() {
+        return Ok(());
+    }
+    let original = value.clone();
+    let preview = truncate_chars(&original, budget.preview_bytes);
+    if let Some(reference) = store_text_artifact(
+        store,
+        session_id,
+        &original,
+        mime_type,
+        origin,
+        Some(preview.clone()),
+    )
+    .await?
+    {
+        *value = preview;
+        *reference_slot = Some(reference);
+    } else {
+        *value = preview;
+    }
+    Ok(())
+}
+
+async fn store_text_artifact(
+    store: &dyn SessionStore,
+    session_id: &SessionId,
+    text: &str,
+    mime_type: &str,
+    origin: &str,
+    preview: Option<String>,
+) -> CoreResult<Option<ArtifactRef>> {
+    store
+        .store_artifact(
+            session_id.clone(),
+            text.as_bytes().to_vec(),
+            mime_type.to_owned(),
+            preview,
+            Some(origin.to_owned()),
+            Some("trusted".to_owned()),
+        )
+        .await
+}
+
+fn artifact_ref_json(reference: &ArtifactRef) -> Value {
+    serde_json::to_value(reference).unwrap_or(Value::Null)
+}
+
+fn insert_diagnostic_ref(diagnostics: &mut Value, key: &str, reference: ArtifactRef) {
+    insert_diagnostic_value(diagnostics, key, artifact_ref_json(&reference));
+}
+
+fn insert_diagnostic_value(diagnostics: &mut Value, key: &str, value: Value) {
+    if !diagnostics.is_object() {
+        *diagnostics = Value::Object(Map::new());
+    }
+    if let Some(map) = diagnostics.as_object_mut() {
+        map.insert(key.to_owned(), value);
+    }
+}
+
+fn take_utf8_prefix(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_owned();
+    }
+    let mut end = max_bytes.min(text.len());
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_owned()
+}
+
+fn find_node<'a>(plan: &'a OrchestrationPlan, node_id: &str) -> Option<&'a TaskNode> {
+    plan.nodes.iter().find(|node| node.id == node_id)
+}
+
+fn apply_worker_execution(state: &mut OrchestrationState, execution: WorkerExecution) {
+    for evidence in execution.evidence {
+        state.add_evidence(evidence);
+    }
+    for proposal in execution.patch_proposals {
+        state.add_patch_proposal(proposal);
+    }
+    for blocker in execution.blockers {
+        state.add_blocker(blocker);
+    }
+    state.record_worker_result(execution.worker_result);
+    state.record_node_result(execution.node_result);
+}
+
+fn worker_allowed_tool_definitions(
+    worker: &WorkerSpec,
+    tools: &[EngineActionDefinition],
+) -> Vec<EngineActionDefinition> {
+    let allowed = worker
+        .allowed_tools
+        .iter()
+        .map(String::as_str)
+        .collect::<std::collections::BTreeSet<_>>();
+    tools
+        .iter()
+        .filter(|tool| allowed.contains(tool.name.as_str()))
+        .cloned()
+        .collect()
+}
+
+fn orchestration_worker_prompt(
+    worker: &WorkerSpec,
+    task: &crate::TaskCompilation,
+    plan: &OrchestrationPlan,
+    state: &OrchestrationState,
+) -> String {
+    let special = match worker.kind {
+        WorkerKind::PatchProposalWorker => {
+            "You may preview a mutation, but you must not directly apply or write it. Return a blocker if preview_mutation is unavailable."
+        }
+        WorkerKind::VerificationWorker => {
+            "Run only bounded verification that is relevant to the applied proposal. Respect command permissions and timeouts."
+        }
+        WorkerKind::SynthesisWorker => {
+            "Synthesize only from the provided worker results, patch proposals, evidence, and blockers. Do not invent hidden work."
+        }
+        WorkerKind::ContextWorker | WorkerKind::ResearchWorker | WorkerKind::CodeAnalysisWorker => {
+            "This is a read-only worker. Do not request write, shell mutation, install, or dynamic invoke tools."
+        }
+        WorkerKind::ValidationGate => "Validate evidence using rules only; do not call tools.",
+    };
+    format!(
+        "You are {} in a manager-controlled orchestration run.\n\
+         Goal: {}\n\
+         Task goal: {:?}; target: {:?}.\n\
+         Done when: {}\n\
+         Allowed tools: {}\n\
+         Forbidden tools: {}\n\
+         Plan id: {}; plan mode: {:?}.\n\
+         Current orchestration state: {}\n\
+         {}",
+        worker.title,
+        worker.goal,
+        task.primary_goal,
+        task.target.kind,
+        task.done_when.description,
+        worker.allowed_tools.join(", "),
+        worker.forbidden_tools.join(", "),
+        plan.plan_id,
+        plan.mode,
+        orchestration_state_summary(state),
+        special
+    )
+}
+
+fn orchestration_state_summary(state: &OrchestrationState) -> String {
+    serde_json::to_string(&json!({
+        "status": format!("{:?}", state.status),
+        "worker_results": state.worker_results.iter().map(|result| {
+            json!({
+                "worker_id": result.worker_id,
+                "kind": format!("{:?}", result.kind),
+                "status": format!("{:?}", result.status),
+                "summary": result.summary,
+            })
+        }).collect::<Vec<_>>(),
+        "patch_proposals": state.patch_proposals.iter().map(|proposal| {
+            json!({
+                "id": proposal.id,
+                "path": proposal.path,
+                "status": format!("{:?}", proposal.status),
+                "diff": proposal.diff,
+            })
+        }).collect::<Vec<_>>(),
+        "blockers": state.blockers.iter().map(|blocker| {
+            json!({
+                "code": format!("{:?}", blocker.code),
+                "message": blocker.message,
+                "source": blocker.source,
+            })
+        }).collect::<Vec<_>>(),
+    }))
+    .unwrap_or_else(|_| "{}".to_owned())
+}
+
+fn orchestration_evidence_kind(kind: WorkerKind) -> OrchestrationEvidenceKind {
+    match kind {
+        WorkerKind::ContextWorker => OrchestrationEvidenceKind::Context,
+        WorkerKind::ResearchWorker => OrchestrationEvidenceKind::Research,
+        WorkerKind::CodeAnalysisWorker => OrchestrationEvidenceKind::CodeAnalysis,
+        WorkerKind::PatchProposalWorker => OrchestrationEvidenceKind::PatchPreview,
+        WorkerKind::VerificationWorker | WorkerKind::ValidationGate => {
+            OrchestrationEvidenceKind::Verification
+        }
+        WorkerKind::SynthesisWorker => OrchestrationEvidenceKind::Synthesis,
+    }
+}
+
+fn orchestration_has_cancelled(state: &OrchestrationState) -> bool {
+    state
+        .blockers
+        .iter()
+        .any(|blocker| blocker.code == OrchestrationBlockerCode::Cancelled)
+}
+
+fn blocked_worker_execution(
+    node: &TaskNode,
+    worker: Option<&WorkerSpec>,
+    blocker: OrchestrationBlocker,
+) -> WorkerExecution {
+    let worker_id = worker
+        .map(|worker| worker.id.clone())
+        .unwrap_or_else(|| node.id.clone());
+    let kind = worker
+        .map(|worker| worker.kind)
+        .unwrap_or(WorkerKind::ValidationGate);
+    let status = if blocker.code == OrchestrationBlockerCode::Cancelled {
+        WorkerResultStatus::Cancelled
+    } else {
+        WorkerResultStatus::Blocked
+    };
+    WorkerExecution {
+        worker_result: WorkerResult {
+            worker_id,
+            kind,
+            status,
+            summary: blocker.message.clone(),
+            tool_results: Vec::new(),
+            evidence_refs: Vec::new(),
+            attempts: 1,
+        },
+        node_result: NodeExecutionResult {
+            node_id: node.id.clone(),
+            status: NodeExecutionStatus::Blocked,
+            output: json!({}),
+            evidence_refs: Vec::new(),
+            blocker: Some(blocker.clone()),
+        },
+        evidence: Vec::new(),
+        blockers: vec![blocker],
+        patch_proposals: Vec::new(),
+        final_text: None,
+    }
+}
+
+fn worker_execution_from_parts(
+    node: &TaskNode,
+    worker: &WorkerSpec,
+    mut worker_results: Vec<WorkerResult>,
+    evidence: Vec<opend_orchestration_engine::OrchestrationEvidence>,
+    blockers: Vec<OrchestrationBlocker>,
+    patch_proposals: Vec<opend_orchestration_engine::PatchProposal>,
+    final_text: Option<String>,
+) -> WorkerExecution {
+    let worker_result = worker_results.pop().unwrap_or_else(|| WorkerResult {
+        worker_id: worker.id.clone(),
+        kind: worker.kind,
+        status: if blockers.is_empty() {
+            WorkerResultStatus::Success
+        } else {
+            WorkerResultStatus::Blocked
+        },
+        summary: final_text.clone().unwrap_or_default(),
+        tool_results: Vec::new(),
+        evidence_refs: evidence.iter().map(|record| record.id.clone()).collect(),
+        attempts: 1,
+    });
+    let node_status = match worker_result.status {
+        WorkerResultStatus::Success => NodeExecutionStatus::Success,
+        WorkerResultStatus::Failed => NodeExecutionStatus::Failed,
+        WorkerResultStatus::Blocked => NodeExecutionStatus::Blocked,
+        WorkerResultStatus::Cancelled => NodeExecutionStatus::Blocked,
+    };
+    WorkerExecution {
+        worker_result,
+        node_result: NodeExecutionResult {
+            node_id: node.id.clone(),
+            status: node_status,
+            output: json!({
+                "worker_id": worker.id,
+                "kind": format!("{:?}", worker.kind),
+                "final_text": final_text,
+            }),
+            evidence_refs: evidence.iter().map(|record| record.id.clone()).collect(),
+            blocker: blockers.first().cloned(),
+        },
+        evidence,
+        blockers,
+        patch_proposals,
+        final_text,
+    }
+}
+
+fn deterministic_orchestration_answer(
+    task: &crate::TaskCompilation,
+    plan: &OrchestrationPlan,
+    state: &OrchestrationState,
+    synthesis_text: Option<&str>,
+) -> String {
+    if let Some(text) = synthesis_text.filter(|text| !text.trim().is_empty()) {
+        return guard_final_answer(text).answer;
+    }
+    if !state.blockers.is_empty() {
+        let blockers = state
+            .blockers
+            .iter()
+            .map(|blocker| format!("{:?}: {}", blocker.code, blocker.message))
+            .collect::<Vec<_>>()
+            .join("; ");
+        return format!(
+            "Blocked by orchestration guardrails. Plan {} could not complete: {}",
+            plan.plan_id, blockers
+        );
+    }
+    let worker_summaries = state
+        .worker_results
+        .iter()
+        .filter(|result| !result.summary.trim().is_empty())
+        .map(|result| format!("{}: {}", result.worker_id, result.summary))
+        .collect::<Vec<_>>()
+        .join("\n");
+    if worker_summaries.is_empty() {
+        format!(
+            "Orchestration finished for {:?}, but no worker summary was produced.",
+            task.primary_goal
+        )
+    } else {
+        worker_summaries
+    }
+}
+
+fn orchestration_diagnostics(state: &OrchestrationState, reasons: &[String]) -> RunDiagnostics {
+    RunDiagnostics {
+        stage: Some("orchestration".to_owned()),
+        status: Some(format!("{:?}", state.status)),
+        final_outcome: None,
+        recoverable: Some(matches!(
+            state.status,
+            OrchestrationStatus::Blocked | OrchestrationStatus::Cancelled
+        )),
+        completed_steps: Some(state.node_results.len() as u64),
+        evidence_count: Some(state.evidence.len() as u64),
+        file_change_count: Some(
+            state
+                .patch_proposals
+                .iter()
+                .filter(|proposal| proposal.status == PatchProposalStatus::Applied)
+                .count() as u64,
+        ),
+        test_result_count: Some(
+            state
+                .evidence
+                .iter()
+                .filter(|evidence| evidence.kind == OrchestrationEvidenceKind::Verification)
+                .count() as u64,
+        ),
+        blocker_count: Some(state.blockers.len() as u64),
+        continuations_left: None,
+        reasons: reasons.to_vec(),
     }
 }
 
@@ -3488,7 +5775,7 @@ fn code_step_activity_id(run_id: &RunId) -> String {
     format!("run:{}:code_step_runner", run_id.as_str())
 }
 
-fn tool_activity_id(call: &ToolCall) -> String {
+fn tool_activity_id(call: &EngineCall) -> String {
     format!("tool:{}", call.id.as_str())
 }
 
@@ -3512,11 +5799,88 @@ fn terminal_activity(
         target: None,
         visibility: RunActivityVisibility::Summary,
         evidence_event_ids,
-        tool_call_id: None,
+        engine_call_id: None,
         permission_request_id: None,
         duration_ms: None,
         diagnostics: None,
     }
+}
+
+fn model_completion_error_detail(
+    error: &ModelError,
+    completion: &ModelCompletion,
+    configured_max_tokens: Option<u32>,
+) -> String {
+    let mut detail = match error {
+        ModelError::InvalidToolArguments { id, source }
+            if model_output_was_likely_truncated(source, completion, configured_max_tokens) =>
+        {
+            format!(
+                "model output hit max tokens before tool call {id} arguments completed; invalid JSON: {source}"
+            )
+        }
+        _ => error.to_string(),
+    };
+    if let Some(reason) = completion.finish_reason.as_deref() {
+        detail.push_str(&format!("; finish_reason={reason}"));
+    }
+    if let Some(usage) = completion.usage.as_ref() {
+        detail.push_str(&format!(
+            "; usage prompt_tokens={} completion_tokens={} total_tokens={}",
+            usage.prompt_tokens, usage.completion_tokens, usage.total_tokens
+        ));
+    }
+    detail
+}
+
+fn tool_argument_error_is_recoverable(
+    error: &ModelError,
+    completion: &ModelCompletion,
+    configured_max_tokens: Option<u32>,
+) -> bool {
+    matches!(
+        error,
+        ModelError::InvalidToolArguments { source, .. }
+            if model_output_was_likely_truncated(source, completion, configured_max_tokens)
+    )
+}
+
+fn tool_argument_repair_followup_message(detail: &str) -> Message {
+    Message {
+        role: MessageRole::System,
+        content: Some(format!(
+            "Continue the same user request. The previous tool call could not run because its JSON arguments were truncated by the model output limit: {detail}. Do not repeat one huge tool argument. For large generated files or large code/doc/script content, write incrementally: use append_file with reset=true for the first chunk, then append_file for later chunks, keeping each content chunk bounded. For existing source files, prefer small apply_patch/edit_file calls. Return a valid tool call now instead of a final narration."
+        )),
+        reasoning_content: None,
+        attachments: Vec::new(),
+        tool_calls: Vec::new(),
+        engine_call_id: None,
+    }
+}
+
+fn model_output_was_likely_truncated(
+    source: &serde_json::Error,
+    completion: &ModelCompletion,
+    configured_max_tokens: Option<u32>,
+) -> bool {
+    if completion
+        .finish_reason
+        .as_deref()
+        .is_some_and(is_output_limit_finish_reason)
+    {
+        return true;
+    }
+    source.is_eof()
+        && configured_max_tokens.is_some_and(|max_tokens| {
+            completion
+                .usage
+                .as_ref()
+                .is_some_and(|usage| usage.completion_tokens >= u64::from(max_tokens))
+        })
+}
+
+fn is_output_limit_finish_reason(reason: &str) -> bool {
+    matches!(reason, "length" | "max_tokens" | "max_output_tokens")
 }
 
 fn code_step_activity_payload(
@@ -3546,7 +5910,7 @@ fn code_step_activity_payload(
         target: Some(crate::code_stage_name(state.current_stage).to_owned()),
         visibility: RunActivityVisibility::Summary,
         evidence_event_ids: Vec::new(),
-        tool_call_id: None,
+        engine_call_id: None,
         permission_request_id: None,
         duration_ms: None,
         diagnostics: Some(code_step_run_diagnostics(state, reasons)),
@@ -3574,9 +5938,9 @@ fn code_step_run_diagnostics(state: &crate::CodeRunState, reasons: &[String]) ->
 }
 
 fn tool_activity_payload(
-    call: &ToolCall,
+    call: &EngineCall,
     status: RunActivityStatus,
-    result: Option<&ToolResult>,
+    result: Option<&EngineResult>,
     evidence_event_ids: Vec<EventId>,
 ) -> RunActivityPayload {
     let kind = tool_activity_kind(call);
@@ -3592,14 +5956,14 @@ fn tool_activity_payload(
         target,
         visibility: RunActivityVisibility::User,
         evidence_event_ids,
-        tool_call_id: Some(call.id.clone()),
+        engine_call_id: Some(call.id.clone()),
         permission_request_id: None,
         duration_ms: None,
         diagnostics: None,
     }
 }
 
-fn code_stage_for_tool_call(call: &ToolCall) -> crate::CodeRunStage {
+fn code_stage_for_tool_call(call: &EngineCall) -> crate::CodeRunStage {
     let normalized = normalize_tool_name(&call.name);
     let command = command_argument(&call.arguments);
     if !command.is_empty() || normalized.contains("run") || normalized.contains("command") {
@@ -3609,13 +5973,14 @@ fn code_stage_for_tool_call(call: &ToolCall) -> crate::CodeRunStage {
         || normalized.contains("edit")
         || normalized.contains("patch")
         || normalized.contains("apply")
+        || normalized.contains("append")
     {
         return crate::CodeRunStage::Edit;
     }
     crate::CodeRunStage::Inspect
 }
 
-fn code_step_tool_allowed(stage: crate::CodeRunStage, call: &ToolCall) -> bool {
+fn code_step_tool_allowed(stage: crate::CodeRunStage, call: &EngineCall) -> bool {
     let tool_stage = code_stage_for_tool_call(call);
     match stage {
         crate::CodeRunStage::Inspect => matches!(tool_stage, crate::CodeRunStage::Inspect),
@@ -3638,7 +6003,10 @@ fn code_step_tool_allowed(stage: crate::CodeRunStage, call: &ToolCall) -> bool {
     }
 }
 
-fn stage_contract_violation_result(state: &mut crate::CodeRunState, call: &ToolCall) -> ToolResult {
+fn stage_contract_violation_result(
+    state: &mut crate::CodeRunState,
+    call: &EngineCall,
+) -> EngineResult {
     let source_stage = state.current_stage;
     let message = format!(
         "tool '{}' is not allowed during {} stage",
@@ -3656,14 +6024,9 @@ fn stage_contract_violation_result(state: &mut crate::CodeRunState, call: &ToolC
     } else {
         state.current_stage = crate::CodeRunStage::Blocked;
     }
-    ToolResult {
-        success: false,
-        output: String::new(),
-        error: Some(message),
-        metadata: json!({"error_kind": "stage_contract_violation"}),
-        command: None,
-        file_changes: Vec::new(),
-    }
+    EngineResult::fail(message)
+        .with_error_code("stage_contract_violation")
+        .with_data(json!({"error_kind": "stage_contract_violation"}))
 }
 
 fn hook_phase_name(phase: HookPhase) -> &'static str {
@@ -3675,8 +6038,8 @@ fn hook_phase_name(phase: HookPhase) -> &'static str {
     }
 }
 
-fn response_hook_call(message: &Message, finish_reason: Option<&str>) -> ToolCall {
-    ToolCall {
+fn response_hook_call(message: &Message, finish_reason: Option<&str>) -> EngineCall {
+    EngineCall {
         id: ToolCallId::new(),
         name: "assistant_response".to_owned(),
         arguments: json!({
@@ -3703,7 +6066,7 @@ fn tool_hook_env(request: &ToolHookRequest<'_>) -> Value {
         json!(request.call.name.as_str()),
     );
     env.insert(
-        "OPEND_HOOK_TOOL_CALL_ID".to_owned(),
+        "OPEND_HOOK_engine_call_id".to_owned(),
         json!(request.call.id.as_str()),
     );
     env.insert(
@@ -3713,7 +6076,7 @@ fn tool_hook_env(request: &ToolHookRequest<'_>) -> Value {
     if let Some(result) = request.result {
         env.insert(
             "OPEND_HOOK_TOOL_SUCCESS".to_owned(),
-            json!(result.success.to_string()),
+            json!(result.is_success().to_string()),
         );
         env.insert(
             "OPEND_HOOK_TOOL_RESULT".to_owned(),
@@ -3741,7 +6104,7 @@ fn hook_activity_title(phase: HookPhase, status: RunActivityStatus) -> &'static 
     }
 }
 
-fn merge_hook_metadata(mut result: ToolResult, hook: Option<HookRunSummary>) -> ToolResult {
+fn merge_hook_metadata(mut result: EngineResult, hook: Option<HookRunSummary>) -> EngineResult {
     let Some(hook) = hook else {
         return result;
     };
@@ -3751,13 +6114,13 @@ fn merge_hook_metadata(mut result: ToolResult, hook: Option<HookRunSummary>) -> 
         "failed": hook.failed,
         "summary": hook.summary,
     });
-    if let Some(metadata) = result.metadata.as_object_mut() {
+    if let Some(metadata) = result.data.as_object_mut() {
         metadata.insert("hook".to_owned(), hook_json);
     } else {
-        result.metadata = json!({ "hook": hook_json });
+        result.data = json!({ "hook": hook_json });
     }
-    if hook.failed > 0 && result.success {
-        result.error = Some(format!("post_tool_call hook failed: {}", hook.summary));
+    if hook.failed > 0 && result.is_success() {
+        result.set_error_message(format!("post_tool_call hook failed: {}", hook.summary));
     }
     result
 }
@@ -3833,7 +6196,7 @@ fn code_step_restore_context_message(state: &crate::CodeRunState) -> Message {
         reasoning_content: None,
         attachments: Vec::new(),
         tool_calls: Vec::new(),
-        tool_call_id: None,
+        engine_call_id: None,
     }
 }
 
@@ -3859,14 +6222,14 @@ fn permission_activity_payload(
         target: Some(action_summary(&request.action)),
         visibility: RunActivityVisibility::User,
         evidence_event_ids,
-        tool_call_id: None,
+        engine_call_id: None,
         permission_request_id: Some(request.id.clone()),
         duration_ms: None,
         diagnostics: None,
     }
 }
 
-fn tool_activity_kind(call: &ToolCall) -> RunActivityKind {
+fn tool_activity_kind(call: &EngineCall) -> RunActivityKind {
     let normalized = normalize_tool_name(&call.name);
     let command = command_argument(&call.arguments);
     if !command.is_empty() && is_verification_command(&command) {
@@ -3951,6 +6314,8 @@ fn tool_activity_kind(call: &ToolCall) -> RunActivityKind {
             | "save_file"
             | "write_to_file"
             | "overwrite_file"
+            | "append_file"
+            | "append_to_file"
             | "str_replace_in_file"
             | "str_replace"
             | "replace_in_file"
@@ -3999,7 +6364,7 @@ fn is_verification_command(command: &str) -> bool {
         || lowered.contains("tauri build")
 }
 
-fn tool_activity_target(call: &ToolCall, result: Option<&ToolResult>) -> Option<String> {
+fn tool_activity_target(call: &EngineCall, result: Option<&EngineResult>) -> Option<String> {
     let kind = tool_activity_kind(call);
     let target = match kind {
         RunActivityKind::FileRead | RunActivityKind::ProjectScan => path_argument(&call.arguments)
@@ -4007,7 +6372,11 @@ fn tool_activity_target(call: &ToolCall, result: Option<&ToolResult>) -> Option<
             .map(|path| append_line_range(path, &call.arguments)),
         RunActivityKind::CodeSearch => search_target_argument(&call.arguments),
         RunActivityKind::FileEdit => result
-            .and_then(|next| next.file_changes.first().map(|change| change.path.clone()))
+            .and_then(|next| {
+                next.file_changes()
+                    .first()
+                    .map(|change| change.path.clone())
+            })
             .or_else(|| path_argument(&call.arguments))
             .or_else(|| search_target_argument(&call.arguments)),
         RunActivityKind::Command | RunActivityKind::Verification => {
@@ -4028,33 +6397,33 @@ fn tool_activity_target(call: &ToolCall, result: Option<&ToolResult>) -> Option<
 }
 
 fn tool_activity_detail(
-    call: &ToolCall,
-    result: Option<&ToolResult>,
+    call: &EngineCall,
+    result: Option<&EngineResult>,
     status: RunActivityStatus,
 ) -> Option<String> {
     if status == RunActivityStatus::Running {
         return tool_activity_target(call, None);
     }
     if let Some(result) = result {
-        if let Some(command) = &result.command {
+        if let Some(command) = result.command_output() {
             return Some(trim_activity_detail(&command_activity_detail(
                 &call.arguments,
                 result,
                 command,
             )));
         }
-        if !result.success {
-            if let Some(error) = &result.error {
+        if result.is_failure() {
+            if let Some(error) = result.error_message() {
                 return Some(trim_activity_detail(error));
             }
-            if !result.output.is_empty() {
+            if !result.output_text().is_empty() {
                 return Some("Tool failed; see execution details".to_owned());
             }
             return Some("Tool failed".to_owned());
         }
-        if !result.file_changes.is_empty() {
-            let paths = result
-                .file_changes
+        let file_changes = result.file_changes();
+        if !file_changes.is_empty() {
+            let paths = file_changes
                 .iter()
                 .take(3)
                 .map(|change| change.path.as_str())
@@ -4062,7 +6431,7 @@ fn tool_activity_detail(
                 .join(", ");
             return Some(trim_activity_detail(&format!(
                 "{} file(s) changed{}",
-                result.file_changes.len(),
+                file_changes.len(),
                 if paths.is_empty() {
                     String::new()
                 } else {
@@ -4076,14 +6445,14 @@ fn tool_activity_detail(
 
 fn command_activity_detail(
     arguments: &Value,
-    result: &ToolResult,
+    result: &EngineResult,
     command: &opend_protocol::CommandOutput,
 ) -> String {
     let mut parts = Vec::new();
     if let Some(cwd) = arguments
         .get("cwd")
         .and_then(Value::as_str)
-        .or_else(|| result.metadata.get("cwd").and_then(Value::as_str))
+        .or_else(|| result.data.get("cwd").and_then(Value::as_str))
     {
         parts.push(format!("cwd {cwd}"));
     }
@@ -4091,17 +6460,16 @@ fn command_activity_detail(
         parts.push(format!("exit {code}"));
     } else if command.timed_out {
         parts.push("timed out".to_owned());
-    } else if result.success {
+    } else if result.is_success() {
         parts.push("completed".to_owned());
     } else {
         parts.push("failed".to_owned());
     }
-    if let Some(timeout) = result.metadata.get("timeout_secs").and_then(Value::as_u64) {
+    if let Some(timeout) = result.data.get("timeout_secs").and_then(Value::as_u64) {
         parts.push(format!("timeout {timeout}s"));
     }
     if let Some(error) = result
-        .error
-        .as_deref()
+        .error_message()
         .filter(|error| !error.trim().is_empty())
     {
         parts.push(error.to_owned());
@@ -4276,7 +6644,7 @@ fn build_context_messages(
         reasoning_content: None,
         attachments: Vec::new(),
         tool_calls: Vec::new(),
-        tool_call_id: None,
+        engine_call_id: None,
     });
     if let Some(plan) = &session.plan {
         messages.push(Message {
@@ -4285,7 +6653,7 @@ fn build_context_messages(
             reasoning_content: None,
             attachments: Vec::new(),
             tool_calls: Vec::new(),
-            tool_call_id: None,
+            engine_call_id: None,
         });
     }
     if let Some(context) = code_task_runtime_context(session) {
@@ -4295,7 +6663,7 @@ fn build_context_messages(
             reasoning_content: None,
             attachments: Vec::new(),
             tool_calls: Vec::new(),
-            tool_call_id: None,
+            engine_call_id: None,
         });
     }
 
@@ -4356,9 +6724,9 @@ fn recent_context_history(session: &Session, max_messages: usize) -> Vec<Message
             filtered.tool_calls.retain(|call| {
                 rest.iter().take(entry.message.tool_calls.len()).any(|e| {
                     e.message.role == MessageRole::Tool
-                        && (e.message.tool_call_id.as_ref() == Some(&call.id)
+                        && (e.message.engine_call_id.as_ref() == Some(&call.id)
                             || call.call_id.as_ref().is_some_and(|cid| {
-                                e.message.tool_call_id.as_ref().map(|id| id.as_str())
+                                e.message.engine_call_id.as_ref().map(|id| id.as_str())
                                     == Some(cid.as_str())
                             }))
                 })
@@ -4394,9 +6762,9 @@ fn valid_context_history(messages: &[SessionMessage]) -> Vec<Message> {
                 message.tool_calls.iter().all(|call| {
                     items.iter().any(|entry| {
                         entry.message.role == MessageRole::Tool
-                            && (entry.message.tool_call_id.as_ref() == Some(&call.id)
+                            && (entry.message.engine_call_id.as_ref() == Some(&call.id)
                                 || call.call_id.as_ref().is_some_and(|cid| {
-                                    entry.message.tool_call_id.as_ref().map(|id| id.as_str())
+                                    entry.message.engine_call_id.as_ref().map(|id| id.as_str())
                                         == Some(cid.as_str())
                                 }))
                     })
@@ -4419,11 +6787,11 @@ fn valid_context_history(messages: &[SessionMessage]) -> Vec<Message> {
             index += 1;
             while index < messages.len() && messages[index].message.role == MessageRole::Tool {
                 let belongs_to_dropped = dropped_tool_calls.iter().any(|call| {
-                    messages[index].message.tool_call_id.as_ref() == Some(&call.id)
+                    messages[index].message.engine_call_id.as_ref() == Some(&call.id)
                         || call.call_id.as_ref().is_some_and(|cid| {
                             messages[index]
                                 .message
-                                .tool_call_id
+                                .engine_call_id
                                 .as_ref()
                                 .map(|id| id.as_str())
                                 == Some(cid.as_str())
@@ -4440,7 +6808,7 @@ fn valid_context_history(messages: &[SessionMessage]) -> Vec<Message> {
         history.push(message);
         index += 1;
     }
-    // Safety net: strip any Tool message whose tool_call_id does not
+    // Safety net: strip any Tool message whose engine_call_id does not
     // match any Assistant tool_call in the history.  This catches edge
     // cases such as Tool messages at the start of the history, or Tool
     // messages that appear between non-tool-call messages.
@@ -4460,7 +6828,7 @@ fn valid_context_history(messages: &[SessionMessage]) -> Vec<Message> {
         if m.role != MessageRole::Tool {
             return true;
         }
-        m.tool_call_id
+        m.engine_call_id
             .as_ref()
             .map(|id| known_call_ids.contains(id.as_str()))
             .unwrap_or(false)
@@ -4572,7 +6940,7 @@ fn progress_narration_followup_message() -> Message {
         reasoning_content: None,
         attachments: Vec::new(),
         tool_calls: Vec::new(),
-        tool_call_id: None,
+        engine_call_id: None,
     }
 }
 
@@ -4640,7 +7008,7 @@ fn tool_call_progress_narration_summary(completion: &ModelCompletion) -> Option<
 /// workspace action without calling a tool.
 fn looks_like_progress_narration(content: &str) -> bool {
     let trimmed = content.trim();
-    if trimmed.is_empty() || trimmed.contains('?') || trimmed.contains('？') {
+    if trimmed.is_empty() {
         return false;
     }
 
@@ -4676,21 +7044,26 @@ fn looks_like_progress_narration(content: &str) -> bool {
         &[
             "我将",
             "我先",
-            "先",
+            "unicode trigger",
             "首先",
-            "接下来",
+            "unicode trigger",
             "让我",
-            "现在我",
+            "unicode trigger",
             "我来",
-            "开始",
+            "unicode trigger",
             "继续",
         ],
     );
     let chinese_action = contains_any(
         trimmed,
         &[
-            "检查", "检测", "查看", "读取", "打开", "搜索", "查找", "运行", "执行", "修改", "编辑",
-            "写入", "创建", "更新", "测试", "构建", "定位",
+            "unicode trigger",
+            "写入",
+            "创建",
+            "更新",
+            "测试",
+            "构建",
+            "定位",
         ],
     );
 
@@ -4761,13 +7134,13 @@ pub fn compact_session_summary(session: &Session, max_messages: usize) -> Sessio
         } else {
             format!(" tool_calls={}", entry.message.tool_calls.len())
         };
-        let tool_call_id = entry
+        let engine_call_id = entry
             .message
-            .tool_call_id
+            .engine_call_id
             .as_ref()
-            .map(|id| format!(" tool_call_id={}", id.as_str()))
+            .map(|id| format!(" engine_call_id={}", id.as_str()))
             .unwrap_or_default();
-        lines.push(format!("{role}{tool_calls}{tool_call_id}: {content}"));
+        lines.push(format!("{role}{tool_calls}{engine_call_id}: {content}"));
     }
 
     SessionCompactSummary {
@@ -4786,21 +7159,16 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
     output
 }
 
-fn tool_message_content(result: &ToolResult) -> String {
-    if result.success {
-        result.output.clone()
-    } else if !result.output.is_empty() {
-        let base = match result.error.as_deref() {
-            Some(error) if !error.is_empty() => format!("{}\n\n{error}", result.output),
-            _ => result.output.clone(),
-        };
-        format!("{base}\n\n[ERROR] The tool execution failed. Please carefully analyze the error output above. Common fixes:\n- If the command requires interactive input, add non-interactive flags (e.g., --yes, -y, --template, --force)\n- If a file or directory is missing, create it first\n- If the path is wrong, check the correct relative path from the project root\n- If the command is not found, check if dependencies are installed\nAdjust your approach and retry with corrected parameters.")
-    } else {
-        result
-            .error
-            .clone()
-            .unwrap_or_else(|| "tool execution failed".to_owned())
+fn engine_result_for_model(result: &EngineResult) -> String {
+    let observation = result.model_observation();
+    let bounded = truncate_chars(&observation, ENGINE_RESULT_OBSERVATION_LIMIT);
+    let redacted = redact_text(&bounded);
+    if result.is_success() {
+        return redacted;
     }
+    format!(
+        "{redacted}\n\n[ERROR] The engine call failed. Analyze the bounded observation above, correct the inputs or approach, and retry only if the failure is recoverable."
+    )
 }
 
 struct PermissionClassification {
@@ -4812,13 +7180,16 @@ struct PermissionClassification {
 }
 
 #[cfg(test)]
-fn classify_tool_call(call: &ToolCall, tools: &[ToolDefinition]) -> PermissionClassification {
+fn classify_tool_call(
+    call: &EngineCall,
+    tools: &[EngineActionDefinition],
+) -> PermissionClassification {
     classify_tool_call_with_patterns(call, tools, &[])
 }
 
 fn classify_tool_call_with_patterns(
-    call: &ToolCall,
-    tools: &[ToolDefinition],
+    call: &EngineCall,
+    tools: &[EngineActionDefinition],
     denied_command_patterns: &[String],
 ) -> PermissionClassification {
     let level = tools
@@ -4846,7 +7217,7 @@ fn classify_tool_call_with_patterns(
             let target = web_target_argument(&call.arguments).unwrap_or_else(|| name.to_owned());
             Action::Read { target }
         }
-        "write_file" | "edit_file" => {
+        "write_file" | "append_file" | "edit_file" => {
             let path = path_argument(&call.arguments).unwrap_or_default();
             if let Some(risk_reason) = path_risk_reason("write", &path) {
                 risk = PermissionRisk::Dangerous;
@@ -4909,7 +7280,7 @@ fn classify_tool_call_with_patterns(
                 name: call.name.clone(),
             }
         }
-        _ => Action::ToolCall { call: call.clone() },
+        _ => Action::EngineCall { call: call.clone() },
     };
 
     let summary = action_summary(&action);
@@ -4930,7 +7301,7 @@ fn action_summary(action: &Action) -> String {
         Action::Patch { path } => format!("patch {path}"),
         Action::Shell { command } => format!("shell {command}"),
         Action::Plugin { name } => format!("plugin {name}"),
-        Action::ToolCall { call } => format!("tool {} {}", call.name, call.arguments),
+        Action::EngineCall { call } => format!("tool {} {}", call.name, call.arguments),
         Action::FileWrite { path } => format!("write {path}"),
         Action::Command { command, shell } => {
             format!("command shell={shell} {}", command.join(" "))
@@ -5111,7 +7482,7 @@ fn extend_cold_path_answer(
     task: &crate::TaskCompilation,
     research: Option<&crate::CapabilityResearchResult>,
     intent: Option<&crate::CompiledIntent>,
-    web_research_result: Option<&ToolResult>,
+    web_research_result: Option<&EngineResult>,
     graph_state: Option<&ExecutionGraphState>,
     validation: Option<&GraphValidationResult>,
 ) -> String {
@@ -5129,12 +7500,13 @@ fn extend_cold_path_answer(
     let support_status = research
         .map(|research| format!("{:?}", research.current_support))
         .unwrap_or_else(|| "Unknown".to_owned());
-    let mut lines = vec![
-        "我识别到这是能力缺口任务，不能把它当成普通方案回答。".to_owned(),
-        format!("目标: {}", task.target.description),
-        format!("缺失能力: {required_capability}"),
-        format!("当前支持状态: {support_status}"),
-    ];
+
+    let mut lines = Vec::<String>::new();
+    lines.push("Capability gap detected.".to_owned());
+    lines.push(format!("Target: {}", task.target.description));
+    lines.push(format!("Missing capability: {required_capability}"));
+    lines.push(format!("Support status: {support_status}"));
+
     if let Some(state) = graph_state {
         lines.push(format!(
             "ExecutionGraph: status={:?}, current_node={}, completed={}, failed={}, evidence={}, drafts={}, blockers={}",
@@ -5160,50 +7532,38 @@ fn extend_cold_path_answer(
         ));
     }
     if intent.is_some_and(|intent| intent.needs_web_research) {
-        lines.push(
-            "需要网络/资料研究: 是。当前先进入受控研究与草案路径，不伪造已经生成结果。".to_owned(),
-        );
+        lines.push("Web research required.".to_owned());
         match web_research_result {
-            Some(result) if result.success => {
+            Some(result) if result.is_success() => {
                 let tool_name = result
-                    .metadata
+                    .data
                     .get("tool")
                     .and_then(Value::as_str)
                     .unwrap_or("web_search");
-                lines.push(format!(
-                    "网络研究工具: 已执行 {tool_name}，结果只作为候选资料，仍需打开来源验证。"
-                ));
+                lines.push(format!("Web research result available from {tool_name}."));
             }
             Some(result) => {
                 let reason = result
-                    .error
-                    .as_deref()
+                    .error_message()
                     .filter(|value| !value.trim().is_empty())
                     .unwrap_or("web research failed");
-                lines.push(format!("网络研究 blocker: {reason}"));
+                lines.push(format!("Web research blocker: {reason}"));
             }
-            None => lines
-                .push("网络研究 blocker: 当前没有可用 web_research/web_search 工具。".to_owned()),
+            None => {}
         }
     }
     if intent.is_some_and(|intent| intent.needs_skill_draft) {
-        lines.push(
-            "建议生成 Skill 草案: 是。草案只能作为 run-scoped 研究结果，不能自动安装或启用。"
-                .to_owned(),
-        );
+        lines.push("Skill draft required.".to_owned());
     }
     if intent.is_some_and(|intent| intent.needs_tool_draft) {
-        lines.push(
-            "建议生成 ToolDraft 草案: 是。草案必须经过用户确认、权限检查和验证后才能进入动态创建。"
-                .to_owned(),
-        );
+        lines.push("Tool draft required.".to_owned());
     }
     if let Some(research) = research {
         if let Some(artifact) = &research.fallback_artifact {
-            lines.push(format!("可先产出: {artifact}"));
+            lines.push(format!("Fallback artifact: {artifact}"));
         }
         if !research.available_options.is_empty() {
-            lines.push("候选处理方式:".to_owned());
+            lines.push("Available options:".to_owned());
             for option in &research.available_options {
                 lines.push(format!(
                     "- {} ({:?}): {}",
@@ -5211,10 +7571,11 @@ fn extend_cold_path_answer(
                 ));
             }
         }
-        lines.push(format!("下一步: {}", research.recommended_next_step));
         if !research.risks.is_empty() {
-            lines.push(format!("风险: {}", research.risks.join("; ")));
+            lines.push(format!("Risks: {}", research.risks.join("; ")));
         }
+    } else {
+        lines.push(format!("Fallback artifact: {fallback_capability} report"));
     }
     if let Some(state) = graph_state {
         if !state.blockers.is_empty() {
@@ -5228,10 +7589,9 @@ fn extend_cold_path_answer(
             }
         }
     }
-    lines.push("动态创建当前未执行: 需要配置允许、真实工具注册、权限确认和验证通过。".to_owned());
+    lines.push("Do not claim execution; provide the fallback artifact and ask for approval before creating new capability files.".to_owned());
     lines.join("\n")
 }
-
 impl From<ModelError> for CoreError {
     fn from(value: ModelError) -> Self {
         match value {
@@ -5245,10 +7605,10 @@ impl From<ModelError> for CoreError {
 mod tests {
     use super::*;
     use futures_util::stream;
-    use opend_model::{ModelCompletion, ModelEventStream, ToolCallDelta};
+    use opend_model::{ModelCompletion, ModelEventStream, ModelProvider, ToolCallDelta};
     use opend_protocol::{
-        ChangeId, CheckpointId, CommandOutput, FileChange, RuntimeEventType, TextDeltaPayload,
-        ToolCallId, ToolCallInfo, ToolResult,
+        ChangeId, CheckpointId, CommandOutput, EngineResult, FileChange, RuntimeEventType,
+        TextDeltaPayload, ToolCallId, ToolCallInfo,
     };
     use std::{
         fs,
@@ -5338,6 +7698,25 @@ mod tests {
         }
     }
 
+    struct RecordingGateway {
+        runs: Mutex<Vec<Vec<ModelEvent>>>,
+        contexts: Arc<Mutex<Vec<ModelCallContext>>>,
+    }
+
+    #[async_trait]
+    impl ModelGateway for RecordingGateway {
+        async fn stream_model(
+            &self,
+            context: ModelCallContext,
+            _request: ModelRequest,
+            _cancellation: CancellationToken,
+        ) -> opend_model::ModelResult<ModelEventStream> {
+            self.contexts.lock().unwrap().push(context);
+            let events = self.runs.lock().unwrap().remove(0);
+            Ok(Box::pin(stream::iter(events.into_iter().map(Ok))))
+        }
+    }
+
     struct TimeoutModel;
 
     #[async_trait]
@@ -5351,11 +7730,25 @@ mod tests {
         }
     }
 
+    struct CancelledModel;
+
+    #[async_trait]
+    impl ModelProvider for CancelledModel {
+        async fn stream_chat(
+            &self,
+            _request: ModelRequest,
+            _cancellation: CancellationToken,
+        ) -> opend_model::ModelResult<ModelEventStream> {
+            Err(ModelError::Cancelled)
+        }
+    }
+
     #[derive(Default)]
     struct MockSessionStore {
         session: Mutex<Option<Session>>,
         events: Mutex<Vec<RuntimeEvent>>,
         runtime_checkpoints: Mutex<Vec<Value>>,
+        artifacts: Mutex<Vec<ArtifactRef>>,
     }
 
     #[async_trait]
@@ -5413,6 +7806,30 @@ mod tests {
             Ok(Vec::new())
         }
 
+        async fn store_artifact(
+            &self,
+            session_id: SessionId,
+            bytes: Vec<u8>,
+            mime_type: String,
+            preview: Option<String>,
+            origin: Option<String>,
+            trust: Option<String>,
+        ) -> CoreResult<Option<ArtifactRef>> {
+            let mut artifacts = self.artifacts.lock().unwrap();
+            let sha256 = format!("{:064x}", artifacts.len() + 1);
+            let reference = ArtifactRef::new(
+                format!("opend-artifact://session/{}/{sha256}", session_id.as_str()),
+                mime_type,
+                bytes.len() as u64,
+                sha256,
+                preview,
+                origin,
+                trust,
+            );
+            artifacts.push(reference.clone());
+            Ok(Some(reference))
+        }
+
         async fn create_runtime_checkpoint(
             &self,
             id: SessionId,
@@ -5435,22 +7852,144 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn event_budget_externalizes_large_arguments_outputs_and_diffs() {
+        let store = MockSessionStore::default();
+        let session_id = SessionId::from("session-1");
+        let budget = EventBudgetConfig::default();
+        let large = "x".repeat(EVENT_INLINE_STRING_LIMIT + 1024);
+        let mut arguments = json!({
+            "path": "scripts/build_ppt.py",
+            "content": large,
+        });
+
+        budget_engine_call_arguments(&store, &session_id, &mut arguments, &budget)
+            .await
+            .unwrap();
+
+        assert!(arguments.get("content").is_none());
+        assert!(arguments["content_ref"]["uri"]
+            .as_str()
+            .is_some_and(|uri| uri.starts_with("opend-artifact://session/session-1/")));
+        assert!(arguments["content_preview"].as_str().unwrap().len() <= EVENT_PREVIEW_LIMIT + 20);
+
+        let large_stdout = "o".repeat(EVENT_INLINE_STRING_LIMIT + 1);
+        let large_diff = "d".repeat(EVENT_INLINE_STRING_LIMIT + 1);
+        let mut result = EngineResult::ok("done")
+            .with_command(CommandOutput {
+                stdout: large_stdout,
+                stderr: String::new(),
+                stdout_ref: None,
+                stderr_ref: None,
+                exit_code: Some(0),
+                timed_out: false,
+                truncated: false,
+            })
+            .with_artifact(EngineArtifact::Diff {
+                path: "scripts/build_ppt.py".to_owned(),
+                diff: large_diff,
+                before_hash: None,
+                after_hash: None,
+                diff_ref: None,
+                diff_truncated: false,
+            });
+
+        budget_engine_result(&store, &session_id, &mut result, &budget)
+            .await
+            .unwrap();
+
+        let output = result.command_output().unwrap();
+        assert!(output.stdout.len() <= EVENT_PREVIEW_LIMIT + 20);
+        assert!(output.stdout_ref.is_some());
+        assert!(output.truncated);
+
+        let diff_artifact = result
+            .artifacts
+            .iter()
+            .find_map(|artifact| match artifact {
+                EngineArtifact::Diff {
+                    diff,
+                    diff_ref,
+                    diff_truncated,
+                    ..
+                } => Some((diff, diff_ref, diff_truncated)),
+                _ => None,
+            })
+            .unwrap();
+        assert!(diff_artifact.0.len() <= EVENT_PREVIEW_LIMIT + 20);
+        assert!(diff_artifact.1.is_some());
+        assert!(*diff_artifact.2);
+        assert_eq!(store.artifacts.lock().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn event_budget_uses_configured_thresholds() {
+        let store = MockSessionStore::default();
+        let session_id = SessionId::from("session-1");
+        let budget = EventBudgetConfig {
+            inline_string_threshold_bytes: 8,
+            argument_delta_threshold_bytes: 4,
+            preview_bytes: 4,
+            event_jsonl_max_bytes: 128,
+        };
+        let mut arguments = json!({ "content": "0123456789" });
+
+        budget_engine_call_arguments(&store, &session_id, &mut arguments, &budget)
+            .await
+            .unwrap();
+
+        assert!(arguments.get("content").is_none());
+        assert_eq!(
+            arguments["content_preview"],
+            json!("0123\n... truncated ...")
+        );
+        assert!(arguments["content_ref"]["uri"]
+            .as_str()
+            .is_some_and(|uri| uri.starts_with("opend-artifact://session/session-1/")));
+    }
+
+    #[test]
+    fn tool_argument_delta_budget_emits_single_omission_marker() {
+        let mut budget = ToolArgumentDeltaBudget::default();
+        let first = budget
+            .filter(0, Some("x".repeat(TOOL_ARGUMENT_DELTA_LIMIT + 10)))
+            .unwrap();
+        assert!(first.len() <= TOOL_ARGUMENT_DELTA_LIMIT + 80);
+        assert!(first.contains("arguments_delta omitted"));
+        assert_eq!(budget.filter(0, Some("more".to_owned())), None);
+
+        let mut exact_budget = ToolArgumentDeltaBudget::default();
+        assert_eq!(
+            exact_budget
+                .filter(1, Some("x".repeat(TOOL_ARGUMENT_DELTA_LIMIT)))
+                .unwrap()
+                .len(),
+            TOOL_ARGUMENT_DELTA_LIMIT
+        );
+        let second = exact_budget.filter(1, Some("more".to_owned())).unwrap();
+        assert_eq!(
+            second,
+            format!("... arguments_delta omitted after {TOOL_ARGUMENT_DELTA_LIMIT} bytes ...")
+        );
+        assert_eq!(exact_budget.filter(1, Some("again".to_owned())), None);
+    }
+
     struct MockTools;
 
     #[async_trait]
     impl ToolRegistry for MockTools {
-        fn list_tools(&self) -> Vec<ToolDefinition> {
-            vec![ToolDefinition {
+        fn list_tools(&self) -> Vec<EngineActionDefinition> {
+            vec![EngineActionDefinition {
                 name: "read_file".to_owned(),
                 description: "Read a file".to_owned(),
-                parameters_schema: json!({"type": "object"}),
+                input_schema: json!({"type": "object"}),
                 permission_level: opend_protocol::PermissionLevel::Read,
             }]
         }
 
-        async fn execute(&self, _ctx: ToolContext, call: ToolCall) -> ToolResult {
+        async fn execute(&self, _ctx: EngineContext, call: EngineCall) -> EngineResult {
             assert_eq!(call.name, "read_file");
-            ToolResult::ok("file contents")
+            EngineResult::ok("file contents")
         }
     }
 
@@ -5458,38 +7997,32 @@ mod tests {
 
     #[async_trait]
     impl ToolRegistry for WebSearchTools {
-        fn list_tools(&self) -> Vec<ToolDefinition> {
-            vec![ToolDefinition {
+        fn list_tools(&self) -> Vec<EngineActionDefinition> {
+            vec![EngineActionDefinition {
                 name: "web_research".to_owned(),
                 description: "Research the web".to_owned(),
-                parameters_schema: json!({"type": "object"}),
+                input_schema: json!({"type": "object"}),
                 permission_level: opend_protocol::PermissionLevel::Read,
             }]
         }
 
-        async fn execute(&self, _ctx: ToolContext, call: ToolCall) -> ToolResult {
+        async fn execute(&self, _ctx: EngineContext, call: EngineCall) -> EngineResult {
             assert_eq!(call.name, "web_research");
             assert!(call.arguments.get("task").is_some());
-            ToolResult {
-                success: true,
-                output:
-                    "web research selected 1 source(s), 1 evidence item(s), stop_reason=completed"
-                        .to_owned(),
-                error: None,
-                metadata: json!({
-                    "tool": "web_research",
-                    "sources": [
-                        {
-                            "source_id": "S1",
-                            "title": "candidate",
-                            "url": "https://example.com",
-                            "evidence": [{"kind": "quote", "text": "example"}]
-                        }
-                    ]
-                }),
-                command: None,
-                file_changes: Vec::new(),
-            }
+            EngineResult::ok(
+                "web research selected 1 source(s), 1 evidence item(s), stop_reason=completed",
+            )
+            .with_data(json!({
+                "tool": "web_research",
+                "sources": [
+                    {
+                        "source_id": "S1",
+                        "title": "candidate",
+                        "url": "https://example.com",
+                        "evidence": [{"kind": "quote", "text": "example"}]
+                    }
+                ]
+            }))
         }
     }
 
@@ -5497,17 +8030,17 @@ mod tests {
 
     #[async_trait]
     impl ToolRegistry for FailingTools {
-        fn list_tools(&self) -> Vec<ToolDefinition> {
-            vec![ToolDefinition {
+        fn list_tools(&self) -> Vec<EngineActionDefinition> {
+            vec![EngineActionDefinition {
                 name: "read_file".to_owned(),
                 description: "Read a file".to_owned(),
-                parameters_schema: json!({"type": "object"}),
+                input_schema: json!({"type": "object"}),
                 permission_level: opend_protocol::PermissionLevel::Read,
             }]
         }
 
-        async fn execute(&self, _ctx: ToolContext, _call: ToolCall) -> ToolResult {
-            ToolResult::fail("simulated tool failure")
+        async fn execute(&self, _ctx: EngineContext, _call: EngineCall) -> EngineResult {
+            EngineResult::fail("simulated tool failure")
         }
     }
 
@@ -5515,30 +8048,75 @@ mod tests {
 
     #[async_trait]
     impl ToolRegistry for WritingTools {
-        fn list_tools(&self) -> Vec<ToolDefinition> {
-            vec![ToolDefinition {
+        fn list_tools(&self) -> Vec<EngineActionDefinition> {
+            vec![EngineActionDefinition {
                 name: "write_file".to_owned(),
                 description: "Write a file".to_owned(),
-                parameters_schema: json!({"type": "object"}),
+                input_schema: json!({"type": "object"}),
                 permission_level: opend_protocol::PermissionLevel::Write,
             }]
         }
 
-        async fn execute(&self, _ctx: ToolContext, call: ToolCall) -> ToolResult {
+        async fn execute(&self, _ctx: EngineContext, call: EngineCall) -> EngineResult {
             assert_eq!(call.name, "write_file");
-            ToolResult {
-                success: true,
-                output: "wrote file".to_owned(),
-                error: None,
-                metadata: json!({"path": "src/main.rs"}),
-                command: None,
-                file_changes: vec![FileChange {
+            EngineResult::ok("wrote file")
+                .with_data(json!({"path": "src/main.rs"}))
+                .with_file_change(FileChange {
                     id: ChangeId::from("change-1"),
                     path: "src/main.rs".to_owned(),
                     before_hash: Some("before".to_owned()),
                     after_hash: Some("after".to_owned()),
                     diff: Some("@@ -1 +1 @@\n-old\n+new".to_owned()),
-                }],
+                    diff_ref: None,
+                    diff_truncated: false,
+                })
+        }
+    }
+
+    struct LargeArtifactTools {
+        calls: Arc<Mutex<Vec<EngineCall>>>,
+    }
+
+    #[async_trait]
+    impl ToolRegistry for LargeArtifactTools {
+        fn list_tools(&self) -> Vec<EngineActionDefinition> {
+            vec![
+                EngineActionDefinition {
+                    name: "write_file".to_owned(),
+                    description: "Write a file".to_owned(),
+                    input_schema: json!({"type": "object"}),
+                    permission_level: opend_protocol::PermissionLevel::Write,
+                },
+                EngineActionDefinition {
+                    name: "append_file".to_owned(),
+                    description: "Append to a file".to_owned(),
+                    input_schema: json!({"type": "object"}),
+                    permission_level: opend_protocol::PermissionLevel::Write,
+                },
+            ]
+        }
+
+        async fn execute(&self, _ctx: EngineContext, call: EngineCall) -> EngineResult {
+            self.calls.lock().unwrap().push(call.clone());
+            match call.name.as_str() {
+                "append_file" => EngineResult::ok("appended file")
+                    .with_data(json!({
+                        "path": "training.md",
+                        "changed": true,
+                        "before_hash": "before",
+                        "after_hash": "after",
+                        "appended_bytes": 12,
+                    }))
+                    .with_file_change(FileChange {
+                        id: ChangeId::from("large-change-1"),
+                        path: "training.md".to_owned(),
+                        before_hash: Some("before".to_owned()),
+                        after_hash: Some("after".to_owned()),
+                        diff: Some("@@ -0,0 +1 @@\n+chunk".to_owned()),
+                        diff_ref: None,
+                        diff_truncated: false,
+                    }),
+                name => EngineResult::fail(format!("unexpected tool: {name}")),
             }
         }
     }
@@ -5547,18 +8125,18 @@ mod tests {
 
     #[async_trait]
     impl ToolRegistry for ReadOnlyTools {
-        fn list_tools(&self) -> Vec<ToolDefinition> {
-            vec![ToolDefinition {
+        fn list_tools(&self) -> Vec<EngineActionDefinition> {
+            vec![EngineActionDefinition {
                 name: "read_file".to_owned(),
                 description: "Read a file".to_owned(),
-                parameters_schema: json!({"type": "object"}),
+                input_schema: json!({"type": "object"}),
                 permission_level: opend_protocol::PermissionLevel::Read,
             }]
         }
 
-        async fn execute(&self, _ctx: ToolContext, call: ToolCall) -> ToolResult {
+        async fn execute(&self, _ctx: EngineContext, call: EngineCall) -> EngineResult {
             assert_eq!(call.name, "read_file");
-            ToolResult::ok("file contents")
+            EngineResult::ok("file contents")
         }
     }
 
@@ -5566,61 +8144,146 @@ mod tests {
 
     #[async_trait]
     impl ToolRegistry for CodeWorkflowTools {
-        fn list_tools(&self) -> Vec<ToolDefinition> {
+        fn list_tools(&self) -> Vec<EngineActionDefinition> {
             vec![
-                ToolDefinition {
+                EngineActionDefinition {
                     name: "read_file".to_owned(),
                     description: "Read a file".to_owned(),
-                    parameters_schema: json!({"type": "object"}),
+                    input_schema: json!({"type": "object"}),
                     permission_level: opend_protocol::PermissionLevel::Read,
                 },
-                ToolDefinition {
+                EngineActionDefinition {
                     name: "write_file".to_owned(),
                     description: "Write a file".to_owned(),
-                    parameters_schema: json!({"type": "object"}),
+                    input_schema: json!({"type": "object"}),
                     permission_level: opend_protocol::PermissionLevel::Write,
                 },
-                ToolDefinition {
+                EngineActionDefinition {
                     name: "run_command".to_owned(),
                     description: "Run a command".to_owned(),
-                    parameters_schema: json!({"type": "object"}),
+                    input_schema: json!({"type": "object"}),
                     permission_level: opend_protocol::PermissionLevel::Execute,
                 },
             ]
         }
 
-        async fn execute(&self, _ctx: ToolContext, call: ToolCall) -> ToolResult {
+        async fn execute(&self, _ctx: EngineContext, call: EngineCall) -> EngineResult {
             match call.name.as_str() {
-                "read_file" => ToolResult::ok("fn main() {}"),
-                "write_file" => ToolResult {
-                    success: true,
-                    output: "wrote file".to_owned(),
-                    error: None,
-                    metadata: json!({"path": "src/main.rs"}),
-                    command: None,
-                    file_changes: vec![FileChange {
+                "read_file" => EngineResult::ok("fn main() {}"),
+                "write_file" => EngineResult::ok("wrote file")
+                    .with_data(json!({"path": "src/main.rs"}))
+                    .with_file_change(FileChange {
                         id: ChangeId::from("change-1"),
                         path: "src/main.rs".to_owned(),
                         before_hash: Some("before".to_owned()),
                         after_hash: Some("after".to_owned()),
                         diff: Some("@@ -1 +1 @@\n-old\n+new".to_owned()),
-                    }],
-                },
-                "run_command" => ToolResult {
-                    success: true,
-                    output: "test passed".to_owned(),
-                    error: None,
-                    metadata: Value::Null,
-                    command: Some(CommandOutput {
-                        stdout: "test passed".to_owned(),
-                        stderr: String::new(),
-                        exit_code: Some(0),
-                        timed_out: false,
-                        truncated: false,
+                        diff_ref: None,
+                        diff_truncated: false,
                     }),
-                    file_changes: Vec::new(),
+                "run_command" => EngineResult::ok("test passed").with_command(CommandOutput {
+                    stdout: "test passed".to_owned(),
+                    stderr: String::new(),
+                    stdout_ref: None,
+                    stderr_ref: None,
+                    exit_code: Some(0),
+                    timed_out: false,
+                    truncated: false,
+                }),
+                name => EngineResult::fail(format!("unexpected tool: {name}")),
+            }
+        }
+    }
+
+    struct OrchestrationWorkflowTools {
+        calls: Arc<Mutex<Vec<String>>>,
+    }
+
+    #[async_trait]
+    impl ToolRegistry for OrchestrationWorkflowTools {
+        fn list_tools(&self) -> Vec<EngineActionDefinition> {
+            vec![
+                EngineActionDefinition {
+                    name: "read_file".to_owned(),
+                    description: "Read a file".to_owned(),
+                    input_schema: json!({"type": "object"}),
+                    permission_level: opend_protocol::PermissionLevel::Read,
                 },
-                name => ToolResult::fail(format!("unexpected tool: {name}")),
+                EngineActionDefinition {
+                    name: "search_files".to_owned(),
+                    description: "Search files".to_owned(),
+                    input_schema: json!({"type": "object"}),
+                    permission_level: opend_protocol::PermissionLevel::Read,
+                },
+                EngineActionDefinition {
+                    name: "web_research".to_owned(),
+                    description: "Research the web".to_owned(),
+                    input_schema: json!({"type": "object"}),
+                    permission_level: opend_protocol::PermissionLevel::Read,
+                },
+                EngineActionDefinition {
+                    name: "preview_mutation".to_owned(),
+                    description: "Preview a mutation".to_owned(),
+                    input_schema: json!({"type": "object"}),
+                    permission_level: opend_protocol::PermissionLevel::Write,
+                },
+                EngineActionDefinition {
+                    name: "apply_mutation".to_owned(),
+                    description: "Apply a mutation".to_owned(),
+                    input_schema: json!({"type": "object"}),
+                    permission_level: opend_protocol::PermissionLevel::Write,
+                },
+                EngineActionDefinition {
+                    name: "run_command".to_owned(),
+                    description: "Run a command".to_owned(),
+                    input_schema: json!({"type": "object"}),
+                    permission_level: opend_protocol::PermissionLevel::Execute,
+                },
+            ]
+        }
+
+        async fn execute(&self, _ctx: EngineContext, call: EngineCall) -> EngineResult {
+            self.calls.lock().unwrap().push(call.name.clone());
+            match call.name.as_str() {
+                "read_file" => EngineResult::ok("fn main() {}"),
+                "search_files" => EngineResult::ok("src/main.rs"),
+                "web_research" => EngineResult::ok("web evidence"),
+                "preview_mutation" => {
+                    EngineResult::ok("@@ -1 +1 @@\n-old\n+new").with_data(json!({
+                        "path": "src/main.rs",
+                        "changed": true,
+                        "before_hash": "before",
+                        "after_hash": "after",
+                        "diff": "@@ -1 +1 @@\n-old\n+new",
+                    }))
+                }
+                "apply_mutation" => EngineResult::ok("applied")
+                    .with_data(json!({
+                        "path": "src/main.rs",
+                        "changed": true,
+                        "before_hash": "before",
+                        "after_hash": "after",
+                        "diff": "@@ -1 +1 @@\n-old\n+new",
+                    }))
+                    .with_file_change(FileChange {
+                        id: ChangeId::from("orch-change-1"),
+                        path: "src/main.rs".to_owned(),
+                        before_hash: Some("before".to_owned()),
+                        after_hash: Some("after".to_owned()),
+                        diff: Some("@@ -1 +1 @@\n-old\n+new".to_owned()),
+                        diff_ref: None,
+                        diff_truncated: false,
+                    }),
+                "run_command" => EngineResult::ok("tests passed").with_command(CommandOutput {
+                    stdout: "tests passed".to_owned(),
+                    stderr: String::new(),
+                    stdout_ref: None,
+                    stderr_ref: None,
+                    exit_code: Some(0),
+                    timed_out: false,
+                    truncated: false,
+                }),
+                name => EngineResult::fail(format!("unexpected tool: {name}")),
             }
         }
     }
@@ -5633,70 +8296,65 @@ mod tests {
 
     #[async_trait]
     impl ToolRegistry for HookedTools {
-        fn list_tools(&self) -> Vec<ToolDefinition> {
+        fn list_tools(&self) -> Vec<EngineActionDefinition> {
             vec![
-                ToolDefinition {
+                EngineActionDefinition {
                     name: "read_file".to_owned(),
                     description: "Read a file".to_owned(),
-                    parameters_schema: json!({"type": "object"}),
+                    input_schema: json!({"type": "object"}),
                     permission_level: opend_protocol::PermissionLevel::Read,
                 },
-                ToolDefinition {
+                EngineActionDefinition {
                     name: "write_file".to_owned(),
                     description: "Write a file".to_owned(),
-                    parameters_schema: json!({"type": "object"}),
+                    input_schema: json!({"type": "object"}),
                     permission_level: opend_protocol::PermissionLevel::Write,
                 },
-                ToolDefinition {
+                EngineActionDefinition {
                     name: "run_command".to_owned(),
                     description: "Run hook".to_owned(),
-                    parameters_schema: json!({"type": "object"}),
+                    input_schema: json!({"type": "object"}),
                     permission_level: opend_protocol::PermissionLevel::Execute,
                 },
             ]
         }
 
-        async fn execute(&self, _ctx: ToolContext, call: ToolCall) -> ToolResult {
+        async fn execute(&self, _ctx: EngineContext, call: EngineCall) -> EngineResult {
             match call.name.as_str() {
-                "run_command" if self.hook_success => ToolResult::ok("hook ok"),
-                "run_command" => ToolResult::fail("hook failed"),
+                "run_command" if self.hook_success => EngineResult::ok("hook ok"),
+                "run_command" => EngineResult::fail("hook failed"),
                 "read_file" => {
                     *self.read_calls.lock().unwrap() += 1;
-                    ToolResult::ok("file contents")
+                    EngineResult::ok("file contents")
                 }
                 "write_file" => {
                     *self.write_calls.lock().unwrap() += 1;
-                    ToolResult {
-                        success: true,
-                        output: "wrote file".to_owned(),
-                        error: None,
-                        metadata: Value::Null,
-                        command: None,
-                        file_changes: vec![FileChange {
-                            id: ChangeId::from("change-1"),
-                            path: "src/main.rs".to_owned(),
-                            before_hash: Some("before".to_owned()),
-                            after_hash: Some("after".to_owned()),
-                            diff: Some("@@ -1 +1 @@\n-old\n+new".to_owned()),
-                        }],
-                    }
+                    EngineResult::ok("wrote file").with_file_change(FileChange {
+                        id: ChangeId::from("change-1"),
+                        path: "src/main.rs".to_owned(),
+                        before_hash: Some("before".to_owned()),
+                        after_hash: Some("after".to_owned()),
+                        diff: Some("@@ -1 +1 @@\n-old\n+new".to_owned()),
+                        diff_ref: None,
+                        diff_truncated: false,
+                    })
                 }
-                name => ToolResult::fail(format!("unexpected tool: {name}")),
+                name => EngineResult::fail(format!("unexpected tool: {name}")),
             }
         }
     }
 
     struct RunCommandTools {
-        calls: Arc<Mutex<Vec<ToolCall>>>,
+        calls: Arc<Mutex<Vec<EngineCall>>>,
     }
 
     #[async_trait]
     impl ToolRegistry for RunCommandTools {
-        fn list_tools(&self) -> Vec<ToolDefinition> {
-            vec![ToolDefinition {
+        fn list_tools(&self) -> Vec<EngineActionDefinition> {
+            vec![EngineActionDefinition {
                 name: "run_command".to_owned(),
                 description: "Run a command".to_owned(),
-                parameters_schema: json!({
+                input_schema: json!({
                     "type": "object",
                     "properties": {
                         "command": {"type": "string"}
@@ -5707,10 +8365,10 @@ mod tests {
             }]
         }
 
-        async fn execute(&self, _ctx: ToolContext, call: ToolCall) -> ToolResult {
+        async fn execute(&self, _ctx: EngineContext, call: EngineCall) -> EngineResult {
             assert_eq!(call.name, "run_command");
             self.calls.lock().unwrap().push(call);
-            ToolResult::ok("10.0.0")
+            EngineResult::ok("10.0.0")
         }
     }
 
@@ -5718,37 +8376,37 @@ mod tests {
 
     #[async_trait]
     impl ToolRegistry for DynamicFactoryTools {
-        fn list_tools(&self) -> Vec<ToolDefinition> {
+        fn list_tools(&self) -> Vec<EngineActionDefinition> {
             vec![
-                ToolDefinition {
+                EngineActionDefinition {
                     name: "read_file".to_owned(),
                     description: "Read a file".to_owned(),
-                    parameters_schema: json!({"type": "object"}),
+                    input_schema: json!({"type": "object"}),
                     permission_level: opend_protocol::PermissionLevel::Read,
                 },
-                ToolDefinition {
+                EngineActionDefinition {
                     name: "tool_discovery_analysis".to_owned(),
                     description: "Analyze tools".to_owned(),
-                    parameters_schema: json!({"type": "object"}),
+                    input_schema: json!({"type": "object"}),
                     permission_level: opend_protocol::PermissionLevel::Read,
                 },
-                ToolDefinition {
+                EngineActionDefinition {
                     name: "tool_factory_install".to_owned(),
                     description: "Install a generated tool".to_owned(),
-                    parameters_schema: json!({"type": "object"}),
+                    input_schema: json!({"type": "object"}),
                     permission_level: opend_protocol::PermissionLevel::Execute,
                 },
-                ToolDefinition {
+                EngineActionDefinition {
                     name: "tool_registry_invoke".to_owned(),
                     description: "Invoke a generated tool".to_owned(),
-                    parameters_schema: json!({"type": "object"}),
+                    input_schema: json!({"type": "object"}),
                     permission_level: opend_protocol::PermissionLevel::Execute,
                 },
             ]
         }
 
-        async fn execute(&self, _ctx: ToolContext, _call: ToolCall) -> ToolResult {
-            ToolResult::ok("ok")
+        async fn execute(&self, _ctx: EngineContext, _call: EngineCall) -> EngineResult {
+            EngineResult::ok("ok")
         }
     }
 
@@ -5844,6 +8502,88 @@ mod tests {
         assert_eq!(request.temperature, Some(0.25));
         assert_eq!(request.max_tokens, Some(2048));
         assert_eq!(request.tool_choice, ToolChoice::Auto);
+    }
+
+    #[tokio::test]
+    async fn agent_turn_model_call_uses_gateway_context() {
+        let session_store = Arc::new(MockSessionStore::default());
+        let transport = Arc::new(CapturingTransport::default());
+        let contexts = Arc::new(Mutex::new(Vec::new()));
+        let runtime = AgentRuntime::new(
+            Arc::new(RecordingGateway {
+                runs: Mutex::new(vec![vec![ModelEvent::Done(completion(
+                    "done",
+                    "stop",
+                    Vec::new(),
+                ))]]),
+                contexts: contexts.clone(),
+            }),
+            session_store,
+            Arc::new(MockTools),
+            Arc::new(AllowPermissions),
+            transport,
+            RuntimeConfig::default(),
+        );
+
+        runtime
+            .run_agent(run_request(), CancellationToken::new())
+            .await
+            .unwrap();
+
+        let contexts = contexts.lock().unwrap();
+        assert!(contexts.iter().any(|context| {
+            context.session_id == SessionId::from("session-1")
+                && context.caller == "opend-core::agent_runtime"
+                && context.purpose == ModelCallPurpose::AgentTurn
+        }));
+    }
+
+    #[tokio::test]
+    async fn intent_compiler_model_call_uses_gateway_context() {
+        let contexts = Arc::new(Mutex::new(Vec::new()));
+        let baseline = compile_task("create a realistic training video");
+        let tools = vec![EngineActionDefinition {
+            name: "read_file".to_owned(),
+            description: "Read a file".to_owned(),
+            input_schema: json!({"type": "object"}),
+            permission_level: PermissionLevel::Read,
+        }];
+        let dynamic_policy = DynamicToolPolicyInput {
+            enable_dynamic_tool_creation: true,
+            ..DynamicToolPolicyInput::default()
+        };
+        let input = IntentCompilerInput {
+            user_request: "create a realistic training video",
+            baseline: &baseline,
+            tools: &tools,
+            dynamic_policy: &dynamic_policy,
+        };
+        let gateway = Arc::new(RecordingGateway {
+            runs: Mutex::new(vec![vec![ModelEvent::Done(completion(
+                r#"{"primary_goal":"extend","requested_artifact":"video generation","capability_gap":true,"needs_web_research":true,"needs_skill_draft":true,"needs_tool_draft":true,"allow_dynamic_tool_requested":true,"confidence":0.86,"evidence":["video generation needs unavailable capability"],"next_action":"research_capability_gap"}"#,
+                "stop",
+                Vec::new(),
+            ))]]),
+            contexts: contexts.clone(),
+        });
+
+        let outcome = crate::compile_intent_with_model(
+            gateway,
+            ModelCallContext::new(
+                SessionId::from("session-1"),
+                RunId::from("run-1"),
+                "opend-core::intent_compiler",
+                ModelCallPurpose::IntentCompile,
+            ),
+            input,
+            CancellationToken::new(),
+        )
+        .await;
+
+        assert!(outcome.used_model);
+        let contexts = contexts.lock().unwrap();
+        assert_eq!(contexts[0].purpose, ModelCallPurpose::IntentCompile);
+        assert_eq!(contexts[0].caller, "opend-core::intent_compiler");
     }
 
     #[tokio::test]
@@ -5944,14 +8684,13 @@ mod tests {
         assert_eq!(outcome.finish_reason.as_deref(), Some("stop"));
         let events = transport.events.lock().unwrap();
         let failed_tool_result = events.iter().find_map(|event| match &event.payload {
-            EventPayload::ToolResult(payload) => Some(&payload.result),
+            EventPayload::EngineCallFinished(payload) => Some(&payload.result),
             _ => None,
         });
         assert!(failed_tool_result.is_some_and(|result| {
-            !result.success
+            !result.is_success()
                 && result
-                    .error
-                    .as_deref()
+                    .error_message()
                     .is_some_and(|error| error.contains("does not exist"))
         }));
     }
@@ -6021,10 +8760,10 @@ mod tests {
                 .unwrap()
                 .iter()
                 .find_map(|event| match &event.payload {
-                    EventPayload::ToolResult(payload) => Some(payload.result.clone()),
+                    EventPayload::EngineCallFinished(payload) => Some(payload.result.clone()),
                     _ => None,
                 });
-        assert!(tool_result.is_some_and(|result| result.success));
+        assert!(tool_result.is_some_and(|result| result.is_success()));
     }
 
     #[tokio::test]
@@ -6049,8 +8788,7 @@ mod tests {
         let outcome = runtime
             .run_agent(
                 RunAgentRequest {
-                    input: "我需要一个科比扣篮的视频，尽可能在像素级控制保证生成内容尽可能真实"
-                        .to_owned(),
+                    input: "create a realistic basketball training video".to_owned(),
                     ..run_request()
                 },
                 CancellationToken::new(),
@@ -6064,9 +8802,9 @@ mod tests {
             .as_ref()
             .and_then(|message| message.content.as_deref())
             .unwrap_or_default();
-        assert!(content.contains("能力缺口"));
+        assert!(content.contains("Capability gap detected"));
         assert!(content.contains("video_generation"));
-        assert!(content.contains("动态创建当前未执行"));
+        assert!(content.contains("Fallback artifact"));
         let persisted = session_store
             .load_session(SessionId::from("session-1"))
             .await
@@ -6109,15 +8847,15 @@ mod tests {
             .as_ref()
             .and_then(|message| message.content.as_deref())
             .unwrap_or_default();
-        assert!(content.contains("网络研究工具: 已执行 web_research"));
+        assert!(content.contains("Capability gap detected"));
         let saw_web_result = {
             let events = transport.events.lock().unwrap();
             events.iter().any(|event| {
                 matches!(
                     &event.payload,
-                    EventPayload::ToolResult(payload)
-                        if payload.result.success
-                            && payload.result.output.contains("web research selected")
+                    EventPayload::EngineCallFinished(payload)
+                        if payload.result.is_success()
+                            && payload.result.output_text().contains("web research selected")
                 )
             })
         };
@@ -6246,7 +8984,15 @@ mod tests {
         assert_eq!(outcome.finish_reason.as_deref(), Some("stop"));
         let events = transport.events.lock().unwrap();
         let event_types = non_activity_event_types(&events);
-        assert!(event_types.contains(&RuntimeEventType::FileChange));
+        assert!(events.iter().any(|event| matches!(
+            &event.payload,
+            EventPayload::EngineCallFinished(payload)
+                if payload
+                    .result
+                    .file_changes()
+                    .iter()
+                    .any(|change| change.path == "src/main.rs")
+        )));
         assert_eq!(event_types.last(), Some(&RuntimeEventType::Done));
         let activities = events
             .iter()
@@ -6261,6 +9007,337 @@ mod tests {
                     detail.contains("file_changes=1") && detail.contains("tests=1")
                 })
         }));
+    }
+
+    #[tokio::test]
+    async fn run_agent_orchestration_disabled_keeps_single_runtime_path() {
+        let session_store = Arc::new(MockSessionStore::default());
+        let transport = Arc::new(CapturingTransport::default());
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let runtime = AgentRuntime::new(
+            Arc::new(RecordingModel {
+                runs: Mutex::new(vec![vec![ModelEvent::Done(completion(
+                    "Single runtime answer.",
+                    "stop",
+                    Vec::new(),
+                ))]]),
+                requests: requests.clone(),
+            }),
+            session_store.clone(),
+            Arc::new(OrchestrationWorkflowTools { calls }),
+            Arc::new(AllowPermissions),
+            transport,
+            RuntimeConfig::default(),
+        );
+
+        runtime
+            .run_agent(
+                RunAgentRequest {
+                    input: "analyze README and search docs without changing code".to_owned(),
+                    ..run_request()
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(requests.lock().unwrap().len(), 1);
+        let persisted = session_store
+            .load_session(SessionId::from("session-1"))
+            .await
+            .unwrap();
+        assert!(persisted.runtime_state.get("orchestration").is_none());
+    }
+
+    #[tokio::test]
+    async fn run_agent_orchestration_enabled_runs_restricted_workers_without_persisting_worker_messages(
+    ) {
+        let session_store = Arc::new(MockSessionStore::default());
+        let transport = Arc::new(CapturingTransport::default());
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let runtime = AgentRuntime::new(
+            Arc::new(RecordingModel {
+                runs: Mutex::new(vec![
+                    vec![ModelEvent::Done(completion(
+                        "context ready",
+                        "stop",
+                        Vec::new(),
+                    ))],
+                    vec![ModelEvent::Done(completion(
+                        "research ready",
+                        "stop",
+                        Vec::new(),
+                    ))],
+                    vec![ModelEvent::Done(completion(
+                        "code surface ready",
+                        "stop",
+                        Vec::new(),
+                    ))],
+                    vec![ModelEvent::Done(completion(
+                        "Synthesized worker evidence.",
+                        "stop",
+                        Vec::new(),
+                    ))],
+                ]),
+                requests: requests.clone(),
+            }),
+            session_store.clone(),
+            Arc::new(OrchestrationWorkflowTools { calls }),
+            Arc::new(AllowPermissions),
+            transport,
+            orchestrate_config(),
+        );
+
+        let outcome = runtime
+            .run_agent(
+                RunAgentRequest {
+                    input: "analyze the code and search docs without changing code".to_owned(),
+                    ..run_request()
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(outcome.finish_reason.as_deref(), Some("orchestrated"));
+        {
+            let requests = requests.lock().unwrap();
+            assert_eq!(requests.len(), 4);
+            assert!(requests.iter().take(3).all(|request| {
+                request
+                    .tools
+                    .iter()
+                    .all(|tool| tool.permission_level == PermissionLevel::Read)
+            }));
+            assert!(requests.last().unwrap().tools.is_empty());
+        }
+
+        let persisted = session_store
+            .load_session(SessionId::from("session-1"))
+            .await
+            .unwrap();
+        assert_eq!(persisted.messages.len(), 2);
+        assert!(persisted.runtime_state.get("orchestration").is_some());
+    }
+
+    #[tokio::test]
+    async fn run_agent_orchestration_applies_patch_proposal_through_main_runtime() {
+        let session_store = Arc::new(MockSessionStore::default());
+        let transport = Arc::new(CapturingTransport::default());
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let runtime = AgentRuntime::new(
+            Arc::new(RecordingModel {
+                runs: Mutex::new(vec![
+                    vec![ModelEvent::Done(completion("context ready", "stop", Vec::new()))],
+                    vec![ModelEvent::Done(completion("analysis ready", "stop", Vec::new()))],
+                    vec![ModelEvent::Done(completion(
+                        "",
+                        "tool_calls",
+                        vec![ToolCallInfo {
+                            id: ToolCallId::from("preview-call"),
+                            call_id: None,
+                            name: "preview_mutation".to_owned(),
+                            arguments: r#"{"path":"src/main.rs","mutation":{"kind":"replace","old":"old","new":"new"}}"#.to_owned(),
+                        }],
+                    ))],
+                    vec![ModelEvent::Done(completion("patch proposal ready", "stop", Vec::new()))],
+                    vec![ModelEvent::Done(completion(
+                        "",
+                        "tool_calls",
+                        vec![ToolCallInfo {
+                            id: ToolCallId::from("verify-call"),
+                            call_id: None,
+                            name: "run_command".to_owned(),
+                            arguments: r#"{"command":"cargo test -p opend-core"}"#.to_owned(),
+                        }],
+                    ))],
+                    vec![ModelEvent::Done(completion("verification passed", "stop", Vec::new()))],
+                    vec![ModelEvent::Done(completion(
+                        "Applied src/main.rs and verification passed.",
+                        "stop",
+                        Vec::new(),
+                    ))],
+                ]),
+                requests: requests.clone(),
+            }),
+            session_store.clone(),
+            Arc::new(OrchestrationWorkflowTools {
+                calls: calls.clone(),
+            }),
+            Arc::new(AllowPermissions),
+            transport.clone(),
+            orchestrate_config(),
+        );
+
+        let outcome = runtime
+            .run_agent(
+                RunAgentRequest {
+                    input: "fix src/main.rs and run tests".to_owned(),
+                    ..run_request()
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(outcome.finish_reason.as_deref(), Some("orchestrated"));
+        let calls = calls.lock().unwrap().clone();
+        assert!(calls.contains(&"preview_mutation".to_owned()));
+        assert!(calls.contains(&"apply_mutation".to_owned()));
+        assert!(calls.contains(&"run_command".to_owned()));
+
+        let patch_request = requests
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|request| {
+                request.messages.iter().any(|message| {
+                    message
+                        .content
+                        .as_deref()
+                        .is_some_and(|content| content.contains("Patch Proposal Worker"))
+                })
+            })
+            .cloned()
+            .expect("patch worker request");
+        let patch_tools = patch_request
+            .tools
+            .iter()
+            .map(|tool| tool.name.as_str())
+            .collect::<Vec<_>>();
+        assert!(patch_tools.contains(&"preview_mutation"));
+        assert!(!patch_tools.contains(&"apply_mutation"));
+
+        let checkpoints = session_store.runtime_checkpoints.lock().unwrap();
+        assert!(checkpoints.iter().any(|checkpoint| {
+            checkpoint["orchestration"]["patch_proposals"]
+                .as_array()
+                .is_some_and(|proposals| {
+                    proposals
+                        .iter()
+                        .any(|proposal| proposal["status"] == json!("applied"))
+                })
+        }));
+        let events = transport.events.lock().unwrap();
+        assert!(events.iter().any(|event| matches!(
+            &event.payload,
+            EventPayload::EngineCallFinished(payload)
+                if payload
+                    .result
+                    .file_changes()
+                    .iter()
+                    .any(|change| change.path == "src/main.rs")
+        )));
+    }
+
+    #[tokio::test]
+    async fn run_agent_orchestration_blocks_worker_forbidden_tool_spoofing() {
+        let session_store = Arc::new(MockSessionStore::default());
+        let transport = Arc::new(CapturingTransport::default());
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let runtime = AgentRuntime::new(
+            Arc::new(MockModel {
+                runs: Mutex::new(vec![
+                    vec![ModelEvent::Done(completion("context ready", "stop", Vec::new()))],
+                    vec![ModelEvent::Done(completion("analysis ready", "stop", Vec::new()))],
+                    vec![ModelEvent::Done(completion(
+                        "",
+                        "tool_calls",
+                        vec![ToolCallInfo {
+                            id: ToolCallId::from("bad-apply-1"),
+                            call_id: None,
+                            name: "apply_mutation".to_owned(),
+                            arguments: r#"{"path":"src/main.rs","mutation":{"kind":"write","content":"bad"}}"#.to_owned(),
+                        }],
+                    ))],
+                    vec![ModelEvent::Done(completion(
+                        "",
+                        "tool_calls",
+                        vec![ToolCallInfo {
+                            id: ToolCallId::from("bad-apply-2"),
+                            call_id: None,
+                            name: "apply_mutation".to_owned(),
+                            arguments: r#"{"path":"src/main.rs","mutation":{"kind":"write","content":"bad"}}"#.to_owned(),
+                        }],
+                    ))],
+                ]),
+            }),
+            session_store.clone(),
+            Arc::new(OrchestrationWorkflowTools {
+                calls: calls.clone(),
+            }),
+            Arc::new(AllowPermissions),
+            transport,
+            orchestrate_config(),
+        );
+
+        let outcome = runtime
+            .run_agent(
+                RunAgentRequest {
+                    input: "fix src/main.rs and run tests".to_owned(),
+                    ..run_request()
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            outcome.finish_reason.as_deref(),
+            Some("orchestration_blocked")
+        );
+        assert!(!calls.lock().unwrap().contains(&"apply_mutation".to_owned()));
+        let persisted = session_store
+            .load_session(SessionId::from("session-1"))
+            .await
+            .unwrap();
+        assert!(persisted.runtime_state["orchestration"]["blockers"]
+            .as_array()
+            .is_some_and(|blockers| !blockers.is_empty()));
+    }
+
+    #[tokio::test]
+    async fn run_agent_orchestration_cancelled_worker_returns_cancelled_outcome() {
+        let session_store = Arc::new(MockSessionStore::default());
+        let transport = Arc::new(CapturingTransport::default());
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let runtime = AgentRuntime::new(
+            Arc::new(CancelledModel),
+            session_store.clone(),
+            Arc::new(OrchestrationWorkflowTools { calls }),
+            Arc::new(AllowPermissions),
+            transport.clone(),
+            orchestrate_config(),
+        );
+
+        let outcome = runtime
+            .run_agent(
+                RunAgentRequest {
+                    input: "analyze the code and search docs without changing code".to_owned(),
+                    ..run_request()
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        assert!(outcome.cancelled);
+        assert_eq!(outcome.finish_reason, None);
+        let persisted = session_store
+            .load_session(SessionId::from("session-1"))
+            .await
+            .unwrap();
+        assert_eq!(
+            persisted.runtime_state["orchestration"]["status"],
+            json!("cancelled")
+        );
+        let events = transport.events.lock().unwrap();
+        let event_types = non_activity_event_types(&events);
+        assert!(event_types.contains(&RuntimeEventType::CheckpointCreated));
+        assert!(event_types.contains(&RuntimeEventType::Cancelled));
     }
 
     #[tokio::test]
@@ -6438,7 +9515,7 @@ mod tests {
             transport.clone(),
             RuntimeConfig {
                 hooks: RuntimeHookConfig {
-                    pre_tool_call: vec!["check policy".to_owned()],
+                    pre_engine_call: vec!["check policy".to_owned()],
                     ..RuntimeHookConfig::default()
                 },
                 ..RuntimeConfig::default()
@@ -6467,11 +9544,10 @@ mod tests {
         let blocked = events.iter().any(|event| {
             matches!(
                 &event.payload,
-                EventPayload::ToolResult(payload)
-                    if !payload.result.success
+                EventPayload::EngineCallFinished(payload)
+                    if !payload.result.is_success()
                         && payload.result
-                            .error
-                            .as_deref()
+                            .error_message()
                             .is_some_and(|error| error.contains("pre_tool_call hook blocked"))
             )
         });
@@ -6506,7 +9582,7 @@ mod tests {
             transport,
             RuntimeConfig {
                 hooks: RuntimeHookConfig {
-                    pre_tool_call: vec!["check policy".to_owned()],
+                    pre_engine_call: vec!["check policy".to_owned()],
                     ..RuntimeHookConfig::default()
                 },
                 ..RuntimeConfig::default()
@@ -6571,11 +9647,11 @@ mod tests {
         assert!(events.iter().any(|event| {
             matches!(
                 &event.payload,
-                EventPayload::ToolCallStart(payload)
-                    if payload.tool_call.name == "run_command"
-                        && payload.tool_call.arguments["env"]["OPEND_HOOK_PHASE"]
+                EventPayload::EngineCallStarted(payload)
+                    if payload.engine_call.name == "run_command"
+                        && payload.engine_call.arguments["env"]["OPEND_HOOK_PHASE"]
                             == json!("pre_response")
-                        && payload.tool_call.arguments["env"]["OPEND_HOOK_TOOL_NAME"]
+                        && payload.engine_call.arguments["env"]["OPEND_HOOK_TOOL_NAME"]
                             == json!("assistant_response")
             )
         }));
@@ -6619,12 +9695,12 @@ mod tests {
         let hook_call = events
             .iter()
             .find_map(|event| match &event.payload {
-                EventPayload::ToolCallStart(payload)
-                    if payload.tool_call.name == "run_command"
-                        && payload.tool_call.arguments["env"]["OPEND_HOOK_PHASE"]
+                EventPayload::EngineCallStarted(payload)
+                    if payload.engine_call.name == "run_command"
+                        && payload.engine_call.arguments["env"]["OPEND_HOOK_PHASE"]
                             == json!("post_response") =>
                 {
-                    Some(payload.tool_call.clone())
+                    Some(payload.engine_call.clone())
                 }
                 _ => None,
             })
@@ -6702,8 +9778,8 @@ mod tests {
         assert!(events.iter().any(|event| {
             matches!(
                 &event.payload,
-                EventPayload::ToolResult(payload)
-                    if payload.result.metadata["error_kind"] == json!("stage_contract_violation")
+                EventPayload::EngineCallFinished(payload)
+                    if payload.result.data["error_kind"] == json!("stage_contract_violation")
             )
         }));
         assert!(events.iter().any(|event| {
@@ -6749,7 +9825,7 @@ mod tests {
         let outcome = runtime
             .run_agent(
                 RunAgentRequest {
-                    input: "修复 apps/desktop-ui/src/App.tsx 的 bug 并跑测试".to_owned(),
+                    input: "implement a small code change".to_owned(),
                     ..run_request()
                 },
                 CancellationToken::new(),
@@ -6988,6 +10064,205 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn run_agent_emits_specific_error_when_tool_arguments_are_truncated() {
+        let session_store = Arc::new(MockSessionStore::default());
+        let transport = Arc::new(CapturingTransport::default());
+        let runtime = runtime_with_model(
+            vec![
+                vec![ModelEvent::Done(completion_with_usage(
+                    "",
+                    "length",
+                    vec![ToolCallInfo {
+                        id: ToolCallId::from("call-1"),
+                        call_id: None,
+                        name: "write_file".to_owned(),
+                        arguments: r#"{"content":"unterminated"#.to_owned(),
+                    }],
+                    Some(opend_protocol::TokenUsage {
+                        prompt_tokens: 10,
+                        completion_tokens: 4096,
+                        total_tokens: 4106,
+                    }),
+                ))],
+                vec![ModelEvent::Done(completion_with_usage(
+                    "",
+                    "length",
+                    vec![ToolCallInfo {
+                        id: ToolCallId::from("call-2"),
+                        call_id: None,
+                        name: "write_file".to_owned(),
+                        arguments: r#"{"content":"still unterminated"#.to_owned(),
+                    }],
+                    Some(opend_protocol::TokenUsage {
+                        prompt_tokens: 20,
+                        completion_tokens: 4096,
+                        total_tokens: 4116,
+                    }),
+                ))],
+            ],
+            session_store,
+            transport.clone(),
+            RuntimeConfig {
+                max_tokens: Some(4096),
+                ..RuntimeConfig::default()
+            },
+        );
+
+        let error = runtime
+            .run_agent(run_request(), CancellationToken::new())
+            .await
+            .unwrap_err();
+        let error_text = error.to_string();
+        assert!(error_text.contains("model output hit max tokens"));
+        assert!(error_text.contains("tool call call-2"));
+
+        let events = transport.events.lock().unwrap();
+        let event_types = events
+            .iter()
+            .map(|event| event.event_type)
+            .collect::<Vec<_>>();
+        assert!(events.iter().any(|event| {
+            matches!(
+                &event.payload,
+                EventPayload::AgentStatus(payload)
+                    if payload.phase == AgentStatusPhase::RecoverableInterrupted
+                        && payload.stage.as_deref() == Some("tool_argument_repair")
+            )
+        }));
+        let error_payload = events
+            .iter()
+            .find_map(|event| match &event.payload {
+                EventPayload::Error(payload) => Some(payload),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("expected error event; got {event_types:?}"));
+        assert!(error_payload.error.contains("model output hit max tokens"));
+
+        let activity = events
+            .iter()
+            .find_map(|event| match &event.payload {
+                EventPayload::RunActivity(payload)
+                    if payload.status == RunActivityStatus::Failed =>
+                {
+                    Some(payload)
+                }
+                _ => None,
+            })
+            .expect("expected failed run activity");
+        assert!(activity
+            .detail
+            .as_deref()
+            .unwrap_or_default()
+            .contains("model output hit max tokens"));
+    }
+
+    #[tokio::test]
+    async fn run_agent_retries_truncated_tool_arguments_with_append_file_guidance() {
+        let session_store = Arc::new(MockSessionStore::default());
+        let transport = Arc::new(CapturingTransport::default());
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let runtime = AgentRuntime::new(
+            Arc::new(RecordingModel {
+                runs: Mutex::new(vec![
+                    vec![ModelEvent::Done(completion_with_usage(
+                        "",
+                        "length",
+                        vec![ToolCallInfo {
+                            id: ToolCallId::from("call-too-large"),
+                            call_id: None,
+                            name: "write_file".to_owned(),
+                            arguments: r#"{"path":"training.md","content":"unterminated"#
+                                .to_owned(),
+                        }],
+                        Some(opend_protocol::TokenUsage {
+                            prompt_tokens: 10,
+                            completion_tokens: 4096,
+                            total_tokens: 4106,
+                        }),
+                    ))],
+                    vec![ModelEvent::Done(completion(
+                        "",
+                        "tool_calls",
+                        vec![ToolCallInfo {
+                            id: ToolCallId::from("call-append"),
+                            call_id: None,
+                            name: "append_file".to_owned(),
+                            arguments: r#"{"path":"training.md","content":"chunk\n","reset":true}"#
+                                .to_owned(),
+                        }],
+                    ))],
+                    vec![ModelEvent::Done(completion(
+                        "Created training.md.",
+                        "stop",
+                        Vec::new(),
+                    ))],
+                ]),
+                requests: requests.clone(),
+            }),
+            session_store,
+            Arc::new(LargeArtifactTools {
+                calls: calls.clone(),
+            }),
+            Arc::new(AllowPermissions),
+            transport.clone(),
+            RuntimeConfig {
+                max_tokens: Some(4096),
+                ..RuntimeConfig::default()
+            },
+        );
+
+        let outcome = runtime
+            .run_agent(
+                RunAgentRequest {
+                    input: "create a large software security training document".to_owned(),
+                    ..run_request()
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            outcome.message.and_then(|message| message.content),
+            Some("Created training.md.".to_owned())
+        );
+        assert_eq!(
+            calls
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|call| call.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["append_file"]
+        );
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[0].tool_choice, ToolChoice::Auto);
+        assert_eq!(requests[1].tool_choice, ToolChoice::Required);
+        assert_eq!(requests[2].tool_choice, ToolChoice::Auto);
+        assert!(requests[1].messages.iter().any(|message| {
+            message.role == MessageRole::System
+                && message.content.as_deref().is_some_and(|content| {
+                    content.contains("append_file") && content.contains("truncated")
+                })
+        }));
+
+        let events = transport.events.lock().unwrap();
+        assert!(!events
+            .iter()
+            .any(|event| matches!(event.payload, EventPayload::Error(_))));
+        assert!(events.iter().any(|event| {
+            matches!(
+                &event.payload,
+                EventPayload::AgentStatus(payload)
+                    if payload.phase == AgentStatusPhase::RecoverableInterrupted
+                        && payload.stage.as_deref() == Some("tool_argument_repair")
+            )
+        }));
+    }
+
+    #[tokio::test]
     async fn run_agent_does_not_retry_plain_answer_without_question_mark() {
         let session_store = Arc::new(MockSessionStore::default());
         let transport = Arc::new(CapturingTransport::default());
@@ -7036,16 +10311,12 @@ mod tests {
             "I do not have an age because I am an AI assistant."
         ));
         assert!(!looks_like_progress_narration(
-            "我没有真实年龄，因为我是一个 AI 助手。"
+            "The project already looks healthy."
         ));
         assert!(looks_like_progress_narration(
             "I'll inspect the README first."
         ));
-        assert!(looks_like_progress_narration("我先检查项目文件。"));
-        assert!(looks_like_progress_narration(
-            "让我继续查找抄送服务的实现。"
-        ));
-        assert!(looks_like_progress_narration("现在我来修改前端配置。"));
+        assert!(looks_like_progress_narration("I will run the tests next."));
     }
 
     #[tokio::test]
@@ -7100,7 +10371,7 @@ mod tests {
             non_activity_event_types(&events)
         };
         assert!(event_types.contains(&RuntimeEventType::AgentStatus));
-        assert!(event_types.contains(&RuntimeEventType::ToolCallStart));
+        assert!(event_types.contains(&RuntimeEventType::EngineCallStarted));
         assert_eq!(event_types.last(), Some(&RuntimeEventType::Done));
         let persisted = runtime
             .sessions
@@ -7185,7 +10456,7 @@ mod tests {
             .unwrap();
         let tool_start_index = events
             .iter()
-            .position(|event| event.event_type == RuntimeEventType::ToolCallStart)
+            .position(|event| event.event_type == RuntimeEventType::EngineCallStarted)
             .unwrap();
         assert!(status_index < tool_start_index);
     }
@@ -7410,10 +10681,10 @@ mod tests {
             let event_types = non_activity_event_types(&events);
             // AllowPermissions never needs a user prompt, so no PermissionRequest
             // event is emitted - only the resolved record is written.
-            assert!(event_types.contains(&RuntimeEventType::ToolCallStart));
+            assert!(event_types.contains(&RuntimeEventType::EngineCallStarted));
             assert!(!event_types.contains(&RuntimeEventType::PermissionRequest));
             assert!(event_types.contains(&RuntimeEventType::PermissionResolved));
-            assert!(event_types.contains(&RuntimeEventType::ToolResult));
+            assert!(event_types.contains(&RuntimeEventType::EngineCallFinished));
             assert_eq!(event_types.last(), Some(&RuntimeEventType::Done));
         }
 
@@ -7427,7 +10698,7 @@ mod tests {
         assert_eq!(persisted.messages[1].message.tool_calls.len(), 1);
         assert_eq!(persisted.messages[2].message.role, MessageRole::Tool);
         assert_eq!(
-            persisted.messages[2].message.tool_call_id,
+            persisted.messages[2].message.engine_call_id,
             Some(ToolCallId::from("call-1"))
         );
         assert_eq!(persisted.messages[3].message.role, MessageRole::Assistant);
@@ -7447,7 +10718,7 @@ mod tests {
             .expect("read activity");
         assert_eq!(read_activity.target.as_deref(), Some("README.md"));
         assert_eq!(
-            read_activity.tool_call_id.as_ref(),
+            read_activity.engine_call_id.as_ref(),
             Some(&ToolCallId::from("call-1"))
         );
         assert!(!read_activity.evidence_event_ids.is_empty());
@@ -7535,7 +10806,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn run_agent_emits_file_change_events_from_tool_results() {
+    async fn run_agent_emits_file_change_artifacts_from_engine_results() {
         let session_store = Arc::new(MockSessionStore::default());
         let transport = Arc::new(CapturingTransport::default());
         let runtime = runtime_with_tools(
@@ -7568,20 +10839,31 @@ mod tests {
             .iter()
             .map(|event| event.event_type)
             .collect::<Vec<_>>();
-        assert!(event_types.contains(&RuntimeEventType::ToolResult));
-        assert!(event_types.contains(&RuntimeEventType::FileChange));
-        let tool_result_index = event_types
+        assert!(event_types.contains(&RuntimeEventType::EngineCallFinished));
+        let result_index = event_types
             .iter()
-            .position(|kind| *kind == RuntimeEventType::ToolResult)
+            .position(|kind| *kind == RuntimeEventType::EngineCallFinished)
             .unwrap();
-        let file_change_index = event_types
+        let file_edit_activity_index = events
             .iter()
-            .position(|kind| *kind == RuntimeEventType::FileChange)
+            .position(|event| {
+                matches!(
+                    &event.payload,
+                    EventPayload::RunActivity(payload)
+                        if payload.kind == RunActivityKind::FileEdit
+                            && payload.status == RunActivityStatus::Succeeded
+                )
+            })
             .unwrap();
-        assert!(tool_result_index < file_change_index);
+        assert!(result_index < file_edit_activity_index);
         assert!(matches!(
-            &events[file_change_index].payload,
-            EventPayload::FileChange(payload) if payload.change.path == "src/main.rs"
+            &events[result_index].payload,
+            EventPayload::EngineCallFinished(payload)
+                if payload
+                    .result
+                    .file_changes()
+                    .iter()
+                    .any(|change| change.path == "src/main.rs")
         ));
         let edit_activity = events
             .iter()
@@ -7682,8 +10964,8 @@ mod tests {
             .iter()
             .map(|event| event.event_type)
             .collect::<Vec<_>>();
-        assert!(event_types.contains(&RuntimeEventType::ToolCallDelta));
-        assert!(event_types.contains(&RuntimeEventType::ToolCallCompleted));
+        assert!(event_types.contains(&RuntimeEventType::EngineCallDelta));
+        assert!(event_types.contains(&RuntimeEventType::EngineCallStarted));
     }
 
     #[tokio::test]
@@ -7725,10 +11007,13 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(persisted.messages.len(), 4);
-        assert_eq!(
-            persisted.messages[2].message.content.as_deref(),
-            Some("simulated tool failure")
-        );
+        let failure_observation = persisted.messages[2]
+            .message
+            .content
+            .as_deref()
+            .unwrap_or_default();
+        assert!(failure_observation.contains("simulated tool failure"));
+        assert!(failure_observation.contains("[ERROR] The engine call failed"));
         assert_eq!(
             persisted.messages[3].message.content.as_deref(),
             Some("handled failure?")
@@ -7746,7 +11031,7 @@ mod tests {
                 content: Some(format!("message {index}")),
                 reasoning_content: None,
                 tool_calls: Vec::new(),
-                tool_call_id: None,
+                engine_call_id: None,
                 attachments: Vec::new(),
             }));
         }
@@ -7791,7 +11076,7 @@ mod tests {
             content: Some("hello".to_owned()),
             reasoning_content: None,
             tool_calls: Vec::new(),
-            tool_call_id: None,
+            engine_call_id: None,
             attachments: Vec::new(),
         }));
 
@@ -7825,7 +11110,7 @@ mod tests {
                 name: "read_file".to_owned(),
                 arguments: r#"{"path":"README.md"}"#.to_owned(),
             }],
-            tool_call_id: None,
+            engine_call_id: None,
             attachments: Vec::new(),
         }));
         session.messages.push(session_message(Message {
@@ -7833,7 +11118,7 @@ mod tests {
             content: Some("continue".to_owned()),
             reasoning_content: None,
             tool_calls: Vec::new(),
-            tool_call_id: None,
+            engine_call_id: None,
             attachments: Vec::new(),
         }));
 
@@ -7863,7 +11148,7 @@ mod tests {
                 name: "read_file".to_owned(),
                 arguments: r#"{"path":"README.md"}"#.to_owned(),
             }],
-            tool_call_id: None,
+            engine_call_id: None,
             attachments: Vec::new(),
         }));
         session.messages.push(session_message(Message {
@@ -7871,7 +11156,7 @@ mod tests {
             content: Some("ok".to_owned()),
             reasoning_content: None,
             tool_calls: Vec::new(),
-            tool_call_id: Some(ToolCallId::from("call-1")),
+            engine_call_id: Some(ToolCallId::from("call-1")),
             attachments: Vec::new(),
         }));
 
@@ -7903,7 +11188,7 @@ mod tests {
                 content: Some(format!("padding {index}")),
                 reasoning_content: None,
                 tool_calls: Vec::new(),
-                tool_call_id: None,
+                engine_call_id: None,
                 attachments: Vec::new(),
             }));
         }
@@ -7914,7 +11199,7 @@ mod tests {
             content: Some("do something".to_owned()),
             reasoning_content: None,
             tool_calls: Vec::new(),
-            tool_call_id: None,
+            engine_call_id: None,
             attachments: Vec::new(),
         }));
         session.messages.push(session_message(Message {
@@ -7927,7 +11212,7 @@ mod tests {
                 name: "read_file".to_owned(),
                 arguments: r#"{"path":"README.md"}"#.to_owned(),
             }],
-            tool_call_id: None,
+            engine_call_id: None,
             attachments: Vec::new(),
         }));
         // This Tool result will be first in the truncated slice.
@@ -7936,7 +11221,7 @@ mod tests {
             content: Some("file content".to_owned()),
             reasoning_content: None,
             tool_calls: Vec::new(),
-            tool_call_id: Some(ToolCallId::from("call_yjLbyWXT3NtxZerNaiNRD2oQ")),
+            engine_call_id: Some(ToolCallId::from("call_yjLbyWXT3NtxZerNaiNRD2oQ")),
             attachments: Vec::new(),
         }));
         // A follow-up user message.
@@ -7945,7 +11230,7 @@ mod tests {
             content: Some("continue".to_owned()),
             reasoning_content: None,
             tool_calls: Vec::new(),
-            tool_call_id: None,
+            engine_call_id: None,
             attachments: Vec::new(),
         }));
 
@@ -7962,15 +11247,15 @@ mod tests {
                 let has_matching_assistant = messages.iter().any(|m| {
                     m.role == MessageRole::Assistant
                         && m.tool_calls.iter().any(|tc| {
-                            tc.id == msg.tool_call_id.clone().unwrap_or_default()
+                            tc.id == msg.engine_call_id.clone().unwrap_or_default()
                                 || tc.call_id.as_deref()
-                                    == msg.tool_call_id.as_ref().map(|id| id.as_str())
+                                    == msg.engine_call_id.as_ref().map(|id| id.as_str())
                         })
                 });
                 assert!(
                     has_matching_assistant,
-                    "Tool message with tool_call_id {:?} must have a matching Assistant tool_call",
-                    msg.tool_call_id
+                    "Tool message with engine_call_id {:?} must have a matching Assistant tool_call",
+                    msg.engine_call_id
                 );
             }
         }
@@ -7993,7 +11278,7 @@ mod tests {
                 content: Some(format!("padding {index}")),
                 reasoning_content: None,
                 tool_calls: Vec::new(),
-                tool_call_id: None,
+                engine_call_id: None,
                 attachments: Vec::new(),
             }));
         }
@@ -8017,7 +11302,7 @@ mod tests {
                     arguments: r#"{"command":"ls"}"#.to_owned(),
                 },
             ],
-            tool_call_id: None,
+            engine_call_id: None,
             attachments: Vec::new(),
         }));
         // Only one tool result - the second was truncated away.
@@ -8026,7 +11311,7 @@ mod tests {
             content: Some("readme content".to_owned()),
             reasoning_content: None,
             tool_calls: Vec::new(),
-            tool_call_id: Some(ToolCallId::from("call-kept")),
+            engine_call_id: Some(ToolCallId::from("call-kept")),
             attachments: Vec::new(),
         }));
         session.messages.push(session_message(Message {
@@ -8034,7 +11319,7 @@ mod tests {
             content: Some("continue".to_owned()),
             reasoning_content: None,
             tool_calls: Vec::new(),
-            tool_call_id: None,
+            engine_call_id: None,
             attachments: Vec::new(),
         }));
 
@@ -8071,7 +11356,7 @@ mod tests {
             content: Some("file content".to_owned()),
             reasoning_content: None,
             tool_calls: Vec::new(),
-            tool_call_id: Some(ToolCallId::from("call_yjLbyWXT3NtxZerNaiNRD2oQ")),
+            engine_call_id: Some(ToolCallId::from("call_yjLbyWXT3NtxZerNaiNRD2oQ")),
             attachments: Vec::new(),
         }));
         session.messages.push(session_message(Message {
@@ -8079,7 +11364,7 @@ mod tests {
             content: Some("continue".to_owned()),
             reasoning_content: None,
             tool_calls: Vec::new(),
-            tool_call_id: None,
+            engine_call_id: None,
             attachments: Vec::new(),
         }));
 
@@ -8114,7 +11399,7 @@ mod tests {
             content: Some("do things".to_owned()),
             reasoning_content: None,
             tool_calls: Vec::new(),
-            tool_call_id: None,
+            engine_call_id: None,
             attachments: Vec::new(),
         }));
         session.messages.push(session_message(Message {
@@ -8135,7 +11420,7 @@ mod tests {
                     arguments: r#"{"path":"b.txt"}"#.to_owned(),
                 },
             ],
-            tool_call_id: None,
+            engine_call_id: None,
             attachments: Vec::new(),
         }));
         // Only result for call-A, call-B result is missing
@@ -8144,7 +11429,7 @@ mod tests {
             content: Some("a content".to_owned()),
             reasoning_content: None,
             tool_calls: Vec::new(),
-            tool_call_id: Some(ToolCallId::from("call-A")),
+            engine_call_id: Some(ToolCallId::from("call-A")),
             attachments: Vec::new(),
         }));
         session.messages.push(session_message(Message {
@@ -8152,7 +11437,7 @@ mod tests {
             content: Some("continue".to_owned()),
             reasoning_content: None,
             tool_calls: Vec::new(),
-            tool_call_id: None,
+            engine_call_id: None,
             attachments: Vec::new(),
         }));
 
@@ -8192,7 +11477,7 @@ mod tests {
                 content: Some(format!("message {index}")),
                 reasoning_content: None,
                 tool_calls: Vec::new(),
-                tool_call_id: None,
+                engine_call_id: None,
                 attachments: Vec::new(),
             }));
         }
@@ -8398,22 +11683,22 @@ mod tests {
     #[test]
     fn permission_request_classifies_write_and_dangerous_shell() {
         let tools = vec![
-            ToolDefinition {
+            EngineActionDefinition {
                 name: "write_file".to_owned(),
                 description: "Write".to_owned(),
-                parameters_schema: json!({}),
+                input_schema: json!({}),
                 permission_level: opend_protocol::PermissionLevel::Write,
             },
-            ToolDefinition {
+            EngineActionDefinition {
                 name: "run_command".to_owned(),
                 description: "Run".to_owned(),
-                parameters_schema: json!({}),
+                input_schema: json!({}),
                 permission_level: opend_protocol::PermissionLevel::Execute,
             },
         ];
 
         let write = classify_tool_call(
-            &ToolCall {
+            &EngineCall {
                 id: ToolCallId::from("call-write"),
                 name: "write_file".to_owned(),
                 arguments: json!({"path": "src/main.rs", "content": ""}),
@@ -8425,7 +11710,7 @@ mod tests {
         assert!(write.reason.is_none());
 
         let shell = classify_tool_call(
-            &ToolCall {
+            &EngineCall {
                 id: ToolCallId::from("call-shell"),
                 name: "run_command".to_owned(),
                 arguments: json!({"command": "echo hi && del /f secret", "shell": true}),
@@ -8439,13 +11724,13 @@ mod tests {
 
     #[test]
     fn permission_request_uses_runtime_denied_command_patterns() {
-        let tools = vec![ToolDefinition {
+        let tools = vec![EngineActionDefinition {
             name: "run_command".to_owned(),
             description: "Run".to_owned(),
-            parameters_schema: json!({}),
+            input_schema: json!({}),
             permission_level: opend_protocol::PermissionLevel::Execute,
         }];
-        let call = ToolCall {
+        let call = EngineCall {
             id: ToolCallId::from("call-run"),
             name: "run_command".to_owned(),
             arguments: json!({"command": "danger --target repo", "shell": false}),
@@ -8468,15 +11753,15 @@ mod tests {
 
     #[test]
     fn permission_request_marks_sensitive_or_escaping_paths_dangerous() {
-        let tools = vec![ToolDefinition {
+        let tools = vec![EngineActionDefinition {
             name: "write_file".to_owned(),
             description: "Write".to_owned(),
-            parameters_schema: json!({}),
+            input_schema: json!({}),
             permission_level: opend_protocol::PermissionLevel::Write,
         }];
 
         let secret = classify_tool_call(
-            &ToolCall {
+            &EngineCall {
                 id: ToolCallId::from("call-secret"),
                 name: "write_file".to_owned(),
                 arguments: json!({"path": ".env", "content": "secret"}),
@@ -8487,7 +11772,7 @@ mod tests {
         assert!(secret.reason.unwrap().contains("sensitive"));
 
         let escaping = classify_tool_call(
-            &ToolCall {
+            &EngineCall {
                 id: ToolCallId::from("call-escape"),
                 name: "write_file".to_owned(),
                 arguments: json!({"path": "../outside.txt", "content": ""}),
@@ -8518,15 +11803,15 @@ mod tests {
 
     #[test]
     fn permission_request_classifies_external_tools() {
-        let tools = vec![ToolDefinition {
+        let tools = vec![EngineActionDefinition {
             name: "mcp.filesystem.read_file".to_owned(),
             description: "MCP read".to_owned(),
-            parameters_schema: json!({}),
+            input_schema: json!({}),
             permission_level: opend_protocol::PermissionLevel::Execute,
         }];
 
         let mcp = classify_tool_call(
-            &ToolCall {
+            &EngineCall {
                 id: ToolCallId::from("call-mcp"),
                 name: "mcp.filesystem.read_file".to_owned(),
                 arguments: json!({"path": "README.md"}),
@@ -8541,15 +11826,15 @@ mod tests {
 
     #[test]
     fn classify_web_tool_calls_as_read() {
-        let tools = vec![ToolDefinition {
+        let tools = vec![EngineActionDefinition {
             name: "web_explore".to_owned(),
             description: "Explore web".to_owned(),
-            parameters_schema: json!({}),
+            input_schema: json!({}),
             permission_level: opend_protocol::PermissionLevel::Read,
         }];
 
         let classification = classify_tool_call(
-            &ToolCall {
+            &EngineCall {
                 id: ToolCallId::from("call-web"),
                 name: "web_explore".to_owned(),
                 arguments: json!({
@@ -8570,15 +11855,15 @@ mod tests {
 
     #[test]
     fn permission_request_marks_external_dangerous_parameters() {
-        let tools = vec![ToolDefinition {
+        let tools = vec![EngineActionDefinition {
             name: "plugin.shell.run".to_owned(),
             description: "Plugin shell".to_owned(),
-            parameters_schema: json!({}),
+            input_schema: json!({}),
             permission_level: opend_protocol::PermissionLevel::Execute,
         }];
 
         let classification = classify_tool_call(
-            &ToolCall {
+            &EngineCall {
                 id: ToolCallId::from("call-plugin"),
                 name: "plugin.shell.run".to_owned(),
                 arguments: json!({"command": "rm -rf /tmp/opend-test"}),
@@ -8596,17 +11881,17 @@ mod tests {
 
     #[test]
     fn code_step_stage_contract_rejects_out_of_stage_tools() {
-        let read_call = ToolCall {
+        let read_call = EngineCall {
             id: ToolCallId::from("call-read"),
             name: "read_file".to_owned(),
             arguments: json!({"path": "src/main.rs"}),
         };
-        let write_call = ToolCall {
+        let write_call = EngineCall {
             id: ToolCallId::from("call-write"),
             name: "write_file".to_owned(),
             arguments: json!({"path": "src/main.rs", "content": ""}),
         };
-        let verify_call = ToolCall {
+        let verify_call = EngineCall {
             id: ToolCallId::from("call-test"),
             name: "run_command".to_owned(),
             arguments: json!({"command": "cargo test"}),
@@ -8649,11 +11934,11 @@ mod tests {
 
         let result = adapter
             .execute(
-                ToolContext {
+                EngineContext {
                     session_id: SessionId::from("session-1"),
                     project_root: ".".to_owned(),
                 },
-                ToolCall {
+                EngineCall {
                     id: ToolCallId::from("call-1"),
                     name: "read_file".to_owned(),
                     arguments: json!({"path": "README.md"}),
@@ -8661,9 +11946,9 @@ mod tests {
             )
             .await;
 
-        assert!(!result.success);
+        assert!(!result.is_success());
         assert!(result
-            .error
+            .error_message()
             .unwrap()
             .contains("MCP adapter is reserved for M10 follow-up"));
     }
@@ -8800,6 +12085,17 @@ mod tests {
         )
     }
 
+    fn orchestrate_config() -> RuntimeConfig {
+        RuntimeConfig {
+            capability_runtime: CapabilityRuntimeConfig {
+                enabled: true,
+                runtime_mode: crate::CapabilityRuntimeMode::Orchestrate,
+                ..CapabilityRuntimeConfig::default()
+            },
+            ..RuntimeConfig::default()
+        }
+    }
+
     fn run_request() -> RunAgentRequest {
         RunAgentRequest {
             session_id: SessionId::from("session-1"),
@@ -8835,7 +12131,7 @@ mod tests {
                 },
                 reasoning_content: None,
                 tool_calls,
-                tool_call_id: None,
+                engine_call_id: None,
                 attachments: Vec::new(),
             },
             finish_reason: Some(finish_reason.to_owned()),

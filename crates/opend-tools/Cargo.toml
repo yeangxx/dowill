@@ -11,9 +11,10 @@ async-trait.workspace = true
 base64.workspace = true
 chrono.workspace = true
 futures-util.workspace = true
-opend-core = { path = "../opend-core" }
 opend-config = { path = "../opend-config" }
 opend-credentials = { path = "../opend-credentials" }
+opend-data-engine = { path = "../opend-data-engine" }
+opend-engine = { path = "../opend-engine" }
 opend-file-engine = { path = "../opend-file-engine" }
 opend-protocol = { path = "../opend-protocol" }
 opend-search = { path = "../opend-search" }

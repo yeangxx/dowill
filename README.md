@@ -7,7 +7,20 @@ OpenD is a Codex-style local coding agent runtime with a Rust CLI and a Tauri de
 - `crates/opend-cli`: command-line entrypoint.
 - `crates/opend-desktop`: Tauri backend and IPC commands.
 - `apps/desktop-ui`: React desktop frontend.
-- `crates/opend-core`, `crates/opend-file-engine`, `crates/opend-tools`, `crates/opend-session`, `crates/opend-config`: shared runtime, file authority, tool engine, sessions, and config.
+- `crates/opend-core`, `crates/opend-code-engine`, `crates/opend-file-engine`, `crates/opend-tools`, `crates/opend-session`, `crates/opend-config`: shared runtime, code task engine, file authority, tool engine, sessions, and config.
+
+## Engine Protocol
+
+OpenD uses engine protocol v2 for runtime actions. Engines exchange structured
+`EngineCall -> EngineResult` values, session logs store v2
+`engine_call_started/engine_call_delta/engine_call_finished` events, and CLI
+`--json`/Desktop debug views expose the structured result. Normal user-facing
+answers are synthesized from bounded, redacted observations rather than raw
+engine JSON. See [docs/Engines.md](docs/Engines.md).
+
+Model calls go through the `opend-model` Model I/O Gateway. The gateway adapts
+provider request/response formats and streaming events, while tool execution,
+permissions, checkpoints, and engine evidence stay in the runtime/engine path.
 
 ## Requirements
 

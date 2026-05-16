@@ -1,4 +1,4 @@
-﻿import {
+import {
   act,
   fireEvent,
   render,
@@ -330,7 +330,7 @@ function runActivity(
     target?: string;
     detail?: string;
     visibility?: RunActivityVisibility;
-    tool_call_id?: string;
+    engine_call_id?: string;
     permission_request_id?: string;
     evidence_event_ids?: string[];
   },
@@ -433,7 +433,7 @@ describe("App", () => {
         .mockResolvedValue([
           { path: "README.md", name: "README.md", directory: false },
         ]),
-      getSessionHistory: vi
+      getSessionSnapshot: vi
         .fn()
         .mockRejectedValue(new Error("request timed out after 12000ms")),
     });
@@ -475,7 +475,7 @@ describe("App", () => {
         .mockResolvedValue([
           { path: "README.md", name: "README.md", directory: false },
         ]),
-      getSessionHistory: vi.fn().mockResolvedValue({
+      getSessionSnapshot: vi.fn().mockResolvedValue({
         messages: [],
         checkpoints: [],
         events: [],
@@ -756,7 +756,7 @@ describe("App", () => {
             cost_usd: 0,
           },
         ]),
-      getSessionHistory: vi.fn().mockResolvedValue(emptySnapshot),
+      getSessionSnapshot: vi.fn().mockResolvedValue(emptySnapshot),
       getAppState: vi
         .fn()
         .mockResolvedValueOnce({
@@ -789,7 +789,7 @@ describe("App", () => {
     );
 
     await waitFor(() => expect(api.newSession).toHaveBeenCalledTimes(1));
-    expect(api.getSessionHistory).toHaveBeenCalledWith("session-2", undefined, true);
+    expect(api.getSessionSnapshot).toHaveBeenCalledWith("session-2");
     expect(
       screen.getByRole("button", { name: /New task home\/doWill/ }),
     ).toBeInTheDocument();
@@ -842,7 +842,7 @@ describe("App", () => {
       newSession,
       listSessions,
       getAppState,
-      getSessionHistory: vi.fn().mockResolvedValue({
+      getSessionSnapshot: vi.fn().mockResolvedValue({
         session_id: "session-2",
         messages: [],
         checkpoints: [],
@@ -857,7 +857,7 @@ describe("App", () => {
 
     await waitFor(() => expect(api.newSession).toHaveBeenCalledTimes(1));
     await waitFor(() => expect(api.getAppState).toHaveBeenCalledWith("session-2"));
-    expect(api.getSessionHistory).toHaveBeenCalledWith("session-2", undefined, true);
+    expect(api.getSessionSnapshot).toHaveBeenCalledWith("session-2");
 
     const composer = await screen.findByRole("textbox", { name: /Ask DoWill/ });
     fireEvent.change(composer, { target: { value: "still works" } });
@@ -1811,6 +1811,145 @@ describe("App", () => {
     );
   });
 
+  it("does not refresh full history for tool, usage, or checkpoint runtime events", async () => {
+    const getSessionSnapshot = vi.fn().mockResolvedValue({
+      session_id: "session-1",
+      messages: [],
+      checkpoints: [],
+      events: [],
+    });
+    const getSessionHistory = vi.fn().mockResolvedValue({
+      session_id: "session-1",
+      messages: [],
+      checkpoints: [],
+      events: [],
+    });
+    const api = createApi({
+      getSessionSnapshot,
+      getSessionHistory,
+    });
+    let listener: ((event: { payload: RuntimeEvent }) => void) | undefined;
+    render(
+      <App
+        api={api}
+        listenRuntimeEvent={async (handler) => {
+          listener = handler as (event: { payload: RuntimeEvent }) => void;
+          return () => undefined;
+        }}
+      />,
+    );
+
+    await screen.findByLabelText(/DoWill navigation/);
+    const snapshotCallsAfterBootstrap = getSessionSnapshot.mock.calls.length;
+
+    await act(async () => {
+      listener?.({
+        payload: {
+          ...sequencedRuntimeEvent(1, "engine_call_finished", {
+            engine_call_id: "cmd-1",
+            result: {
+              status: "ok",
+              summary: "completed",
+              data: { command: "npm run test" },
+              artifacts: [{
+                kind: "command",
+                output: {
+                  stdout: "ok",
+                  stderr: "",
+                  exit_code: 0,
+                  timed_out: false,
+                  truncated: false,
+                },
+              }],
+              effects: [{
+                kind: "execute_command",
+                command: "npm run test",
+                exit_code: 0,
+                timed_out: false,
+              }],
+            },
+          }),
+          session_id: "session-1",
+        },
+      });
+      listener?.({
+        payload: {
+          ...sequencedRuntimeEvent(2, "usage_updated", {
+            usage: { total_tokens: 42 },
+          }),
+          session_id: "session-1",
+        },
+      });
+      listener?.({
+        payload: {
+          ...sequencedRuntimeEvent(3, "checkpoint_created", {
+            summary: "checkpoint",
+          }),
+          session_id: "session-1",
+        },
+      });
+    });
+
+    expect(getSessionSnapshot).toHaveBeenCalledTimes(snapshotCallsAfterBootstrap);
+    expect(getSessionHistory).not.toHaveBeenCalled();
+  });
+
+  it("refreshes files from EngineResult file changes only", async () => {
+    const listFiles = vi.fn().mockResolvedValue([]);
+    const api = createApi({ listFiles });
+    let listener: ((event: { payload: RuntimeEvent }) => void) | undefined;
+    render(
+      <App
+        api={api}
+        listenRuntimeEvent={async (handler) => {
+          listener = handler as (event: { payload: RuntimeEvent }) => void;
+          return () => undefined;
+        }}
+      />,
+    );
+
+    await screen.findByLabelText(/DoWill navigation/);
+    const callsAfterBootstrap = listFiles.mock.calls.length;
+
+    await act(async () => {
+      listener?.({
+        payload: {
+          ...sequencedRuntimeEvent(1, "engine_call_finished", {
+            engine_call_id: "edit-1",
+            result: {
+              status: "ok",
+              summary: "edited",
+              artifacts: [{
+                kind: "file_change",
+                change: { id: "change-1", path: "src/App.tsx" },
+              }],
+            },
+          }),
+          session_id: "session-1",
+        },
+      });
+    });
+
+    await waitFor(() =>
+      expect(listFiles.mock.calls.length).toBeGreaterThan(callsAfterBootstrap),
+    );
+    const callsAfterEngineResult = listFiles.mock.calls.length;
+
+    await act(async () => {
+      listener?.({
+        payload: {
+          ...sequencedRuntimeEvent(2, "file_change", {
+            change: { path: "src/Legacy.ts" },
+          }),
+          session_id: "session-1",
+        },
+      });
+    });
+
+    expect(listFiles).toHaveBeenCalledWith(".", "session-1");
+    expect(listFiles).toHaveBeenCalledTimes(callsAfterEngineResult);
+  });
+
   it("updates task progress from runtime events without repeating tool logs", async () => {
     const api = createApi({
       getSessionSnapshot: vi.fn().mockResolvedValue({
@@ -1846,7 +1985,7 @@ describe("App", () => {
           status: "running",
           title: "Reading files",
           target: "src/0.ts",
-          tool_call_id: "read-0",
+          engine_call_id: "read-0",
         }),
       });
     });
@@ -1864,7 +2003,7 @@ describe("App", () => {
             status: "succeeded",
             title: "Read files",
             target: `src/${index}.ts`,
-            tool_call_id: `read-${index}`,
+            engine_call_id: `read-${index}`,
             evidence_event_ids: [`tool-result-${index}`],
           }),
         });
@@ -1879,7 +2018,7 @@ describe("App", () => {
     expect(document.querySelectorAll(".running-operation-row").length).toBeGreaterThanOrEqual(8);
     expect(runningText).toContain("src/7.ts");
     expect(runningText).not.toMatch(/Inspecting project/);
-    expect(runningText).not.toMatch(/file 7|tool_call_id|stdout|stderr/i);
+    expect(runningText).not.toMatch(/file 7|engine_call_id|stdout|stderr/i);
 
     await act(async () => {
       listener?.({
@@ -1899,7 +2038,7 @@ describe("App", () => {
       document.querySelector(".content-card-running")?.textContent ?? "";
     expect(retainedText).toMatch(/Run complete|运行完成|运行已完成/i);
     expect(retainedText).toContain("src/7.ts");
-    expect(retainedText).not.toMatch(/file 7|tool_call_id|stdout|stderr/i);
+    expect(retainedText).not.toMatch(/file 7|engine_call_id|stdout|stderr/i);
   });
 
   it("shows web search as web activity in the running chat progress", async () => {
@@ -1937,7 +2076,7 @@ describe("App", () => {
           status: "running",
           title: "Searching web",
           target: "OpenAI official coding programming Codex API code generation",
-          tool_call_id: "web-search-1",
+          engine_call_id: "web-search-1",
         }),
       });
     });
@@ -2008,7 +2147,7 @@ describe("App", () => {
           status: "running",
           title: "Reading files",
           target: "src/pages/calendar.tsx",
-          tool_call_id: "read-calendar",
+          engine_call_id: "read-calendar",
         }),
       });
     });
@@ -2064,7 +2203,7 @@ describe("App", () => {
           status: "succeeded",
           title: "Read file",
           target: "README.md",
-          tool_call_id: "read-summary",
+          engine_call_id: "read-summary",
         }),
       });
       listener?.({
@@ -2123,7 +2262,7 @@ describe("App", () => {
               title: "Read file",
               target: "README.md",
               visibility: "user",
-              tool_call_id: "read-1",
+              engine_call_id: "read-1",
             }),
             run_id: "run-1",
           },
@@ -2206,7 +2345,7 @@ describe("App", () => {
               title: "Read file",
               target: "README.md",
               visibility: "user",
-              tool_call_id: "read-1",
+              engine_call_id: "read-1",
             }),
             run_id: "run-1",
           },
@@ -3272,7 +3411,7 @@ describe("App", () => {
           title: "Inspecting project",
           target: ".",
           detail: "project structure",
-          tool_call_id: "scan-project",
+          engine_call_id: "scan-project",
         }),
       });
     });
@@ -3292,7 +3431,7 @@ describe("App", () => {
     expect(runningCard?.textContent).toContain(
       "I will first inspect the project structure.",
     );
-    expect(runningCard?.textContent).not.toMatch(/stdout|stderr|tool_call_id/i);
+    expect(runningCard?.textContent).not.toMatch(/stdout|stderr|engine_call_id/i);
   });
 
   it("shows fast completed read operations as user-level result rows", async () => {
@@ -3340,7 +3479,7 @@ describe("App", () => {
           status: "running",
           title: "Reading files",
           target: "src/App.tsx",
-          tool_call_id: "read-fast",
+          engine_call_id: "read-fast",
         }),
       });
       listener?.({
@@ -3350,7 +3489,7 @@ describe("App", () => {
           status: "succeeded",
           title: "Read files",
           target: "src/App.tsx",
-          tool_call_id: "read-fast",
+          engine_call_id: "read-fast",
           evidence_event_ids: ["tool-result-read-fast"],
         }),
       });
@@ -3408,7 +3547,7 @@ describe("App", () => {
               title: "Read files",
               target: "src/App.tsx",
               visibility: "user",
-              tool_call_id: "read-active",
+              engine_call_id: "read-active",
               evidence_event_ids: ["tool-result-read-active"],
             }),
             run_id: "run-1",
@@ -3637,7 +3776,7 @@ describe("App", () => {
               title: "Reading web page",
               target: "https://example.com/docs",
               visibility: "user",
-              tool_call_id: "web-current",
+              engine_call_id: "web-current",
             }),
             run_id: "run-current",
           },
@@ -4221,14 +4360,30 @@ describe("App", () => {
   });
 
   it("sends stop requests through the desktop backend", async () => {
+    let resolveStop: () => void = () => {};
+    const stopGeneration = vi.fn(
+      () => new Promise<void>((resolve) => {
+        resolveStop = resolve;
+      }),
+    );
     const api = createApi({
       getAppState: vi.fn().mockResolvedValue({ ...appState, active_run: true }),
+      stopGeneration,
     });
     render(<App api={api} listenRuntimeEvent={async () => () => undefined} />);
 
-    fireEvent.click(await screen.findByRole("button", { name: /Stop|停止/ }));
+    const stop = await screen.findByRole("button", { name: /Stop|停止/ });
+    fireEvent.click(stop);
+    fireEvent.click(stop);
 
     await waitFor(() => expect(api.stopGeneration).toHaveBeenCalledWith("session-1"));
+    expect(api.stopGeneration).toHaveBeenCalledTimes(1);
+    await waitFor(() =>
+      expect(screen.queryByRole("button", { name: /Stop|停止/ })).not.toBeInTheDocument(),
+    );
+    await act(async () => {
+      resolveStop();
+    });
   });
 
   it("clears visible permission prompts immediately when stopping a run", async () => {
@@ -4533,15 +4688,34 @@ describe("App", () => {
         checkpoints: [],
         events: [
           {
-            type: "tool_result",
+            type: "engine_call_finished",
             sequence: 1,
             timestamp: "2026-05-01T00:00:00Z",
             payload: {
-              command: "cargo test",
-              cwd: ".",
-              exit_code: 101,
               duration_ms: 1200,
-              stderr: "failed",
+              engine_call_id: "cmd-1",
+              result: {
+                status: "error",
+                summary: "failed",
+                data: { command: "cargo test" },
+                artifacts: [{
+                  kind: "command",
+                  output: {
+                    stdout: "",
+                    stderr: "failed",
+                    exit_code: 101,
+                    timed_out: false,
+                    truncated: false,
+                  },
+                }],
+                effects: [{
+                  kind: "execute_command",
+                  command: "cargo test",
+                  exit_code: 101,
+                  timed_out: false,
+                }],
+                error: { message: "failed" },
+              },
             },
           },
         ],
@@ -4583,16 +4757,27 @@ describe("App", () => {
             content: "[file] pom.xml (1361B)",
             timestamp: "2026-05-01T00:00:02Z",
             tool_calls: 0,
-            tool_call_id: "call-1",
+            engine_call_id: "call-1",
           },
         ],
         checkpoints: [],
         events: [
           {
-            type: "tool_result",
+            type: "engine_call_finished",
             sequence: 1,
             timestamp: "2026-05-01T00:00:02Z",
-            payload: { result: { output: "[file] pom.xml (1361B)" } },
+            payload: {
+              engine_call_id: "call-1",
+              result: {
+                status: "ok",
+                summary: "[file] pom.xml (1361B)",
+                artifacts: [{
+                  kind: "text",
+                  text: "[file] pom.xml (1361B)",
+                  label: "summary",
+                }],
+              },
+            },
           },
         ],
       }),

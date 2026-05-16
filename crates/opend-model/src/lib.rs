@@ -6,8 +6,8 @@ use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 use futures_core::Stream;
 use futures_util::{stream as futures_stream, StreamExt};
 use opend_protocol::{
-    Message, MessageAttachment, MessageAttachmentKind, MessageRole, PermissionLevel, TokenUsage,
-    ToolCall, ToolCallId, ToolCallInfo, ToolDefinition,
+    EngineActionDefinition, EngineCall, Message, MessageAttachment, MessageAttachmentKind,
+    MessageRole, PermissionLevel, RunId, SessionId, TokenUsage, ToolCallId, ToolCallInfo,
 };
 use reqwest::{Method, StatusCode};
 use serde::{Deserialize, Serialize};
@@ -55,7 +55,7 @@ pub enum ModelError {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ModelRequest {
     pub messages: Vec<Message>,
-    pub tools: Vec<ToolDefinition>,
+    pub tools: Vec<EngineActionDefinition>,
     pub temperature: Option<f32>,
     pub max_tokens: Option<u32>,
     pub tool_choice: ToolChoice,
@@ -125,6 +125,110 @@ pub struct ModelProbeReport {
     pub steps: Vec<ModelProbeStep>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelCallPurpose {
+    AgentTurn,
+    IntentCompile,
+    ToolFactory,
+    CodeSynthesis,
+    Summarization,
+    Evaluation,
+    ProviderProbe,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelCallContext {
+    pub session_id: SessionId,
+    pub run_id: RunId,
+    pub caller: String,
+    pub purpose: ModelCallPurpose,
+}
+
+impl ModelCallContext {
+    pub fn new(
+        session_id: SessionId,
+        run_id: RunId,
+        caller: impl Into<String>,
+        purpose: ModelCallPurpose,
+    ) -> Self {
+        Self {
+            session_id,
+            run_id,
+            caller: caller.into(),
+            purpose,
+        }
+    }
+
+    pub fn provider_probe(caller: impl Into<String>) -> Self {
+        Self::new(
+            SessionId::from("provider-probe"),
+            RunId::new(),
+            caller,
+            ModelCallPurpose::ProviderProbe,
+        )
+    }
+}
+
+pub trait ModelCallObserver: Send + Sync {
+    fn record_model_call(&self, context: &ModelCallContext, request: &ModelRequest);
+}
+
+#[async_trait]
+pub trait ModelGateway: Send + Sync {
+    async fn stream_model(
+        &self,
+        context: ModelCallContext,
+        request: ModelRequest,
+        cancellation: CancellationToken,
+    ) -> ModelResult<ModelEventStream>;
+
+    async fn smoke_test(&self, tools: Vec<EngineActionDefinition>) -> ModelResult<()> {
+        run_model_gateway_probe(self, tools).await
+    }
+
+    async fn smoke_test_report(
+        &self,
+        tools: Vec<EngineActionDefinition>,
+    ) -> ModelResult<ModelProbeReport> {
+        self.smoke_test(tools).await?;
+        Ok(ModelProbeReport {
+            message: "model.probe=ok".to_owned(),
+            compatibility: ModelProbeCompatibility::default(),
+            steps: Vec::new(),
+        })
+    }
+}
+
+#[derive(Clone)]
+pub struct DefaultModelGateway {
+    provider: std::sync::Arc<dyn ModelProvider>,
+    observer: Option<std::sync::Arc<dyn ModelCallObserver>>,
+}
+
+impl DefaultModelGateway {
+    pub fn new(provider: std::sync::Arc<dyn ModelProvider>) -> Self {
+        Self {
+            provider,
+            observer: None,
+        }
+    }
+
+    pub fn with_observer(
+        provider: std::sync::Arc<dyn ModelProvider>,
+        observer: std::sync::Arc<dyn ModelCallObserver>,
+    ) -> Self {
+        Self {
+            provider,
+            observer: Some(observer),
+        }
+    }
+
+    pub fn provider(&self) -> &std::sync::Arc<dyn ModelProvider> {
+        &self.provider
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ChatRequestCompatibility {
     tool_schema: ToolSchemaMode,
@@ -191,7 +295,7 @@ pub struct ModelCompletion {
 }
 
 impl ModelCompletion {
-    pub fn tool_calls_as_calls(&self) -> ModelResult<Vec<ToolCall>> {
+    pub fn tool_calls_as_calls(&self) -> ModelResult<Vec<EngineCall>> {
         self.message
             .tool_calls
             .iter()
@@ -208,11 +312,14 @@ pub trait ModelProvider: Send + Sync {
         cancellation: CancellationToken,
     ) -> ModelResult<ModelEventStream>;
 
-    async fn smoke_test(&self, tools: Vec<ToolDefinition>) -> ModelResult<()> {
+    async fn smoke_test(&self, tools: Vec<EngineActionDefinition>) -> ModelResult<()> {
         run_model_probe(self, tools).await
     }
 
-    async fn smoke_test_report(&self, tools: Vec<ToolDefinition>) -> ModelResult<ModelProbeReport> {
+    async fn smoke_test_report(
+        &self,
+        tools: Vec<EngineActionDefinition>,
+    ) -> ModelResult<ModelProbeReport> {
         self.smoke_test(tools).await?;
         Ok(ModelProbeReport {
             message: "model.probe=ok".to_owned(),
@@ -222,7 +329,62 @@ pub trait ModelProvider: Send + Sync {
     }
 }
 
-async fn run_model_probe<P>(provider: &P, tools: Vec<ToolDefinition>) -> ModelResult<()>
+#[async_trait]
+impl ModelGateway for DefaultModelGateway {
+    async fn stream_model(
+        &self,
+        context: ModelCallContext,
+        request: ModelRequest,
+        cancellation: CancellationToken,
+    ) -> ModelResult<ModelEventStream> {
+        if let Some(observer) = &self.observer {
+            observer.record_model_call(&context, &request);
+        }
+        self.provider.stream_chat(request, cancellation).await
+    }
+
+    async fn smoke_test(&self, tools: Vec<EngineActionDefinition>) -> ModelResult<()> {
+        if let Some(observer) = &self.observer {
+            let request = provider_text_probe_request(tools.clone());
+            observer.record_model_call(
+                &ModelCallContext::provider_probe("provider_smoke_test"),
+                &request,
+            );
+        }
+        self.provider.smoke_test(tools).await
+    }
+
+    async fn smoke_test_report(
+        &self,
+        tools: Vec<EngineActionDefinition>,
+    ) -> ModelResult<ModelProbeReport> {
+        if let Some(observer) = &self.observer {
+            let request = provider_text_probe_request(tools.clone());
+            observer.record_model_call(
+                &ModelCallContext::provider_probe("provider_smoke_test_report"),
+                &request,
+            );
+        }
+        self.provider.smoke_test_report(tools).await
+    }
+}
+
+#[async_trait]
+impl<T> ModelGateway for T
+where
+    T: ModelProvider + Send + Sync + ?Sized,
+{
+    async fn stream_model(
+        &self,
+        _context: ModelCallContext,
+        request: ModelRequest,
+        cancellation: CancellationToken,
+    ) -> ModelResult<ModelEventStream> {
+        self.stream_chat(request, cancellation).await
+    }
+}
+
+async fn run_model_probe<P>(provider: &P, tools: Vec<EngineActionDefinition>) -> ModelResult<()>
 where
     P: ModelProvider + ?Sized,
 {
@@ -240,7 +402,33 @@ where
     drain_model_probe_stream(&mut stream).await
 }
 
-fn provider_text_probe_request(tools: Vec<ToolDefinition>) -> ModelRequest {
+async fn run_model_gateway_probe<P>(
+    gateway: &P,
+    tools: Vec<EngineActionDefinition>,
+) -> ModelResult<()>
+where
+    P: ModelGateway + ?Sized,
+{
+    let mut stream = gateway
+        .stream_model(
+            ModelCallContext::provider_probe("provider_text_probe"),
+            provider_text_probe_request(tools),
+            CancellationToken::new(),
+        )
+        .await?;
+    drain_model_probe_stream(&mut stream).await?;
+
+    let mut stream = gateway
+        .stream_model(
+            ModelCallContext::provider_probe("provider_tool_replay_probe"),
+            provider_tool_replay_probe_request(),
+            CancellationToken::new(),
+        )
+        .await?;
+    drain_model_probe_stream(&mut stream).await
+}
+
+fn provider_text_probe_request(tools: Vec<EngineActionDefinition>) -> ModelRequest {
     let mut request = ModelRequest::new(vec![Message {
         role: MessageRole::User,
         content: Some(
@@ -249,7 +437,7 @@ fn provider_text_probe_request(tools: Vec<ToolDefinition>) -> ModelRequest {
         reasoning_content: None,
         attachments: Vec::new(),
         tool_calls: Vec::new(),
-        tool_call_id: None,
+        engine_call_id: None,
     }]);
     request.tools = tools;
     request.temperature = Some(0.0);
@@ -265,7 +453,7 @@ fn provider_tool_replay_probe_request() -> ModelRequest {
             reasoning_content: None,
             attachments: Vec::new(),
             tool_calls: Vec::new(),
-            tool_call_id: None,
+            engine_call_id: None,
         },
         Message {
             role: MessageRole::Assistant,
@@ -278,7 +466,7 @@ fn provider_tool_replay_probe_request() -> ModelRequest {
                 name: "opend_probe".to_owned(),
                 arguments: "{}".to_owned(),
             }],
-            tool_call_id: None,
+            engine_call_id: None,
         },
         Message {
             role: MessageRole::Tool,
@@ -286,7 +474,7 @@ fn provider_tool_replay_probe_request() -> ModelRequest {
             reasoning_content: None,
             attachments: Vec::new(),
             tool_calls: Vec::new(),
-            tool_call_id: Some(ToolCallId::from("call_opend_probe_correlation")),
+            engine_call_id: Some(ToolCallId::from("call_opend_probe_correlation")),
         },
         Message {
             role: MessageRole::User,
@@ -294,13 +482,13 @@ fn provider_tool_replay_probe_request() -> ModelRequest {
             reasoning_content: None,
             attachments: Vec::new(),
             tool_calls: Vec::new(),
-            tool_call_id: None,
+            engine_call_id: None,
         },
     ]);
-    request.tools = vec![ToolDefinition {
+    request.tools = vec![EngineActionDefinition {
         name: "opend_probe".to_owned(),
         description: "No-op provider compatibility probe.".to_owned(),
-        parameters_schema: json!({
+        input_schema: json!({
             "type": "object",
             "properties": {},
             "additionalProperties": false
@@ -724,11 +912,14 @@ impl OpenAICompatibleProvider {
 
 #[async_trait]
 impl ModelProvider for OpenAICompatibleProvider {
-    async fn smoke_test(&self, tools: Vec<ToolDefinition>) -> ModelResult<()> {
+    async fn smoke_test(&self, tools: Vec<EngineActionDefinition>) -> ModelResult<()> {
         run_model_probe(self, tools).await
     }
 
-    async fn smoke_test_report(&self, tools: Vec<ToolDefinition>) -> ModelResult<ModelProbeReport> {
+    async fn smoke_test_report(
+        &self,
+        tools: Vec<EngineActionDefinition>,
+    ) -> ModelResult<ModelProbeReport> {
         let initial_compatibility = self.default_compatibility();
         let mut compatibility = initial_compatibility;
 
@@ -1026,7 +1217,7 @@ impl HttpTemplateProvider {
             reasoning_content: None,
             attachments: Vec::new(),
             tool_calls,
-            tool_call_id: None,
+            engine_call_id: None,
         };
         Ok(ModelCompletion {
             message,
@@ -1299,11 +1490,14 @@ impl OpenAIResponsesProvider {
 
 #[async_trait]
 impl ModelProvider for OpenAIResponsesProvider {
-    async fn smoke_test(&self, tools: Vec<ToolDefinition>) -> ModelResult<()> {
+    async fn smoke_test(&self, tools: Vec<EngineActionDefinition>) -> ModelResult<()> {
         run_model_probe(self, tools).await
     }
 
-    async fn smoke_test_report(&self, tools: Vec<ToolDefinition>) -> ModelResult<ModelProbeReport> {
+    async fn smoke_test_report(
+        &self,
+        tools: Vec<EngineActionDefinition>,
+    ) -> ModelResult<ModelProbeReport> {
         let initial_compatibility = self.default_compatibility();
         let mut compatibility = initial_compatibility;
 
@@ -1430,9 +1624,9 @@ fn responses_input_items(message: &Message) -> Vec<Value> {
         MessageRole::Tool => {
             // For Responses API, function_call_output.call_id must match
             // the function_call.call_id from the API response.
-            // We use tool_call_id which stores the correlation ID.
+            // We use engine_call_id which stores the correlation ID.
             let call_id = message
-                .tool_call_id
+                .engine_call_id
                 .as_ref()
                 .map(|id| id.as_str())
                 .unwrap_or("");
@@ -1525,14 +1719,14 @@ fn responses_content(message: &Message) -> Value {
     )
 }
 
-fn responses_tool_with_mode(tool: &ToolDefinition, schema_mode: ToolSchemaMode) -> Value {
+fn responses_tool_with_mode(tool: &EngineActionDefinition, schema_mode: ToolSchemaMode) -> Value {
     json!({
         "type": "function",
         "name": &tool.name,
         "description": &tool.description,
         "parameters": match schema_mode {
-            ToolSchemaMode::Strict => tool.parameters_schema.clone(),
-            ToolSchemaMode::Compatible => openai_compatible_schema(&tool.parameters_schema),
+            ToolSchemaMode::Strict => tool.input_schema.clone(),
+            ToolSchemaMode::Compatible => openai_compatible_schema(&tool.input_schema),
         },
     })
 }
@@ -1824,7 +2018,7 @@ impl ResponsesStreamState {
         // Deduplicate tool calls: prefer finalized entries (with item_id) over
         // stale partial entries. This handles the case where delta events arrive
         // without a call_id (falling back to "pending") and output_item.done
-        // later provides the real call_id — potentially creating duplicate entries.
+        // later provides the real call_id , potentially creating duplicate entries.
         let mut finalized: BTreeMap<String, ToolCallInfo> = BTreeMap::new();
 
         for partial in self.tool_calls.values() {
@@ -1879,7 +2073,7 @@ impl ResponsesStreamState {
                 reasoning_content: None,
                 attachments: Vec::new(),
                 tool_calls,
-                tool_call_id: None,
+                engine_call_id: None,
             },
             finish_reason: self.finish_reason.clone(),
             usage: self.usage.clone(),
@@ -1927,7 +2121,7 @@ struct TemplateRenderContext<'a> {
     api_base: &'a str,
     api_key: &'a str,
     messages: &'a [Message],
-    tools: &'a [ToolDefinition],
+    tools: &'a [EngineActionDefinition],
     temperature: Option<f32>,
     max_tokens: Option<u32>,
 }
@@ -2004,27 +2198,29 @@ fn openai_messages(messages: &[Message]) -> Vec<Value> {
             if matches!(message.role, MessageRole::Assistant) && !message.tool_calls.is_empty() {
                 pending_tool_ids.clear();
                 for call in &message.tool_calls {
-                    let chat_tool_call_id = call.id.as_str().to_owned();
-                    pending_tool_ids.insert(chat_tool_call_id.clone(), chat_tool_call_id.clone());
+                    let chat_engine_call_id = call.id.as_str().to_owned();
+                    pending_tool_ids
+                        .insert(chat_engine_call_id.clone(), chat_engine_call_id.clone());
                     if let Some(call_id) = call.call_id.as_ref() {
-                        pending_tool_ids.insert(call_id.clone(), chat_tool_call_id);
+                        pending_tool_ids.insert(call_id.clone(), chat_engine_call_id);
                     }
                 }
                 return openai_message(message);
             }
 
             if matches!(message.role, MessageRole::Tool) {
-                let Some(tool_call_id) = message.tool_call_id.as_ref() else {
+                let Some(engine_call_id) = message.engine_call_id.as_ref() else {
                     return openai_message(message);
                 };
-                let Some(chat_tool_call_id) = pending_tool_ids.get(tool_call_id.as_str()).cloned()
+                let Some(chat_engine_call_id) =
+                    pending_tool_ids.get(engine_call_id.as_str()).cloned()
                 else {
                     return openai_message(message);
                 };
-                pending_tool_ids.retain(|_, mapped_id| mapped_id != &chat_tool_call_id);
+                pending_tool_ids.retain(|_, mapped_id| mapped_id != &chat_engine_call_id);
 
                 let mut normalized = message.clone();
-                normalized.tool_call_id = Some(ToolCallId::from(chat_tool_call_id));
+                normalized.engine_call_id = Some(ToolCallId::from(chat_engine_call_id));
                 return openai_message(&normalized);
             }
 
@@ -2337,7 +2533,7 @@ impl OpenAIStreamState {
                 },
                 attachments: Vec::new(),
                 tool_calls,
-                tool_call_id: None,
+                engine_call_id: None,
                 reasoning_content: if self.reasoning_content.is_empty() {
                     None
                 } else {
@@ -2427,7 +2623,7 @@ impl From<OpenAIUsage> for TokenUsage {
     }
 }
 
-fn parse_tool_call_info(info: &ToolCallInfo) -> ModelResult<ToolCall> {
+fn parse_tool_call_info(info: &ToolCallInfo) -> ModelResult<EngineCall> {
     let arguments = if info.arguments.trim().is_empty() {
         Value::Object(Default::default())
     } else {
@@ -2439,7 +2635,7 @@ fn parse_tool_call_info(info: &ToolCallInfo) -> ModelResult<ToolCall> {
         })?
     };
 
-    Ok(ToolCall {
+    Ok(EngineCall {
         id: info.id.clone(),
         name: info.name.clone(),
         arguments,
@@ -2626,8 +2822,8 @@ fn openai_message(message: &Message) -> Value {
                 .collect(),
         );
     }
-    if let Some(tool_call_id) = message.tool_call_id.as_ref() {
-        value["tool_call_id"] = json!(tool_call_id.as_str());
+    if let Some(engine_call_id) = message.engine_call_id.as_ref() {
+        value["engine_call_id"] = json!(engine_call_id.as_str());
     }
     if matches!(message.role, MessageRole::Assistant) {
         if let Some(reasoning_content) = message.reasoning_content.as_ref() {
@@ -2661,17 +2857,17 @@ fn openai_content(message: &Message) -> Value {
     )
 }
 
-fn openai_tool(tool: &ToolDefinition) -> Value {
+fn openai_tool(tool: &EngineActionDefinition) -> Value {
     openai_tool_with_mode(tool, ToolSchemaMode::Strict)
 }
 
-fn openai_tool_with_mode(tool: &ToolDefinition, schema_mode: ToolSchemaMode) -> Value {
+fn openai_tool_with_mode(tool: &EngineActionDefinition, schema_mode: ToolSchemaMode) -> Value {
     let mut function = json!({
         "name": &tool.name,
         "description": &tool.description,
         "parameters": match schema_mode {
-            ToolSchemaMode::Strict => openai_strict_schema(&tool.parameters_schema),
-            ToolSchemaMode::Compatible => openai_compatible_schema(&tool.parameters_schema),
+            ToolSchemaMode::Strict => openai_strict_schema(&tool.input_schema),
+            ToolSchemaMode::Compatible => openai_compatible_schema(&tool.input_schema),
         },
     });
     if schema_mode == ToolSchemaMode::Strict {
@@ -2907,7 +3103,7 @@ fn is_retryable_status(status: StatusCode) -> bool {
 }
 
 fn retry_delay(attempt: usize) -> Duration {
-    // Exponential backoff: 1s, 2s, 4s, …, capped at 30s.
+    // Exponential backoff: 1s, 2s, 4s, .  capped at 30s.
     // The deterministic offset (attempt % 5 * 100ms) provides spread without
     // pulling in an external rand dependency.
     let exp = attempt.min(5) as u32;
@@ -3057,7 +3253,7 @@ impl AnthropicProvider {
                 MessageRole::Tool => {
                     // Anthropic tool results are sent as role=user with tool_result content blocks.
                     let tool_use_id = message
-                        .tool_call_id
+                        .engine_call_id
                         .as_ref()
                         .map(|id| {
                             pending_tool_ids
@@ -3208,7 +3404,7 @@ impl AnthropicProvider {
 
 #[async_trait]
 impl ModelProvider for AnthropicProvider {
-    async fn smoke_test(&self, tools: Vec<ToolDefinition>) -> ModelResult<()> {
+    async fn smoke_test(&self, tools: Vec<EngineActionDefinition>) -> ModelResult<()> {
         run_model_probe(self, tools).await
     }
 
@@ -3232,11 +3428,11 @@ impl ModelProvider for AnthropicProvider {
     }
 }
 
-fn anthropic_tool(tool: &ToolDefinition) -> Value {
+fn anthropic_tool(tool: &EngineActionDefinition) -> Value {
     json!({
         "name": &tool.name,
         "description": &tool.description,
-        "input_schema": &tool.parameters_schema,
+        "input_schema": &tool.input_schema,
     })
 }
 
@@ -3590,7 +3786,7 @@ impl AnthropicStreamState {
                 reasoning_content: None,
                 attachments: Vec::new(),
                 tool_calls,
-                tool_call_id: None,
+                engine_call_id: None,
             },
             finish_reason: self.finish_reason.clone(),
             usage: self.usage.clone(),
@@ -3601,9 +3797,11 @@ impl AnthropicStreamState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures_util::stream;
     use opend_protocol::{PermissionLevel, ToolCallId};
     use std::io::{Read, Write};
     use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
     use std::thread;
 
     fn user_message(content: &str, attachments: Vec<MessageAttachment>) -> Message {
@@ -3613,7 +3811,7 @@ mod tests {
             reasoning_content: None,
             attachments,
             tool_calls: Vec::new(),
-            tool_call_id: None,
+            engine_call_id: None,
         }
     }
 
@@ -3643,8 +3841,148 @@ mod tests {
             reasoning_content: None,
             attachments: Vec::new(),
             tool_calls: Vec::new(),
-            tool_call_id: None,
+            engine_call_id: None,
         }])
+    }
+
+    fn test_done(content: &str) -> ModelEvent {
+        ModelEvent::Done(ModelCompletion {
+            message: Message {
+                role: MessageRole::Assistant,
+                content: Some(content.to_owned()),
+                reasoning_content: None,
+                attachments: Vec::new(),
+                tool_calls: Vec::new(),
+                engine_call_id: None,
+            },
+            finish_reason: Some("stop".to_owned()),
+            usage: None,
+        })
+    }
+
+    struct GatewayTestProvider {
+        requests: Arc<Mutex<Vec<ModelRequest>>>,
+        error: Option<ModelError>,
+    }
+
+    #[async_trait::async_trait]
+    impl ModelProvider for GatewayTestProvider {
+        async fn stream_chat(
+            &self,
+            request: ModelRequest,
+            _cancellation: CancellationToken,
+        ) -> ModelResult<ModelEventStream> {
+            self.requests.lock().unwrap().push(request);
+            if let Some(error) = &self.error {
+                return Err(match error {
+                    ModelError::Cancelled => ModelError::Cancelled,
+                    ModelError::Timeout => ModelError::Timeout,
+                    ModelError::Provider(message) => ModelError::Provider(message.clone()),
+                    other => ModelError::Provider(other.to_string()),
+                });
+            }
+            Ok(Box::pin(stream::iter(vec![
+                Ok(ModelEvent::TextDelta("pong".to_owned())),
+                Ok(test_done("pong")),
+            ])))
+        }
+    }
+
+    struct RecordingObserver {
+        contexts: Arc<Mutex<Vec<ModelCallContext>>>,
+    }
+
+    impl ModelCallObserver for RecordingObserver {
+        fn record_model_call(&self, context: &ModelCallContext, _request: &ModelRequest) {
+            self.contexts.lock().unwrap().push(context.clone());
+        }
+    }
+
+    #[tokio::test]
+    async fn default_model_gateway_streams_through_provider() {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let gateway = DefaultModelGateway::new(Arc::new(GatewayTestProvider {
+            requests: requests.clone(),
+            error: None,
+        }));
+
+        let mut stream = gateway
+            .stream_model(
+                ModelCallContext::new(
+                    SessionId::from("session-1"),
+                    RunId::from("run-1"),
+                    "test",
+                    ModelCallPurpose::AgentTurn,
+                ),
+                streaming_chat_message("ping"),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        assert!(matches!(
+            futures_util::StreamExt::next(&mut stream).await,
+            Some(Ok(ModelEvent::TextDelta(text))) if text == "pong"
+        ));
+        assert_eq!(requests.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn default_model_gateway_records_call_context_for_observer() {
+        let contexts = Arc::new(Mutex::new(Vec::new()));
+        let gateway = DefaultModelGateway::with_observer(
+            Arc::new(GatewayTestProvider {
+                requests: Arc::new(Mutex::new(Vec::new())),
+                error: None,
+            }),
+            Arc::new(RecordingObserver {
+                contexts: contexts.clone(),
+            }),
+        );
+
+        let context = ModelCallContext::new(
+            SessionId::from("session-1"),
+            RunId::from("run-1"),
+            "opend-core::intent_compiler",
+            ModelCallPurpose::IntentCompile,
+        );
+        let _ = gateway
+            .stream_model(
+                context.clone(),
+                streaming_chat_message("classify"),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(contexts.lock().unwrap().as_slice(), &[context]);
+    }
+
+    #[tokio::test]
+    async fn default_model_gateway_preserves_provider_errors() {
+        let gateway = DefaultModelGateway::new(Arc::new(GatewayTestProvider {
+            requests: Arc::new(Mutex::new(Vec::new())),
+            error: Some(ModelError::Timeout),
+        }));
+
+        let error = match gateway
+            .stream_model(
+                ModelCallContext::new(
+                    SessionId::from("session-1"),
+                    RunId::from("run-1"),
+                    "test",
+                    ModelCallPurpose::AgentTurn,
+                ),
+                streaming_chat_message("ping"),
+                CancellationToken::new(),
+            )
+            .await
+        {
+            Ok(_) => panic!("expected provider timeout"),
+            Err(error) => error,
+        };
+
+        assert!(matches!(error, ModelError::Timeout));
     }
 
     fn serve_slow_chat_completion_stream(
@@ -3736,7 +4074,7 @@ mod tests {
                     reasoning_content: None,
                     attachments: Vec::new(),
                     tool_calls: Vec::new(),
-                    tool_call_id: None,
+                    engine_call_id: None,
                 },
                 Message {
                     role: MessageRole::Tool,
@@ -3744,13 +4082,13 @@ mod tests {
                     reasoning_content: None,
                     attachments: Vec::new(),
                     tool_calls: Vec::new(),
-                    tool_call_id: Some(ToolCallId::from("call-1")),
+                    engine_call_id: Some(ToolCallId::from("call-1")),
                 },
             ],
-            tools: vec![ToolDefinition {
+            tools: vec![EngineActionDefinition {
                 name: "read_file".to_owned(),
                 description: "Read a file".to_owned(),
-                parameters_schema: json!({"type": "object"}),
+                input_schema: json!({"type": "object"}),
                 permission_level: PermissionLevel::Read,
             }],
             temperature: Some(0.0),
@@ -3763,7 +4101,7 @@ mod tests {
         assert_eq!(body["model"], "gpt-test");
         assert_eq!(body["stream"], true);
         assert_eq!(body["messages"][0]["role"], "user");
-        assert_eq!(body["messages"][1]["tool_call_id"], "call-1");
+        assert_eq!(body["messages"][1]["engine_call_id"], "call-1");
         assert_eq!(body["tools"][0]["function"]["name"], "read_file");
         assert_eq!(body["tool_choice"], "auto");
     }
@@ -3785,7 +4123,7 @@ mod tests {
                     name: "run_command".to_owned(),
                     arguments: r#"{"command":"pwd"}"#.to_owned(),
                 }],
-                tool_call_id: None,
+                engine_call_id: None,
             },
             Message {
                 role: MessageRole::Tool,
@@ -3793,7 +4131,7 @@ mod tests {
                 reasoning_content: None,
                 attachments: Vec::new(),
                 tool_calls: Vec::new(),
-                tool_call_id: Some(ToolCallId::from("call_D9p1Zvfcor2623QlfzKZAJOT")),
+                engine_call_id: Some(ToolCallId::from("call_D9p1Zvfcor2623QlfzKZAJOT")),
             },
         ]);
 
@@ -3804,7 +4142,7 @@ mod tests {
             "fc_0bbf4bb1716a11840169fc37d378a48191848c3c4289bf5acf"
         );
         assert_eq!(
-            body["messages"][1]["tool_call_id"],
+            body["messages"][1]["engine_call_id"],
             "fc_0bbf4bb1716a11840169fc37d378a48191848c3c4289bf5acf"
         );
     }
@@ -3822,7 +4160,10 @@ mod tests {
             body["messages"][1]["tool_calls"][0]["id"],
             "call_opend_probe_item"
         );
-        assert_eq!(body["messages"][2]["tool_call_id"], "call_opend_probe_item");
+        assert_eq!(
+            body["messages"][2]["engine_call_id"],
+            "call_opend_probe_item"
+        );
         assert_eq!(body["tools"][0]["function"]["name"], "opend_probe");
     }
 
@@ -3837,7 +4178,7 @@ mod tests {
             reasoning_content: Some("hidden reasoning state".to_owned()),
             attachments: Vec::new(),
             tool_calls: Vec::new(),
-            tool_call_id: None,
+            engine_call_id: None,
         }]);
 
         let body = provider.request_body(&request);
@@ -4040,7 +4381,7 @@ mod tests {
                 name: "read_file".to_owned(),
                 arguments: r#"{"path":"README.md"}"#.to_owned(),
             }],
-            tool_call_id: None,
+            engine_call_id: None,
         }]);
 
         let body = provider.build_request_body(&request, true);
@@ -4067,7 +4408,7 @@ mod tests {
                 name: "read_file".to_owned(),
                 arguments: r#"{"path":"README.md"}"#.to_owned(),
             }],
-            tool_call_id: None,
+            engine_call_id: None,
         }]);
 
         let body = provider.build_request_body(&request, true);
@@ -4129,12 +4470,12 @@ mod tests {
                 reasoning_content: None,
                 attachments: Vec::new(),
                 tool_calls: Vec::new(),
-                tool_call_id: None,
+                engine_call_id: None,
             }],
-            tools: vec![ToolDefinition {
+            tools: vec![EngineActionDefinition {
                 name: "read_file".to_owned(),
                 description: "Read a file".to_owned(),
-                parameters_schema: json!({"type": "object"}),
+                input_schema: json!({"type": "object"}),
                 permission_level: PermissionLevel::Read,
             }],
             temperature: Some(0.0),
@@ -4165,12 +4506,12 @@ mod tests {
                 reasoning_content: None,
                 attachments: Vec::new(),
                 tool_calls: Vec::new(),
-                tool_call_id: None,
+                engine_call_id: None,
             }],
-            tools: vec![ToolDefinition {
+            tools: vec![EngineActionDefinition {
                 name: "read_file".to_owned(),
                 description: "Read a file".to_owned(),
-                parameters_schema: json!({
+                input_schema: json!({
                     "type": "object",
                     "properties": {
                         "path": {"type": "string"},
@@ -4205,10 +4546,10 @@ mod tests {
 
     #[test]
     fn tool_schema_is_normalized_for_strict_openai_functions() {
-        let tool = ToolDefinition {
+        let tool = EngineActionDefinition {
             name: "apply_patch".to_owned(),
             description: "Apply patch".to_owned(),
-            parameters_schema: json!({
+            input_schema: json!({
                 "type": "object",
                 "properties": {
                     "path": {"type": "string"},
@@ -4240,10 +4581,10 @@ mod tests {
 
     #[test]
     fn strict_tool_schema_drops_unsupported_validation_keywords() {
-        let tool = ToolDefinition {
+        let tool = EngineActionDefinition {
             name: "read_file".to_owned(),
             description: "Read".to_owned(),
-            parameters_schema: json!({
+            input_schema: json!({
                 "type": "object",
                 "properties": {
                     "path": {"type": "string", "description": "Workspace-relative path."},
@@ -4263,10 +4604,10 @@ mod tests {
 
     #[test]
     fn compatible_tool_schema_preserves_original_required_fields() {
-        let tool = ToolDefinition {
+        let tool = EngineActionDefinition {
             name: "apply_patch".to_owned(),
             description: "Apply patch".to_owned(),
-            parameters_schema: json!({
+            input_schema: json!({
                 "type": "object",
                 "properties": {
                     "path": {"type": "string"},
@@ -4330,7 +4671,7 @@ mod tests {
                 reasoning_content: None,
                 attachments: Vec::new(),
                 tool_calls: Vec::new(),
-                tool_call_id: None,
+                engine_call_id: None,
             }],
             tools: Vec::new(),
             temperature: Some(0.0),
@@ -4361,15 +4702,15 @@ mod tests {
             reasoning_content: None,
             attachments: Vec::new(),
             tool_calls: Vec::new(),
-            tool_call_id: None,
+            engine_call_id: None,
         }]);
         request.temperature = Some(0.0);
         request.max_tokens = Some(128);
         request.tool_choice = ToolChoice::Required;
-        request.tools = vec![ToolDefinition {
+        request.tools = vec![EngineActionDefinition {
             name: "read_file".to_owned(),
             description: "Read a file".to_owned(),
-            parameters_schema: json!({
+            input_schema: json!({
                 "type": "object",
                 "properties": {
                     "path": {"type": "string"},
@@ -4426,7 +4767,7 @@ mod tests {
             reasoning_content: None,
             attachments: Vec::new(),
             tool_calls: Vec::new(),
-            tool_call_id: None,
+            engine_call_id: None,
         }]);
         let body =
             provider.build_request_body_with_compatibility(&request, false, with_instructions);
@@ -4517,7 +4858,7 @@ mod tests {
                     name: "read_file".to_owned(),
                     arguments: r#"{"path":"README.md"}"#.to_owned(),
                 }],
-                tool_call_id: None,
+                engine_call_id: None,
             },
             finish_reason: Some("tool_calls".to_owned()),
             usage: None,
@@ -4549,7 +4890,7 @@ mod tests {
                     reasoning_content: None,
                     attachments: Vec::new(),
                     tool_calls: Vec::new(),
-                    tool_call_id: None,
+                    engine_call_id: None,
                 },
                 Message {
                     role: MessageRole::User,
@@ -4557,7 +4898,7 @@ mod tests {
                     reasoning_content: None,
                     attachments: Vec::new(),
                     tool_calls: Vec::new(),
-                    tool_call_id: None,
+                    engine_call_id: None,
                 },
                 Message {
                     role: MessageRole::Assistant,
@@ -4565,7 +4906,7 @@ mod tests {
                     reasoning_content: None,
                     attachments: Vec::new(),
                     tool_calls: Vec::new(),
-                    tool_call_id: None,
+                    engine_call_id: None,
                 },
             ],
             tools: Vec::new(),
@@ -4636,12 +4977,12 @@ mod tests {
                 reasoning_content: None,
                 attachments: Vec::new(),
                 tool_calls: Vec::new(),
-                tool_call_id: None,
+                engine_call_id: None,
             }],
-            tools: vec![ToolDefinition {
+            tools: vec![EngineActionDefinition {
                 name: "read_file".to_owned(),
                 description: "Read a file".to_owned(),
-                parameters_schema: json!({
+                input_schema: json!({
                     "type": "object",
                     "properties": {
                         "path": {"type": "string"}
@@ -4679,7 +5020,7 @@ mod tests {
                     reasoning_content: None,
                     attachments: Vec::new(),
                     tool_calls: Vec::new(),
-                    tool_call_id: None,
+                    engine_call_id: None,
                 },
                 Message {
                     role: MessageRole::Assistant,
@@ -4692,7 +5033,7 @@ mod tests {
                         name: "read_file".to_owned(),
                         arguments: r#"{"path":"README.md"}"#.to_owned(),
                     }],
-                    tool_call_id: None,
+                    engine_call_id: None,
                 },
                 Message {
                     role: MessageRole::Tool,
@@ -4700,7 +5041,7 @@ mod tests {
                     reasoning_content: None,
                     attachments: Vec::new(),
                     tool_calls: Vec::new(),
-                    tool_call_id: Some(ToolCallId::from("toolu_123")),
+                    engine_call_id: Some(ToolCallId::from("toolu_123")),
                 },
             ],
             tools: Vec::new(),
@@ -4893,12 +5234,12 @@ mod tests {
                 reasoning_content: None,
                 attachments: Vec::new(),
                 tool_calls: Vec::new(),
-                tool_call_id: None,
+                engine_call_id: None,
             }],
-            tools: vec![ToolDefinition {
+            tools: vec![EngineActionDefinition {
                 name: "read_file".to_owned(),
                 description: "Read".to_owned(),
-                parameters_schema: json!({"type": "object"}),
+                input_schema: json!({"type": "object"}),
                 permission_level: PermissionLevel::Read,
             }],
             temperature: None,
@@ -4920,7 +5261,7 @@ mod tests {
             reasoning_content: None,
             attachments: Vec::new(),
             tool_calls: Vec::new(),
-            tool_call_id: None,
+            engine_call_id: None,
         }]);
 
         let body = provider.build_request_body(&request, false);

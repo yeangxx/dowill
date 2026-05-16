@@ -1,4 +1,18 @@
 import { t } from "./i18n";
+import {
+  engineCallCommand,
+  engineCallId,
+  engineCallName,
+  engineCallTarget,
+  engineResultCommand,
+  engineResultError,
+  engineResultExitCode,
+  engineResultArtifactRefs,
+  engineResultOutput,
+  engineResultPath,
+  engineResultStatus,
+  normalizeRuntimeEvents,
+} from "./runtimeEventV2";
 import type {
   AgentRunView,
   LiveRunActivity,
@@ -37,13 +51,11 @@ const terminalEventTypes = new Set([
   "run_started",
   "agent_status",
   "run_activity",
-  "tool_call_start",
-  "tool_call_delta",
-  "tool_call_completed",
-  "tool_result",
+  "engine_call_started",
+  "engine_call_delta",
+  "engine_call_finished",
   "permission_request",
   "permission_resolved",
-  "file_change",
   "checkpoint_created",
   "context_compacted",
   "usage_updated",
@@ -65,6 +77,7 @@ export function deriveAgentPhase(
   events: RuntimeEvent[],
   pendingPermission?: RuntimeEvent,
 ): RunPhaseSummary {
+  events = normalizeRuntimeEvents(events);
   if (pendingPermission) {
     return {
       label: t("agentWaitingPermission"),
@@ -84,7 +97,7 @@ export function deriveAgentPhase(
   }
 
   const meaningful = events.filter(
-    (e) => e.type !== "text_delta" && e.type !== "usage_updated" && e.type !== "tool_call_delta"
+    (e) => e.type !== "text_delta" && e.type !== "usage_updated" && e.type !== "engine_call_delta"
   );
   const last = meaningful.at(-1);
   if (!last) return { label: t("agentWorking"), detail: "" };
@@ -97,7 +110,7 @@ export function deriveAgentPhase(
 
 function phaseSummary(event: RuntimeEvent): string {
   const payload = event.payload;
-  const cmd = commandText(payload);
+  const cmd = commandTextFromEvent(event);
   if (cmd) return humanizeToolName(cmd);
   return firstText(
     valueAt(payload, "context.summary"),
@@ -118,7 +131,7 @@ export function mergeAssistantTurns(messages: SessionMessage[]): SessionMessage[
       const parts: string[] = [];
       let timestamp = msg.timestamp;
       let toolCalls = msg.tool_calls;
-      let toolCallId = msg.tool_call_id;
+      let toolCallId = msg.engine_call_id;
       while (i < messages.length && messages[i].role === "assistant") {
         const content = messages[i].content.trim();
         if (content) parts.push(content);
@@ -130,7 +143,7 @@ export function mergeAssistantTurns(messages: SessionMessage[]): SessionMessage[
           content: parts.join("\n\n"),
           timestamp,
           tool_calls: toolCalls,
-          tool_call_id: toolCallId,
+          engine_call_id: toolCallId,
         });
       }
     } else {
@@ -142,7 +155,7 @@ export function mergeAssistantTurns(messages: SessionMessage[]): SessionMessage[
 }
 
 export function deriveAgentRunView(input: RunViewInput): AgentRunView {
-  const events = latestRunActivityEvents(input.timeline)
+  const events = latestRunActivityEvents(normalizeRuntimeEvents(input.timeline))
     .filter((event) => event.type !== "text_delta");
   const timeline = deriveDebugTimeline(events);
   const verification = deriveVerificationSummary(timeline);
@@ -241,30 +254,23 @@ export function deriveRunTimeline(events: RuntimeEvent[]): RunTimelineItem[] {
 }
 
 export function deriveDebugTimeline(events: RuntimeEvent[]): RunTimelineItem[] {
-  // Build tool_call_id to tool_name map so tool_result items can resolve the tool name
+  events = normalizeRuntimeEvents(events);
+  // Build engine_call_id to action name map so finished engine calls can resolve the action name.
   const toolCallNames = new Map<string, string>();
   for (const e of events) {
-    if (e.type === "tool_call_start") {
-      const id = firstString(e.payload, ["tool_call.id"]);
-      const name = firstString(e.payload, ["tool_call.name"]);
+    if (e.type === "engine_call_started") {
+      const id = engineCallId(e);
+      const name = engineCallName(e);
       if (id && name) toolCallNames.set(id, name);
-    }
-    if (e.type === "tool_call_completed") {
-      const id = firstString(e.payload, ["tool_call_info.id"]);
-      const callId = firstString(e.payload, ["tool_call_info.call_id"]);
-      const name = firstString(e.payload, ["tool_call_info.name"]);
-      if (name) {
-        if (id) toolCallNames.set(id, name);
-        if (callId) toolCallNames.set(callId, name);
-      }
     }
   }
   return events
-    .filter((event) => event.type !== "text_delta" && event.type !== "tool_call_delta")
+    .filter((event) => event.type !== "text_delta" && event.type !== "engine_call_delta")
     .filter((event) => terminalEventTypes.has(event.type) || isCommandLike(event.payload))
     .map((event, index) => {
-      const command = commandText(event.payload);
-      const exitCode = numberValue(event.payload, ["exit_code", "exitCode", "code"]);
+      const command = commandTextFromEvent(event);
+      const exitCode = engineResultExitCode(event) ??
+        numberValue(event.payload, ["exit_code", "exitCode", "code", "result.exit_code"]);
       const status = statusText(event, exitCode);
       return {
         id: event.id ?? `${event.sequence ?? index}-${event.type}-${event.timestamp ?? ""}`,
@@ -278,6 +284,7 @@ export function deriveDebugTimeline(events: RuntimeEvent[]): RunTimelineItem[] {
         cwd: stringPath(event.payload, ["cwd", "working_directory", "workingDirectory"]),
         exit_code: exitCode,
         duration_ms: numberValue(event.payload, ["duration_ms", "durationMs", "elapsed_ms"]),
+        artifact_refs: engineResultArtifactRefs(event) as unknown as RunTimelineItem["artifact_refs"],
         payload: event.payload,
       };
     });
@@ -288,13 +295,14 @@ export function deriveUserActivityTimeline(events: RuntimeEvent[]): UserActivity
 }
 
 export function deriveUserActivityView(events: RuntimeEvent[]): UserActivityView {
+  events = normalizeRuntimeEvents(events);
   const activityEvents = latestRunActivityEvents(events);
   const state = createRunEvidenceState(events.length);
   let fallbackStatus: UserActivityCurrent | undefined;
 
   activityEvents.forEach((event, index) => {
     const sequence = event.sequence ?? index;
-    if (event.type === "text_delta" || event.type === "usage_updated" || event.type === "tool_call_delta") {
+    if (event.type === "text_delta" || event.type === "usage_updated" || event.type === "engine_call_delta") {
       return;
     }
 
@@ -315,7 +323,7 @@ export function deriveUserActivityView(events: RuntimeEvent[]): UserActivityView
       return;
     }
 
-    if (event.type === "tool_call_start") {
+    if (event.type === "engine_call_started") {
       const tool = toolCallEvidence(event, sequence);
       if (tool) {
         state.openTools.set(tool.id, tool);
@@ -328,7 +336,7 @@ export function deriveUserActivityView(events: RuntimeEvent[]): UserActivityView
       return;
     }
 
-    if (event.type === "tool_result") {
+    if (event.type === "engine_call_finished") {
       const result = toolResultEvidence(event, sequence, state.openTools);
       if (result.completedTool) {
         state.openTools.delete(result.completedTool.id);
@@ -356,19 +364,6 @@ export function deriveUserActivityView(events: RuntimeEvent[]): UserActivityView
       if (result.category === "edit" && result.status === "passed" && result.changedPath) {
         state.changedFiles.add(result.changedPath);
       }
-      return;
-    }
-
-    if (event.type === "file_change") {
-      const path = fileChangePath(event);
-      state.changedFiles.add(path ?? `change-${sequence}`);
-      state.operations.push(userActivityFromEvent(
-        event,
-        "file",
-        t("activityFilesChanged"),
-        path ? trimPath(path) : "",
-        "done",
-      ));
       return;
     }
 
@@ -826,7 +821,7 @@ function nativeLiveActivities(events: RuntimeEvent[], fallbackRunId?: string): L
       target: userSafeDetail(String(payload.target ?? "")),
       visibility: payload.visibility ?? "user",
       timestamp: event.timestamp,
-      toolCallId: payload.tool_call_id,
+      toolCallId: payload.engine_call_id,
       permissionRequestId: payload.permission_request_id,
       durationMs: payload.duration_ms,
     });
@@ -1560,7 +1555,7 @@ function latestProgressNarrationEvent(events: RuntimeEvent[]) {
 function safeAssistantNarration(text: string) {
   const trimmed = text.trim();
   if (!trimmed || trimmed === t("empty")) return "";
-  if (/tool_call_id|stdout|stderr|payload|run id|sequence/i.test(trimmed)) {
+  if (/engine_call_id|stdout|stderr|payload|run id|sequence/i.test(trimmed)) {
     return "";
   }
   if (trimmed === "agent_status") return "";
@@ -1631,7 +1626,7 @@ function isRunActivityBoundary(event: RuntimeEvent) {
 function isPostTerminalRunStartEvidence(event: RuntimeEvent) {
   return event.type === "run_started" ||
     (event.type === "run_activity" && !isTerminalRunActivityEvent(event)) ||
-    event.type === "tool_call_start" ||
+    event.type === "engine_call_started" ||
     event.type === "permission_request" ||
     event.type === "agent_status";
 }
@@ -1662,7 +1657,7 @@ function currentFromTool(
     title,
     detail,
     status,
-    evidenceType: "tool_call_start",
+    evidenceType: "engine_call_started",
     evidenceSequence: tool.sequence,
   };
 }
@@ -1866,19 +1861,11 @@ function permissionDecision(event: RuntimeEvent) {
 }
 
 function toolCallEvidence(event: RuntimeEvent, sequence: number): ToolEvidence | undefined {
-  const id = firstString(event.payload, [
-    "tool_call.id",
-    "tool_call.call_id",
-    "tool_call_info.id",
-    "tool_call_info.call_id",
-  ]);
-  const name = firstString(event.payload, [
-    "tool_call.name",
-    "tool_call_info.name",
-  ]);
+  const id = engineCallId(event);
+  const name = engineCallName(event);
   if (!id || !name) return undefined;
-  const command = commandText(event.payload);
-  const target = targetText(event.payload, command);
+  const command = commandTextFromEvent(event);
+  const target = targetTextFromEvent(event, command);
   return {
     id,
     name,
@@ -1895,20 +1882,23 @@ function toolResultEvidence(
   sequence: number,
   openTools: Map<string, ToolEvidence>,
 ) {
-  const callId = firstString(event.payload, ["tool_call_id", "toolCallId"]);
+  const callId = engineCallId(event);
   const completedTool = callId ? openTools.get(callId) : undefined;
-  const command = commandText(event.payload) ?? completedTool?.command;
-  const name = completedTool?.name ?? firstString(event.payload, ["tool_name", "toolName", "result.tool_name"]) ?? "";
+  const command = commandTextFromEvent(event) ?? completedTool?.command;
+  const name = completedTool?.name ?? "";
   const category = completedTool?.category ?? toolCategory(name, command);
-  const exitCode = numberValue(event.payload, ["exit_code", "exitCode", "code", "result.exit_code", "result.exitCode"]);
-  const status: UserActivityStatus = typeof exitCode === "number"
-    ? exitCode === 0 ? "passed" : "failed"
-    : "passed";
+  const exitCode = engineResultExitCode(event);
+  const resultStatus = engineResultStatus(event);
+  const status: UserActivityStatus = resultStatus && resultStatus !== "ok"
+    ? "failed"
+    : typeof exitCode === "number"
+      ? exitCode === 0 ? "passed" : "failed"
+      : "passed";
   const displayTool = completedTool ?? (command || name ? {
     id: callId ?? `tool-result-${sequence}`,
     name: name || "run_command",
     command,
-    target: targetText(event.payload, command),
+    target: targetTextFromEvent(event, command),
     category,
     sequence,
     timestamp: event.timestamp,
@@ -1964,13 +1954,7 @@ function latestOpenTool(state: RunEvidenceState, category: EvidenceCategory) {
 }
 
 function fileChangePath(event: RuntimeEvent) {
-  return firstString(event.payload, [
-    "change.path",
-    "path",
-    "result.path",
-    "result.file",
-    "file",
-  ]);
+  return engineResultPath(event);
 }
 
 function permissionRequestId(event: RuntimeEvent) {
@@ -2008,8 +1992,7 @@ function userActivity(
 function userToolActivityTitle(item: RunTimelineItem) {
   const command = item.command ?? "";
   const toolName = firstString(item.payload, [
-    "tool_call.name",
-    "tool_call_info.name",
+    "engine_call.name",
   ]);
   const category = toolCategory(
     toolName || toolNameFromTimelineTitle(item.title) || (command ? "run_command" : item.title),
@@ -2177,7 +2160,7 @@ function permissionSummary(event: RuntimeEvent) {
 }
 
 function eventKind(event: RuntimeEvent, command?: string): RunTimelineItem["kind"] {
-  if (command || event.type.includes("tool")) return verificationPatterns.some((pattern) => pattern.test(command ?? "")) ? "verification" : "tool";
+  if (command || event.type.startsWith("engine_call")) return verificationPatterns.some((pattern) => pattern.test(command ?? "")) ? "verification" : "tool";
   if (event.type.includes("permission")) return "permission";
   if (event.type.includes("file") || event.type.includes("checkpoint")) return "file";
   if (event.type.includes("usage") || event.type.includes("assistant") || event.type === "done" || event.type === "agent_status") return "model";
@@ -2191,13 +2174,12 @@ function itemTitle(event: RuntimeEvent, command?: string, toolCallNames?: Map<st
   if (event.type === "done") return t("runComplete");
   if (event.type === "usage_updated") return t("tokensUsed");
   if (event.type === "permission_request") return t("permission");
-  if (event.type === "file_change") return t("changes");
-  if (event.type === "tool_call_start" || event.type === "tool_call_completed") {
-    const name = firstString(event.payload, ["tool_call.name", "tool_call_info.name"]);
+  if (event.type === "engine_call_started") {
+    const name = engineCallName(event);
     if (name) return humanizeToolName(name);
   }
-  if (event.type === "tool_result") {
-    const callId = firstString(event.payload, ["tool_call_id"]);
+  if (event.type === "engine_call_finished") {
+    const callId = engineCallId(event);
     const name = callId ? toolCallNames?.get(callId) : undefined;
     return name ? humanizeToolName(name) : t("agentWorking");
   }
@@ -2206,6 +2188,14 @@ function itemTitle(event: RuntimeEvent, command?: string, toolCallNames?: Map<st
 
 function itemDetail(event: RuntimeEvent) {
   const payload = event.payload;
+  if (event.type === "engine_call_finished") {
+    return firstText(
+      engineResultError(event),
+      engineResultOutput(event),
+      valueAt(payload, "summary"),
+      event.type,
+    );
+  }
   return firstText(
     valueAt(payload, "context.summary"),
     valueAt(payload, "summary"),
@@ -2246,8 +2236,7 @@ function commandText(payload: Record<string, unknown>) {
   return firstString(payload, [
     "command",
     "cmd",
-    "tool_call.arguments.command",
-    "tool_call_info.arguments.command",
+    "engine_call.arguments.command",
     "result.command",
   ]);
 }
@@ -2258,19 +2247,26 @@ function targetText(payload: Record<string, unknown>, command?: string) {
     "target",
     "query",
     "url",
-    "tool_call.arguments.path",
-    "tool_call.arguments.target",
-    "tool_call.arguments.query",
-    "tool_call.arguments.url",
-    "tool_call_info.arguments.path",
-    "tool_call_info.arguments.target",
-    "tool_call_info.arguments.query",
-    "tool_call_info.arguments.url",
+    "engine_call.arguments.path",
+    "engine_call.arguments.target",
+    "engine_call.arguments.query",
+    "engine_call.arguments.url",
     "result.path",
     "result.file",
     "result.url",
-    "change.path",
   ]) ?? command;
+}
+
+function commandTextFromEvent(event: RuntimeEvent) {
+  return engineCallCommand(event) ??
+    engineResultCommand(event) ??
+    commandText(event.payload);
+}
+
+function targetTextFromEvent(event: RuntimeEvent, command?: string) {
+  return engineCallTarget(event) ??
+    engineResultPath(event) ??
+    targetText(event.payload, command);
 }
 
 function isCommandLike(payload: Record<string, unknown>) {

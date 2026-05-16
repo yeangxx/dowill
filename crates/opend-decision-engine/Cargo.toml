@@ -1,0 +1,21 @@
+[package]
+name = "opend-decision-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+
+[dependencies]
+opend-code-engine = { path = "../opend-code-engine" }
+opend-engine = { path = "../opend-engine" }
+opend-protocol = { path = "../opend-protocol" }
+chrono.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

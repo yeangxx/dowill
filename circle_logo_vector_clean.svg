@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <title>Circle Logo</title>
+  <rect width="1024" height="1024" fill="none"/>
+  <path d="M 366.45 212.26 A 100.88 101.28 0 1 1 363.07 189.58" fill="none" stroke="#8621C8" stroke-width="24.11" stroke-linecap="round"/>
+  <path d="M 561.75 281.71 A 63.50 64.31 0 1 1 589.90 255.58" fill="none" stroke="#F31A1F" stroke-width="12.06" stroke-linecap="round"/>
+  <path d="M 696.39 333.60 A 73.55 74.35 0 1 1 712.48 368.48" fill="none" stroke="#F07F1C" stroke-width="12.86" stroke-linecap="round"/>
+  <path d="M 551.07 468.47 A 115.35 116.96 0 1 1 521.22 416.04" fill="none" stroke="#45BEE9" stroke-width="21.70" stroke-linecap="round"/>
+  <path d="M 224.04 523.56 A 63.90 62.30 0 1 1 206.72 492.47" fill="none" stroke="#F4DB2F" stroke-width="10.45" stroke-linecap="round"/>
+  <path d="M 729.92 576.49 A 101.28 101.68 0 1 1 725.35 628.93" fill="none" stroke="#1249EB" stroke-width="21.70" stroke-linecap="round"/>
+  <path d="M 589.65 879.19 A 101.28 102.09 0 1 1 613.20 841.92" fill="none" stroke="#06C447" stroke-width="21.70" stroke-linecap="round"/>
+</svg>

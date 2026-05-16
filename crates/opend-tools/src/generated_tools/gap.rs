@@ -1,5 +1,5 @@
 use opend_protocol::{
-    CapabilityGapReport, ReuseDecisionReport, ReuseRecommendedAction, ToolDefinition,
+    CapabilityGapReport, EngineActionDefinition, ReuseDecisionReport, ReuseRecommendedAction,
     ToolDiscoveryCandidate,
 };
 
@@ -10,7 +10,7 @@ impl CapabilityGapAnalyzer {
     pub fn analyze(
         &self,
         task_description: &str,
-        available_tools: &[ToolDefinition],
+        available_tools: &[EngineActionDefinition],
         candidates: &[ToolDiscoveryCandidate],
         reuse: &ReuseDecisionReport,
     ) -> CapabilityGapReport {
@@ -85,13 +85,13 @@ fn has_real_capability_gap(task: &str) -> bool {
             "oauth",
             "grpc",
             "proprietary format",
-            "未接入",
+            "not integrated",
             "没有接入",
             "外部 api",
             "外部服务",
             "格式转换",
             "专有格式",
-            "发送邮件",
+            "send email",
             "生成视频",
         ],
     )
@@ -111,9 +111,9 @@ fn complexity_only_signal(task: &str) -> bool {
             "search many",
             "large repo",
             "复杂",
-            "很多文件",
-            "多文件",
-            "多步骤",
+            "multiple files",
+            "multiple files",
+            "multi-step",
             "搜索很多",
             "仓库很大",
         ],

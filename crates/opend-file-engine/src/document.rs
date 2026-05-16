@@ -1,6 +1,6 @@
 use crate::OpenDIgnore;
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
-use opend_protocol::ToolResult;
+use opend_protocol::EngineResult;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -85,17 +85,17 @@ impl DocumentTool {
         }
     }
 
-    pub async fn execute(&self, arguments: &Value, project_root: &Path) -> ToolResult {
+    pub async fn execute(&self, arguments: &Value, project_root: &Path) -> EngineResult {
         let request = match DocumentToolRequest::from_value(arguments) {
             Ok(request) => request,
-            Err(error) => return ToolResult::fail(error),
+            Err(error) => return EngineResult::fail(error),
         };
 
         let result = self.execute_request(request, project_root).await;
 
         match result {
             Ok(output) => output.into_tool_result(self.config.max_output_bytes),
-            Err(error) => ToolResult::fail(error),
+            Err(error) => EngineResult::fail(error),
         }
     }
 
@@ -829,7 +829,7 @@ enum DocumentToolOutput {
 }
 
 impl DocumentToolOutput {
-    fn into_tool_result(self, max_output_bytes: usize) -> ToolResult {
+    fn into_tool_result(self, max_output_bytes: usize) -> EngineResult {
         match self {
             Self::Single(output) => output.into_tool_result(max_output_bytes),
             Self::Batch(mut batch) => {
@@ -854,32 +854,20 @@ impl DocumentToolOutput {
                         markdown.push_str(&format!("- {error}\n"));
                     }
                 }
-                ToolResult {
-                    success: true,
-                    output: markdown.trim_end().to_owned(),
-                    error: None,
-                    metadata: serde_json::to_value(&batch).unwrap_or_else(|_| json!({})),
-                    command: None,
-                    file_changes: Vec::new(),
-                }
+                EngineResult::ok(markdown.trim_end().to_owned())
+                    .with_data(serde_json::to_value(&batch).unwrap_or_else(|_| json!({})))
             }
         }
     }
 }
 
 impl DocumentOutput {
-    fn into_tool_result(self, max_output_bytes: usize) -> ToolResult {
+    fn into_tool_result(self, max_output_bytes: usize) -> EngineResult {
         let mut output = self;
         output.truncate(max_output_bytes);
         let markdown = output.markdown.clone();
-        ToolResult {
-            success: true,
-            output: markdown,
-            error: None,
-            metadata: serde_json::to_value(&output).unwrap_or_else(|_| json!({})),
-            command: None,
-            file_changes: Vec::new(),
-        }
+        EngineResult::ok(markdown)
+            .with_data(serde_json::to_value(&output).unwrap_or_else(|_| json!({})))
     }
 
     fn with_cache_metadata(mut self, cache_hit: bool) -> Self {
@@ -2102,13 +2090,13 @@ mod tests {
 
         let result = tool.execute(&json!({"path": "doc.md"}), dir.path()).await;
 
-        assert!(result.success, "{:?}", result.error);
-        assert!(result.output.contains("# Title"));
-        assert_eq!(result.metadata["parser_used"], "native_text");
-        assert_eq!(result.metadata["headings"][0]["text"], "Title");
-        assert_eq!(result.metadata["code_blocks"][0]["language"], "rust");
+        assert!(result.is_success(), "{:?}", result.error);
+        assert!(result.output_text().contains("# Title"));
+        assert_eq!(result.data["parser_used"], "native_text");
+        assert_eq!(result.data["headings"][0]["text"], "Title");
+        assert_eq!(result.data["code_blocks"][0]["language"], "rust");
         assert_eq!(
-            result.metadata["extracted_links"][0]["url"],
+            result.data["extracted_links"][0]["url"],
             "https://example.com"
         );
     }
@@ -2135,12 +2123,12 @@ mod tests {
             .execute(&json!({"path": "template.pptx"}), dir.path())
             .await;
 
-        assert!(result.success, "{:?}", result.error);
-        assert!(result.output.contains("Quarterly Plan"));
-        assert!(result.output.contains("## Slide 2"));
-        assert_eq!(result.metadata["parser_used"], "office_open_xml");
-        assert_eq!(result.metadata["page_count"], 2);
-        assert_eq!(result.metadata["metadata"]["office_open_xml_parts"], 2);
+        assert!(result.is_success(), "{:?}", result.error);
+        assert!(result.output_text().contains("Quarterly Plan"));
+        assert!(result.output_text().contains("## Slide 2"));
+        assert_eq!(result.data["parser_used"], "office_open_xml");
+        assert_eq!(result.data["page_count"], 2);
+        assert_eq!(result.data["metadata"]["office_open_xml_parts"], 2);
     }
 
     #[tokio::test]
@@ -2152,10 +2140,10 @@ mod tests {
         let first = tool.execute(&json!({"path": "doc.txt"}), dir.path()).await;
         let second = tool.execute(&json!({"path": "doc.txt"}), dir.path()).await;
 
-        assert!(first.success);
-        assert!(second.success);
-        assert_eq!(first.metadata["metadata"]["cache_hit"], false);
-        assert_eq!(second.metadata["metadata"]["cache_hit"], true);
+        assert!(first.is_success());
+        assert!(second.is_success());
+        assert_eq!(first.data["metadata"]["cache_hit"], false);
+        assert_eq!(second.data["metadata"]["cache_hit"], true);
     }
 
     #[tokio::test]
@@ -2172,11 +2160,11 @@ mod tests {
             )
             .await;
 
-        assert!(result.success, "{:?}", result.error);
-        assert!(result.output.contains("# A"));
-        assert!(result.output.contains("# B"));
-        assert_eq!(result.metadata["documents"].as_array().unwrap().len(), 2);
-        assert!(result.metadata["errors"].as_array().unwrap().is_empty());
+        assert!(result.is_success(), "{:?}", result.error);
+        assert!(result.output_text().contains("# A"));
+        assert!(result.output_text().contains("# B"));
+        assert_eq!(result.data["documents"].as_array().unwrap().len(), 2);
+        assert!(result.data["errors"].as_array().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -2193,8 +2181,11 @@ mod tests {
             )
             .await;
 
-        assert!(!result.success);
-        assert!(result.error.unwrap().contains("outside project root"));
+        assert!(result.is_failure());
+        assert!(result
+            .error_message()
+            .unwrap()
+            .contains("outside project root"));
     }
 
     #[tokio::test]
@@ -2205,8 +2196,8 @@ mod tests {
 
         let result = tool.execute(&json!({"path": ".env"}), dir.path()).await;
 
-        assert!(!result.success);
-        assert!(result.error.unwrap().contains(".opendignore"));
+        assert!(result.is_failure());
+        assert!(result.error_message().unwrap().contains(".opendignore"));
     }
 
     #[tokio::test]
@@ -2232,8 +2223,8 @@ mod tests {
             )
             .await;
 
-        assert!(result.success, "{:?}", result.error);
-        assert!(result.output.contains("# Attached"));
+        assert!(result.is_success(), "{:?}", result.error);
+        assert!(result.output_text().contains("# Attached"));
     }
 
     fn write_zip(path: &Path, entries: &[(&str, &str)]) {

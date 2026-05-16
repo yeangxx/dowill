@@ -11,8 +11,12 @@ async-trait.workspace = true
 chrono.workspace = true
 futures-util.workspace = true
 opend-model = { path = "../opend-model" }
+opend-code-engine = { path = "../opend-code-engine" }
 opend-context = { path = "../opend-context" }
 opend-credentials = { path = "../opend-credentials" }
+opend-decision-engine = { path = "../opend-decision-engine" }
+opend-engine = { path = "../opend-engine" }
+opend-orchestration-engine = { path = "../opend-orchestration-engine" }
 opend-protocol = { path = "../opend-protocol" }
 serde.workspace = true
 serde_json.workspace = true

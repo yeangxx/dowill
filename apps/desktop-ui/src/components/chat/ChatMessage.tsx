@@ -4,6 +4,14 @@ import { MessageActions } from "./MessageActions";
 import type { MessageAttachment, SessionMessage } from "../../types";
 import { Button } from "../ui";
 
+export function AgentAvatar({ className }: { className: string }) {
+  return (
+    <span className={className} aria-hidden="true">
+      <img src="/logo.svg" alt="" />
+    </span>
+  );
+}
+
 export function ChatMessage({
   message,
   messageKey,
@@ -66,9 +74,7 @@ export function ChatMessage({
       className={`content-card content-card-${message.role}`}
     >
       <div className="content-card-header">
-        <div className="content-card-agent-avatar" aria-hidden="true">
-          {roleLabel[0]}
-        </div>
+        <AgentAvatar className="content-card-agent-avatar" />
         <span className="content-card-agent-name">{roleLabel}</span>
         <div className="content-card-header-spacer" />
         <MessageActions

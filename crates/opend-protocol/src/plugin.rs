@@ -92,7 +92,7 @@ pub struct PluginToolManifest {
     pub name: String,
     pub description: String,
     #[serde(default, skip_serializing_if = "Value::is_null")]
-    pub parameters_schema: Value,
+    pub input_schema: Value,
     pub permission_level: PermissionLevel,
 }
 
@@ -134,7 +134,7 @@ mod tests {
             tools: vec![PluginToolManifest {
                 name: "example.echo".to_owned(),
                 description: "Echo input".to_owned(),
-                parameters_schema: json!({"type": "object"}),
+                input_schema: json!({"type": "object"}),
                 permission_level: PermissionLevel::Read,
             }],
             permissions: vec![PluginPermission {
@@ -167,7 +167,7 @@ mod tests {
             tools: vec![PluginToolManifest {
                 name: "echo".to_owned(),
                 description: "Echo input".to_owned(),
-                parameters_schema: json!({"type": "object"}),
+                input_schema: json!({"type": "object"}),
                 permission_level: PermissionLevel::Read,
             }],
             permissions: vec![PluginPermission {
@@ -221,7 +221,7 @@ mod tests {
             tools: vec![PluginToolManifest {
                 name: " ".to_owned(),
                 description: "Echo input".to_owned(),
-                parameters_schema: json!({"type": "object"}),
+                input_schema: json!({"type": "object"}),
                 permission_level: PermissionLevel::Read,
             }],
             permissions: vec![PluginPermission {

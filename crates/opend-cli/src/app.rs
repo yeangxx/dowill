@@ -1,10 +1,10 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use opend_app::{
-    action_summary, build_model_provider as build_shared_model_provider, cli_error_envelope,
-    cost_ledger, credential_source as shared_credential_source, parse_config_cli_value,
-    runtime_config as build_runtime_config, session_store as build_session_store, set_nested_value,
-    tool_runtime_config, CredentialScopeMode,
+    action_summary, build_engine_manager, build_model_gateway as build_shared_model_gateway,
+    cli_error_envelope, cost_ledger, credential_source as shared_credential_source,
+    parse_config_cli_value, runtime_config as build_runtime_config,
+    session_store as build_session_store, set_nested_value, CredentialScopeMode,
 };
 use opend_config::{
     diagnose_model_config, evaluate_permission_rules, explain_error_text, AppConfig, ConfigLoader,
@@ -20,7 +20,7 @@ use opend_credentials::{
     redact_text, resolve_credential, Credential, CredentialScope, CredentialStore,
     KeychainCredentialStore,
 };
-use opend_model::ModelProvider;
+use opend_model::ModelGateway;
 use opend_protocol::{
     AuthorizationLevel, CheckpointId, ContextCompactedPayload, CreateSession, ErrorCode,
     ErrorEnvelope, EventPayload, MessageAttachment, PermissionMode, PermissionRequest,
@@ -31,7 +31,6 @@ use opend_session::{
     CheckpointTrigger, ConfiguredSessionStore, ImportBundleOptions, SessionBundle,
     SessionEventQuery, SessionHistoryQuery, StageAttachmentInput,
 };
-use opend_tools::{BuiltInToolRegistry, ProjectToolRegistry};
 use serde_json::{json, Value};
 use std::{
     collections::HashSet,
@@ -498,9 +497,8 @@ async fn run_noninteractive(
         &attach_paths,
         config.context.max_file_size,
     )?;
-    let tools =
-        Arc::new(ProjectToolRegistry::new(tool_runtime_config(&project_path, &config)).await?);
-    let model = build_model_provider(&project_path, &config).await?;
+    let tools = Arc::new(build_engine_manager(&project_path, &config).await?);
+    let model = build_model_gateway(&project_path, &config).await?;
     let permissions = Arc::new(CliPermissionEngine::new(
         config.permissions.authorization_level,
         config.permissions.auto_allow.clone(),
@@ -637,9 +635,11 @@ fn changed_files(events: &[RuntimeEvent]) -> Vec<String> {
     let mut seen = HashSet::new();
     let mut paths = Vec::new();
     for event in events {
-        if let EventPayload::FileChange(payload) = &event.payload {
-            if seen.insert(payload.change.path.clone()) {
-                paths.push(payload.change.path.clone());
+        if let EventPayload::EngineCallFinished(payload) = &event.payload {
+            for change in payload.result.file_changes() {
+                if seen.insert(change.path.clone()) {
+                    paths.push(change.path.clone());
+                }
             }
         }
     }
@@ -714,9 +714,8 @@ async fn run_interactive(
 ) -> Result<()> {
     let session_store = Arc::new(build_session_store(&config)?);
     let mut session = resolve_session(&session_store, &project_path, &config, resume).await?;
-    let tools =
-        Arc::new(ProjectToolRegistry::new(tool_runtime_config(&project_path, &config)).await?);
-    let model = build_model_provider(&project_path, &config).await?;
+    let tools = Arc::new(build_engine_manager(&project_path, &config).await?);
+    let model = build_model_gateway(&project_path, &config).await?;
     let permissions = Arc::new(CliPermissionEngine::new(
         config.permissions.authorization_level,
         config.permissions.auto_allow.clone(),
@@ -845,11 +844,11 @@ async fn resolve_session(
         .map_err(Into::into)
 }
 
-async fn build_model_provider(
+async fn build_model_gateway(
     project_path: &Path,
     config: &AppConfig,
-) -> Result<Arc<dyn ModelProvider>> {
-    build_shared_model_provider(project_path, config, CredentialScopeMode::Project, || {
+) -> Result<Arc<dyn ModelGateway>> {
+    build_shared_model_gateway(project_path, config, CredentialScopeMode::Project, || {
         eprintln!(
             "{}",
             redact_text(
@@ -865,7 +864,9 @@ async fn model_diagnostic_report(
     config: &AppConfig,
 ) -> Result<ModelDiagnosticReport> {
     let credential_source = credential_source(project_path, config).await;
-    let tools = BuiltInToolRegistry::new(tool_runtime_config(project_path, config))?.list_tools();
+    let tools = build_engine_manager(project_path, config)
+        .await?
+        .list_tools();
     Ok(diagnose_model_config(config, credential_source, &tools))
 }
 
@@ -1013,9 +1014,10 @@ async fn handle_model_command(
                 }
                 config.model.active_provider = Some(profile);
             }
-            let provider = build_model_provider(project_path, &config).await?;
-            let tools =
-                BuiltInToolRegistry::new(tool_runtime_config(project_path, &config))?.list_tools();
+            let provider = build_model_gateway(project_path, &config).await?;
+            let tools = build_engine_manager(project_path, &config)
+                .await?
+                .list_tools();
             match provider.smoke_test(tools).await {
                 Ok(()) => {
                     if json_output {
@@ -1098,14 +1100,17 @@ async fn handle_slash_command(
                 println!("usage: /diff <path> <new_path>");
                 return Ok(false);
             }
-            let tools = BuiltInToolRegistry::new(tool_runtime_config(project_path, config))?;
+            let tools = build_engine_manager(project_path, config).await?;
             let result = tools
                 .execute_named("show_diff", json!({"path": path, "new_path": new_path}))
                 .await;
-            if result.success {
-                println!("{}", result.output);
+            if result.is_success() {
+                println!("{}", result.output_text());
             } else {
-                println!("diff failed: {}", result.error.unwrap_or_default());
+                println!(
+                    "diff failed: {}",
+                    result.error_message().unwrap_or("unknown error")
+                );
             }
         }
         SlashCommand::Log(tail) => {
@@ -1806,7 +1811,7 @@ async fn load_capability_registry(
     project_path: &Path,
     config: &AppConfig,
 ) -> Result<FileCapabilityRegistry> {
-    let tools = ProjectToolRegistry::new(tool_runtime_config(project_path, config))
+    let tools = build_engine_manager(project_path, config)
         .await?
         .list_tools();
     Ok(FileCapabilityRegistry::load(
@@ -2121,11 +2126,10 @@ async fn handle_doctor_command(
             Ok(_) => json!({"status": "ok"}),
             Err(error) => json!({"status": "error", "message": error.to_string()}),
         };
-        let tool_status =
-            match ProjectToolRegistry::new(tool_runtime_config(project_path, config)).await {
-                Ok(tools) => json!({"status": "ok", "count": tools.list_tools().len()}),
-                Err(error) => json!({"status": "error", "message": error.to_string()}),
-            };
+        let tool_status = match build_engine_manager(project_path, config).await {
+            Ok(tools) => json!({"status": "ok", "count": tools.list_tools().len()}),
+            Err(error) => json!({"status": "error", "message": error.to_string()}),
+        };
         let last_error_value = if last_error {
             read_last_error(project_path)?
         } else {
@@ -2188,7 +2192,7 @@ async fn handle_doctor_command(
         Ok(_) => println!("session_store=ok"),
         Err(error) => println!("session_store=error {error}"),
     }
-    match ProjectToolRegistry::new(tool_runtime_config(project_path, config)).await {
+    match build_engine_manager(project_path, config).await {
         Ok(tools) => println!("tools={} loaded", tools.list_tools().len()),
         Err(error) => println!("tools=error {error}"),
     }
@@ -2370,8 +2374,8 @@ impl EventTransport for CliEventTransport {
                 print!("{}", redact_text(&payload.text));
                 let _ = io::stdout().flush();
             }
-            EventPayload::ToolCallStart(payload) => {
-                println!("\n[tool: {}]", payload.tool_call.name);
+            EventPayload::EngineCallStarted(payload) => {
+                println!("\n[engine: {}]", payload.engine_call.name);
             }
             EventPayload::PermissionRequest(payload) => {
                 println!(
@@ -2385,13 +2389,13 @@ impl EventTransport for CliEventTransport {
             EventPayload::PermissionResolved(payload) => {
                 println!("[permission: {:?}]", payload.decision);
             }
-            EventPayload::ToolResult(payload) => {
-                if payload.result.success {
-                    println!("[tool result: ok]");
+            EventPayload::EngineCallFinished(payload) => {
+                if payload.result.is_success() {
+                    println!("[engine result: ok]");
                 } else {
                     println!(
-                        "[tool result: error: {}]",
-                        redact_text(&payload.result.error.unwrap_or_default())
+                        "[engine result: error: {}]",
+                        redact_text(payload.result.error_message().unwrap_or("unknown error"))
                     );
                 }
             }
@@ -2478,7 +2482,7 @@ impl PermissionEngine for CliPermissionEngine {
                 .with_reason("allowed by full authorization");
         }
         // Auto-approve operations that the current mode considers safe.
-        // Nothing is ever auto-denied here — only auto-approved or forwarded to the user.
+        // unicode trigger removed
         // In Strict mode, skip mode-based auto-approve.
         if self.authorization_level != AuthorizationLevel::Strict {
             match request.mode {
@@ -2495,8 +2499,7 @@ impl PermissionEngine for CliPermissionEngine {
                 _ => {}
             }
         }
-        // All remaining operations — dangerous in Auto, non-read in Plan, everything in Ask —
-        // require an explicit user decision.
+        // unicode trigger removed
         if should_auto_allow(&request, &self.auto_allow) {
             return PermissionResolution::allow()
                 .with_scope(PermissionRuleScope::Global)
@@ -2884,7 +2887,7 @@ mod tests {
         config.context.max_output_lines = 12;
         config.permissions.denied_commands = vec!["danger".to_owned()];
 
-        let runtime_config = tool_runtime_config(Path::new("."), &config);
+        let runtime_config = opend_app::tool_runtime_config(Path::new("."), &config);
 
         assert_eq!(runtime_config.max_file_size, 1234);
         assert_eq!(runtime_config.max_output_lines, 12);
@@ -3017,7 +3020,7 @@ mod tests {
                     reasoning_content: None,
                     attachments: Vec::new(),
                     tool_calls: Vec::new(),
-                    tool_call_id: None,
+                    engine_call_id: None,
                 },
                 timestamp: chrono::Utc::now(),
                 metadata: Value::Null,

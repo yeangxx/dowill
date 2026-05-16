@@ -1,4 +1,5 @@
 {
+  "protocol_version": 3,
   "id": "event-1",
   "run_id": "run-1",
   "session_id": "session-1",

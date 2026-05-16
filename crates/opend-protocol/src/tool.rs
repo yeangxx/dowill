@@ -1,8 +1,23 @@
 use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde::ser::SerializeStruct;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde_json::{json, Value};
 
 use crate::{ChangeId, SessionId, ToolCallId};
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+pub const ENGINE_RESULT_PROTOCOL_VERSION: u16 = 3;
+
+fn engine_result_protocol_version() -> u16 {
+    ENGINE_RESULT_PROTOCOL_VERSION
+}
+
+fn artifact_created_at_default() -> DateTime<Utc> {
+    Utc::now()
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -12,12 +27,95 @@ pub enum PermissionLevel {
     Execute,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct ToolDefinition {
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EngineActionVisibility {
+    #[default]
+    User,
+    Summary,
+    Debug,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EngineActionSideEffect {
+    Read,
+    Write,
+    Execute,
+    Network,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct EngineActionDefinition {
     pub name: String,
     pub description: String,
-    pub parameters_schema: Value,
+    pub input_schema: Value,
     pub permission_level: PermissionLevel,
+}
+
+impl EngineActionDefinition {
+    pub fn output_schema(&self) -> Value {
+        json!({"type": "object"})
+    }
+
+    pub fn visibility(&self) -> EngineActionVisibility {
+        EngineActionVisibility::User
+    }
+
+    pub fn side_effects(&self) -> Vec<EngineActionSideEffect> {
+        match self.permission_level {
+            PermissionLevel::Read => vec![EngineActionSideEffect::Read],
+            PermissionLevel::Write => vec![EngineActionSideEffect::Write],
+            PermissionLevel::Execute => vec![EngineActionSideEffect::Execute],
+        }
+    }
+}
+
+impl Serialize for EngineActionDefinition {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let output_schema = self.output_schema();
+        let side_effects = self.side_effects();
+        let mut state = serializer.serialize_struct("EngineActionDefinition", 7)?;
+        state.serialize_field("name", &self.name)?;
+        state.serialize_field("description", &self.description)?;
+        state.serialize_field("input_schema", &self.input_schema)?;
+        state.serialize_field("output_schema", &output_schema)?;
+        state.serialize_field("permission_level", &self.permission_level)?;
+        state.serialize_field("visibility", &self.visibility())?;
+        state.serialize_field("side_effects", &side_effects)?;
+        state.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for EngineActionDefinition {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct Wire {
+            name: String,
+            description: String,
+            #[serde(alias = "input_schema", default = "default_object_schema")]
+            input_schema: Value,
+            permission_level: PermissionLevel,
+        }
+
+        let wire = Wire::deserialize(deserializer)?;
+        Ok(Self {
+            name: wire.name,
+            description: wire.description,
+            input_schema: wire.input_schema,
+            permission_level: wire.permission_level,
+        })
+    }
+}
+
+fn default_object_schema() -> Value {
+    json!({"type": "object"})
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -271,7 +369,7 @@ pub struct CapabilityGapReport {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct ToolCall {
+pub struct EngineCall {
     pub id: ToolCallId,
     pub name: String,
     #[serde(default)]
@@ -279,30 +377,183 @@ pub struct ToolCall {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ToolContext {
+pub struct EngineContext {
     pub session_id: SessionId,
     pub project_root: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct ToolResult {
-    pub success: bool,
-    #[serde(default)]
-    pub output: String,
+#[serde(rename_all = "snake_case")]
+pub enum EngineResultStatus {
+    #[default]
+    Ok,
+    Error,
+    Blocked,
+    Cancelled,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EngineResultError {
+    pub message: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
+    pub code: Option<String>,
     #[serde(default, skip_serializing_if = "Value::is_null")]
-    pub metadata: Value,
+    pub details: Value,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtifactRef {
+    pub uri: String,
+    pub mime_type: String,
+    pub size_bytes: u64,
+    pub sha256: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub command: Option<CommandOutput>,
+    pub preview: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust: Option<String>,
+    #[serde(default = "artifact_created_at_default")]
+    pub created_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<DateTime<Utc>>,
+}
+
+impl ArtifactRef {
+    pub fn new(
+        uri: impl Into<String>,
+        mime_type: impl Into<String>,
+        size_bytes: u64,
+        sha256: impl Into<String>,
+        preview: Option<String>,
+        origin: Option<String>,
+        trust: Option<String>,
+    ) -> Self {
+        Self {
+            uri: uri.into(),
+            mime_type: mime_type.into(),
+            size_bytes,
+            sha256: sha256.into(),
+            preview,
+            origin,
+            trust,
+            created_at: Utc::now(),
+            expires_at: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum EngineArtifact {
+    ArtifactRef {
+        #[serde(flatten)]
+        reference: ArtifactRef,
+    },
+    Text {
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+    },
+    Json {
+        value: Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+    },
+    Command {
+        output: CommandOutput,
+    },
+    FileChange {
+        change: FileChange,
+    },
+    Diff {
+        path: String,
+        diff: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before_hash: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after_hash: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        diff_ref: Option<ArtifactRef>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        diff_truncated: bool,
+    },
+    WebSource {
+        source_id: String,
+        url: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        #[serde(default)]
+        untrusted: bool,
+    },
+    Table {
+        rows: Vec<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        caption: Option<String>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
+pub enum EngineEffect {
+    ReadPath {
+        path: String,
+    },
+    WriteFile {
+        change: FileChange,
+    },
+    ExecuteCommand {
+        command: String,
+        exit_code: Option<i32>,
+        timed_out: bool,
+    },
+    Network {
+        url: String,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EngineResult {
+    #[serde(default = "engine_result_protocol_version")]
+    pub protocol_version: u16,
+    pub status: EngineResultStatus,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub data: Value,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub file_changes: Vec<FileChange>,
+    pub artifacts: Vec<EngineArtifact>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub effects: Vec<EngineEffect>,
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub diagnostics: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<EngineResultError>,
+}
+
+impl Default for EngineResult {
+    fn default() -> Self {
+        Self {
+            protocol_version: ENGINE_RESULT_PROTOCOL_VERSION,
+            status: EngineResultStatus::default(),
+            summary: String::new(),
+            data: Value::Null,
+            artifacts: Vec::new(),
+            effects: Vec::new(),
+            diagnostics: Value::Null,
+            error: None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommandOutput {
     pub stdout: String,
     pub stderr: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stdout_ref: Option<ArtifactRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stderr_ref: Option<ArtifactRef>,
     pub exit_code: Option<i32>,
     pub timed_out: bool,
     pub truncated: bool,
@@ -318,6 +569,10 @@ pub struct FileChange {
     pub after_hash: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diff: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff_ref: Option<ArtifactRef>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub diff_truncated: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -363,26 +618,198 @@ pub struct MutationApplyResult {
     pub file_change: FileChange,
 }
 
-impl ToolResult {
-    pub fn ok(output: impl Into<String>) -> Self {
-        Self {
-            success: true,
-            output: output.into(),
+impl EngineResult {
+    pub fn ok(summary: impl Into<String>) -> Self {
+        let summary = summary.into();
+        let mut result = Self {
+            protocol_version: ENGINE_RESULT_PROTOCOL_VERSION,
+            status: EngineResultStatus::Ok,
+            summary: summary.clone(),
+            data: Value::Null,
+            artifacts: Vec::new(),
+            effects: Vec::new(),
+            diagnostics: Value::Null,
             error: None,
-            metadata: Value::Null,
-            command: None,
-            file_changes: Vec::new(),
+        };
+        if !summary.is_empty() {
+            result.artifacts.push(EngineArtifact::Text {
+                text: summary,
+                label: Some("summary".to_owned()),
+            });
         }
+        result
     }
 
     pub fn fail(error: impl Into<String>) -> Self {
+        let message = error.into();
         Self {
-            success: false,
-            output: String::new(),
-            error: Some(error.into()),
-            metadata: Value::Null,
-            command: None,
-            file_changes: Vec::new(),
+            protocol_version: ENGINE_RESULT_PROTOCOL_VERSION,
+            status: EngineResultStatus::Error,
+            summary: message.clone(),
+            data: Value::Null,
+            artifacts: Vec::new(),
+            effects: Vec::new(),
+            diagnostics: Value::Null,
+            error: Some(EngineResultError {
+                message,
+                code: None,
+                details: Value::Null,
+            }),
+        }
+    }
+
+    pub fn blocked(error: impl Into<String>) -> Self {
+        let mut result = Self::fail(error);
+        result.status = EngineResultStatus::Blocked;
+        result
+    }
+
+    pub fn cancelled(error: impl Into<String>) -> Self {
+        let mut result = Self::fail(error);
+        result.status = EngineResultStatus::Cancelled;
+        result
+    }
+
+    pub fn is_success(&self) -> bool {
+        self.status == EngineResultStatus::Ok
+    }
+
+    pub fn is_failure(&self) -> bool {
+        !self.is_success()
+    }
+
+    pub fn error_message(&self) -> Option<&str> {
+        self.error.as_ref().map(|error| error.message.as_str())
+    }
+
+    pub fn output_text(&self) -> &str {
+        self.text_artifact().unwrap_or(self.summary.as_str())
+    }
+
+    pub fn data_value(&self) -> &Value {
+        &self.data
+    }
+
+    pub fn data_mut(&mut self) -> &mut Value {
+        &mut self.data
+    }
+
+    pub fn with_error_code(mut self, code: impl Into<String>) -> Self {
+        if let Some(error) = &mut self.error {
+            error.code = Some(code.into());
+        }
+        self
+    }
+
+    pub fn with_error_details(mut self, details: Value) -> Self {
+        if let Some(error) = &mut self.error {
+            error.details = details;
+        }
+        self
+    }
+
+    pub fn set_error_message(&mut self, message: impl Into<String>) {
+        let message = message.into();
+        self.status = EngineResultStatus::Error;
+        self.summary = message.clone();
+        self.error = Some(EngineResultError {
+            message,
+            code: self.error.as_ref().and_then(|error| error.code.clone()),
+            details: self
+                .error
+                .as_ref()
+                .map(|error| error.details.clone())
+                .unwrap_or(Value::Null),
+        });
+    }
+
+    pub fn with_data(mut self, data: Value) -> Self {
+        self.data = data;
+        self
+    }
+
+    pub fn with_diagnostics(mut self, diagnostics: Value) -> Self {
+        self.diagnostics = diagnostics;
+        self
+    }
+
+    pub fn with_artifact(mut self, artifact: EngineArtifact) -> Self {
+        if self.summary.is_empty() {
+            if let EngineArtifact::Text { text, .. } = &artifact {
+                self.summary = text.clone();
+            }
+        }
+        self.artifacts.push(artifact);
+        self
+    }
+
+    pub fn with_effect(mut self, effect: EngineEffect) -> Self {
+        self.effects.push(effect);
+        self
+    }
+
+    pub fn with_command(mut self, command: CommandOutput) -> Self {
+        self.artifacts
+            .push(EngineArtifact::Command { output: command });
+        self
+    }
+
+    pub fn with_file_change(mut self, change: FileChange) -> Self {
+        self.artifacts.push(EngineArtifact::FileChange {
+            change: change.clone(),
+        });
+        self.effects.push(EngineEffect::WriteFile { change });
+        self
+    }
+
+    pub fn command_output(&self) -> Option<&CommandOutput> {
+        self.artifacts.iter().find_map(|artifact| match artifact {
+            EngineArtifact::Command { output } => Some(output),
+            _ => None,
+        })
+    }
+
+    pub fn file_changes(&self) -> Vec<&FileChange> {
+        let effect_changes = self
+            .effects
+            .iter()
+            .filter_map(|effect| match effect {
+                EngineEffect::WriteFile { change } => Some(change),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        if !effect_changes.is_empty() {
+            return effect_changes;
+        }
+        self.artifacts
+            .iter()
+            .filter_map(|artifact| match artifact {
+                EngineArtifact::FileChange { change } => Some(change),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub fn text_artifact(&self) -> Option<&str> {
+        self.artifacts.iter().find_map(|artifact| match artifact {
+            EngineArtifact::Text { text, .. } if !text.trim().is_empty() => Some(text.as_str()),
+            _ => None,
+        })
+    }
+
+    pub fn model_observation(&self) -> String {
+        if self.is_success() {
+            self.text_artifact()
+                .filter(|text| !text.trim().is_empty())
+                .unwrap_or(self.summary.as_str())
+                .to_owned()
+        } else {
+            let error = self.error_message().unwrap_or(self.summary.as_str());
+            if let Some(text) = self.text_artifact().filter(|text| !text.trim().is_empty()) {
+                format!("{text}\n\n{error}")
+            } else {
+                error.to_owned()
+            }
         }
     }
 }

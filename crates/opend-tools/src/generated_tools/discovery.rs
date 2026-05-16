@@ -1,19 +1,19 @@
 use opend_protocol::{
-    ToolDefinition, ToolDiscoveryCandidate, ToolDiscoveryCandidateType, ToolDiscoverySource,
+    EngineActionDefinition, ToolDiscoveryCandidate, ToolDiscoveryCandidateType, ToolDiscoverySource,
 };
 
 #[derive(Clone, Debug, Default)]
 pub struct ToolDiscoveryEngine {
-    built_in: Vec<ToolDefinition>,
-    generated: Vec<ToolDefinition>,
-    mcp: Vec<ToolDefinition>,
+    built_in: Vec<EngineActionDefinition>,
+    generated: Vec<EngineActionDefinition>,
+    mcp: Vec<EngineActionDefinition>,
 }
 
 impl ToolDiscoveryEngine {
     pub fn new(
-        built_in: Vec<ToolDefinition>,
-        generated: Vec<ToolDefinition>,
-        mcp: Vec<ToolDefinition>,
+        built_in: Vec<EngineActionDefinition>,
+        generated: Vec<EngineActionDefinition>,
+        mcp: Vec<EngineActionDefinition>,
     ) -> Self {
         Self {
             built_in,
@@ -48,7 +48,7 @@ impl ToolDiscoveryEngine {
 }
 
 fn definition_candidates(
-    tools: &[ToolDefinition],
+    tools: &[EngineActionDefinition],
     source: ToolDiscoverySource,
     integration_method: &str,
     task: &str,
@@ -68,7 +68,7 @@ fn definition_candidates(
         .collect()
 }
 
-fn score_tool(tool: &ToolDefinition, task: &str) -> f32 {
+fn score_tool(tool: &EngineActionDefinition, task: &str) -> f32 {
     let haystack = format!(
         "{} {}",
         tool.name.to_ascii_lowercase(),

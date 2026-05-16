@@ -1,10 +1,9 @@
 use anyhow::Result;
 use chrono::Utc;
-use opend_app::tool_runtime_config;
+use opend_app::build_engine_manager;
 use opend_core::ToolRegistry;
 use opend_protocol::{RunId, SessionId};
 use opend_session::StageAttachmentInput;
-use opend_tools::ProjectToolRegistry;
 use std::{path::PathBuf, sync::Arc};
 use tokio_util::sync::CancellationToken;
 
@@ -69,10 +68,9 @@ impl DesktopRunOrchestrator {
             services.config.context.max_file_size,
         )?;
 
-        let tools =
-            ProjectToolRegistry::new(tool_runtime_config(&context.project_path, &services.config))
-                .await?
-                .list_tools();
+        let tools = build_engine_manager(&context.project_path, &services.config)
+            .await?
+            .list_tools();
 
         Ok(PreparedRun {
             attachments,

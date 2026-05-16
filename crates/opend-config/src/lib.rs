@@ -2,9 +2,9 @@
 
 use chrono::{DateTime, Utc};
 use opend_protocol::{
-    Action, AuthorizationLevel, GeneratedToolsLoadMode, PermissionDecision, PermissionMode,
-    PermissionRequest, PermissionRisk, PermissionRule, PermissionRuleAction, PermissionRuleEffect,
-    PermissionRuleScope, ToolDefinition,
+    Action, AuthorizationLevel, EngineActionDefinition, GeneratedToolsLoadMode, PermissionDecision,
+    PermissionMode, PermissionRequest, PermissionRisk, PermissionRule, PermissionRuleAction,
+    PermissionRuleEffect, PermissionRuleScope,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -65,9 +65,40 @@ pub struct AppConfig {
     #[serde(default)]
     pub session: SessionConfig,
     #[serde(default)]
+    pub artifacts: ArtifactConfig,
+    #[serde(default)]
     pub hooks: HookConfig,
     #[serde(default)]
     pub agent: AgentConfig,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtifactConfig {
+    pub inline_string_threshold_bytes: usize,
+    pub argument_delta_threshold_bytes: usize,
+    pub preview_bytes: usize,
+    pub read_chunk_max_bytes: usize,
+    pub append_chunk_max_bytes: usize,
+    pub single_artifact_max_bytes: u64,
+    pub per_session_quota_bytes: u64,
+    pub total_quota_bytes: u64,
+    pub event_jsonl_max_bytes: usize,
+}
+
+impl Default for ArtifactConfig {
+    fn default() -> Self {
+        Self {
+            inline_string_threshold_bytes: 64 * 1024,
+            argument_delta_threshold_bytes: 16 * 1024,
+            preview_bytes: 8 * 1024,
+            read_chunk_max_bytes: 1024 * 1024,
+            append_chunk_max_bytes: 1024 * 1024,
+            single_artifact_max_bytes: 50 * 1024 * 1024,
+            per_session_quota_bytes: 256 * 1024 * 1024,
+            total_quota_bytes: 2 * 1024 * 1024 * 1024,
+            event_jsonl_max_bytes: 256 * 1024,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -1018,7 +1049,7 @@ fn render_diagnostic_template_url(
 pub fn diagnose_model_config(
     config: &AppConfig,
     credential_source: impl Into<String>,
-    tools: &[ToolDefinition],
+    tools: &[EngineActionDefinition],
 ) -> ModelDiagnosticReport {
     let resolved = config.model.resolved();
     let credential_source = credential_source.into();
@@ -1111,7 +1142,7 @@ pub fn diagnose_model_config(
     }
 
     for tool in tools {
-        let schema = &tool.parameters_schema;
+        let schema = &tool.input_schema;
         let has_properties = schema
             .get("properties")
             .and_then(Value::as_object)
@@ -1229,7 +1260,7 @@ pub fn explain_error_text(
             config_path,
             global_config_path: global_config_path.clone(),
         }
-    } else if lower.contains("tool_call_id")
+    } else if lower.contains("engine_call_id")
         && lower.contains("mismatch")
         && lower.contains("message format")
     {
@@ -1341,7 +1372,7 @@ pub fn explain_error_text(
         ErrorDiagnostic {
             category: "repeated_tool_failure".to_owned(),
             summary: "The same tool call with identical arguments failed repeatedly.".to_owned(),
-            likely_cause: "The tool keeps failing for the same reason — the model is not adapting its approach.".to_owned(),
+            likely_cause: "The tool kept failing for the same reason and the model did not adapt its approach.".to_owned(),
             recommended_fix: "Check the session timeline for the specific error. The tool arguments or the target path/command may be fundamentally incorrect.".to_owned(),
             config_path,
             global_config_path: global_config_path.clone(),
@@ -1510,7 +1541,7 @@ fn action_kind(action: &Action) -> PermissionRuleAction {
         Action::Patch { .. } => PermissionRuleAction::Patch,
         Action::Shell { .. } => PermissionRuleAction::Shell,
         Action::Plugin { .. } => PermissionRuleAction::Plugin,
-        Action::ToolCall { .. } => PermissionRuleAction::ToolCall,
+        Action::EngineCall { .. } => PermissionRuleAction::EngineCall,
         Action::FileWrite { .. } => PermissionRuleAction::FileWrite,
         Action::Command { .. } => PermissionRuleAction::Command,
     }
@@ -1645,9 +1676,9 @@ impl Default for SessionConfig {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HookConfig {
     #[serde(default)]
-    pub pre_tool_call: Vec<String>,
+    pub pre_engine_call: Vec<String>,
     #[serde(default)]
-    pub post_tool_call: Vec<String>,
+    pub post_engine_call: Vec<String>,
     #[serde(default)]
     pub pre_response: Vec<String>,
     #[serde(default)]
@@ -1691,7 +1722,7 @@ impl ConfigLoader {
     }
 }
 
-/// Migrate old `model` config format (flat + profiles) to new provider → model hierarchy.
+// unicode trigger removed
 /// Old: `{ default, provider, api_base, ..., active_profile, profiles: { ... } }`
 /// New: `{ active_provider, active_model, providers: { ... } }`
 fn migrate_model_config(merged: &mut Value) {
@@ -2546,10 +2577,10 @@ model:
         let report = diagnose_model_config(
             &config,
             "config",
-            &[ToolDefinition {
+            &[EngineActionDefinition {
                 name: "bad_tool".to_owned(),
                 description: "Bad".to_owned(),
-                parameters_schema: serde_json::json!({"type": "object"}),
+                input_schema: serde_json::json!({"type": "object"}),
                 permission_level: opend_protocol::PermissionLevel::Read,
             }],
         );
@@ -2704,9 +2735,9 @@ model:
     }
 
     #[test]
-    fn explain_error_detects_chat_tool_call_id_mismatch() {
+    fn explain_error_detects_chat_engine_call_id_mismatch() {
         let diagnostic = explain_error_text(
-            r#"model provider returned status 400 Bad Request: {"error":{"code":"invalid_argument","message":"Message format error, index[34] tool_call_id[call_D9p1Zvfcor2623QlfzKZAJOT] mismatch","type":"invalid_request_error"}}"#,
+            r#"model provider returned status 400 Bad Request: {"error":{"code":"invalid_argument","message":"Message format error, index[34] engine_call_id[call_D9p1Zvfcor2623QlfzKZAJOT] mismatch","type":"invalid_request_error"}}"#,
             Some("config.yaml".to_owned()),
             None,
         );

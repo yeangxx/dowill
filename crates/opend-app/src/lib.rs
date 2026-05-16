@@ -10,17 +10,18 @@ use opend_context::{
 };
 use opend_core::{
     CapabilityRuntimeConfig, CapabilityRuntimeMode as CoreCapabilityRuntimeMode, CostLedger,
-    DynamicToolPolicyInput, ModelPricing, RuntimeConfig, RuntimeHookConfig,
+    DynamicToolPolicyInput, EventBudgetConfig, ModelPricing, RuntimeConfig, RuntimeHookConfig,
 };
 use opend_credentials::{resolve_credential, CredentialScope};
 use opend_model::{
-    AnthropicConfig, AnthropicProvider, HttpRequestTemplate, HttpResponseTemplate,
-    HttpTemplateConfig, HttpTemplateProvider, ModelProvider, OpenAICompatibleConfig,
-    OpenAICompatibleProvider, OpenAIResponsesConfig, OpenAIResponsesProvider, ToolSchemaMode,
+    AnthropicConfig, AnthropicProvider, DefaultModelGateway, HttpRequestTemplate,
+    HttpResponseTemplate, HttpTemplateConfig, HttpTemplateProvider, ModelGateway, ModelProvider,
+    OpenAICompatibleConfig, OpenAICompatibleProvider, OpenAIResponsesConfig,
+    OpenAIResponsesProvider, ToolSchemaMode,
 };
 use opend_protocol::{Action, ErrorCode, ErrorEnvelope, GeneratedToolsLoadMode};
-use opend_session::{ConfiguredSessionStore, SessionStorageBackend};
-use opend_tools::ToolRuntimeConfig;
+use opend_session::{ArtifactStoreConfig, ConfiguredSessionStore, SessionStorageBackend};
+use opend_tools::{ProjectToolRegistry, ToolRuntimeConfig, ToolsResult};
 use serde_json::Value;
 use std::{
     path::{Path, PathBuf},
@@ -192,6 +193,20 @@ where
     }
 }
 
+pub async fn build_model_gateway<F>(
+    project_path: &Path,
+    config: &AppConfig,
+    scope_mode: CredentialScopeMode,
+    on_missing_api_key: F,
+) -> Result<Arc<dyn ModelGateway>>
+where
+    F: FnOnce(),
+{
+    let provider =
+        build_model_provider(project_path, config, scope_mode, on_missing_api_key).await?;
+    Ok(Arc::new(DefaultModelGateway::new(provider)))
+}
+
 fn apply_openai_compatible_compatibility(
     model_config: &mut OpenAICompatibleConfig,
     compatibility: &ProviderCompatibilityConfig,
@@ -350,7 +365,9 @@ pub fn tool_runtime_config(project_path: &Path, config: &AppConfig) -> ToolRunti
     runtime_config.web.browser_fallback_enabled = config.tools.web.browser_fallback.enabled;
     runtime_config.web.browser_fallback_timeout =
         Duration::from_millis(config.tools.web.browser_fallback.timeout_ms);
+    runtime_config.session_root = Some(PathBuf::from(&config.session.save_dir));
     runtime_config.document.session_root = Some(PathBuf::from(&config.session.save_dir));
+    runtime_config.artifacts = artifact_runtime_config(config);
     runtime_config.dynamic_tools = config.tools.dynamic.clone();
     runtime_config.built_in_tools = config
         .tools
@@ -359,6 +376,13 @@ pub fn tool_runtime_config(project_path: &Path, config: &AppConfig) -> ToolRunti
         .map(|(name, tool)| (name.clone(), tool.enabled))
         .collect();
     runtime_config
+}
+
+pub async fn build_engine_manager(
+    project_path: &Path,
+    config: &AppConfig,
+) -> ToolsResult<ProjectToolRegistry> {
+    ProjectToolRegistry::new(tool_runtime_config(project_path, config)).await
 }
 
 pub fn dynamic_tool_policy_input(config: &AppConfig) -> DynamicToolPolicyInput {
@@ -396,8 +420,8 @@ pub fn capability_runtime_config(config: &AppConfig) -> CapabilityRuntimeConfig 
 
 pub fn runtime_hook_config(config: &AppConfig) -> RuntimeHookConfig {
     RuntimeHookConfig {
-        pre_tool_call: config.hooks.pre_tool_call.clone(),
-        post_tool_call: config.hooks.post_tool_call.clone(),
+        pre_engine_call: config.hooks.pre_engine_call.clone(),
+        post_engine_call: config.hooks.post_engine_call.clone(),
         pre_response: config.hooks.pre_response.clone(),
         post_response: config.hooks.post_response.clone(),
     }
@@ -416,6 +440,35 @@ pub fn runtime_config(config: &AppConfig) -> RuntimeConfig {
         capability_runtime: capability_runtime_config(config),
         hooks: runtime_hook_config(config),
         denied_command_patterns: config.permissions.denied_commands.clone(),
+        event_budget: event_budget_config(config),
+    }
+}
+
+fn event_budget_config(config: &AppConfig) -> EventBudgetConfig {
+    EventBudgetConfig {
+        inline_string_threshold_bytes: config.artifacts.inline_string_threshold_bytes,
+        argument_delta_threshold_bytes: config.artifacts.argument_delta_threshold_bytes,
+        preview_bytes: config.artifacts.preview_bytes,
+        event_jsonl_max_bytes: config.artifacts.event_jsonl_max_bytes,
+    }
+}
+
+fn artifact_store_config(config: &AppConfig) -> ArtifactStoreConfig {
+    ArtifactStoreConfig {
+        read_chunk_max_bytes: config.artifacts.read_chunk_max_bytes,
+        single_artifact_max_bytes: config.artifacts.single_artifact_max_bytes,
+        per_session_quota_bytes: config.artifacts.per_session_quota_bytes,
+        total_quota_bytes: config.artifacts.total_quota_bytes,
+    }
+}
+
+fn artifact_runtime_config(config: &AppConfig) -> opend_tools::ArtifactRuntimeConfig {
+    opend_tools::ArtifactRuntimeConfig {
+        read_chunk_max_bytes: config.artifacts.read_chunk_max_bytes,
+        append_chunk_max_bytes: config.artifacts.append_chunk_max_bytes,
+        single_artifact_max_bytes: config.artifacts.single_artifact_max_bytes,
+        per_session_quota_bytes: config.artifacts.per_session_quota_bytes,
+        total_quota_bytes: config.artifacts.total_quota_bytes,
     }
 }
 
@@ -449,7 +502,10 @@ pub fn session_store(config: &AppConfig) -> Result<ConfiguredSessionStore> {
         StorageBackend::Json => SessionStorageBackend::Json,
         StorageBackend::Sqlite => SessionStorageBackend::Sqlite,
     };
-    ConfiguredSessionStore::new(&config.session.save_dir, backend).map_err(Into::into)
+    Ok(
+        ConfiguredSessionStore::new(&config.session.save_dir, backend)?
+            .with_artifact_config(artifact_store_config(config)),
+    )
 }
 
 pub fn cost_ledger(config: &AppConfig) -> CostLedger {
@@ -478,7 +534,7 @@ pub fn action_summary(action: &Action) -> String {
         Action::Patch { path } => format!("patch {path}"),
         Action::Shell { command } => format!("shell {command}"),
         Action::Plugin { name } => format!("plugin {name}"),
-        Action::ToolCall { call } => format!("tool {} {}", call.name, call.arguments),
+        Action::EngineCall { call } => format!("tool {} {}", call.name, call.arguments),
         Action::FileWrite { path } => format!("write {path}"),
         Action::Command { command, shell } => {
             format!("command shell={shell} {}", command.join(" "))
@@ -624,7 +680,7 @@ mod tests {
     }
 
     #[test]
-    fn tool_runtime_config_exposes_session_root_for_document_attachments() {
+    fn tool_runtime_config_exposes_session_root_for_artifacts_and_document_attachments() {
         let project = tempdir().unwrap();
         let sessions = tempdir().unwrap();
         let mut config = AppConfig::default();
@@ -632,6 +688,10 @@ mod tests {
 
         let runtime_config = tool_runtime_config(project.path(), &config);
 
+        assert_eq!(
+            runtime_config.session_root.as_deref(),
+            Some(sessions.path())
+        );
         assert_eq!(
             runtime_config.document.session_root.as_deref(),
             Some(sessions.path())
@@ -665,6 +725,40 @@ mod tests {
         assert_eq!(policy.generated_tools_load_mode, "auto_low_risk");
         assert!(policy.allow_persistent_tools);
         assert!(!policy.require_validation_before_load);
+    }
+
+    #[tokio::test]
+    async fn build_model_gateway_wraps_existing_provider_kinds() {
+        for kind in [
+            ModelProviderKind::OpenAiCompatible,
+            ModelProviderKind::OpenAiResponses,
+            ModelProviderKind::Anthropic,
+            ModelProviderKind::CustomHttp,
+        ] {
+            let project = tempdir().unwrap();
+            let mut config = AppConfig::default();
+            config.model.active_provider = Some("test".to_owned());
+            config.model.active_model = Some("model-test".to_owned());
+            let mut provider = opend_config::ProviderConfig {
+                kind,
+                api_key: Some("test-key".to_owned()),
+                ..opend_config::ProviderConfig::default()
+            };
+            if provider.kind == ModelProviderKind::CustomHttp {
+                provider.http = Some(HttpModelTemplate {
+                    url: "{{api_base}}/chat".to_owned(),
+                    ..HttpModelTemplate::default()
+                });
+                provider.api_base = Some("https://example.test".to_owned());
+            }
+            config.model.providers.insert("test".to_owned(), provider);
+
+            let gateway =
+                build_model_gateway(project.path(), &config, CredentialScopeMode::Project, || {})
+                    .await;
+
+            assert!(gateway.is_ok());
+        }
     }
 
     #[test]

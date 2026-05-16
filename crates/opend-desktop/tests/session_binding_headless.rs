@@ -68,7 +68,7 @@ fn user_message(content: &str) -> SessionMessage {
             reasoning_content: None,
             attachments: Vec::new(),
             tool_calls: Vec::new(),
-            tool_call_id: None,
+            engine_call_id: None,
         },
         timestamp: Utc::now(),
         metadata: Value::Null,

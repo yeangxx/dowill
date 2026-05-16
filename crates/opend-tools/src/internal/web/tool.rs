@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use chrono::Utc;
-use opend_protocol::ToolResult;
+use opend_protocol::EngineResult;
 use opend_search::{
     allowed_by_domains, api_summary_to_value, classify_fetch_error, extract_api_spec_from_page,
     extract_api_spec_from_url, extract_structured, failure_metadata, normalize_url, parse_page,
@@ -22,10 +22,10 @@ const HARD_MAX_DEPTH: usize = 4;
 const DEFAULT_TOP_K: usize = 5;
 const DEFAULT_MAX_BYTES: usize = 2 * 1024 * 1024;
 
-pub async fn execute_web_search(config: &WebRuntimeConfig, arguments: &Value) -> ToolResult {
+pub async fn execute_web_search(config: &WebRuntimeConfig, arguments: &Value) -> EngineResult {
     let query = match required_str(arguments, "query") {
         Ok(value) => value,
-        Err(error) => return ToolResult::fail(error),
+        Err(error) => return EngineResult::fail(error),
     };
     let top_k = clamp_usize(
         optional_usize(arguments, "top_k").unwrap_or(DEFAULT_TOP_K),
@@ -92,61 +92,40 @@ pub async fn execute_web_search(config: &WebRuntimeConfig, arguments: &Value) ->
             object.insert("error_kind".to_owned(), json!(kind));
         }
     }
-    ToolResult {
-        success: has_results,
-        output: if has_results {
-            format!(
-                "found {} web search candidate(s) via web_research; open pages before citing them",
-                metadata["results"].as_array().map_or(0, Vec::len)
-            )
-        } else {
-            "web search found no usable candidates via web_research".to_owned()
-        },
-        error: if has_results {
-            None
-        } else {
-            metadata["research"]["failures"]
-                .as_array()
-                .and_then(|failures| failures.first())
-                .and_then(|failure| failure.get("message"))
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-                .or_else(|| {
-                    Some("web search found no usable candidates via web_research".to_owned())
-                })
-        },
-        metadata,
-        command: None,
-        file_changes: Vec::new(),
-    }
+    let output = if has_results {
+        format!(
+            "found {} web search candidate(s) via web_research; open pages before citing them",
+            metadata["results"].as_array().map_or(0, Vec::len)
+        )
+    } else {
+        "web search found no usable candidates via web_research".to_owned()
+    };
+    let error = if has_results {
+        None
+    } else {
+        metadata["research"]["failures"]
+            .as_array()
+            .and_then(|failures| failures.first())
+            .and_then(|failure| failure.get("message"))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .or_else(|| Some("web search found no usable candidates via web_research".to_owned()))
+    };
+    web_result(has_results, output, metadata, error)
 }
 
-pub async fn execute_web_research(config: &WebRuntimeConfig, arguments: &Value) -> ToolResult {
+pub async fn execute_web_research(config: &WebRuntimeConfig, arguments: &Value) -> EngineResult {
     if optional_bool(arguments, "render_js").unwrap_or(false) {
         return unsupported_js_result();
     }
     let task = match required_str(arguments, "task") {
         Ok(value) => value.trim().to_owned(),
         Err(error) => {
-            return ToolResult {
-                success: false,
-                output: String::new(),
-                error: Some(error.clone()),
-                metadata: failure_metadata(WebErrorKind::InvalidInput, error),
-                command: None,
-                file_changes: Vec::new(),
-            }
+            return web_fail(WebErrorKind::InvalidInput, error);
         }
     };
     if task.is_empty() {
-        return ToolResult {
-            success: false,
-            output: String::new(),
-            error: Some("task is required".to_owned()),
-            metadata: failure_metadata(WebErrorKind::InvalidInput, "task is required"),
-            command: None,
-            file_changes: Vec::new(),
-        };
+        return web_fail(WebErrorKind::InvalidInput, "task is required");
     }
     let max_sources = clamp_usize(
         optional_usize(arguments, "max_sources").unwrap_or(config.max_sources),
@@ -209,10 +188,11 @@ pub async fn execute_web_research(config: &WebRuntimeConfig, arguments: &Value) 
         );
         object.insert("tool".to_owned(), json!("web_research"));
     }
-    ToolResult {
-        success: has_sources,
+    web_result(
+        has_sources,
         output,
-        error: if has_sources {
+        metadata,
+        if has_sources {
             None
         } else {
             Some(
@@ -223,13 +203,10 @@ pub async fn execute_web_research(config: &WebRuntimeConfig, arguments: &Value) 
                     .unwrap_or_else(|| "web research found no usable sources".to_owned()),
             )
         },
-        metadata,
-        command: None,
-        file_changes: Vec::new(),
-    }
+    )
 }
 
-pub async fn execute_web_source_open(config: &WebRuntimeConfig, arguments: &Value) -> ToolResult {
+pub async fn execute_web_source_open(config: &WebRuntimeConfig, arguments: &Value) -> EngineResult {
     if optional_bool(arguments, "render_js").unwrap_or(false) {
         return unsupported_js_result();
     }
@@ -310,7 +287,7 @@ pub async fn execute_web_source_open(config: &WebRuntimeConfig, arguments: &Valu
 pub async fn execute_web_provider_status(
     config: &WebRuntimeConfig,
     _arguments: &Value,
-) -> ToolResult {
+) -> EngineResult {
     let providers = config
         .providers
         .iter()
@@ -359,7 +336,7 @@ pub async fn execute_web_provider_status(
     )
 }
 
-pub async fn execute_web_open_page(config: &WebRuntimeConfig, arguments: &Value) -> ToolResult {
+pub async fn execute_web_open_page(config: &WebRuntimeConfig, arguments: &Value) -> EngineResult {
     if optional_bool(arguments, "render_js").unwrap_or(false) {
         return unsupported_js_result();
     }
@@ -390,7 +367,10 @@ pub async fn execute_web_open_page(config: &WebRuntimeConfig, arguments: &Value)
     }
 }
 
-pub async fn execute_web_extract_links(config: &WebRuntimeConfig, arguments: &Value) -> ToolResult {
+pub async fn execute_web_extract_links(
+    config: &WebRuntimeConfig,
+    arguments: &Value,
+) -> EngineResult {
     let url = match required_str(arguments, "url").and_then(validate_url) {
         Ok(value) => value,
         Err(error) => return web_fail(WebErrorKind::InvalidUrl, error),
@@ -444,16 +424,16 @@ pub async fn execute_web_extract_links(config: &WebRuntimeConfig, arguments: &Va
     }
 }
 
-pub async fn execute_web_explore(config: &WebRuntimeConfig, arguments: &Value) -> ToolResult {
+pub async fn execute_web_explore(config: &WebRuntimeConfig, arguments: &Value) -> EngineResult {
     if optional_bool(arguments, "render_js").unwrap_or(false) {
         return unsupported_js_result();
     }
     let task = match required_str(arguments, "task") {
         Ok(value) => value.trim().to_owned(),
-        Err(error) => return ToolResult::fail(error),
+        Err(error) => return EngineResult::fail(error),
     };
     if task.is_empty() {
-        return ToolResult::fail("task is required");
+        return EngineResult::fail("task is required");
     }
     let mut preflight_visit_failures = Vec::new();
     let start_url = match optional_str(arguments, "start_url") {
@@ -491,14 +471,9 @@ pub async fn execute_web_explore(config: &WebRuntimeConfig, arguments: &Value) -
                 }));
             }
         }
-        return ToolResult {
-            success: false,
-            output: String::new(),
-            error: Some(message),
-            metadata,
-            command: None,
-            file_changes: Vec::new(),
-        };
+        return EngineResult::fail(message)
+            .with_error_code(WebErrorKind::InvalidInput.as_str())
+            .with_data(metadata);
     }
     let mut allowed_domains = string_list(arguments, "allowed_domains");
     if allowed_domains.is_empty() {
@@ -544,7 +519,7 @@ pub async fn execute_web_explore(config: &WebRuntimeConfig, arguments: &Value) -
     }
     let mut client = match WebClient::new(config.clone()) {
         Ok(client) => client,
-        Err(error) => return ToolResult::fail(error),
+        Err(error) => return EngineResult::fail(error),
     };
 
     if let Some(start_url) = start_url.clone() {
@@ -708,7 +683,7 @@ pub async fn execute_web_explore(config: &WebRuntimeConfig, arguments: &Value) -
 pub async fn execute_web_extract_api_spec(
     config: &WebRuntimeConfig,
     arguments: &Value,
-) -> ToolResult {
+) -> EngineResult {
     let url = match required_str(arguments, "url").and_then(validate_url) {
         Ok(value) => value,
         Err(error) => return web_fail(WebErrorKind::InvalidUrl, error),
@@ -743,7 +718,7 @@ pub async fn execute_web_extract_api_spec(
 pub async fn execute_search_extract_structured(
     config: &WebRuntimeConfig,
     arguments: &Value,
-) -> ToolResult {
+) -> EngineResult {
     let raw_url = match optional_str(arguments, "url")
         .map(str::to_owned)
         .or_else(|| optional_str(arguments, "source_id").and_then(url_from_source_id))
@@ -806,9 +781,9 @@ pub async fn execute_search_extract_structured(
             if let (Some(object), Some(error_kind)) = (metadata.as_object_mut(), error_kind) {
                 object.insert("error_kind".to_owned(), error_kind);
             }
-            ToolResult {
+            web_result(
                 success,
-                output: if success {
+                if success {
                     format!(
                         "structured extraction returned {} record(s)",
                         metadata["extraction"]["records"]
@@ -818,15 +793,13 @@ pub async fn execute_search_extract_structured(
                 } else {
                     "structured extraction did not satisfy schema requirements".to_owned()
                 },
-                error: if success {
+                metadata,
+                if success {
                     None
                 } else {
                     Some("structured extraction did not satisfy schema requirements".to_owned())
                 },
-                metadata,
-                command: None,
-                file_changes: Vec::new(),
-            }
+            )
         }
         Err(error) => web_fail(classify_fetch_error(&error), error),
     }
@@ -848,7 +821,7 @@ async fn fetch_page(
     Ok(parse_page(&response, Utc::now().to_rfc3339()))
 }
 
-fn open_page_result(page: &WebPage) -> ToolResult {
+fn open_page_result(page: &WebPage) -> EngineResult {
     ok_json(
         format!(
             "opened {} ({}) with {} link(s)",
@@ -867,7 +840,7 @@ fn open_page_result(page: &WebPage) -> ToolResult {
     )
 }
 
-fn explore_result(result: WebExploreResult) -> ToolResult {
+fn explore_result(result: WebExploreResult) -> EngineResult {
     let output = format!(
         "explored {} page(s), selected {} source(s), stop_reason={}",
         result.visited.len(),
@@ -947,7 +920,7 @@ fn validate_url(url: &str) -> Result<String, String> {
     normalize_url(trimmed).ok_or_else(|| format!("invalid url: {url}"))
 }
 
-pub async fn execute_search_research(config: &WebRuntimeConfig, arguments: &Value) -> ToolResult {
+pub async fn execute_search_research(config: &WebRuntimeConfig, arguments: &Value) -> EngineResult {
     retag_tool(
         execute_web_research(config, arguments).await,
         "search_research",
@@ -958,7 +931,7 @@ pub async fn execute_search_research(config: &WebRuntimeConfig, arguments: &Valu
 pub async fn execute_search_open_source(
     config: &WebRuntimeConfig,
     arguments: &Value,
-) -> ToolResult {
+) -> EngineResult {
     retag_tool(
         execute_web_source_open(config, arguments).await,
         "search_open_source",
@@ -969,7 +942,7 @@ pub async fn execute_search_open_source(
 pub async fn execute_search_provider_status(
     config: &WebRuntimeConfig,
     arguments: &Value,
-) -> ToolResult {
+) -> EngineResult {
     retag_tool(
         execute_web_provider_status(config, arguments).await,
         "search_provider_status",
@@ -977,7 +950,10 @@ pub async fn execute_search_provider_status(
     )
 }
 
-pub async fn execute_search_crawl_site(config: &WebRuntimeConfig, arguments: &Value) -> ToolResult {
+pub async fn execute_search_crawl_site(
+    config: &WebRuntimeConfig,
+    arguments: &Value,
+) -> EngineResult {
     retag_tool(
         execute_web_explore(config, arguments).await,
         "search_crawl_site",
@@ -1059,19 +1035,30 @@ fn clamp_usize(value: usize, min: usize, max: usize) -> usize {
     value.max(min).min(max)
 }
 
-fn ok_json(output: String, metadata: Value) -> ToolResult {
-    ToolResult {
-        success: true,
-        output,
-        error: None,
-        metadata,
-        command: None,
-        file_changes: Vec::new(),
+fn ok_json(output: String, metadata: Value) -> EngineResult {
+    EngineResult::ok(output).with_data(metadata)
+}
+
+fn web_result(
+    success: bool,
+    output: String,
+    metadata: Value,
+    error: Option<String>,
+) -> EngineResult {
+    if success {
+        EngineResult::ok(output).with_data(metadata)
+    } else {
+        EngineResult::fail(error.unwrap_or_else(|| output.clone()))
+            .with_data(metadata)
+            .with_artifact(opend_protocol::EngineArtifact::Text {
+                text: output,
+                label: Some("summary".to_owned()),
+            })
     }
 }
 
-fn retag_tool(mut result: ToolResult, tool: &str, legacy_tool: Option<&str>) -> ToolResult {
-    if let Some(object) = result.metadata.as_object_mut() {
+fn retag_tool(mut result: EngineResult, tool: &str, legacy_tool: Option<&str>) -> EngineResult {
+    if let Some(object) = result.data_mut().as_object_mut() {
         object.insert("tool".to_owned(), json!(tool));
         if let Some(legacy_tool) = legacy_tool {
             object.insert("legacy_tool".to_owned(), json!(legacy_tool));
@@ -1080,28 +1067,17 @@ fn retag_tool(mut result: ToolResult, tool: &str, legacy_tool: Option<&str>) -> 
     result
 }
 
-fn web_fail(kind: WebErrorKind, error: impl Into<String>) -> ToolResult {
+fn web_fail(kind: WebErrorKind, error: impl Into<String>) -> EngineResult {
     let error = error.into();
-    ToolResult {
-        success: false,
-        output: String::new(),
-        error: Some(error.clone()),
-        metadata: failure_metadata(kind, error),
-        command: None,
-        file_changes: Vec::new(),
-    }
+    EngineResult::fail(error.clone())
+        .with_error_code(kind.as_str())
+        .with_data(failure_metadata(kind, error))
 }
 
-fn unsupported_js_result() -> ToolResult {
-    ToolResult {
-        success: false,
-        output: String::new(),
-        error: Some("render_js is not supported by the built-in HTTP-only MVP web tool".to_owned()),
-        metadata: json!({
+fn unsupported_js_result() -> EngineResult {
+    EngineResult::fail("render_js is not supported by the built-in HTTP-only MVP web tool")
+        .with_data(json!({
             "unsupported": "render_js",
             "reason": "MVP uses static HTTP fetching only; use a future browser/Playwright-backed tool for JS-heavy pages."
-        }),
-        command: None,
-        file_changes: Vec::new(),
-    }
+        }))
 }
