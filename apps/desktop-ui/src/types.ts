@@ -1,4 +1,5 @@
 export type PermissionMode = "ask" | "plan" | "auto";
+export type RunMode = "plan" | "auto";
 export type AuthorizationLevel = "auto" | "strict" | "full";
 export type ModelSettingsScope = "global" | "project";
 export type ToolPermissionLevel = "read" | "write" | "execute";
@@ -77,52 +78,6 @@ export type RunActivityStatus =
   | "cancelled";
 export type RunActivityVisibility = "user" | "summary" | "debug";
 export type VerificationStatus = "passed" | "failed" | "unknown";
-export type RequestControlPrimaryGoal =
-  | "modify"
-  | "understand"
-  | "answer"
-  | "extend";
-
-export interface RequestControlPreview {
-  primary_goal: RequestControlPrimaryGoal;
-  target_kind: string;
-  target: string;
-  constraints: string[];
-  missing_context: string[];
-  next_action: string;
-  allow_dynamic_tool: boolean;
-  done_when: string;
-  confidence: number;
-  dynamic_tool_registered: boolean;
-  dynamic_tool_enabled: boolean;
-  dynamic_tool_eligible: boolean;
-  capability_gap?: boolean;
-  needs_web_research?: boolean;
-  needs_skill_draft?: boolean;
-  needs_tool_draft?: boolean;
-  dynamic_tool_config_disabled?: boolean;
-  execution_graph_triggered?: boolean;
-  execution_graph_reasons?: string[];
-  execution_graph_status?: string;
-  execution_graph_current_node?: string;
-  execution_graph_nodes?: string[];
-  execution_graph_evidence_count?: number;
-  execution_graph_draft_count?: number;
-  execution_graph_blocker_count?: number;
-  code_step_runner_triggered?: boolean;
-  code_step_runner_reasons?: string[];
-  code_step_runner_status?: string;
-  code_step_runner_current_stage?: string;
-  code_step_runner_completed_steps?: number;
-  code_step_runner_evidence_count?: number;
-  code_step_runner_file_change_count?: number;
-  code_step_runner_test_result_count?: number;
-  code_step_runner_continuations_left?: number;
-  exposed_tools: string[];
-  hidden_dynamic_tools: string[];
-  unknowns: string[];
-}
-
 export interface DesktopAppState {
   app_name: string;
   app_version: string;
@@ -134,6 +89,7 @@ export interface DesktopAppState {
   active_run_id?: string;
   active_run_phase?: string;
   model: string;
+  run_mode?: RunMode;
   permission_mode: PermissionMode;
   authorization_level: AuthorizationLevel;
   logs_dir: string;
@@ -264,6 +220,8 @@ export interface SessionSnapshot {
   checkpoints: Checkpoint[];
   events: RuntimeEvent[];
   plan?: TaskPlan;
+  active_run_id?: string;
+  runs?: TaskRun[];
   event_log_diagnostics?: SessionEventDiagnostic[];
   event_log_repair?: SessionEventLogRepair;
 }
@@ -665,15 +623,146 @@ export interface ErrorDiagnostic {
 }
 
 export interface TaskPlan {
+  session_id?: string;
+  id?: string;
+  run_id?: string;
+  mode?: RunMode;
+  status?:
+    | "draft"
+    | "awaiting_approval"
+    | "approved"
+    | "running"
+    | "done"
+    | "blocked"
+    | "rejected"
+    | "cancelled"
+    | "superseded"
+    | "failed";
   goal: string;
+  summary?: string;
+  approval_required?: boolean;
+  approved_at?: string;
+  approved_by_user?: boolean;
+  revision?: number;
+  clarification?: TaskPlanClarification;
   updated_at: string;
   steps: TaskPlanStep[];
 }
 
+export interface PlanActionRef {
+  sessionId: string;
+  runId: string;
+  planId: string;
+  revision: number;
+  clarificationId?: string;
+}
+
+export interface PlanCardView {
+  key: string;
+  sessionId?: string;
+  runId?: string;
+  planId?: string;
+  revision?: number;
+  createdAt?: string;
+  runStartedAt?: string;
+  turnOrdinal?: number;
+  goal: string;
+  summary?: string;
+  status?: TaskPlan["status"];
+  approvalRequired: boolean;
+  clarification?: TaskPlanClarification;
+  steps: TaskPlanStep[];
+  updatedAt?: string;
+  actionable: boolean;
+  staleReason?: string;
+  actionRef?: PlanActionRef;
+}
+
+export interface TaskRun {
+  id: string;
+  session_id: string;
+  mode: RunMode;
+  status:
+    | "intake"
+    | "classifying"
+    | "planning"
+    | "awaiting_plan_approval"
+    | "blocked_on_clarification"
+    | "ready_to_execute"
+    | "executing"
+    | "verifying"
+    | "replanning"
+    | "completed"
+    | "rejected"
+    | "cancelled"
+    | "failed"
+    | "blocked";
+  source?: "runtime" | "legacy_projection";
+  active_plan_id?: string;
+  approvals?: unknown[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface TaskPlanClarification {
+  id?: string;
+  kind?: "clarification" | "confirmation" | "choice" | "review";
+  submit_mode?: "all_required" | "any_one" | "optional";
+  question: string;
+  options?: TaskPlanClarificationOption[];
+  allow_free_text?: boolean;
+  items?: TaskPlanClarificationItem[];
+}
+
+export interface TaskPlanClarificationItem {
+  id?: string;
+  question: string;
+  options?: TaskPlanClarificationOption[];
+  allow_free_text?: boolean;
+  required?: boolean;
+  default_response?: string;
+}
+
+export interface TaskPlanClarificationOption {
+  label: string;
+  response_text: string;
+}
+
+export interface PlanClarificationResponseItem {
+  item_id: string;
+  response_text: string;
+}
+
 export interface TaskPlanStep {
   id: number;
+  step_id?: string;
   title: string;
-  status: "pending" | "running" | "done" | "failed";
+  status:
+    | "pending"
+    | "running"
+    | "done"
+    | "blocked"
+    | "skipped"
+    | "superseded"
+    | "cancelled"
+    | "failed";
+  kind?:
+    | "clarify"
+    | "inspect"
+    | "plan"
+    | "modify"
+    | "command"
+    | "verify"
+    | "report"
+    | "other";
+  risk?: "low" | "medium" | "high" | "unknown";
+  target_refs?: string[];
+  allowed_tool_groups?: string[];
+  forbidden_tool_groups?: string[];
+  expected_effects?: string[];
+  checkpoint_policy?: "inherit" | "required_before" | "optional" | "not_needed";
+  done_when?: string[];
+  evidence?: string[];
 }
 
 export interface AgentRunView {

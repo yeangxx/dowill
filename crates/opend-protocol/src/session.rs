@@ -2,7 +2,18 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{CheckpointId, Message, SessionId, TokenUsage};
+use crate::{
+    ApprovalId, CheckpointId, ClarificationId, ClarificationItemId, Message, PlanId, ReplanId,
+    RunId, SessionId, TokenUsage,
+};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunMode {
+    Plan,
+    #[default]
+    Auto,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CreateSession {
@@ -26,6 +37,10 @@ pub struct Session {
     pub cost_usd: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan: Option<TaskPlan>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_run_id: Option<RunId>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub runs: Vec<TaskRun>,
     #[serde(default, skip_serializing_if = "Value::is_null")]
     pub runtime_state: Value,
 }
@@ -74,19 +89,286 @@ pub struct CheckpointSummary {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskRun {
+    pub id: RunId,
+    pub session_id: SessionId,
+    pub mode: RunMode,
+    pub status: TaskRunStatus,
+    #[serde(default)]
+    pub source: TaskRunSource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_plan_id: Option<PlanId>,
+    #[serde(default)]
+    pub approvals: Vec<TaskPlanApprovalRecord>,
+    #[serde(default = "utc_now")]
+    pub created_at: DateTime<Utc>,
+    #[serde(default = "utc_now")]
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskRunSource {
+    #[default]
+    Runtime,
+    LegacyProjection,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskRunStatus {
+    #[default]
+    Intake,
+    Classifying,
+    Planning,
+    AwaitingPlanApproval,
+    BlockedOnClarification,
+    ReadyToExecute,
+    Executing,
+    Verifying,
+    Replanning,
+    Completed,
+    Rejected,
+    Cancelled,
+    Failed,
+    Blocked,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskPlanApprovalRecord {
+    #[serde(default = "ApprovalId::new")]
+    pub id: ApprovalId,
+    pub run_id: RunId,
+    pub plan_id: PlanId,
+    pub plan_revision: u64,
+    pub decision: TaskPlanApprovalDecision,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    #[serde(default = "utc_now")]
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskPlanApprovalDecision {
+    #[default]
+    Approved,
+    Rejected,
+    RequestChanges,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskPlan {
+    #[serde(default = "PlanId::new")]
+    pub id: PlanId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<RunId>,
+    #[serde(default)]
+    pub mode: RunMode,
+    #[serde(default)]
+    pub status: TaskPlanLifecycleStatus,
     pub goal: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
     #[serde(default)]
     pub steps: Vec<TaskPlanStep>,
+    #[serde(default)]
+    pub approval_required: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision_reason: Option<String>,
+    #[serde(default)]
+    pub requires_reapproval: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub replans: Vec<TaskPlanReplanRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub approved_by_user: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub approvals: Vec<TaskPlanApprovalRecord>,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clarification: Option<TaskPlanClarification>,
     #[serde(default = "utc_now")]
     pub updated_at: DateTime<Utc>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskPlanClarification {
+    #[serde(default = "ClarificationId::new")]
+    pub id: ClarificationId,
+    #[serde(default)]
+    pub kind: TaskPlanClarificationKind,
+    #[serde(default)]
+    pub submit_mode: TaskPlanClarificationSubmitMode,
+    pub question: String,
+    #[serde(default)]
+    pub options: Vec<TaskPlanClarificationOption>,
+    #[serde(default)]
+    pub allow_free_text: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub items: Vec<TaskPlanClarificationItem>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskPlanClarificationKind {
+    #[default]
+    Clarification,
+    Confirmation,
+    Choice,
+    Review,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskPlanClarificationSubmitMode {
+    #[default]
+    AllRequired,
+    AnyOne,
+    Optional,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskPlanClarificationItem {
+    #[serde(default = "ClarificationItemId::new")]
+    pub id: ClarificationItemId,
+    pub question: String,
+    #[serde(default)]
+    pub options: Vec<TaskPlanClarificationOption>,
+    #[serde(default)]
+    pub allow_free_text: bool,
+    #[serde(default = "default_true")]
+    pub required: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_response: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskPlanClarificationOption {
+    pub label: String,
+    pub response_text: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanClarificationResponseItem {
+    pub item_id: ClarificationItemId,
+    pub response_text: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskPlanReplanRecord {
+    #[serde(default = "ReplanId::new")]
+    pub id: ReplanId,
+    pub run_id: RunId,
+    pub plan_id: PlanId,
+    pub from_revision: u64,
+    pub to_revision: u64,
+    pub reason: String,
+    #[serde(default)]
+    pub requires_reapproval: bool,
+    #[serde(default = "utc_now")]
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskPlanLifecycleStatus {
+    #[default]
+    Draft,
+    AwaitingApproval,
+    Approved,
+    Running,
+    Done,
+    Blocked,
+    Rejected,
+    Cancelled,
+    Superseded,
+    Failed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskPlanStep {
     pub id: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub step_id: String,
     pub title: String,
     pub status: TaskPlanStatus,
+    #[serde(default)]
+    pub kind: TaskPlanStepKind,
+    #[serde(default)]
+    pub risk: TaskPlanStepRisk,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub target_refs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_tool_groups: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forbidden_tool_groups: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub expected_effects: Vec<String>,
+    #[serde(default)]
+    pub checkpoint_policy: TaskPlanCheckpointPolicy,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub done_when: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evidence: Vec<String>,
+}
+
+impl TaskPlanStep {
+    pub fn new(id: u64, title: impl Into<String>, status: TaskPlanStatus) -> Self {
+        Self {
+            id,
+            step_id: format!("step-{id}"),
+            title: title.into(),
+            status,
+            kind: TaskPlanStepKind::default(),
+            risk: TaskPlanStepRisk::default(),
+            target_refs: Vec::new(),
+            allowed_tool_groups: Vec::new(),
+            forbidden_tool_groups: Vec::new(),
+            expected_effects: Vec::new(),
+            checkpoint_policy: TaskPlanCheckpointPolicy::default(),
+            done_when: Vec::new(),
+            evidence: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskPlanStepKind {
+    Clarify,
+    Inspect,
+    Plan,
+    Modify,
+    Command,
+    Verify,
+    Report,
+    #[default]
+    Other,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskPlanStepRisk {
+    Low,
+    Medium,
+    High,
+    #[default]
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskPlanCheckpointPolicy {
+    #[default]
+    Inherit,
+    RequiredBefore,
+    Optional,
+    NotNeeded,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -95,9 +377,21 @@ pub enum TaskPlanStatus {
     Pending,
     Running,
     Done,
+    Blocked,
+    Skipped,
+    Superseded,
+    Cancelled,
     Failed,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn utc_now() -> DateTime<Utc> {
     Utc::now()
+}
+
+fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
 }

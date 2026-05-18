@@ -335,6 +335,207 @@ describe("runtime trace projection", () => {
     expect(view.finalStep?.kind).toBe("final");
   });
 
+  it("does not project blocked final responses as tool permissions", () => {
+    const view = trace([
+      event(1, "run_started", { input: "compare model vendors" }),
+      event(2, "run_activity", {
+        activity_id: "run:run-1:final",
+        kind: "final_response",
+        status: "blocked",
+        title: "Plan awaiting approval",
+        detail: "plan_awaiting_approval",
+        visibility: "summary",
+      }),
+    ]);
+
+    expect(view.permissions).toEqual([]);
+    expect(view.finalStep).toMatchObject({
+      kind: "final",
+      status: "blocked",
+      title: t("activityPlanAwaitingApproval"),
+      detail: "plan_awaiting_approval",
+    });
+    expect(view.summary).toMatchObject({
+      status: "blocked",
+      title: t("activityPlanAwaitingApproval"),
+    });
+  });
+
+  it("supersedes blocked plan final responses after approved execution continues", () => {
+    const view = trace([
+      event(1, "run_started", { input: "create secure software guide" }),
+      event(2, "run_activity", {
+        activity_id: "run:run-1:final",
+        kind: "final_response",
+        status: "blocked",
+        title: "Plan awaiting approval",
+        detail: "plan_awaiting_approval",
+        visibility: "summary",
+      }),
+      event(3, "plan_approved", {
+        approval: {
+          id: "approval-1",
+          run_id: "run-1",
+          plan_id: "plan-1",
+          plan_revision: 1,
+          decision: "approved",
+          created_at: "2026-05-01T00:00:03Z",
+        },
+      }),
+      event(4, "task_run_status_changed", {
+        run_id: "run-1",
+        previous_status: "awaiting_plan_approval",
+        status: "ready_to_execute",
+        reason: "plan_approved",
+      }),
+      event(5, "run_activity", {
+        activity_id: "tool:web-search-1",
+        kind: "web_search",
+        status: "running",
+        title: "Searching web",
+        target: "NIST CISA OWASP software security guide",
+        visibility: "user",
+      }),
+    ], true);
+
+    expect(view.active).toBe(true);
+    expect(view.finalStep).toBeUndefined();
+    expect(view.summary).toMatchObject({
+      status: "running",
+      title: t("activitySearchingWeb"),
+    });
+    expect(view.steps.map((step) => step.title)).not.toContain("Plan awaiting approval");
+  });
+
+  it("projects plan control events as same-run trace rows", () => {
+    const view = trace([
+      event(1, "task_plan_created", {
+        plan: {
+          id: "plan-1",
+          run_id: "run-1",
+          revision: 1,
+          goal: "Ship the workbench",
+          status: "awaiting_approval",
+          approval_required: true,
+          updated_at: "2026-05-01T00:00:00Z",
+          steps: [],
+        },
+      }),
+      event(2, "plan_approval_requested", {
+        run_id: "run-1",
+        plan_id: "plan-1",
+        plan_revision: 1,
+      }),
+      event(3, "plan_approved", {
+        approval: {
+          id: "approval-1",
+          run_id: "run-1",
+          plan_id: "plan-1",
+          plan_revision: 1,
+          decision: "approved",
+          created_at: "2026-05-01T00:00:03Z",
+        },
+      }),
+      event(4, "task_run_status_changed", {
+        run_id: "run-1",
+        previous_status: "awaiting_plan_approval",
+        status: "ready_to_execute",
+        reason: "plan_approved",
+      }),
+      event(5, "run_activity", {
+        activity_id: "tool:read-1",
+        kind: "file_read",
+        status: "running",
+        title: "Reading file",
+        target: "src/main.rs",
+        visibility: "user",
+      }),
+    ], true);
+
+    const operationalSteps = view.steps.filter((step) => step.kind !== "thinking");
+    expect(operationalSteps).toMatchObject([
+      { kind: "plan", status: "done", title: t("activityPlanCreated") },
+      { kind: "plan", status: "done", title: t("activityPlanAwaitingApproval") },
+      { kind: "plan", status: "done", title: t("activityPlanApproved") },
+      { kind: "plan", status: "done", title: t("activityPlanResuming") },
+      { kind: "read", status: "running", target: "src/main.rs" },
+    ]);
+    expect(view.steps.some((step) => step.kind === "thinking")).toBe(true);
+    expect(view.summary).toMatchObject({
+      status: "running",
+      title: t("activityReadingFiles"),
+    });
+  });
+
+  it("projects clarification interrupts and submissions without assistant text", () => {
+    const blocked = trace([
+      event(1, "task_plan_created", {
+        plan: {
+          id: "plan-1",
+          run_id: "run-1",
+          revision: 1,
+          goal: "Fix the issue",
+          status: "blocked",
+          approval_required: false,
+          updated_at: "2026-05-01T00:00:00Z",
+          steps: [],
+        },
+      }),
+      event(2, "plan_clarification_requested", {
+        run_id: "run-1",
+        plan_id: "plan-1",
+        plan_revision: 1,
+        clarification: {
+          id: "clarification-1",
+          question: "Which target should be fixed?",
+          allow_free_text: true,
+        },
+      }),
+    ]);
+
+    expect(blocked.steps.at(-1)).toMatchObject({
+      kind: "plan",
+      status: "blocked",
+      title: t("activityPlanNeedsClarification"),
+      target: "Which target should be fixed?",
+    });
+    expect(blocked.summary).toMatchObject({
+      status: "blocked",
+      title: t("activityPlanNeedsClarification"),
+    });
+
+    const resumed = trace([
+      ...blocked.debugEvents,
+      event(3, "plan_clarification_received", {
+        run_id: "run-1",
+        plan_id: "plan-1",
+        plan_revision: 1,
+        clarification_id: "clarification-1",
+        response: "Fix the active editor file.",
+      }),
+      event(4, "task_run_status_changed", {
+        run_id: "run-1",
+        previous_status: "blocked_on_clarification",
+        status: "planning",
+        reason: "clarification_received",
+      }),
+    ]);
+
+    expect(resumed.steps.slice(-2)).toMatchObject([
+      {
+        kind: "plan",
+        status: "done",
+        title: t("activityPlanClarificationSubmitted"),
+        target: "Fix the active editor file.",
+      },
+      {
+        kind: "plan",
+        status: "done",
+        title: t("activityPlanningWork"),
+      },
+    ]);
+  });
+
   it("localizes run activity titles instead of reusing backend English labels", () => {
     persistLocale("zh-CN");
     const view = trace([

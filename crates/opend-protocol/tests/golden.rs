@@ -4,10 +4,11 @@ use opend_protocol::{
     EngineActionDefinition, EngineArtifact, EngineCall, EngineCallFinishedPayload,
     EngineCallStartedPayload, EngineEffect, EngineResult, ErrorCode, ErrorEnvelope, ErrorPayload,
     EventId, EventPayload, FileChange, PermissionDecision, PermissionDecisionRecord,
-    PermissionLevel, PermissionResolvedPayload, PermissionRuleScope, RequestId, RunActivityKind,
-    RunActivityPayload, RunActivityStatus, RunActivityVisibility, RunDiagnostics, RunId,
-    RuntimeEvent, RuntimeEventType, SessionId, TextDeltaPayload, ToolCallId,
-    RUNTIME_EVENT_PROTOCOL_VERSION,
+    PermissionLevel, PermissionResolvedPayload, PermissionRuleScope, PlanId, RequestId,
+    RunActivityKind, RunActivityPayload, RunActivityStatus, RunActivityVisibility, RunDiagnostics,
+    RunId, RunMode, RuntimeEvent, RuntimeEventType, SessionId, TaskPlan, TaskPlanClarification,
+    TaskPlanClarificationOption, TaskPlanLifecycleStatus, TaskPlanStatus, TaskPlanStep,
+    TextDeltaPayload, ToolCallId, RUNTIME_EVENT_PROTOCOL_VERSION,
 };
 use serde_json::json;
 
@@ -331,7 +332,116 @@ fn serializes_engine_result_error_blocked_cancelled_and_web_evidence() {
 }
 
 #[test]
+fn serializes_task_plan_run_control_fields() {
+    let plan = TaskPlan {
+        id: PlanId::from("plan-1"),
+        run_id: Some(RunId::from("run-1")),
+        mode: RunMode::Plan,
+        status: TaskPlanLifecycleStatus::AwaitingApproval,
+        goal: "update README".to_owned(),
+        summary: Some("Plan before workspace mutation.".to_owned()),
+        steps: vec![TaskPlanStep::new(
+            1,
+            "Inspect README",
+            TaskPlanStatus::Pending,
+        )],
+        approval_required: true,
+        parent_revision: Some(1),
+        revision_reason: Some("user_clarification".to_owned()),
+        requires_reapproval: true,
+        replans: Vec::new(),
+        approved_at: None,
+        approved_by_user: false,
+        approvals: Vec::new(),
+        revision: 2,
+        clarification: Some(TaskPlanClarification {
+            id: opend_protocol::ClarificationId::from("clarification-1"),
+            kind: opend_protocol::TaskPlanClarificationKind::Clarification,
+            submit_mode: opend_protocol::TaskPlanClarificationSubmitMode::AllRequired,
+            question: "Which README should be updated?".to_owned(),
+            options: vec![TaskPlanClarificationOption {
+                label: "Root README".to_owned(),
+                response_text: "Update the root README.md.".to_owned(),
+            }],
+            allow_free_text: true,
+            items: Vec::new(),
+        }),
+        updated_at: Utc.with_ymd_and_hms(2026, 5, 16, 0, 0, 0).unwrap(),
+    };
+
+    assert_eq!(
+        serde_json::to_value(plan).unwrap(),
+        json!({
+            "id": "plan-1",
+            "run_id": "run-1",
+            "mode": "plan",
+            "status": "awaiting_approval",
+            "goal": "update README",
+            "summary": "Plan before workspace mutation.",
+            "steps": [
+                {
+                    "id": 1,
+                    "step_id": "step-1",
+                    "title": "Inspect README",
+                    "status": "pending",
+                    "kind": "other",
+                    "risk": "unknown",
+                    "checkpoint_policy": "inherit"
+                }
+            ],
+            "approval_required": true,
+            "parent_revision": 1,
+            "revision_reason": "user_clarification",
+            "requires_reapproval": true,
+            "approved_by_user": false,
+            "revision": 2,
+            "clarification": {
+                "id": "clarification-1",
+                "kind": "clarification",
+                "submit_mode": "all_required",
+                "question": "Which README should be updated?",
+                "options": [
+                    {
+                        "label": "Root README",
+                        "response_text": "Update the root README.md."
+                    }
+                ],
+                "allow_free_text": true
+            },
+            "updated_at": "2026-05-16T00:00:00Z"
+        })
+    );
+}
+
+#[test]
+fn task_plan_deserializes_legacy_shape_with_defaults() {
+    let plan: TaskPlan = serde_json::from_value(json!({
+        "goal": "legacy plan",
+        "steps": [],
+        "updated_at": "2026-05-16T00:00:00Z"
+    }))
+    .unwrap();
+
+    assert_eq!(plan.mode, RunMode::Auto);
+    assert_eq!(plan.status, TaskPlanLifecycleStatus::Draft);
+    assert_eq!(plan.summary, None);
+    assert!(!plan.approval_required);
+    assert_eq!(plan.parent_revision, None);
+    assert_eq!(plan.revision_reason, None);
+    assert!(!plan.requires_reapproval);
+    assert!(plan.replans.is_empty());
+    assert_eq!(plan.approved_at, None);
+    assert!(!plan.approved_by_user);
+    assert!(plan.approvals.is_empty());
+    assert_eq!(plan.revision, 0);
+    assert_eq!(plan.clarification, None);
+}
+
+#[test]
 fn terminal_event_detection_matches_protocol() {
+    assert!(RuntimeEventType::TaskRunCompleted.is_terminal());
+    assert!(RuntimeEventType::TaskRunFailed.is_terminal());
+    assert!(RuntimeEventType::TaskRunCancelled.is_terminal());
     assert!(RuntimeEventType::Done.is_terminal());
     assert!(RuntimeEventType::Cancelled.is_terminal());
     assert!(RuntimeEventType::Interrupted.is_terminal());

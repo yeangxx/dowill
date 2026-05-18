@@ -2065,6 +2065,12 @@ textarea:focus-visible {
     align-items: end;
 }
 
+.inline-plan-actions {
+    display: flex;
+    justify-content: flex-end;
+    margin-top: 8px;
+}
+
 .subtask-list,
 .files-changed {
     display: grid;

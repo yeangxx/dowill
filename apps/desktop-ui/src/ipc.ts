@@ -33,7 +33,8 @@ import type {
   MutationApplyResult,
   MutationPreview,
   PermissionMode,
-  RequestControlPreview,
+  PlanClarificationResponseItem,
+  RunMode,
   RunCapabilitySummary,
   RuntimeSurface,
   SessionSnapshot,
@@ -63,24 +64,46 @@ function normalizedExpectedHash(hash?: string) {
   return trimmed ? trimmed : undefined;
 }
 
+export type SubmitTaskRunAction =
+  | {
+      type: "approve_plan";
+      plan_id: string;
+      revision: number;
+      note?: string;
+    }
+  | {
+      type: "submit_clarification";
+      plan_id: string;
+      revision: number;
+      clarification_id: string;
+      response?: string;
+      responses?: PlanClarificationResponseItem[];
+    };
+
+export interface TaskRunActionResult {
+  session_id: string;
+  run_id: string;
+  plan?: TaskPlan;
+}
+
 export const api = {
   getAppState: (sessionId?: string) =>
-    invokeTauri<DesktopAppState>("get_app_state", { session_id: sessionId }),
+    invokeTauri<DesktopAppState>("get_app_state", { sessionId }),
   openProject: (path: string) =>
     invokeTauri<DesktopAppState>("open_project", { path }),
   listSessions: () => invokeTauri<SessionSummary[]>("list_sessions"),
   listProjectSessions: (path: string) =>
     invokeTauri<SessionSummary[]>("list_project_sessions", { path }),
   listFiles: (path?: string, sessionId?: string) =>
-    invokeTauri<FileEntry[]>("list_files", { path, session_id: sessionId }),
+    invokeTauri<FileEntry[]>("list_files", { path, sessionId }),
   searchProjectFiles: (query: string, sessionId?: string) =>
     invokeTauri<FileEntry[]>("search_project_files", {
       query,
-      session_id: sessionId,
+      sessionId,
     }),
   getSessionSnapshot: (sessionId?: string) =>
     invokeTauri<SessionSnapshot>("get_session_snapshot", {
-      session_id: sessionId,
+      sessionId,
     }),
   getSessionHistory: (
     sessionId?: string,
@@ -88,9 +111,9 @@ export const api = {
     includeAllEvents = false,
   ) =>
     invokeTauri<SessionSnapshot>("get_session_history", {
-      session_id: sessionId,
-      event_tail: eventTail,
-      include_all_events: includeAllEvents,
+      sessionId,
+      eventTail,
+      includeAllEvents,
     }),
   listLogs: () => invokeTauri<LogEntry[]>("list_logs"),
   sendMessage: (
@@ -100,10 +123,6 @@ export const api = {
   ) =>
     invokeTauri<void>("send_message", {
       input: { message, attachments, session_id: sessionId },
-    }),
-  previewRequestControl: (message: string, sessionId?: string) =>
-    invokeTauri<RequestControlPreview>("preview_request_control", {
-      input: { message, session_id: sessionId },
     }),
   listCapabilities: (sessionId?: string) =>
     invokeTauri<CapabilityLibrary>("list_capabilities", {
@@ -197,10 +216,12 @@ export const api = {
     permissionMode?: PermissionMode,
     authorizationLevel?: AuthorizationLevel,
     sessionId?: string,
+    runMode?: RunMode,
   ) =>
     invokeTauri<DesktopAppState>("update_settings", {
       input: {
         session_id: sessionId,
+        run_mode: runMode,
         permission_mode: permissionMode,
         authorization_level: authorizationLevel,
       },
@@ -208,17 +229,17 @@ export const api = {
   getProviderSettings: (scope: ModelSettingsScope, sessionId?: string) =>
     invokeTauri<ProviderSettingsSnapshot>("get_provider_settings", {
       scope,
-      session_id: sessionId,
+      sessionId,
     }),
   getBuiltinToolSettings: (scope: ModelSettingsScope, sessionId?: string) =>
     invokeTauri<BuiltInToolSettingsSnapshot>("get_builtin_tool_settings", {
       scope,
-      session_id: sessionId,
+      sessionId,
     }),
   getDynamicToolSettings: (scope: ModelSettingsScope, sessionId?: string) =>
     invokeTauri<DynamicToolSettingsSnapshot>("get_dynamic_tool_settings", {
       scope,
-      session_id: sessionId,
+      sessionId,
     }),
   saveProviderSettings: (input: ProviderSettingsInput) =>
     invokeTauri<DesktopAppState>("save_provider_settings", { input }),
@@ -247,14 +268,63 @@ export const api = {
     invokeTauri<ErrorDiagnostic>("explain_error", { input: { text } }),
   getTaskPlan: (sessionId?: string) =>
     invokeTauri<TaskPlan | undefined>("get_task_plan", {
-      session_id: sessionId,
+      sessionId,
     }),
-  createTaskPlan: (goal: string, sessionId?: string) =>
-    invokeTauri<TaskPlan>("create_task_plan", {
-      input: { goal, session_id: sessionId },
+  approveTaskPlan: (sessionId?: string, planId?: string, revision?: number) =>
+    invokeTauri<TaskPlan>("approve_task_plan", {
+      sessionId,
+      planId,
+      revision,
     }),
-  clearTaskPlan: (sessionId?: string) =>
-    invokeTauri<void>("clear_task_plan", { session_id: sessionId }),
+  rejectTaskPlan: (
+    sessionId: string | undefined,
+    planId: string,
+    revision: number,
+    note?: string,
+  ) =>
+    invokeTauri<TaskPlan>("reject_task_plan", {
+      input: { session_id: sessionId, plan_id: planId, revision, note },
+    }),
+  submitClarification: (
+    sessionId: string | undefined,
+    planId: string,
+    revision: number,
+    clarificationId: string,
+    response: string,
+    responses: PlanClarificationResponseItem[] = [],
+  ) =>
+    invokeTauri<void>("submit_clarification", {
+      input: {
+        session_id: sessionId,
+        plan_id: planId,
+        revision,
+        clarification_id: clarificationId,
+        response,
+        responses,
+      },
+    }),
+  resumeTaskPlan: (sessionId: string | undefined, planId: string, revision: number) =>
+    invokeTauri<void>("resume_task_plan", {
+      input: { session_id: sessionId, plan_id: planId, revision },
+    }),
+  submitTaskRunAction: (
+    sessionId: string | undefined,
+    runId: string,
+    action: SubmitTaskRunAction,
+  ) =>
+    invokeTauri<TaskRunActionResult>("submit_task_run_action", {
+      input: { session_id: sessionId, run_id: runId, action },
+    }),
+  cancelTaskRun: (
+    sessionId: string | undefined,
+    runId: string,
+    planId: string,
+    revision: number,
+    reason?: string,
+  ) =>
+    invokeTauri<TaskPlan>("cancel_task_run", {
+      input: { session_id: sessionId, run_id: runId, plan_id: planId, revision, reason },
+    }),
   revertCheckpoint: (id: string, sessionId?: string) =>
     invokeTauri<string>("revert_checkpoint", {
       input: { id, session_id: sessionId },
@@ -274,9 +344,9 @@ export const api = {
       },
     }),
   stopGeneration: (sessionId?: string) =>
-    invokeTauri<void>("stop_generation", { session_id: sessionId ?? null }),
+    invokeTauri<void>("stop_generation", { sessionId: sessionId ?? null }),
   gitStatus: (sessionId?: string) =>
-    invokeTauri<GitStatus>("git_status", { session_id: sessionId }),
+    invokeTauri<GitStatus>("git_status", { sessionId }),
   gitDiff: (path?: string, staged = false, sessionId?: string) =>
     invokeTauri<GitDiffResult>("git_diff", {
       input: { path, staged, session_id: sessionId },
@@ -294,11 +364,11 @@ export const api = {
       input: { path, staged, session_id: sessionId },
     }),
   gitLog: (sessionId?: string) =>
-    invokeTauri<string>("git_log", { session_id: sessionId }),
+    invokeTauri<string>("git_log", { sessionId }),
   gitLogEntries: (count?: number, sessionId?: string) =>
     invokeTauri<GitLogResult>("git_log_entries", {
       count,
-      session_id: sessionId,
+      sessionId,
     }),
   gitShowDiff: (hash: string, sessionId?: string) =>
     invokeTauri<GitDiffResult>("git_show_diff", {
@@ -313,7 +383,7 @@ export const api = {
       input: { hash, path, session_id: sessionId },
     }),
   generateCommitMessage: (sessionId?: string) =>
-    invokeTauri<string>("generate_commit_message", { session_id: sessionId }),
+    invokeTauri<string>("generate_commit_message", { sessionId }),
 };
 
 export type ApiClient = typeof api;

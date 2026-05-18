@@ -112,7 +112,6 @@ describe("OverviewView artifact loading", () => {
         pendingAttachments={[]}
         onRemoveAttachment={() => {}}
         onDropAttachments={() => {}}
-        onCreatePlan={async () => {}}
         composerRef={{ current: null }}
         draftTask={false}
         chatScrollRef={{ current: null }}

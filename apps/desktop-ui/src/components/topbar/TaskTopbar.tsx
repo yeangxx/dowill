@@ -6,8 +6,8 @@ import type {
   AuthorizationLevel,
   DesktopAppState,
   LocaleMode,
-  PermissionMode,
   ProviderDraft,
+  RunMode,
   ThemeMode,
 } from "../../types";
 import { shortPath } from "../../utils";
@@ -16,14 +16,14 @@ import { Button, IconButton, Select } from "../ui";
 export function TaskTopbar({
   app,
   runView,
-  permissionDraft,
+  runModeDraft,
   authorizationDraft,
   providers,
   activeProvider,
   activeModel,
   busy,
   hasActiveRun,
-  onPermissionMode,
+  onRunMode,
   onAuthorizationLevel,
   onModelChange,
   onStop,
@@ -34,14 +34,14 @@ export function TaskTopbar({
 }: {
   app?: DesktopAppState;
   runView: AgentRunView;
-  permissionDraft: PermissionMode;
+  runModeDraft: RunMode;
   authorizationDraft: AuthorizationLevel;
   providers: ProviderDraft[];
   activeProvider?: string;
   activeModel?: string;
   busy: boolean;
   hasActiveRun: boolean;
-  onPermissionMode: (value: PermissionMode) => void;
+  onRunMode: (value: RunMode) => void;
   onAuthorizationLevel: (value: AuthorizationLevel) => void;
   onModelChange: (provider: string, model: string) => void;
   onStop: () => void;
@@ -76,15 +76,12 @@ export function TaskTopbar({
         />
         <Select
           className="topbar-control topbar-select topbar-select-permission"
-          aria-label={t("permissionMode")}
-          value={permissionDraft}
-          onChange={(event) =>
-            onPermissionMode(event.target.value as PermissionMode)
-          }
+          aria-label={t("runMode")}
+          value={runModeDraft}
+          onChange={(event) => onRunMode(event.target.value as RunMode)}
         >
-          <option value="ask">{t("permissionAsk")}</option>
-          <option value="plan">{t("permissionPlan")}</option>
-          <option value="auto">{t("permissionAuto")}</option>
+          <option value="plan">{t("runModePlan")}</option>
+          <option value="auto">{t("runModeAuto")}</option>
         </Select>
         <Select
           className="topbar-control topbar-select topbar-select-authorization"

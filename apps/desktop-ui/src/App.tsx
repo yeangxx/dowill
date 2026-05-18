@@ -76,10 +76,32 @@ function bindSessionApi(
       api.directSaveFile(path, content, normalizedExpectedHash(expectedHash), sessionId),
     getTaskPlan: (requestedSessionId?: string) =>
       api.getTaskPlan(requestedSessionId ?? sessionId),
-    createTaskPlan: (goal: string, requestedSessionId?: string) =>
-      api.createTaskPlan(goal, requestedSessionId ?? sessionId),
-    clearTaskPlan: (requestedSessionId?: string) =>
-      api.clearTaskPlan(requestedSessionId ?? sessionId),
+    approveTaskPlan: (requestedSessionId?: string, planId?: string, revision?: number) =>
+      api.approveTaskPlan(requestedSessionId ?? sessionId, planId, revision),
+    rejectTaskPlan: (requestedSessionId, planId, revision, note) =>
+      api.rejectTaskPlan(requestedSessionId ?? sessionId, planId, revision, note),
+    submitClarification: (
+      requestedSessionId,
+      planId,
+      revision,
+      clarificationId,
+      response,
+      responses,
+    ) =>
+      api.submitClarification(
+        requestedSessionId ?? sessionId,
+        planId,
+        revision,
+        clarificationId,
+        response,
+        responses,
+      ),
+    resumeTaskPlan: (requestedSessionId: string | undefined, planId: string, revision: number) =>
+      api.resumeTaskPlan(requestedSessionId ?? sessionId, planId, revision),
+    submitTaskRunAction: (requestedSessionId, runId, action) =>
+      api.submitTaskRunAction(requestedSessionId ?? sessionId, runId, action),
+    cancelTaskRun: (requestedSessionId, runId, planId, revision, reason) =>
+      api.cancelTaskRun(requestedSessionId ?? sessionId, runId, planId, revision, reason),
     revertCheckpoint: (id: string, requestedSessionId?: string) =>
       api.revertCheckpoint(id, requestedSessionId ?? sessionId),
     stopGeneration: (requestedSessionId?: string) =>
@@ -122,6 +144,7 @@ export function App({ api = defaultApi, listenRuntimeEvent }: AppProps) {
     state,
     composerValue,
     setComposerValue,
+    runModeDraft,
     permissionDraft,
     authorizationDraft,
     locale,
@@ -155,6 +178,7 @@ export function App({ api = defaultApi, listenRuntimeEvent }: AppProps) {
     visibleMessages,
     visibleRunView,
     visiblePlan,
+    visiblePlanCards,
     visibleTimelineItems,
     visibleUserActivityView,
     visibleRunTraceView,
@@ -187,6 +211,7 @@ export function App({ api = defaultApi, listenRuntimeEvent }: AppProps) {
     openFile,
     previewDiff,
     saveFile,
+    saveRunMode,
     savePermissionMode,
     saveAuthorizationLevel,
     openSettingsPage,
@@ -208,7 +233,8 @@ export function App({ api = defaultApi, listenRuntimeEvent }: AppProps) {
     handleDroppedAttachments,
     stopGeneration,
     respondPermission,
-    createPlan,
+    approvePlan,
+    sendPlanClarification,
     restoreCheckpoint,
     gitAdd,
     gitUnstage,
@@ -273,6 +299,12 @@ export function App({ api = defaultApi, listenRuntimeEvent }: AppProps) {
   );
   const runtimeInspectorTab =
     currentInspectorTab === "settings" ? "plan" : currentInspectorTab;
+  const stopAvailable =
+    hasActiveRun ||
+    currentRunInProgress ||
+    visibleRunView.status === "running" ||
+    visibleRunView.status === "planning" ||
+    visibleRunView.status === "blocked";
 
   return (
     <RuntimeWorkbench
@@ -307,14 +339,14 @@ export function App({ api = defaultApi, listenRuntimeEvent }: AppProps) {
         <TaskTopbar
           app={state.app}
           runView={visibleRunView}
-          permissionDraft={permissionDraft}
+          runModeDraft={runModeDraft}
           authorizationDraft={authorizationDraft}
           providers={workbenchModelSettings?.providers ?? []}
           activeProvider={workbenchModelSettings?.active_provider}
           activeModel={workbenchModelSettings?.active_model}
           busy={interactionBusy}
-          hasActiveRun={hasActiveRun}
-          onPermissionMode={(mode) => void savePermissionMode(mode)}
+          hasActiveRun={stopAvailable}
+          onRunMode={(mode) => void saveRunMode(mode)}
           onAuthorizationLevel={(level) => void saveAuthorizationLevel(level)}
           onModelChange={(provider, model) =>
             void switchActiveModel(provider, model)
@@ -331,6 +363,7 @@ export function App({ api = defaultApi, listenRuntimeEvent }: AppProps) {
           messages={visibleMessages}
           runView={visibleRunView}
           plan={visiblePlan}
+          planCards={visiblePlanCards}
           verification={visibleRunView.verification}
           timelineItems={visibleTimelineItems}
           userActivityView={visibleUserActivityView}
@@ -347,7 +380,8 @@ export function App({ api = defaultApi, listenRuntimeEvent }: AppProps) {
           pendingAttachments={pendingAttachments}
           onRemoveAttachment={removePendingAttachment}
           onDropAttachments={handleDroppedAttachments}
-          onCreatePlan={createPlan}
+          onApprovePlan={approvePlan}
+          onPlanClarification={sendPlanClarification}
           composerRef={composerRef}
           draftTask={draftTask}
           chatScrollRef={chatScrollRef}

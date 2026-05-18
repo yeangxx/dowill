@@ -1,6 +1,8 @@
 import type React from "react";
 import { Fragment, useMemo, useState } from "react";
 import {
+  ChevronLeft,
+  ChevronRight,
   FileText,
   FolderTree,
   GitBranch,
@@ -12,7 +14,7 @@ import {
 import { t } from "../../i18n";
 import { Panel } from "../common/Panel";
 import { TaskProgress } from "../inspector/TaskProgress";
-import { Button, IconButton, Input, TabButton, Tabs, Textarea } from "../ui";
+import { Button, IconButton, TabButton, Tabs, Textarea } from "../ui";
 import { AgentAvatar, ChatMessage } from "./ChatMessage";
 import { MessageBookmarks } from "./MessageBookmarks";
 import { StreamingText } from "./StreamingText";
@@ -32,12 +34,32 @@ import type {
   ArtifactRef,
   ErrorDiagnostic,
   InspectorTab,
+  PlanActionRef,
+  PlanCardView,
+  PlanClarificationResponseItem,
   PendingAttachment,
   RunTimelineItem,
   SessionMessage,
   TaskPlan,
+  TaskPlanClarification,
   UserActivityView,
 } from "../../types";
+
+const PLAN_PROGRESS_COLLAPSED_KEY = "opend.planProgress.collapsed";
+const pendingRunId = "__pending__";
+
+function readPlanProgressCollapsed() {
+  if (typeof window === "undefined") return false;
+  return window.localStorage.getItem(PLAN_PROGRESS_COLLAPSED_KEY) === "true";
+}
+
+function writePlanProgressCollapsed(collapsed: boolean) {
+  if (typeof window === "undefined") return;
+  window.localStorage.setItem(
+    PLAN_PROGRESS_COLLAPSED_KEY,
+    collapsed ? "true" : "false",
+  );
+}
 
 type RuntimeHeaderTab = Extract<
   InspectorTab,
@@ -48,6 +70,7 @@ export function OverviewView({
   messages,
   runView,
   plan,
+  planCards = [],
   verification,
   timelineItems,
   userActivityView,
@@ -64,7 +87,8 @@ export function OverviewView({
   pendingAttachments,
   onRemoveAttachment,
   onDropAttachments,
-  onCreatePlan,
+  onApprovePlan,
+  onPlanClarification,
   composerRef,
   draftTask,
   chatScrollRef,
@@ -81,6 +105,7 @@ export function OverviewView({
   messages: SessionMessage[];
   runView: AgentRunView;
   plan?: TaskPlan;
+  planCards?: PlanCardView[];
   verification: AgentRunView["verification"];
   timelineItems: RunTimelineItem[];
   userActivityView: UserActivityView;
@@ -97,7 +122,13 @@ export function OverviewView({
   pendingAttachments: PendingAttachment[];
   onRemoveAttachment: (path: string) => void;
   onDropAttachments: (files: FileList) => void;
-  onCreatePlan: (goal: string) => Promise<void>;
+  onApprovePlan?: (planRef: PlanActionRef) => void;
+  onPlanClarification?: (
+    planRef: PlanActionRef,
+    response: string,
+    responses?: PlanClarificationResponseItem[],
+    options?: { allowEmpty?: boolean },
+  ) => void;
   composerRef: React.RefObject<HTMLTextAreaElement | null>;
   draftTask: boolean;
   chatScrollRef: React.RefObject<HTMLDivElement | null>;
@@ -115,7 +146,6 @@ export function OverviewView({
     alwaysAllowSession: boolean,
   ) => void;
 }) {
-  const [goal, setGoal] = useState("");
   const steps = plan?.steps ?? [];
   const overviewDetail = runOverviewDetail(runView, plan);
   const summaryTitle = runSummaryTitle(runView, plan);
@@ -190,14 +220,24 @@ export function OverviewView({
   const headerInspectorTitle = headerInspectorTab
     ? runtimeHeaderTitle(headerInspectorTab)
     : undefined;
-
-  async function submitPlan(event: React.FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    const trimmed = goal.trim();
-    if (!trimmed) return;
-    await onCreatePlan(trimmed);
-    setGoal("");
-  }
+  const runPlanViewState = useMemo(
+    () =>
+      selectRunPlanViewState(
+        planCards,
+        runView.status,
+        runInProgress,
+        runTraceView.runId,
+      ),
+    [planCards, runInProgress, runTraceView.runId, runView.status],
+  );
+  const [planProgressCollapsed, setPlanProgressCollapsed] = useState(
+    readPlanProgressCollapsed,
+  );
+  const planCardsByUserIndex = useMemo(
+    () => bindPlanCardsToUserMessages(messages, planCards, runTraceViews),
+    [messages, planCards, runTraceViews],
+  );
+  const showStandaloneProgressCard = showStandaloneRunningProgress;
 
   function handleKeyDown(event: React.KeyboardEvent<HTMLTextAreaElement>) {
     if (event.key === "Enter" && !event.shiftKey) {
@@ -212,6 +252,14 @@ export function OverviewView({
     if (event.dataTransfer.files.length === 0) return;
     event.preventDefault();
     onDropAttachments(event.dataTransfer.files);
+  }
+
+  function togglePlanProgressCollapsed() {
+    setPlanProgressCollapsed((current) => {
+      const next = !current;
+      writePlanProgressCollapsed(next);
+      return next;
+    });
   }
 
   const threadStatus = (
@@ -291,23 +339,6 @@ export function OverviewView({
             ) : (
               <div className="muted">{t("noPlan")}</div>
             )}
-            <form className="inline-plan-form" onSubmit={submitPlan}>
-              <label className="field">
-                <span>{t("planGoal")}</span>
-                <Input
-                  value={goal}
-                  onChange={(e) => setGoal(e.target.value)}
-                  placeholder={t("planGoal")}
-                />
-              </label>
-              <Button
-                type="submit"
-                variant="primary"
-                disabled={busy || goal.trim().length === 0}
-              >
-                {t("create")}
-              </Button>
-            </form>
           </Panel>
           <Panel title={t("taskProgress")} className="overview-card">
             {recentActivity.length === 0 ? (
@@ -392,6 +423,14 @@ export function OverviewView({
         </section>
       ) : null}
 
+      {runPlanViewState.progressPanelVisible && runPlanViewState.progressPlanCard ? (
+        <PlanProgressPanel
+          planCard={runPlanViewState.progressPlanCard}
+          collapsed={planProgressCollapsed}
+          onToggleCollapsed={togglePlanProgressCollapsed}
+        />
+      ) : null}
+
       <div className="codex-chat-messages">
         {messages.length === 0 ? (
           <div
@@ -401,10 +440,20 @@ export function OverviewView({
           >
             <div className="msg-thread-content">
               {threadStatus}
+              {planCards.map((planCard) => (
+                <PlanApprovalCard
+                  key={planCard.key}
+                  planCard={planCard}
+                  busy={busy}
+                  runInProgress={runInProgress}
+                  onApprovePlan={onApprovePlan}
+                  onPlanClarification={onPlanClarification}
+                />
+              ))}
               <div className="codex-chat-empty">
                 <strong>{t("newTask")}</strong>
               </div>
-              {showStandaloneRunningProgress && (
+              {showStandaloneProgressCard && (
                 <RunLiveCard
                   trace={runTraceView}
                   progressStreamingText={progressStreamingText}
@@ -426,6 +475,7 @@ export function OverviewView({
                 {threadStatus}
                 {messages.map((message, index) => {
                   const boundTrace = traceBindings.get(index);
+                  const boundPlanCards = planCardsByUserIndex.get(index) ?? [];
                   const isCurrentRunTrace =
                     Boolean(boundTrace) &&
                     boundTrace?.runId === runTraceView.runId;
@@ -453,10 +503,20 @@ export function OverviewView({
                           <RunStreamingAnswer text={answerStreamingText} />
                         ) : null}
                       </ChatMessage>
+                      {boundPlanCards.map((planCard) => (
+                        <PlanApprovalCard
+                          key={planCard.key}
+                          planCard={planCard}
+                          busy={busy}
+                          runInProgress={runInProgress}
+                          onApprovePlan={onApprovePlan}
+                          onPlanClarification={onPlanClarification}
+                        />
+                      ))}
                     </Fragment>
                   );
                 })}
-                {showStandaloneRunningProgress && (
+                {showStandaloneProgressCard && (
                   <RunLiveCard
                     trace={runTraceView}
                     progressStreamingText={progressStreamingText}
@@ -854,6 +914,575 @@ function RunLiveCard({
       </div>
     </article>
   );
+}
+
+function PlanApprovalCard({
+  planCard,
+  busy,
+  runInProgress,
+  onApprovePlan,
+  onPlanClarification,
+}: {
+  planCard: PlanCardView;
+  busy: boolean;
+  runInProgress: boolean;
+  onApprovePlan?: (planRef: PlanActionRef) => void;
+  onPlanClarification?: (
+    planRef: PlanActionRef,
+    response: string,
+    responses?: PlanClarificationResponseItem[],
+    options?: { allowEmpty?: boolean },
+  ) => void;
+}) {
+  const clarification = planCard.clarification;
+  const canApprove =
+    planCard.actionable &&
+    Boolean(planCard.actionRef) &&
+    planCard.approvalRequired &&
+    planCard.status === "awaiting_approval";
+  const canClarify =
+    planCard.actionable &&
+    Boolean(planCard.actionRef) &&
+    planCard.status === "blocked" &&
+    Boolean(clarification?.id);
+  return (
+    <article className="content-card content-card-assistant content-card-plan plan-approval-card">
+      <div className="content-card-header">
+        <AgentAvatar className="content-card-agent-avatar" />
+        <span className="content-card-agent-name">{t("plan")}</span>
+      </div>
+      <div className="content-card-body">
+        <div className="plan-approval-header">
+          <span>{planCard.status ?? t("planning")}</span>
+          <strong>{planCard.summary ?? planCard.goal}</strong>
+        </div>
+        <div className="plan-approval-goal">
+          <span>{t("planGoal")}</span>
+          <strong>{planCard.goal}</strong>
+        </div>
+        {planCard.steps.length > 0 ? (
+          <ol className="plan-approval-steps">
+            {planCard.steps.map((step) => (
+              <li
+                key={step.step_id ?? step.id}
+                className={`plan-approval-step ${step.status}`}
+              >
+                <div className="plan-approval-step-main">
+                  <strong>{step.title}</strong>
+                  <span>{planStepMeta(step)}</span>
+                </div>
+                <PlanStepDetailList step={step} />
+              </li>
+            ))}
+          </ol>
+        ) : (
+          <div className="muted">{t("noPlan")}</div>
+        )}
+        {clarification ? (
+          <PlanClarificationReview
+            key={`${planCard.key}:${clarification.id ?? "clarification"}`}
+            clarification={clarification}
+            busy={busy}
+            runInProgress={runInProgress}
+            canClarify={canClarify}
+            onSubmit={(response, responses) =>
+              planCard.actionRef
+                ? onPlanClarification?.(
+                    planCard.actionRef,
+                    response,
+                    responses,
+                    { allowEmpty: clarification.submit_mode === "optional" },
+                  )
+                : undefined
+            }
+          />
+        ) : null}
+        {planCard.staleReason ? (
+          <p className="plan-progress-stale">{planCard.staleReason}</p>
+        ) : null}
+        {canApprove ? (
+          <div className="inline-plan-actions">
+            <Button
+              type="button"
+              variant="primary"
+              disabled={busy || runInProgress}
+              onClick={() =>
+                planCard.actionRef ? onApprovePlan?.(planCard.actionRef) : undefined
+              }
+            >
+              {t("approvePlan")}
+            </Button>
+          </div>
+        ) : null}
+      </div>
+    </article>
+  );
+}
+
+function PlanClarificationReview({
+  clarification,
+  busy,
+  runInProgress,
+  canClarify,
+  onSubmit,
+}: {
+  clarification: TaskPlanClarification;
+  busy: boolean;
+  runInProgress: boolean;
+  canClarify: boolean;
+  onSubmit: (response: string, responses: PlanClarificationResponseItem[]) => void;
+}) {
+  const items = useMemo(
+    () => clarificationItems(clarification),
+    [clarification],
+  );
+  const [activeIndex, setActiveIndex] = useState(0);
+  const [responses, setResponses] = useState<Record<string, string>>({});
+  const activeItem = items[Math.min(activeIndex, Math.max(0, items.length - 1))];
+  if (!activeItem) return null;
+
+  const activeKey = clarificationItemKey(activeItem, activeIndex);
+  const activeResponse = responses[activeKey] ?? activeItem.defaultResponse ?? "";
+  const canGoBack = activeIndex > 0;
+  const canGoForward = activeIndex < items.length - 1;
+  const submitMode = clarification.submit_mode ?? "all_required";
+  const itemAnswer = (item: ReturnType<typeof clarificationItems>[number], index: number) =>
+    (responses[clarificationItemKey(item, index)] ?? item.defaultResponse ?? "").trim();
+  const answeredCount = items.filter((item, index) => itemAnswer(item, index)).length;
+  const missingRequired = items.some(
+    (item, index) => item.required && !itemAnswer(item, index),
+  );
+  const responseRequirementUnmet =
+    submitMode === "all_required"
+      ? missingRequired
+      : submitMode === "any_one"
+        ? answeredCount === 0
+        : false;
+  const submitDisabled =
+    busy ||
+    runInProgress ||
+    !canClarify ||
+    responseRequirementUnmet;
+
+  function updateActiveResponse(value: string) {
+    setResponses((current) => ({
+      ...current,
+      [activeKey]: value,
+    }));
+  }
+
+  function submit() {
+    const responseItems = items
+      .filter((item) => item.structured)
+      .map((item, index) => {
+        const answer = (responses[clarificationItemKey(item, index)] ?? item.defaultResponse ?? "").trim();
+        return answer
+          ? {
+              item_id: item.id,
+              response_text: answer,
+            }
+          : undefined;
+      })
+      .filter(Boolean) as PlanClarificationResponseItem[];
+    const response = items
+      .map((item, index) => {
+        const answer = (responses[clarificationItemKey(item, index)] ?? item.defaultResponse ?? "").trim();
+        if (!answer) return undefined;
+        return items.length === 1 ? answer : `${index + 1}. ${item.question}\n${answer}`;
+      })
+      .filter(Boolean)
+      .join("\n\n");
+    if (response || responseItems.length > 0 || submitMode === "optional") {
+      onSubmit(response, responseItems);
+    }
+  }
+
+  return (
+    <section className="plan-clarification plan-clarification-card">
+      <div className="plan-clarification-topline">
+        <strong>{activeItem.question}</strong>
+        <span>
+          {activeIndex + 1} / {items.length}
+        </span>
+      </div>
+      {items.length > 1 ? (
+        <div className="plan-clarification-progress" aria-label={t("steps")}>
+          {items.map((item, index) => {
+            const completed = Boolean(itemAnswer(item, index));
+            return (
+              <IconButton
+                key={clarificationItemKey(item, index)}
+                type="button"
+                size="sm"
+                variant="ghost"
+                className={`plan-clarification-progress-dot ${index === activeIndex ? "active" : ""} ${completed ? "complete" : ""}`}
+                aria-label={`${index + 1}. ${item.question}`}
+                aria-current={index === activeIndex ? "step" : undefined}
+                onClick={() => setActiveIndex(index)}
+                disabled={busy || runInProgress}
+              >
+                <span className="plan-clarification-progress-dot-inner" aria-hidden="true" />
+              </IconButton>
+            );
+          })}
+        </div>
+      ) : null}
+      {activeItem.options.length > 0 ? (
+        <div className="plan-clarification-options">
+          {activeItem.options.map((option) => {
+            const selected = activeResponse.trim() === option.response_text.trim();
+            return (
+              <Button
+                key={`${option.label}:${option.response_text}`}
+                type="button"
+                variant={selected ? "primary" : "secondary"}
+                disabled={busy || runInProgress || !canClarify}
+                onClick={() => updateActiveResponse(option.response_text)}
+              >
+                {option.label}
+              </Button>
+            );
+          })}
+        </div>
+      ) : null}
+      {activeItem.allowFreeText ? (
+        <Textarea
+          value={activeResponse}
+          onChange={(event) => updateActiveResponse(event.target.value)}
+          rows={3}
+          disabled={busy || runInProgress || !canClarify}
+          placeholder={t("clarificationFreeTextPlaceholder")}
+        />
+      ) : null}
+      <div className="plan-clarification-actions">
+        <Button
+          type="button"
+          variant="secondary"
+          disabled={!canGoBack || busy || runInProgress}
+          onClick={() => setActiveIndex((current) => Math.max(0, current - 1))}
+        >
+          <ChevronLeft size={14} aria-hidden="true" />
+          {t("previous")}
+        </Button>
+        {canGoForward ? (
+          <Button
+            type="button"
+            variant="secondary"
+            disabled={!canGoForward || busy || runInProgress}
+            onClick={() =>
+              setActiveIndex((current) => Math.min(items.length - 1, current + 1))
+            }
+          >
+            {t("next")}
+            <ChevronRight size={14} aria-hidden="true" />
+          </Button>
+        ) : (
+          <Button
+            type="button"
+            variant="primary"
+            disabled={submitDisabled}
+            onClick={submit}
+          >
+            {t("submitClarification")}
+          </Button>
+        )}
+      </div>
+    </section>
+  );
+}
+
+function clarificationItems(clarification: TaskPlanClarification) {
+  const hasStructuredItems =
+    Array.isArray(clarification.items) && clarification.items.length > 0;
+  const items = hasStructuredItems
+    ? clarification.items ?? []
+    : [
+        {
+          id: clarification.id,
+          question: clarification.question,
+          options: clarification.options,
+          allow_free_text: clarification.allow_free_text,
+        },
+      ];
+  return items
+    .map((item, index) => ({
+      id: item.id ?? `${clarification.id ?? "clarification"}-${index}`,
+      question: item.question.trim(),
+      options: item.options ?? [],
+      allowFreeText: item.allow_free_text ?? clarification.allow_free_text ?? true,
+      required: item.required ?? true,
+      defaultResponse: item.default_response,
+      structured: hasStructuredItems,
+    }))
+    .filter((item) => item.question.length > 0);
+}
+
+function clarificationItemKey(
+  item: ReturnType<typeof clarificationItems>[number],
+  index: number,
+) {
+  return item.id || `clarification-${index}`;
+}
+
+function PlanStepDetailList({ step }: { step: PlanCardView["steps"][number] }) {
+  const details = [
+    step.target_refs?.length
+      ? [t("planStepTarget"), step.target_refs.join(", ")]
+      : undefined,
+    step.expected_effects?.length
+      ? [t("planStepExpected"), step.expected_effects.join("; ")]
+      : undefined,
+    step.done_when?.length
+      ? [t("planStepDoneWhen"), step.done_when.join("; ")]
+      : undefined,
+    step.allowed_tool_groups?.length
+      ? [t("planStepTools"), step.allowed_tool_groups.join(", ")]
+      : undefined,
+  ].filter(Boolean) as [string, string][];
+  if (details.length === 0) return null;
+  return (
+    <dl className="plan-approval-step-details">
+      {details.map(([label, value]) => (
+        <Fragment key={label}>
+          <dt>{label}</dt>
+          <dd>{value}</dd>
+        </Fragment>
+      ))}
+    </dl>
+  );
+}
+
+function planStepMeta(step: PlanCardView["steps"][number]) {
+  return [step.kind, step.risk, step.checkpoint_policy, step.status]
+    .filter(Boolean)
+    .join(" · ");
+}
+
+function PlanProgressPanel({
+  planCard,
+  collapsed,
+  onToggleCollapsed,
+}: {
+  planCard: PlanCardView;
+  collapsed: boolean;
+  onToggleCollapsed: () => void;
+}) {
+  if (collapsed) {
+    return (
+      <aside
+        className="plan-progress-panel plan-progress-panel-collapsed"
+        aria-label={t("taskProgress")}
+      >
+        <IconButton
+          type="button"
+          size="sm"
+          className="plan-progress-toggle"
+          aria-label={t("expandPlanProgress")}
+          title={t("expandPlanProgress")}
+          onClick={onToggleCollapsed}
+        >
+          <ChevronRight size={14} aria-hidden="true" />
+        </IconButton>
+        {planCard.steps.length > 0 ? (
+          <ol className="plan-progress-rail">
+            {planCard.steps.map((step, index) => (
+              <li key={step.step_id ?? step.id}>
+                <IconButton
+                  type="button"
+                  size="sm"
+                  className={`plan-progress-rail-step ${step.status}`}
+                  aria-label={`${index + 1}. ${step.title} (${step.status})`}
+                  title={`${index + 1}. ${step.title} (${step.status})`}
+                  onClick={onToggleCollapsed}
+                >
+                  <span className="plan-progress-rail-dot" aria-hidden="true" />
+                </IconButton>
+              </li>
+            ))}
+          </ol>
+        ) : null}
+      </aside>
+    );
+  }
+  return (
+    <aside className="plan-progress-panel" aria-label={t("taskProgress")}>
+      <div className="plan-progress-header">
+        <strong>{t("taskProgress")}</strong>
+        <div className="plan-progress-header-actions">
+          {planCard.status ? <span>{planCard.status}</span> : null}
+          <IconButton
+            type="button"
+            size="sm"
+            className="plan-progress-toggle"
+            aria-label={t("collapsePlanProgress")}
+            title={t("collapsePlanProgress")}
+            onClick={onToggleCollapsed}
+          >
+            <ChevronLeft size={14} aria-hidden="true" />
+          </IconButton>
+        </div>
+      </div>
+      <div className="plan-progress-goal">
+        <span>{t("planGoal")}</span>
+        <strong>{planCard.goal}</strong>
+        {planCard.summary ? <small>{planCard.summary}</small> : null}
+      </div>
+      {planCard.steps.length > 0 ? (
+        <ol className="plan-progress-steps">
+          {planCard.steps.map((step) => (
+            <li key={step.step_id ?? step.id} className={`plan-progress-step ${step.status}`}>
+              <span className="plan-progress-step-dot" aria-hidden="true" />
+              <span>{step.title}</span>
+            </li>
+          ))}
+        </ol>
+      ) : null}
+      {planCard.staleReason ? (
+        <p className="plan-progress-stale">{planCard.staleReason}</p>
+      ) : null}
+    </aside>
+  );
+}
+
+function selectRunPlanViewState(
+  planCards: PlanCardView[],
+  runStatus: AgentRunView["status"],
+  runInProgress: boolean,
+  currentRunId?: string,
+): {
+  runStatus: AgentRunView["status"];
+  planStatus?: PlanCardView["status"];
+  currentStepId?: string;
+  terminalReason?: string;
+  progressPanelVisible: boolean;
+  progressPlanCard?: PlanCardView;
+  actionablePlanCard?: PlanCardView;
+} {
+  const actionablePlanCard = selectActionablePlanCard(planCards);
+  const progressPlanCard = selectProgressPlanCard(planCards, currentRunId);
+  const terminalReason = runIsTerminal(runStatus) ? runStatus : undefined;
+  return {
+    runStatus,
+    planStatus: progressPlanCard?.status,
+    currentStepId: progressPlanCard?.steps.find((step) => step.status === "running")?.step_id,
+    terminalReason,
+    progressPanelVisible:
+      Boolean(progressPlanCard) &&
+      planCardCanShowFloatingProgress(progressPlanCard, runStatus, runInProgress),
+    progressPlanCard,
+    actionablePlanCard,
+  };
+}
+
+function selectActionablePlanCard(planCards: PlanCardView[]): PlanCardView | undefined {
+  if (planCards.length === 0) return undefined;
+  return [...planCards].reverse().find(
+    (card) =>
+      card.actionable &&
+      (card.status === "awaiting_approval" || Boolean(card.clarification)),
+  );
+}
+
+function selectProgressPlanCard(
+  planCards: PlanCardView[],
+  currentRunId?: string,
+): PlanCardView | undefined {
+  const candidates = [...planCards]
+    .reverse()
+    .filter((card) => planStatusKeepsProgressVisible(card.status));
+  if (currentRunId && currentRunId !== pendingRunId) {
+    const currentRunPlan = candidates.find((card) => card.runId === currentRunId);
+    if (currentRunPlan) return currentRunPlan;
+  }
+  return candidates[0];
+}
+
+function planStatusKeepsProgressVisible(status: PlanCardView["status"] | undefined) {
+  return (
+    status === "awaiting_approval" ||
+    status === "blocked" ||
+    status === "approved" ||
+    status === "running"
+  );
+}
+
+function planCardCanShowFloatingProgress(
+  planCard: PlanCardView | undefined,
+  runStatus: AgentRunView["status"],
+  runInProgress: boolean,
+) {
+  if (!planCard) return false;
+  if (planCard.status !== "running") return true;
+  return (
+    runInProgress ||
+    runStatus === "running" ||
+    runStatus === "planning" ||
+    runStatus === "blocked"
+  );
+}
+
+function runIsTerminal(status: AgentRunView["status"]) {
+  return status === "complete" || status === "failed" || status === "cancelled";
+}
+
+function bindPlanCardsToUserMessages(
+  messages: SessionMessage[],
+  planCards: PlanCardView[],
+  traces: RunTraceViewEntry[],
+): Map<number, PlanCardView[]> {
+  const bindings = new Map<number, PlanCardView[]>();
+  const tracesByRunId = new Map(traces.map((trace) => [trace.runId, trace]));
+  for (const planCard of planCards) {
+    const index = findUserMessageIndexForPlanCard(
+      messages,
+      planCard,
+      planCard.runId ? tracesByRunId.get(planCard.runId) : undefined,
+    );
+    if (index < 0) continue;
+    const cards = bindings.get(index) ?? [];
+    cards.push(planCard);
+    bindings.set(index, cards);
+  }
+  return bindings;
+}
+
+function findUserMessageIndexForPlanCard(
+  messages: SessionMessage[],
+  planCard: PlanCardView,
+  trace: RunTraceViewEntry | undefined,
+): number {
+  const normalizedInput = normalizeTraceInput(trace?.input ?? "");
+  const anchorTime = parseTime(
+    planCard.runStartedAt ??
+      trace?.startedAt ??
+      planCard.createdAt ??
+      planCard.updatedAt,
+  );
+  let bestIndex = -1;
+  let bestDistance = Number.POSITIVE_INFINITY;
+  for (let index = 0; index < messages.length; index += 1) {
+    const message = messages[index];
+    if (message.role !== "user") continue;
+    if (normalizedInput && normalizeTraceInput(message.content) !== normalizedInput) {
+      continue;
+    }
+    const messageTime = parseTime(message.timestamp);
+    if (anchorTime !== undefined && messageTime !== undefined) {
+      if (messageTime > anchorTime + 30_000) continue;
+      const distance = Math.abs(anchorTime - messageTime);
+      if (distance < bestDistance) {
+        bestDistance = distance;
+        bestIndex = index;
+      }
+      continue;
+    }
+    bestIndex = index;
+  }
+  if (bestIndex >= 0) return bestIndex;
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    if (messages[index].role === "user") return index;
+  }
+  return -1;
 }
 
 function RunStreamingAnswer({ text }: { text: string }) {

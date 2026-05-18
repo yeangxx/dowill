@@ -30,6 +30,7 @@ const appState = {
   current_session_id: "session-1",
   active_run: false,
   model: "gpt-test",
+  run_mode: "auto" as const,
   permission_mode: "ask" as const,
   logs_dir: "logs",
   crash_dir: "crashes",
@@ -332,12 +333,31 @@ function createApi(overrides: Partial<ApiClient> = {}): ApiClient {
       recommended_fix: "fix",
     }),
     getTaskPlan: vi.fn(),
-    createTaskPlan: vi.fn().mockResolvedValue({
+    approveTaskPlan: vi.fn().mockResolvedValue({
+      session_id: "session-1",
+      id: "plan-1",
+      revision: 1,
       goal: "test",
       updated_at: "2026-05-01T00:00:00Z",
       steps: [],
     }),
-    clearTaskPlan: vi.fn().mockResolvedValue(undefined),
+    submitTaskRunAction: vi.fn().mockResolvedValue({
+      session_id: "session-1",
+      run_id: "run-1",
+      plan: {
+        session_id: "session-1",
+        id: "plan-1",
+        run_id: "run-1",
+        revision: 1,
+        goal: "test",
+        updated_at: "2026-05-01T00:00:00Z",
+        steps: [],
+      },
+    }),
+    rejectTaskPlan: vi.fn().mockResolvedValue(undefined),
+    submitClarification: vi.fn().mockResolvedValue(undefined),
+    cancelTaskRun: vi.fn().mockResolvedValue(undefined),
+    resumeTaskPlan: vi.fn().mockResolvedValue(undefined),
     revertCheckpoint: vi.fn(),
     readLogFile: vi.fn(),
     respondPermission: vi.fn().mockResolvedValue(undefined),
@@ -1252,6 +1272,7 @@ describe("App", () => {
           project_path: "F:/workspace/home/next",
           current_session_id: "next-session",
           model: "gpt-next",
+          run_mode: "plan",
           permission_mode: "plan",
           authorization_level: "strict",
         };
@@ -1266,6 +1287,7 @@ describe("App", () => {
       current_session_id: "next-session",
       project_path: "F:/workspace/home/next",
       model: "gpt-next",
+      run_mode: "auto",
       permission_mode: "auto",
       authorization_level: "strict",
     });
@@ -1354,22 +1376,23 @@ describe("App", () => {
     expect(document.querySelector(".task-title-wrap h1")).toHaveTextContent(
       "home/next",
     );
-    expect(
-      screen.getByRole("combobox", { name: /Permission mode|权限模式/ }),
-    ).toHaveValue("plan");
+    expect(screen.getByRole("combobox", { name: /Run mode/ })).toHaveValue(
+      "plan",
+    );
     expect(
       screen.getByRole("combobox", { name: /Authorization|授权级别/ }),
     ).toHaveValue("strict");
 
     fireEvent.change(
-      screen.getByRole("combobox", { name: /Permission mode|权限模式/ }),
+      screen.getByRole("combobox", { name: /Run mode/ }),
       { target: { value: "auto" } },
     );
     await waitFor(() =>
       expect(updateSettings).toHaveBeenCalledWith(
-        "auto",
+        undefined,
         undefined,
         "next-session",
+        "auto",
       ),
     );
 
@@ -1810,27 +1833,16 @@ describe("App", () => {
     );
   });
 
-  it("creates a task plan from the inspector form and disables empty goals", async () => {
+  it("does not expose the legacy manual task plan form", async () => {
     const api = createApi();
     render(<App api={api} listenRuntimeEvent={async () => () => undefined} />);
 
-    const goal = await screen.findByRole("textbox", {
-      name: /Plan goal|计划目标/,
-    });
-    const create = screen.getByRole("button", { name: /Create|创建/ });
-    expect(create).toBeDisabled();
-
-    fireEvent.change(goal, { target: { value: "Ship the v1 workbench" } });
-    expect(create).not.toBeDisabled();
-    fireEvent.click(create);
-
-    await waitFor(() =>
-      expect(api.createTaskPlan).toHaveBeenCalledWith(
-        "Ship the v1 workbench",
-        "session-1",
-      ),
-    );
-    expect(goal).toHaveValue("");
+    await screen.findByLabelText(/DoWill navigation/);
+    expect(
+      screen.queryByRole("textbox", {
+        name: /Plan goal|计划目标/,
+      }),
+    ).not.toBeInTheDocument();
   });
 
   it("responds to permission requests from runtime events", async () => {
@@ -4048,6 +4060,935 @@ describe("App", () => {
     expect(document.querySelector(".content-card-running")).toBeTruthy();
   });
 
+  it("refreshes runtime state after a blocked final response", async () => {
+    const getAppState = vi
+      .fn()
+      .mockResolvedValue({
+        ...appState,
+        run_mode: "plan",
+        permission_mode: "plan",
+        active_run: true,
+        active_run_session_id: "session-1",
+        active_run_id: "run-1",
+        active_run_phase: "planning",
+      });
+    const emptySnapshot = {
+      session_id: "session-1",
+      messages: [],
+      checkpoints: [],
+      events: [
+        {
+          ...sequencedRuntimeEvent(1, "run_started", { input: "Ship the v1 workbench" }),
+          run_id: "run-1",
+          session_id: "session-1",
+        },
+      ],
+    };
+    const planSnapshot = {
+      session_id: "session-1",
+      messages: [],
+      checkpoints: [],
+      events: [
+        {
+          ...sequencedRuntimeEvent(1, "run_started", { input: "Ship the v1 workbench" }),
+          run_id: "run-1",
+          session_id: "session-1",
+        },
+        {
+          ...sequencedRuntimeEvent(2, "run_activity", {
+            activity_id: "run:run-1:plan-approval",
+            kind: "final_response",
+            status: "blocked",
+            title: "Waiting for approval",
+            visibility: "summary",
+          }),
+          run_id: "run-1",
+          session_id: "session-1",
+        },
+      ],
+      plan: {
+        session_id: "session-1",
+        id: "plan-1",
+        run_id: "run-1",
+        goal: "Ship the v1 workbench",
+        status: "awaiting_approval",
+        approval_required: true,
+        revision: 1,
+        updated_at: "2026-05-01T00:00:00Z",
+        steps: [{ id: 1, title: "Draft plan", status: "done" }],
+      },
+    };
+    const getSessionSnapshot = vi.fn().mockResolvedValue(emptySnapshot);
+    const api = createApi({
+      getAppState,
+      getSessionSnapshot,
+    });
+    let listener: ((event: { payload: RuntimeEvent }) => void) | undefined;
+    render(
+      <App
+        api={api}
+        listenRuntimeEvent={async (handler) => {
+          listener = handler as (event: { payload: RuntimeEvent }) => void;
+          return () => undefined;
+        }}
+      />,
+    );
+
+    await screen.findByLabelText(/DoWill navigation/);
+    await waitFor(() => expect(getSessionSnapshot).toHaveBeenCalled());
+    const appStateCallsAfterBootstrap = getAppState.mock.calls.length;
+    const snapshotCallsAfterBootstrap = getSessionSnapshot.mock.calls.length;
+    getAppState.mockResolvedValue({
+      ...appState,
+      run_mode: "plan",
+      permission_mode: "plan",
+      active_run: false,
+    });
+    getSessionSnapshot.mockResolvedValue(planSnapshot);
+    await act(async () => {
+      listener?.({
+        payload: {
+          ...sequencedRuntimeEvent(2, "run_activity", {
+            activity_id: "run:run-1:plan-approval",
+            kind: "final_response",
+            status: "blocked",
+            title: "Waiting for approval",
+            visibility: "summary",
+          }),
+          run_id: "run-1",
+          session_id: "session-1",
+        },
+      });
+    });
+
+    await waitFor(() =>
+      expect(getAppState.mock.calls.length).toBeGreaterThan(appStateCallsAfterBootstrap),
+    );
+    await waitFor(() =>
+      expect(getSessionSnapshot.mock.calls.length).toBeGreaterThan(snapshotCallsAfterBootstrap),
+    );
+    expect(getAppState).toHaveBeenLastCalledWith("session-1");
+    expect(getSessionSnapshot).toHaveBeenLastCalledWith("session-1");
+    const progressPanel = await waitFor(() => {
+      const panel = document.querySelector(".plan-progress-panel");
+      expect(panel).toBeTruthy();
+      return panel as HTMLElement;
+    });
+    expect(within(progressPanel).getByText("Ship the v1 workbench")).toBeInTheDocument();
+    expect(within(progressPanel).getByText("Draft plan")).toBeInTheDocument();
+    expect(
+      within(progressPanel).queryByRole("button", { name: /Start execution/ }),
+    ).not.toBeInTheDocument();
+    const planCard = await waitFor(() => {
+      const card = document.querySelector(".plan-approval-card");
+      expect(card).toBeTruthy();
+      return card as HTMLElement;
+    });
+    expect(within(planCard).getAllByText("Ship the v1 workbench").length).toBeGreaterThan(0);
+    expect(within(planCard).getByText("Draft plan")).toBeInTheDocument();
+    const approveButton = within(planCard).getByRole("button", {
+      name: /Start execution/,
+    });
+    expect(approveButton).toBeInTheDocument();
+    fireEvent.click(approveButton);
+    await waitFor(() =>
+      expect(api.submitTaskRunAction).toHaveBeenCalledWith("session-1", "run-1", {
+        type: "approve_plan",
+        plan_id: "plan-1",
+        revision: 1,
+      }),
+    );
+    expect(api.approveTaskPlan).not.toHaveBeenCalled();
+    expect(api.resumeTaskPlan).not.toHaveBeenCalled();
+    expect(api.sendMessage).not.toHaveBeenCalledWith("test", [], "session-1");
+  });
+
+  it("sends clarification option responses from a blocked plan card", async () => {
+    const api = createApi({
+      getSessionSnapshot: vi.fn().mockResolvedValue({
+        session_id: "session-1",
+        messages: [],
+        checkpoints: [],
+        events: [
+          {
+            ...sequencedRuntimeEvent(1, "done", {
+              message: { content: "Who is the document for?" },
+            }),
+            id: "clarification-done",
+            run_id: "run-clarify",
+            session_id: "session-1",
+          },
+        ],
+        plan: {
+          session_id: "session-1",
+          id: "plan-1",
+          run_id: "run-1",
+          revision: 1,
+          goal: "Fix the issue",
+          status: "blocked",
+          updated_at: "2026-05-01T00:00:00Z",
+          steps: [],
+          clarification: {
+            id: "clarification-1",
+            question: "Which target should be fixed?",
+            options: [
+              {
+                label: "Inspect first",
+                response_text:
+                  "Please inspect the workspace first and infer the target before planning.",
+              },
+            ],
+            allow_free_text: true,
+          },
+        },
+      }),
+    });
+    render(<App api={api} listenRuntimeEvent={async () => () => undefined} />);
+
+    const option = await screen.findByRole("button", { name: /Inspect first/ });
+    fireEvent.click(option);
+    fireEvent.click(
+      screen.getByRole("button", { name: /Submit clarification/ }),
+    );
+
+    await waitFor(() =>
+      expect(api.submitTaskRunAction).toHaveBeenCalledWith("session-1", "run-1", {
+        type: "submit_clarification",
+        plan_id: "plan-1",
+        revision: 1,
+        clarification_id: "clarification-1",
+        response: "Please inspect the workspace first and infer the target before planning.",
+        responses: [],
+      }),
+    );
+    expect(api.submitClarification).not.toHaveBeenCalled();
+    expect(api.sendMessage).not.toHaveBeenCalled();
+  });
+
+  it("shows identity-incomplete plans as read-only progress", async () => {
+    let resolveSend: (() => void) | undefined;
+    const sendMessage = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveSend = resolve;
+        }),
+    );
+    const api = createApi({
+      sendMessage,
+      getSessionSnapshot: vi.fn().mockResolvedValue({
+        session_id: "session-1",
+        messages: [],
+        checkpoints: [],
+        events: [],
+        plan: {
+          session_id: "session-1",
+          goal: "生成一个 Word 安全指南",
+          status: "awaiting_approval",
+          approval_required: true,
+          updated_at: "2026-05-01T00:00:00Z",
+          steps: [{ id: 1, title: "生成 Word 文档", status: "pending" }],
+        },
+      }),
+    });
+    render(<App api={api} listenRuntimeEvent={async () => () => undefined} />);
+
+    await waitFor(() =>
+      expect(screen.getAllByText("生成一个 Word 安全指南").length).toBeGreaterThan(0),
+    );
+    expect(screen.queryByRole("button", { name: /Start execution/ })).not.toBeInTheDocument();
+
+    const composer = screen.getByRole("textbox", { name: /Ask DoWill/ });
+    fireEvent.change(composer, { target: { value: "换成ppt吧" } });
+    fireEvent.click(screen.getByRole("button", { name: /Send/ }));
+
+    await waitFor(() =>
+      expect(sendMessage).toHaveBeenCalledWith("换成ppt吧", [], "session-1"),
+    );
+    expect(screen.queryByRole("button", { name: /Start execution/ })).not.toBeInTheDocument();
+    expect(document.querySelector(".plan-progress-panel")).not.toBeNull();
+
+    await act(async () => {
+      resolveSend?.();
+    });
+  });
+
+  it("approves the latest per-run plan from the detailed chat plan card", async () => {
+    const api = createApi({
+      getSessionSnapshot: vi.fn().mockResolvedValue({
+        session_id: "session-1",
+        messages: [
+          {
+            role: "user",
+            content: "same request",
+            timestamp: "2026-05-01T00:00:00Z",
+            tool_calls: 0,
+          },
+          {
+            role: "user",
+            content: "same request",
+            timestamp: "2026-05-01T00:01:00Z",
+            tool_calls: 0,
+          },
+        ],
+        checkpoints: [],
+        events: [
+          {
+            ...sequencedRuntimeEvent(1, "task_plan_created", {
+              plan: {
+                session_id: "session-1",
+                id: "plan-1",
+                run_id: "run-1",
+                revision: 1,
+                goal: "same request",
+                status: "awaiting_approval",
+                approval_required: true,
+                updated_at: "2026-05-01T00:00:10Z",
+                steps: [{ id: 1, title: "First plan", status: "pending" }],
+              },
+            }),
+            id: "plan-event-1",
+            run_id: "run-1",
+            session_id: "session-1",
+            timestamp: "2026-05-01T00:00:10Z",
+          },
+          {
+            ...sequencedRuntimeEvent(2, "task_plan_created", {
+              plan: {
+                session_id: "session-1",
+                id: "plan-2",
+                run_id: "run-2",
+                revision: 1,
+                goal: "same request",
+                status: "awaiting_approval",
+                approval_required: true,
+                updated_at: "2026-05-01T00:01:10Z",
+                steps: [{ id: 1, title: "Second plan", status: "pending" }],
+              },
+            }),
+            id: "plan-event-2",
+            run_id: "run-2",
+            session_id: "session-1",
+            timestamp: "2026-05-01T00:01:10Z",
+          },
+        ],
+        plan: {
+          session_id: "session-1",
+          id: "plan-2",
+          run_id: "run-2",
+          revision: 1,
+          goal: "same request",
+          status: "awaiting_approval",
+          approval_required: true,
+          updated_at: "2026-05-01T00:01:10Z",
+          steps: [{ id: 1, title: "Second plan", status: "pending" }],
+        },
+      }),
+      submitTaskRunAction: vi.fn().mockResolvedValue({
+        session_id: "session-1",
+        run_id: "run-2",
+        plan: {
+          session_id: "session-1",
+          id: "plan-2",
+          run_id: "run-2",
+          revision: 1,
+          goal: "same request",
+          updated_at: "2026-05-01T00:01:10Z",
+          steps: [],
+        },
+      }),
+    });
+    render(<App api={api} listenRuntimeEvent={async () => () => undefined} />);
+
+    const planPanel = await waitFor(() => {
+      const panel = document.querySelector(".plan-progress-panel");
+      expect(panel).toBeTruthy();
+      return panel as HTMLElement;
+    });
+    expect(within(planPanel).getByText("same request")).toBeInTheDocument();
+    expect(within(planPanel).getByText("Second plan")).toBeInTheDocument();
+    expect(within(planPanel).queryByText("First plan")).not.toBeInTheDocument();
+    expect(
+      within(planPanel).queryByRole("button", { name: /Start execution/ }),
+    ).not.toBeInTheDocument();
+
+    const planCards = await waitFor(() => {
+      const cards = document.querySelectorAll(".plan-approval-card");
+      expect(cards).toHaveLength(2);
+      return [...cards] as HTMLElement[];
+    });
+    expect(within(planCards[0]).getByText("First plan")).toBeInTheDocument();
+    expect(
+      within(planCards[0]).queryByRole("button", { name: /Start execution/ }),
+    ).not.toBeInTheDocument();
+    expect(within(planCards[1]).getByText("Second plan")).toBeInTheDocument();
+
+    fireEvent.click(
+      within(planCards[1]).getByRole("button", { name: /Start execution/ }),
+    );
+
+    await waitFor(() =>
+      expect(api.submitTaskRunAction).toHaveBeenCalledWith("session-1", "run-2", {
+        type: "approve_plan",
+        plan_id: "plan-2",
+        revision: 1,
+      }),
+    );
+    expect(api.approveTaskPlan).not.toHaveBeenCalled();
+    expect(api.resumeTaskPlan).not.toHaveBeenCalled();
+  });
+
+  it("shows a live task_plan_created event without waiting for a snapshot plan", async () => {
+    let listener: ((event: { payload: RuntimeEvent }) => void) | undefined;
+    const api = createApi();
+    render(
+      <App
+        api={api}
+        listenRuntimeEvent={async (handler) => {
+          listener = handler as (event: { payload: RuntimeEvent }) => void;
+          return () => undefined;
+        }}
+      />,
+    );
+
+    await screen.findByLabelText(/DoWill navigation/);
+    await act(async () => {
+      listener?.({
+        payload: {
+          ...sequencedRuntimeEvent(1, "task_plan_created", {
+            plan: {
+              session_id: "session-1",
+              id: "plan-live",
+              run_id: "run-live",
+              revision: 1,
+              goal: "live plan",
+              status: "awaiting_approval",
+              approval_required: true,
+              updated_at: "2026-05-01T00:00:00Z",
+              steps: [{ id: 1, title: "Live step", status: "pending" }],
+            },
+          }),
+          id: "live-plan-event",
+          run_id: "run-live",
+          session_id: "session-1",
+        },
+      });
+    });
+
+    const planPanel = await waitFor(() => {
+      const panel = document.querySelector(".plan-progress-panel");
+      expect(panel).toBeTruthy();
+      return panel as HTMLElement;
+    });
+    expect(within(planPanel).getByText("live plan")).toBeInTheDocument();
+    expect(
+      within(planPanel).queryByRole("button", { name: /Start execution/ }),
+    ).not.toBeInTheDocument();
+    const planCard = await waitFor(() => {
+      const card = document.querySelector(".plan-approval-card");
+      expect(card).toBeTruthy();
+      return card as HTMLElement;
+    });
+    expect(document.querySelector(".plan-progress-panel")).toBeTruthy();
+    expect(
+      within(planCard).getByRole("button", { name: /Start execution/ }),
+    ).toBeInTheDocument();
+  });
+
+  it("does not revive a completed plan action from a stale awaiting snapshot", async () => {
+    const api = createApi({
+      getSessionSnapshot: vi.fn().mockResolvedValue({
+        session_id: "session-1",
+        messages: [],
+        checkpoints: [],
+        events: [
+          {
+            ...sequencedRuntimeEvent(1, "task_plan_created", {
+              plan: {
+                session_id: "session-1",
+                id: "plan-done",
+                run_id: "run-done",
+                revision: 1,
+                goal: "finish the plan",
+                status: "awaiting_approval",
+                approval_required: true,
+                updated_at: "2026-05-01T00:00:00Z",
+                steps: [{ id: 1, title: "Complete work", status: "pending" }],
+              },
+            }),
+            id: "plan-done-created",
+            run_id: "run-done",
+            session_id: "session-1",
+            timestamp: "2026-05-01T00:00:00Z",
+          },
+          {
+            ...sequencedRuntimeEvent(2, "task_run_completed", {
+              run_id: "run-done",
+              status: "completed",
+              message: "task run completed",
+            }),
+            id: "run-done-completed",
+            run_id: "run-done",
+            session_id: "session-1",
+            timestamp: "2026-05-01T00:00:02Z",
+          },
+        ],
+        plan: {
+          session_id: "session-1",
+          id: "plan-done",
+          run_id: "run-done",
+          revision: 1,
+          goal: "finish the plan",
+          status: "awaiting_approval",
+          approval_required: true,
+          updated_at: "2026-05-01T00:00:00Z",
+          steps: [{ id: 1, title: "Complete work", status: "pending" }],
+        },
+      }),
+    });
+
+    render(<App api={api} listenRuntimeEvent={async () => () => undefined} />);
+
+    const planCard = await waitFor(() => {
+      const card = document.querySelector(".plan-approval-card");
+      expect(card).toBeTruthy();
+      return card as HTMLElement;
+    });
+    expect(within(planCard).getAllByText("done").length).toBeGreaterThan(0);
+    expect(
+      within(planCard).queryByRole("button", { name: /Start execution/ }),
+    ).not.toBeInTheDocument();
+    expect(document.querySelector(".plan-progress-panel")).not.toBeInTheDocument();
+  });
+
+  it("submits a structured plan clarification after the user edits the selected answer", async () => {
+    const api = createApi({
+      getSessionSnapshot: vi.fn().mockResolvedValue({
+        session_id: "session-1",
+        messages: [],
+        checkpoints: [],
+        events: [],
+        plan: {
+          session_id: "session-1",
+          id: "plan-clarify",
+          run_id: "run-clarify",
+          revision: 1,
+          goal: "Create the document",
+          status: "blocked",
+          approval_required: false,
+          updated_at: "2026-05-01T00:00:00Z",
+          clarification: {
+            id: "clarify-1",
+            question: "Confirm document details",
+            allow_free_text: true,
+            items: [
+              {
+                id: "audience",
+                question: "Who is the document for?",
+                allow_free_text: true,
+                options: [
+                  {
+                    label: "Internal team",
+                    response_text: "Audience: internal team.",
+                  },
+                  {
+                    label: "Customer",
+                    response_text: "Audience: customer.",
+                  },
+                ],
+              },
+              {
+                id: "scope",
+                question: "What scope should it cover?",
+                allow_free_text: true,
+                options: [
+                  {
+                    label: "Basics",
+                    response_text: "Scope: security basics.",
+                  },
+                ],
+              },
+            ],
+          },
+          steps: [{ id: 1, title: "Prepare document", status: "pending" }],
+        },
+      }),
+    });
+
+    render(<App api={api} listenRuntimeEvent={async () => () => undefined} />);
+
+    const planCard = await waitFor(() => {
+      const card = document.querySelector(".plan-approval-card");
+      expect(card).toBeTruthy();
+      return card as HTMLElement;
+    });
+    fireEvent.click(within(planCard).getByRole("button", { name: "Internal team" }));
+    const answer = within(planCard).getByPlaceholderText(
+      "Type or edit your answer",
+    ) as HTMLTextAreaElement;
+    expect(answer.value).toBe("Audience: internal team.");
+
+    fireEvent.change(answer, {
+      target: { value: "Audience: internal engineering team." },
+    });
+    fireEvent.click(within(planCard).getByRole("button", { name: "Next" }));
+    expect(within(planCard).getByText("What scope should it cover?")).toBeInTheDocument();
+    fireEvent.click(within(planCard).getByRole("button", { name: "Basics" }));
+    fireEvent.click(within(planCard).getByRole("button", { name: "Previous" }));
+    expect(within(planCard).getByText("Who is the document for?")).toBeInTheDocument();
+    fireEvent.click(within(planCard).getByRole("button", { name: "Next" }));
+    fireEvent.click(
+      within(planCard).getByRole("button", { name: "Submit clarification" }),
+    );
+
+    await waitFor(() =>
+      expect(api.submitTaskRunAction).toHaveBeenCalledWith("session-1", "run-clarify", {
+        type: "submit_clarification",
+        plan_id: "plan-clarify",
+        revision: 1,
+        clarification_id: "clarify-1",
+        response: [
+          "1. Who is the document for?",
+          "Audience: internal engineering team.",
+          "",
+          "2. What scope should it cover?",
+          "Scope: security basics.",
+        ].join("\n"),
+        responses: [
+          {
+            item_id: "audience",
+            response_text: "Audience: internal engineering team.",
+          },
+          {
+            item_id: "scope",
+            response_text: "Scope: security basics.",
+          },
+        ],
+      }),
+    );
+    expect(api.submitClarification).not.toHaveBeenCalled();
+  });
+
+  it("submits optional structured clarification without forcing free text", async () => {
+    const api = createApi({
+      getSessionSnapshot: vi.fn().mockResolvedValue({
+        session_id: "session-1",
+        messages: [],
+        checkpoints: [],
+        events: [],
+        plan: {
+          session_id: "session-1",
+          id: "plan-optional",
+          run_id: "run-optional",
+          revision: 1,
+          goal: "Continue the task",
+          status: "blocked",
+          approval_required: false,
+          updated_at: "2026-05-01T00:00:00Z",
+          clarification: {
+            id: "clarify-optional",
+            kind: "review",
+            submit_mode: "optional",
+            question: "Anything to change?",
+            allow_free_text: true,
+            items: [
+              {
+                id: "notes",
+                question: "Any optional notes?",
+                allow_free_text: true,
+                required: false,
+              },
+            ],
+          },
+          steps: [{ id: 1, title: "Resume", status: "blocked" }],
+        },
+      }),
+    });
+
+    render(<App api={api} listenRuntimeEvent={async () => () => undefined} />);
+
+    const planCard = await waitFor(() => {
+      const card = document.querySelector(".plan-approval-card");
+      expect(card).toBeTruthy();
+      return card as HTMLElement;
+    });
+    fireEvent.click(
+      within(planCard).getByRole("button", { name: "Submit clarification" }),
+    );
+
+    await waitFor(() =>
+      expect(api.submitTaskRunAction).toHaveBeenCalledWith("session-1", "run-optional", {
+        type: "submit_clarification",
+        plan_id: "plan-optional",
+        revision: 1,
+        clarification_id: "clarify-optional",
+        response: "",
+        responses: [],
+      }),
+    );
+  });
+
+  it("updates the plan progress panel from live step events", async () => {
+    let listener: ((event: { payload: RuntimeEvent }) => void) | undefined;
+    const api = createApi();
+    render(
+      <App
+        api={api}
+        listenRuntimeEvent={async (handler) => {
+          listener = handler as (event: { payload: RuntimeEvent }) => void;
+          return () => undefined;
+        }}
+      />,
+    );
+
+    await screen.findByLabelText(/DoWill navigation/);
+    await act(async () => {
+      listener?.({
+        payload: {
+          ...sequencedRuntimeEvent(1, "task_plan_created", {
+            plan: {
+              session_id: "session-1",
+              id: "plan-live",
+              run_id: "run-live",
+              revision: 1,
+              goal: "implement plan progress",
+              status: "approved",
+              approval_required: false,
+              updated_at: "2026-05-01T00:00:00Z",
+              steps: [
+                {
+                  id: 1,
+                  step_id: "inspect",
+                  title: "Inspect files",
+                  status: "pending",
+                },
+                {
+                  id: 2,
+                  step_id: "modify",
+                  title: "Apply changes",
+                  status: "pending",
+                },
+              ],
+            },
+          }),
+          id: "live-plan-event",
+          run_id: "run-live",
+          session_id: "session-1",
+        },
+      });
+    });
+
+    const panel = await waitFor(() => {
+      const element = document.querySelector(".plan-progress-panel");
+      expect(element).toBeTruthy();
+      return element as HTMLElement;
+    });
+    expect(within(panel).getByText("Inspect files").closest("li")).toHaveClass("pending");
+
+    await act(async () => {
+      listener?.({
+        payload: {
+          ...sequencedRuntimeEvent(2, "plan_step_started", {
+            run_id: "run-live",
+            plan_id: "plan-live",
+            plan_revision: 1,
+            step_id: "inspect",
+            status: "running",
+            evidence: ["approved_plan_execution_started"],
+          }),
+          id: "step-started-1",
+          run_id: "run-live",
+          session_id: "session-1",
+        },
+      });
+    });
+    await waitFor(() =>
+      expect(within(panel).getByText("Inspect files").closest("li")).toHaveClass("running"),
+    );
+
+    await act(async () => {
+      listener?.({
+        payload: {
+          ...sequencedRuntimeEvent(3, "plan_step_completed", {
+            run_id: "run-live",
+            plan_id: "plan-live",
+            plan_revision: 1,
+            step_id: "inspect",
+            status: "done",
+            evidence: ["tool:read_file:success"],
+          }),
+          id: "step-completed-1",
+          run_id: "run-live",
+          session_id: "session-1",
+        },
+      });
+      listener?.({
+        payload: {
+          ...sequencedRuntimeEvent(4, "plan_step_started", {
+            run_id: "run-live",
+            plan_id: "plan-live",
+            plan_revision: 1,
+            step_id: "modify",
+            status: "running",
+            evidence: ["previous_step_completed:inspect"],
+          }),
+          id: "step-started-2",
+          run_id: "run-live",
+          session_id: "session-1",
+        },
+      });
+    });
+
+    await waitFor(() => {
+      expect(within(panel).getByText("Inspect files").closest("li")).toHaveClass("done");
+      expect(within(panel).getByText("Apply changes").closest("li")).toHaveClass("running");
+    });
+  });
+
+  it("keeps the plan progress panel visible while a running plan projects as planning", async () => {
+    const api = createApi({
+      getAppState: vi.fn().mockResolvedValue({
+        ...appState,
+        active_run: false,
+      }),
+      getSessionSnapshot: vi.fn().mockResolvedValue({
+        session_id: "session-1",
+        messages: [],
+        checkpoints: [],
+        events: [],
+        plan: {
+          session_id: "session-1",
+          id: "plan-running",
+          run_id: "run-running",
+          revision: 1,
+          goal: "keep progress visible",
+          status: "running",
+          approval_required: false,
+          updated_at: "2026-05-01T00:00:00Z",
+          steps: [
+            {
+              id: 1,
+              step_id: "inspect",
+              title: "Inspect files",
+              status: "running",
+            },
+            {
+              id: 2,
+              step_id: "modify",
+              title: "Apply changes",
+              status: "pending",
+            },
+          ],
+        },
+      }),
+    });
+    render(<App api={api} listenRuntimeEvent={async () => () => undefined} />);
+
+    const panel = await waitFor(() => {
+      const element = document.querySelector(".plan-progress-panel");
+      expect(element).toBeTruthy();
+      return element as HTMLElement;
+    });
+    expect(within(panel).getByText("keep progress visible")).toBeInTheDocument();
+    expect(within(panel).getByText("Inspect files").closest("li")).toHaveClass("running");
+  });
+
+  it("collapses the plan progress panel into a step rail", async () => {
+    const api = createApi({
+      getAppState: vi.fn().mockResolvedValue({
+        ...appState,
+        active_run: true,
+        active_run_session_id: "session-1",
+        active_run_id: "run-1",
+      }),
+      getSessionSnapshot: vi.fn().mockResolvedValue({
+        session_id: "session-1",
+        active_run_id: "run-1",
+        runs: [
+          {
+            id: "run-1",
+            session_id: "session-1",
+            mode: "plan",
+            status: "executing",
+            active_plan_id: "plan-1",
+            created_at: "2026-05-01T00:00:00Z",
+            updated_at: "2026-05-01T00:00:00Z",
+          },
+        ],
+        messages: [],
+        checkpoints: [],
+        events: [],
+        plan: {
+          session_id: "session-1",
+          id: "plan-1",
+          run_id: "run-1",
+          revision: 1,
+          goal: "ship progress UI",
+          status: "running",
+          approval_required: false,
+          updated_at: "2026-05-01T00:00:00Z",
+          steps: [
+            {
+              id: 1,
+              step_id: "inspect",
+              title: "Inspect files",
+              status: "done",
+            },
+            {
+              id: 2,
+              step_id: "modify",
+              title: "Apply changes",
+              status: "running",
+            },
+            {
+              id: 3,
+              step_id: "verify",
+              title: "Verify result",
+              status: "pending",
+            },
+          ],
+        },
+      }),
+    });
+    render(<App api={api} listenRuntimeEvent={async () => () => undefined} />);
+
+    const expandedPanel = await waitFor(() => {
+      const panel = document.querySelector(".plan-progress-panel");
+      expect(panel).toBeTruthy();
+      return panel as HTMLElement;
+    });
+    expect(within(expandedPanel).getByText("Inspect files")).toBeInTheDocument();
+
+    fireEvent.click(
+      within(expandedPanel).getByRole("button", {
+        name: /Collapse task progress/,
+      }),
+    );
+
+    const collapsedPanel = await waitFor(() => {
+      const panel = document.querySelector(".plan-progress-panel-collapsed");
+      expect(panel).toBeTruthy();
+      return panel as HTMLElement;
+    });
+    const railSteps = collapsedPanel.querySelectorAll(".plan-progress-rail-step");
+    expect(railSteps).toHaveLength(3);
+    expect(collapsedPanel.querySelectorAll(".plan-progress-rail-step.done")).toHaveLength(1);
+    expect(within(collapsedPanel).queryByText("Inspect files")).not.toBeInTheDocument();
+    expect(localStorage.getItem("opend.planProgress.collapsed")).toBe("true");
+
+    fireEvent.click(
+      within(collapsedPanel).getByRole("button", {
+        name: /Expand task progress/,
+      }),
+    );
+
+    await waitFor(() => {
+      const panel = document.querySelector(".plan-progress-panel");
+      expect(panel).toBeTruthy();
+      expect(panel).not.toHaveClass("plan-progress-panel-collapsed");
+      expect(within(panel as HTMLElement).getByText("Inspect files")).toBeInTheDocument();
+    });
+  });
+
   it("filters runtime events to the current session while preserving legacy events", async () => {
     const api = createApi();
     let listener: ((event: { payload: RuntimeEvent }) => void) | undefined;
@@ -4440,6 +5381,136 @@ describe("App", () => {
     await act(async () => {
       resolveStop();
     });
+  });
+
+  it("hides the floating plan progress panel immediately when stopping a run", async () => {
+    const api = createApi({
+      getAppState: vi.fn().mockResolvedValue({ ...appState, active_run: true }),
+      getSessionSnapshot: vi.fn().mockResolvedValue({
+        session_id: "session-1",
+        messages: [],
+        checkpoints: [],
+        events: [],
+        plan: {
+          session_id: "session-1",
+          id: "plan-stop",
+          run_id: "run-stop",
+          revision: 1,
+          goal: "stop progress panel",
+          status: "running",
+          approval_required: false,
+          updated_at: "2026-05-01T00:00:00Z",
+          steps: [
+            {
+              id: 1,
+              step_id: "inspect",
+              title: "Inspect files",
+              status: "running",
+            },
+          ],
+        },
+      }),
+    });
+    render(<App api={api} listenRuntimeEvent={async () => () => undefined} />);
+
+    await waitFor(() => {
+      expect(document.querySelector(".plan-progress-panel")).toBeTruthy();
+    });
+
+    fireEvent.click(await screen.findByRole("button", { name: /Stop|停止/ }));
+
+    await waitFor(() => expect(api.stopGeneration).toHaveBeenCalledWith("session-1"));
+    await waitFor(() => {
+      expect(document.querySelector(".plan-progress-panel")).toBeNull();
+    });
+  });
+
+  it("does not revive progress when a stale app snapshot is active after cancellation", async () => {
+    const sessions = [
+      {
+        id: "session-1",
+        updated_at: "2026-05-01T00:00:00Z",
+        project_path: "F:/workspace/home/doWill",
+        message_count: 1,
+        model_name: "gpt-test",
+        total_tokens: 0,
+        cost_usd: 0,
+        first_message: "给我生成一个word要精...",
+      },
+    ];
+    const api = createApi({
+      getAppState: vi.fn().mockResolvedValue({
+        ...appState,
+        active_run: true,
+        active_run_session_id: "session-1",
+        active_run_id: "run-stop",
+      }),
+      listSessions: vi.fn().mockResolvedValue(sessions),
+      listProjectSessions: vi.fn().mockResolvedValue(sessions),
+      getSessionSnapshot: vi.fn().mockResolvedValue({
+        session_id: "session-1",
+        active_run_id: "run-stop",
+        messages: [],
+        checkpoints: [],
+        events: [
+          {
+            ...sequencedRuntimeEvent(1, "run_started", {
+              input: "convert to ppt",
+              run_id: "run-stop",
+            }),
+            run_id: "run-stop",
+            session_id: "session-1",
+          },
+          {
+            ...sequencedRuntimeEvent(2, "task_run_cancelled", {
+              run_id: "run-stop",
+              status: "cancelled",
+              message: "model request cancelled",
+            }),
+            run_id: "run-stop",
+            session_id: "session-1",
+          },
+          {
+            ...sequencedRuntimeEvent(3, "plan_step_started", {
+              run_id: "run-stop",
+              plan_id: "plan-stop",
+              plan_revision: 1,
+              step_id: "write",
+              status: "running",
+            }),
+            run_id: "run-stop",
+            session_id: "session-1",
+          },
+        ],
+        plan: {
+          session_id: "session-1",
+          id: "plan-stop",
+          run_id: "run-stop",
+          revision: 1,
+          goal: "convert to ppt",
+          status: "running",
+          approval_required: false,
+          updated_at: "2026-05-01T00:00:00Z",
+          steps: [
+            {
+              id: 1,
+              step_id: "write",
+              title: "Write slides",
+              status: "running",
+            },
+          ],
+        },
+      }),
+    });
+
+    render(<App api={api} listenRuntimeEvent={async () => () => undefined} />);
+
+    await waitFor(() => {
+      expect(document.querySelector(".run-badge")?.textContent).toBe("cancelled");
+    });
+    expect(document.querySelector(".plan-progress-panel")).toBeNull();
+    expect(document.querySelector(".session-activity-indicator")).toBeNull();
+    expect(screen.queryByRole("button", { name: /Stop|鍋滄/ })).not.toBeInTheDocument();
   });
 
   it("clears visible permission prompts immediately when stopping a run", async () => {
@@ -4866,25 +5937,25 @@ describe("App", () => {
     expect(document.documentElement.dataset.theme).toMatch(/light|dark/);
   });
 
-  it("updates permission mode from the topbar", async () => {
+  it("updates run mode from the topbar", async () => {
     const api = createApi({
       updateSettings: vi.fn().mockResolvedValue({
         ...appState,
-        permission_mode: "auto",
+        run_mode: "plan",
       }),
     });
     render(<App api={api} listenRuntimeEvent={async () => () => undefined} />);
 
-    fireEvent.change(
-      await screen.findByRole("combobox", { name: /Permission mode|权限模式/ }),
-      { target: { value: "auto" } },
-    );
+    fireEvent.change(await screen.findByRole("combobox", { name: /Run mode/ }), {
+      target: { value: "plan" },
+    });
 
     await waitFor(() =>
       expect(api.updateSettings).toHaveBeenCalledWith(
-        "auto",
+        undefined,
         undefined,
         "session-1",
+        "plan",
       ),
     );
   });

@@ -1,0 +1,791 @@
+use anyhow::{Context, Result};
+use chrono::Utc;
+use opend_credentials::redact_json;
+use opend_protocol::{
+    ApprovalId, EventPayload, PlanApprovedPayload, PlanClarificationReceivedPayload,
+    PlanClarificationResponseItem, PlanId, PlanRejectedPayload, RunId, RunMode, RuntimeEvent,
+    Session, SessionId, TaskPlan, TaskPlanApprovalDecision, TaskPlanApprovalRecord,
+    TaskPlanClarificationSubmitMode, TaskPlanLifecycleStatus, TaskPlanPayload, TaskPlanStatus,
+    TaskPlanStep, TaskRun, TaskRunPayload, TaskRunSource, TaskRunStatus,
+    TaskRunStatusChangedPayload, TaskRunTerminalPayload,
+};
+use opend_session::{ConfiguredSessionStore, SessionEventQuery};
+
+#[derive(Debug)]
+pub struct PlanAction {
+    pub run_id: RunId,
+    pub payloads: Vec<EventPayload>,
+}
+
+impl PlanAction {
+    pub async fn append(
+        self,
+        store: &ConfiguredSessionStore,
+        session_id: &SessionId,
+    ) -> Result<Vec<RuntimeEvent>> {
+        append_plan_action_events(store, session_id, &self.run_id, self.payloads).await
+    }
+}
+
+pub fn create_plan_action(session_id: &SessionId, goal: String) -> PlanAction {
+    let run_id = RunId::new();
+    let now = Utc::now();
+    let plan = TaskPlan {
+        id: PlanId::new(),
+        run_id: Some(run_id.clone()),
+        mode: RunMode::Plan,
+        status: TaskPlanLifecycleStatus::Draft,
+        goal: goal.clone(),
+        summary: None,
+        steps: vec![TaskPlanStep::new(1, goal, TaskPlanStatus::Pending)],
+        approval_required: false,
+        parent_revision: None,
+        revision_reason: None,
+        requires_reapproval: false,
+        replans: Vec::new(),
+        approved_at: None,
+        approved_by_user: false,
+        approvals: Vec::new(),
+        revision: 1,
+        clarification: None,
+        updated_at: now,
+    };
+    PlanAction {
+        run_id: run_id.clone(),
+        payloads: vec![
+            EventPayload::TaskRunCreated(TaskRunPayload {
+                run: TaskRun {
+                    id: run_id.clone(),
+                    session_id: session_id.clone(),
+                    mode: RunMode::Plan,
+                    status: TaskRunStatus::Planning,
+                    source: TaskRunSource::Runtime,
+                    active_plan_id: Some(plan.id.clone()),
+                    approvals: Vec::new(),
+                    created_at: now,
+                    updated_at: now,
+                },
+            }),
+            EventPayload::TaskPlanCreated(TaskPlanPayload { plan }),
+        ],
+    }
+}
+
+pub fn approve_plan_action(
+    session: &Session,
+    plan_id: &str,
+    revision: u64,
+    decision: TaskPlanApprovalDecision,
+    note: Option<String>,
+) -> Result<PlanAction> {
+    let plan = current_plan(session)?;
+    validate_plan_identity(plan, plan_id, revision, "approval")?;
+    validate_approval_status(plan, decision)?;
+    let run_id = plan
+        .run_id
+        .clone()
+        .context("task plan has no run_id; legacy plans must be materialized before approval")?;
+    let approval = TaskPlanApprovalRecord {
+        id: ApprovalId::new(),
+        run_id: run_id.clone(),
+        plan_id: plan.id.clone(),
+        plan_revision: plan.revision,
+        decision,
+        note,
+        created_at: Utc::now(),
+    };
+    let mut updated = plan.clone();
+    apply_approval_to_plan(&mut updated, &approval);
+    let (status, reason, approval_payload) = match decision {
+        TaskPlanApprovalDecision::Approved => (
+            TaskRunStatus::ReadyToExecute,
+            "plan_approved",
+            EventPayload::PlanApproved(PlanApprovedPayload {
+                approval: approval.clone(),
+            }),
+        ),
+        TaskPlanApprovalDecision::Rejected | TaskPlanApprovalDecision::RequestChanges => (
+            TaskRunStatus::Rejected,
+            "plan_rejected",
+            EventPayload::PlanRejected(PlanRejectedPayload {
+                approval: approval.clone(),
+            }),
+        ),
+    };
+    Ok(PlanAction {
+        run_id: run_id.clone(),
+        payloads: vec![
+            approval_payload,
+            EventPayload::TaskRunStatusChanged(TaskRunStatusChangedPayload {
+                run_id: run_id.clone(),
+                previous_status: task_run_status_from_plan(plan.status),
+                status,
+                reason: Some(reason.to_owned()),
+            }),
+            EventPayload::TaskPlanUpdated(TaskPlanPayload { plan: updated }),
+        ],
+    })
+}
+
+pub fn submit_clarification_action(
+    session: &Session,
+    plan_id: &str,
+    revision: u64,
+    clarification_id: &str,
+    response: String,
+) -> Result<PlanAction> {
+    submit_clarification_action_with_responses(
+        session,
+        plan_id,
+        revision,
+        clarification_id,
+        response,
+        Vec::new(),
+    )
+}
+
+pub fn submit_clarification_action_with_responses(
+    session: &Session,
+    plan_id: &str,
+    revision: u64,
+    clarification_id: &str,
+    response: String,
+    responses: Vec<PlanClarificationResponseItem>,
+) -> Result<PlanAction> {
+    let response = response.trim().to_owned();
+    let plan = current_plan(session)?;
+    validate_plan_identity(plan, plan_id, revision, "clarification")?;
+    if plan.status != TaskPlanLifecycleStatus::Blocked {
+        anyhow::bail!(
+            "task plan {} is not blocked on clarification; current status is {:?}",
+            plan.id.as_str(),
+            plan.status
+        );
+    }
+    let clarification = plan
+        .clarification
+        .as_ref()
+        .context("task plan is not waiting for clarification")?;
+    if clarification.id.as_str() != clarification_id {
+        anyhow::bail!(
+            "stale task plan clarification: expected clarification {}, found {}",
+            clarification_id,
+            clarification.id.as_str()
+        );
+    }
+    let run_id = plan.run_id.clone().context(
+        "task plan has no run_id; legacy plans must be materialized before clarification",
+    )?;
+    let responses = normalize_clarification_responses(clarification, &response, responses)?;
+    let response = if response.is_empty() {
+        responses
+            .iter()
+            .map(|item| item.response_text.trim())
+            .filter(|item| !item.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    } else {
+        response
+    };
+    Ok(PlanAction {
+        run_id: run_id.clone(),
+        payloads: vec![
+            EventPayload::PlanClarificationReceived(PlanClarificationReceivedPayload {
+                run_id: run_id.clone(),
+                plan_id: plan.id.clone(),
+                plan_revision: plan.revision,
+                clarification_id: clarification.id.clone(),
+                responses,
+                response,
+            }),
+            EventPayload::TaskRunStatusChanged(TaskRunStatusChangedPayload {
+                run_id: run_id.clone(),
+                previous_status: TaskRunStatus::BlockedOnClarification,
+                status: TaskRunStatus::Planning,
+                reason: Some("clarification_received".to_owned()),
+            }),
+        ],
+    })
+}
+
+fn normalize_clarification_responses(
+    clarification: &opend_protocol::TaskPlanClarification,
+    response: &str,
+    responses: Vec<PlanClarificationResponseItem>,
+) -> Result<Vec<PlanClarificationResponseItem>> {
+    if clarification.items.is_empty() {
+        if response.trim().is_empty()
+            && clarification.submit_mode != TaskPlanClarificationSubmitMode::Optional
+        {
+            anyhow::bail!("clarification response cannot be empty");
+        }
+        if !responses.is_empty() {
+            anyhow::bail!("structured clarification responses require clarification items");
+        }
+        return Ok(Vec::new());
+    }
+    if responses.is_empty() && !response.trim().is_empty() {
+        return Ok(clarification
+            .items
+            .iter()
+            .map(|item| PlanClarificationResponseItem {
+                item_id: item.id.clone(),
+                response_text: response.to_owned(),
+            })
+            .collect());
+    }
+    let mut normalized = Vec::new();
+    let mut seen_items = std::collections::HashSet::new();
+    for item in responses {
+        let response_text = item.response_text.trim().to_owned();
+        if response_text.is_empty() {
+            anyhow::bail!("clarification response item cannot be empty");
+        }
+        if !clarification
+            .items
+            .iter()
+            .any(|expected| expected.id == item.item_id)
+        {
+            anyhow::bail!("clarification response item does not belong to this clarification");
+        }
+        if !seen_items.insert(item.item_id.clone()) {
+            anyhow::bail!("duplicate clarification response item");
+        }
+        normalized.push(PlanClarificationResponseItem {
+            item_id: item.item_id,
+            response_text,
+        });
+    }
+    for item in &clarification.items {
+        if seen_items.contains(&item.id) {
+            continue;
+        }
+        if let Some(default_response) = item
+            .default_response
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            seen_items.insert(item.id.clone());
+            normalized.push(PlanClarificationResponseItem {
+                item_id: item.id.clone(),
+                response_text: default_response.to_owned(),
+            });
+        }
+    }
+
+    match clarification.submit_mode {
+        TaskPlanClarificationSubmitMode::AllRequired => {
+            for item in &clarification.items {
+                if item.required && !seen_items.contains(&item.id) {
+                    anyhow::bail!("required clarification item is missing a response");
+                }
+            }
+        }
+        TaskPlanClarificationSubmitMode::AnyOne => {
+            if normalized.is_empty() {
+                anyhow::bail!("at least one clarification response is required");
+            }
+        }
+        TaskPlanClarificationSubmitMode::Optional => {}
+    }
+
+    Ok(normalized)
+}
+
+pub fn cancel_task_run_action(
+    session: &Session,
+    run_id: &str,
+    plan_id: &str,
+    revision: u64,
+    reason: Option<String>,
+) -> Result<PlanAction> {
+    let plan = current_plan(session)?;
+    validate_plan_identity(plan, plan_id, revision, "cancellation")?;
+    let plan_run_id = plan.run_id.clone().context("task plan has no run_id")?;
+    if plan_run_id.as_str() != run_id {
+        anyhow::bail!(
+            "stale task run cancellation: expected run {}, found {}",
+            run_id,
+            plan_run_id.as_str()
+        );
+    }
+    Ok(PlanAction {
+        run_id: plan_run_id.clone(),
+        payloads: vec![EventPayload::TaskRunCancelled(TaskRunTerminalPayload {
+            run_id: plan_run_id,
+            status: TaskRunStatus::Cancelled,
+            message: reason,
+        })],
+    })
+}
+
+pub fn validate_plan_identity(
+    plan: &TaskPlan,
+    expected_plan_id: &str,
+    expected_revision: u64,
+    action: &str,
+) -> Result<()> {
+    if plan.id.as_str() != expected_plan_id {
+        anyhow::bail!(
+            "stale task plan {action}: expected plan {}, found {}",
+            expected_plan_id,
+            plan.id.as_str()
+        );
+    }
+    if plan.revision != expected_revision {
+        anyhow::bail!(
+            "stale task plan {action}: expected revision {}, found {}",
+            expected_revision,
+            plan.revision
+        );
+    }
+    Ok(())
+}
+
+pub fn append_plan_action_payloads(
+    session_id: &SessionId,
+    run_id: &RunId,
+    sequence_start: u64,
+    payloads: Vec<EventPayload>,
+) -> Vec<RuntimeEvent> {
+    payloads
+        .into_iter()
+        .enumerate()
+        .map(|(offset, payload)| {
+            redacted_runtime_event(RuntimeEvent::new(
+                run_id.clone(),
+                session_id.clone(),
+                sequence_start + offset as u64,
+                payload,
+            ))
+        })
+        .collect()
+}
+
+pub fn next_sequence_for_run(
+    store: &ConfiguredSessionStore,
+    session_id: &SessionId,
+    run_id: &RunId,
+) -> u64 {
+    store
+        .session_events(SessionEventQuery {
+            session_id: session_id.clone(),
+            tail: None,
+        })
+        .map(|page| {
+            page.events
+                .iter()
+                .filter(|event| &event.run_id == run_id)
+                .map(|event| event.sequence)
+                .max()
+                .unwrap_or(0)
+                .saturating_add(1)
+        })
+        .unwrap_or(1)
+        .max(1)
+}
+
+pub async fn append_plan_action_events(
+    store: &ConfiguredSessionStore,
+    session_id: &SessionId,
+    run_id: &RunId,
+    payloads: Vec<EventPayload>,
+) -> Result<Vec<RuntimeEvent>> {
+    let events = append_plan_action_payloads(
+        session_id,
+        run_id,
+        next_sequence_for_run(store, session_id, run_id),
+        payloads,
+    );
+    for event in &events {
+        store.append_event(event.clone()).await?;
+    }
+    Ok(events)
+}
+
+pub fn redacted_runtime_event(event: RuntimeEvent) -> RuntimeEvent {
+    let Ok(mut value) = serde_json::to_value(&event) else {
+        return event;
+    };
+    redact_json(&mut value);
+    serde_json::from_value(value).unwrap_or(event)
+}
+
+fn current_plan(session: &Session) -> Result<&TaskPlan> {
+    session
+        .plan
+        .as_ref()
+        .with_context(|| format!("no task plan for session {}", session.id.as_str()))
+}
+
+fn validate_approval_status(plan: &TaskPlan, decision: TaskPlanApprovalDecision) -> Result<()> {
+    let allowed = match decision {
+        TaskPlanApprovalDecision::Approved => matches!(
+            plan.status,
+            TaskPlanLifecycleStatus::Draft | TaskPlanLifecycleStatus::AwaitingApproval
+        ),
+        TaskPlanApprovalDecision::Rejected | TaskPlanApprovalDecision::RequestChanges => matches!(
+            plan.status,
+            TaskPlanLifecycleStatus::Draft
+                | TaskPlanLifecycleStatus::AwaitingApproval
+                | TaskPlanLifecycleStatus::Blocked
+                | TaskPlanLifecycleStatus::Approved
+        ),
+    };
+    if !allowed {
+        anyhow::bail!(
+            "task plan {} cannot be changed from status {:?}",
+            plan.id.as_str(),
+            plan.status
+        );
+    }
+    Ok(())
+}
+
+fn apply_approval_to_plan(plan: &mut TaskPlan, approval: &TaskPlanApprovalRecord) {
+    if !plan
+        .approvals
+        .iter()
+        .any(|existing| existing.id == approval.id)
+    {
+        plan.approvals.push(approval.clone());
+    }
+    plan.run_id = Some(approval.run_id.clone());
+    match approval.decision {
+        TaskPlanApprovalDecision::Approved => {
+            plan.status = TaskPlanLifecycleStatus::Approved;
+            plan.approval_required = false;
+            plan.requires_reapproval = false;
+            plan.approved_by_user = true;
+            plan.approved_at = Some(approval.created_at);
+        }
+        TaskPlanApprovalDecision::Rejected | TaskPlanApprovalDecision::RequestChanges => {
+            plan.status = TaskPlanLifecycleStatus::Rejected;
+            plan.approval_required = false;
+            plan.requires_reapproval = false;
+            plan.approved_by_user = false;
+            plan.approved_at = None;
+        }
+    }
+    plan.clarification = None;
+    plan.updated_at = Utc::now();
+}
+
+fn task_run_status_from_plan(status: TaskPlanLifecycleStatus) -> TaskRunStatus {
+    match status {
+        TaskPlanLifecycleStatus::Draft => TaskRunStatus::Planning,
+        TaskPlanLifecycleStatus::AwaitingApproval => TaskRunStatus::AwaitingPlanApproval,
+        TaskPlanLifecycleStatus::Approved => TaskRunStatus::ReadyToExecute,
+        TaskPlanLifecycleStatus::Running => TaskRunStatus::Executing,
+        TaskPlanLifecycleStatus::Done => TaskRunStatus::Completed,
+        TaskPlanLifecycleStatus::Blocked => TaskRunStatus::BlockedOnClarification,
+        TaskPlanLifecycleStatus::Rejected | TaskPlanLifecycleStatus::Superseded => {
+            TaskRunStatus::Rejected
+        }
+        TaskPlanLifecycleStatus::Cancelled => TaskRunStatus::Cancelled,
+        TaskPlanLifecycleStatus::Failed => TaskRunStatus::Failed,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Utc;
+    use opend_protocol::{
+        ClarificationId, ClarificationItemId, TaskPlanClarification, TaskPlanClarificationItem,
+        TaskPlanClarificationKind, TaskPlanClarificationSubmitMode, TokenUsage,
+    };
+    use serde_json::Value;
+
+    fn session_with_plan(plan: TaskPlan) -> Session {
+        Session {
+            id: SessionId::from("session-1"),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            project_path: ".".to_owned(),
+            messages: Vec::new(),
+            usage: TokenUsage::default(),
+            model_name: "gpt-test".to_owned(),
+            cost_usd: 0.0,
+            plan: Some(plan),
+            active_run_id: None,
+            runs: Vec::new(),
+            runtime_state: Value::Null,
+        }
+    }
+
+    fn task_plan(run_id: Option<RunId>, status: TaskPlanLifecycleStatus) -> TaskPlan {
+        TaskPlan {
+            id: PlanId::from("plan-1"),
+            run_id,
+            mode: RunMode::Plan,
+            status,
+            goal: "ship diagnostics".to_owned(),
+            summary: None,
+            steps: vec![TaskPlanStep::new(
+                1,
+                "inspect workspace",
+                TaskPlanStatus::Pending,
+            )],
+            approval_required: matches!(status, TaskPlanLifecycleStatus::AwaitingApproval),
+            parent_revision: None,
+            revision_reason: None,
+            requires_reapproval: false,
+            replans: Vec::new(),
+            approved_at: None,
+            approved_by_user: false,
+            approvals: Vec::new(),
+            revision: 7,
+            clarification: None,
+            updated_at: Utc::now(),
+        }
+    }
+
+    fn structured_clarification() -> TaskPlanClarification {
+        TaskPlanClarification {
+            id: ClarificationId::from("clarification-1"),
+            kind: TaskPlanClarificationKind::Confirmation,
+            submit_mode: TaskPlanClarificationSubmitMode::AllRequired,
+            question: "Confirm document details".to_owned(),
+            options: Vec::new(),
+            allow_free_text: true,
+            items: vec![
+                TaskPlanClarificationItem {
+                    id: ClarificationItemId::from("audience"),
+                    question: "Who is the document for?".to_owned(),
+                    options: Vec::new(),
+                    allow_free_text: true,
+                    required: true,
+                    default_response: None,
+                },
+                TaskPlanClarificationItem {
+                    id: ClarificationItemId::from("scope"),
+                    question: "What scope should it cover?".to_owned(),
+                    options: Vec::new(),
+                    allow_free_text: true,
+                    required: true,
+                    default_response: None,
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn create_plan_action_binds_run_and_plan_identity() {
+        let session_id = SessionId::from("session-1");
+
+        let action = create_plan_action(&session_id, "ship diagnostics".to_owned());
+
+        let [EventPayload::TaskRunCreated(run_payload), EventPayload::TaskPlanCreated(plan_payload)] =
+            action.payloads.as_slice()
+        else {
+            panic!("create plan action must emit run and plan creation events");
+        };
+        assert_eq!(run_payload.run.id, action.run_id);
+        assert_eq!(run_payload.run.session_id, session_id);
+        assert_eq!(plan_payload.plan.run_id.as_ref(), Some(&action.run_id));
+        assert_eq!(plan_payload.plan.revision, 1);
+    }
+
+    #[test]
+    fn approval_requires_bound_run_id() {
+        let session = session_with_plan(task_plan(None, TaskPlanLifecycleStatus::AwaitingApproval));
+
+        let error = approve_plan_action(
+            &session,
+            "plan-1",
+            7,
+            TaskPlanApprovalDecision::Approved,
+            None,
+        )
+        .unwrap_err();
+
+        assert!(error.to_string().contains("no run_id"));
+    }
+
+    #[test]
+    fn clarification_action_requires_current_plan_revision_and_clarification() {
+        let run_id = RunId::from("run-1");
+        let mut plan = task_plan(Some(run_id.clone()), TaskPlanLifecycleStatus::Blocked);
+        plan.clarification = Some(TaskPlanClarification {
+            id: ClarificationId::from("clarification-1"),
+            kind: TaskPlanClarificationKind::Clarification,
+            submit_mode: TaskPlanClarificationSubmitMode::AllRequired,
+            question: "Which target?".to_owned(),
+            options: Vec::new(),
+            allow_free_text: true,
+            items: Vec::new(),
+        });
+        let session = session_with_plan(plan);
+
+        let stale = submit_clarification_action(
+            &session,
+            "plan-1",
+            6,
+            "clarification-1",
+            "src/main.rs".to_owned(),
+        )
+        .unwrap_err();
+        assert!(stale.to_string().contains("expected revision"));
+
+        let action = submit_clarification_action(
+            &session,
+            "plan-1",
+            7,
+            "clarification-1",
+            "src/main.rs".to_owned(),
+        )
+        .unwrap();
+        assert_eq!(action.run_id, run_id);
+        assert!(matches!(
+            action.payloads.as_slice(),
+            [
+                EventPayload::PlanClarificationReceived(_),
+                EventPayload::TaskRunStatusChanged(_)
+            ]
+        ));
+    }
+
+    #[test]
+    fn structured_clarification_requires_all_required_items() {
+        let run_id = RunId::from("run-1");
+        let mut plan = task_plan(Some(run_id), TaskPlanLifecycleStatus::Blocked);
+        plan.clarification = Some(structured_clarification());
+        let session = session_with_plan(plan);
+
+        let missing = submit_clarification_action_with_responses(
+            &session,
+            "plan-1",
+            7,
+            "clarification-1",
+            String::new(),
+            vec![PlanClarificationResponseItem {
+                item_id: ClarificationItemId::from("audience"),
+                response_text: "Internal engineering team".to_owned(),
+            }],
+        )
+        .unwrap_err();
+        assert!(missing.to_string().contains("required clarification item"));
+
+        let action = submit_clarification_action_with_responses(
+            &session,
+            "plan-1",
+            7,
+            "clarification-1",
+            String::new(),
+            vec![
+                PlanClarificationResponseItem {
+                    item_id: ClarificationItemId::from("audience"),
+                    response_text: "Internal engineering team".to_owned(),
+                },
+                PlanClarificationResponseItem {
+                    item_id: ClarificationItemId::from("scope"),
+                    response_text: "Security basics".to_owned(),
+                },
+            ],
+        )
+        .unwrap();
+
+        let EventPayload::PlanClarificationReceived(payload) = &action.payloads[0] else {
+            panic!("expected clarification received payload");
+        };
+        assert_eq!(payload.responses.len(), 2);
+        assert_eq!(
+            payload.response,
+            "Internal engineering team\n\nSecurity basics"
+        );
+    }
+
+    #[test]
+    fn structured_clarification_submit_modes_are_enforced() {
+        let run_id = RunId::from("run-1");
+        let mut plan = task_plan(Some(run_id), TaskPlanLifecycleStatus::Blocked);
+        let mut clarification = structured_clarification();
+        clarification.submit_mode = TaskPlanClarificationSubmitMode::AnyOne;
+        plan.clarification = Some(clarification);
+        let session = session_with_plan(plan);
+
+        let empty = submit_clarification_action_with_responses(
+            &session,
+            "plan-1",
+            7,
+            "clarification-1",
+            String::new(),
+            Vec::new(),
+        )
+        .unwrap_err();
+        assert!(empty
+            .to_string()
+            .contains("at least one clarification response"));
+
+        let action = submit_clarification_action_with_responses(
+            &session,
+            "plan-1",
+            7,
+            "clarification-1",
+            String::new(),
+            vec![PlanClarificationResponseItem {
+                item_id: ClarificationItemId::from("scope"),
+                response_text: "Security basics".to_owned(),
+            }],
+        )
+        .unwrap();
+        assert!(matches!(
+            action.payloads.as_slice(),
+            [
+                EventPayload::PlanClarificationReceived(_),
+                EventPayload::TaskRunStatusChanged(_)
+            ]
+        ));
+    }
+
+    #[test]
+    fn optional_structured_clarification_can_resume_without_response() {
+        let run_id = RunId::from("run-1");
+        let mut plan = task_plan(Some(run_id), TaskPlanLifecycleStatus::Blocked);
+        let mut clarification = structured_clarification();
+        clarification.submit_mode = TaskPlanClarificationSubmitMode::Optional;
+        plan.clarification = Some(clarification);
+        let session = session_with_plan(plan);
+
+        let action = submit_clarification_action_with_responses(
+            &session,
+            "plan-1",
+            7,
+            "clarification-1",
+            String::new(),
+            Vec::new(),
+        )
+        .unwrap();
+
+        let EventPayload::PlanClarificationReceived(payload) = &action.payloads[0] else {
+            panic!("expected clarification received payload");
+        };
+        assert!(payload.response.is_empty());
+        assert!(payload.responses.is_empty());
+    }
+
+    #[test]
+    fn cancel_action_requires_run_plan_and_revision_identity() {
+        let run_id = RunId::from("run-1");
+        let session = session_with_plan(task_plan(
+            Some(run_id.clone()),
+            TaskPlanLifecycleStatus::Approved,
+        ));
+
+        let stale = cancel_task_run_action(&session, "run-1", "plan-1", 6, Some("stop".to_owned()))
+            .unwrap_err();
+        assert!(stale.to_string().contains("expected revision"));
+
+        let action =
+            cancel_task_run_action(&session, "run-1", "plan-1", 7, Some("stop".to_owned()))
+                .unwrap();
+        assert_eq!(action.run_id, run_id);
+        assert!(matches!(
+            action.payloads.as_slice(),
+            [EventPayload::TaskRunCancelled(payload)]
+                if payload.status == TaskRunStatus::Cancelled
+        ));
+    }
+}

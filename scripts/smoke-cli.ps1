@@ -111,19 +111,99 @@ try {
         }
 
         Invoke-Step "Plan lifecycle" {
-            $Output = Invoke-Opend --project $Project plan create "smoke goal"
-            Assert-Contains $Output "goal=smoke goal" "plan create"
-            $SessionId = (($Output -split "`r?`n") | Where-Object { $_ -like "session=*" } | Select-Object -First 1) -replace "^session=", ""
-            if (-not $SessionId) {
-                throw "plan create did not print session id. Output:`n$Output"
+            $SessionId = "smoke-plan-session"
+            $PlanBundle = [ordered]@{
+                schema_version = 1
+                session = [ordered]@{
+                    id = $SessionId
+                    created_at = "2026-01-01T00:00:00Z"
+                    updated_at = "2026-01-01T00:00:00Z"
+                    project_path = $Project
+                    messages = @()
+                    usage = [ordered]@{
+                        prompt_tokens = 0
+                        completion_tokens = 0
+                        total_tokens = 0
+                    }
+                    model_name = "gpt-test"
+                    cost_usd = 0.0
+                    plan = [ordered]@{
+                        id = "smoke-plan"
+                        run_id = "smoke-run"
+                        mode = "plan"
+                        status = "awaiting_approval"
+                        goal = "smoke goal"
+                        steps = @(
+                            [ordered]@{
+                                id = 1
+                                step_id = "step-1"
+                                title = "Smoke step"
+                                status = "pending"
+                                kind = "verify"
+                                risk = "low"
+                                checkpoint_policy = "not_needed"
+                            }
+                        )
+                        approval_required = $true
+                        requires_reapproval = $true
+                        revision = 1
+                        updated_at = "2026-01-01T00:00:00Z"
+                    }
+                    active_run_id = "smoke-run"
+                    runs = @(
+                        [ordered]@{
+                            id = "smoke-run"
+                            session_id = $SessionId
+                            mode = "plan"
+                            status = "awaiting_plan_approval"
+                            source = "runtime"
+                            active_plan_id = "smoke-plan"
+                            created_at = "2026-01-01T00:00:00Z"
+                            updated_at = "2026-01-01T00:00:00Z"
+                        }
+                    )
+                    runtime_state = $null
+                }
+                checkpoints = @()
+                events = @()
             }
+            [System.IO.File]::WriteAllText(
+                $Bundle,
+                ($PlanBundle | ConvertTo-Json -Depth 20),
+                [System.Text.UTF8Encoding]::new($false)
+            )
+            $Output = Invoke-Opend --project $Project import-session --input $Bundle
+            Assert-Contains $Output $SessionId "import-session plan fixture"
             $script:SmokeSessionId = $SessionId
 
             $Output = Invoke-Opend --project $Project plan show --session $SessionId
             Assert-Contains $Output "goal=smoke goal" "plan show"
 
-            $Output = Invoke-Opend --project $Project plan update --session $SessionId --step 1 --status done
-            Assert-Contains $Output "Done: smoke goal" "plan update"
+            $JsonOutput = Invoke-Opend --json --project $Project plan show --session $SessionId
+            $PlanView = $JsonOutput | ConvertFrom-Json
+            $PlanId = $PlanView.plan.id
+            $Revision = [uint64]$PlanView.plan.revision
+            if (-not $PlanId) {
+                throw "plan show --json did not include plan.id. Output:`n$JsonOutput"
+            }
+            if (-not $PlanView.plan.run_id) {
+                throw "plan show --json did not include plan.run_id. Output:`n$JsonOutput"
+            }
+
+            $Output = Invoke-Opend --project $Project plan approve --session $SessionId --plan-id $PlanId --revision $Revision
+            Assert-Contains $Output "goal=smoke goal" "plan approve"
+
+            $JsonOutput = Invoke-Opend --json --project $Project plan show --session $SessionId
+            $ApprovedPlanView = $JsonOutput | ConvertFrom-Json
+            if ($ApprovedPlanView.plan.status -ne "approved") {
+                throw "plan approve did not project Approved status. Output:`n$JsonOutput"
+            }
+            if (-not $ApprovedPlanView.plan.approved_by_user) {
+                throw "plan approve did not mark approved_by_user. Output:`n$JsonOutput"
+            }
+
+            $Output = Invoke-Opend --project $Project plan cancel --session $SessionId --run-id smoke-run --plan-id $PlanId --revision $Revision --reason "smoke complete"
+            Assert-Contains $Output "goal=smoke goal" "plan cancel"
         }
 
         Invoke-Step "Sessions list" {
@@ -147,9 +227,9 @@ try {
             Assert-Contains $Output "checkpoints=" "history"
         }
 
-        Invoke-Step "Logs tolerate empty event log" {
+        Invoke-Step "Logs include task run event log" {
             $Output = Invoke-Opend --project $Project logs --session $script:SmokeSessionId --tail 5
-            Assert-Contains $Output "event log" "logs"
+            Assert-Contains $Output "task_run_cancelled" "logs"
         }
 
         Invoke-Step "Session bundle export/import" {

@@ -1,5 +1,7 @@
 //! Shared application wiring for CLI and desktop entry points.
 
+pub mod plan_actions;
+
 use anyhow::{Context, Result};
 use opend_config::{
     AppConfig, HttpModelTemplate, ModelProviderKind, ProviderCompatibilityConfig, StorageBackend,
@@ -431,6 +433,7 @@ pub fn runtime_config(config: &AppConfig) -> RuntimeConfig {
     let resolved_model = config.model.resolved();
     RuntimeConfig {
         permission_mode: config.permissions.mode,
+        run_mode: config.agent.run_mode,
         max_iterations: config.agent.max_iterations,
         temperature: Some(resolved_model.temperature),
         max_tokens: Some(resolved_model.max_tokens),

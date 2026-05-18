@@ -563,7 +563,13 @@ function isRecoverable(events: RuntimeEvent[], failure?: RuntimeEvent): boolean 
 
 function isFailureEvidence(event: RuntimeEvent | undefined): event is RuntimeEvent {
   if (!event) return false;
-  if (event.type === "error" || event.type === "interrupted" || event.type === "cancelled") {
+  if (
+    event.type === "error" ||
+    event.type === "interrupted" ||
+    event.type === "cancelled" ||
+    event.type === "task_run_failed" ||
+    event.type === "task_run_cancelled"
+  ) {
     return true;
   }
   if (event.type !== "run_activity") return false;
@@ -597,7 +603,7 @@ function terminalSucceeded(event: RuntimeEvent | undefined): boolean {
   if (!event) {
     return false;
   }
-  if (event.type === "done") {
+  if (event.type === "done" || event.type === "task_run_completed") {
     return true;
   }
   if (event.type !== "run_activity") {

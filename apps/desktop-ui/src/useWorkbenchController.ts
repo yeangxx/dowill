@@ -29,6 +29,7 @@ import {
 } from "./runtimeEventV2";
 import {
   buildRuntimeProjection,
+  isTerminalRuntimeEvent as isDomainTerminalRuntimeEvent,
   selectPendingPermission,
   selectPermissionReview,
   selectRuntimeProjectionView,
@@ -53,11 +54,16 @@ import type {
   ProviderSettingsSnapshot,
   ModelSettingsScope,
   LocaleMode,
+  PlanActionRef,
+  PlanCardView,
+  PlanClarificationResponseItem,
   PermissionMode,
+  RunMode,
   RuntimeEvent,
   SessionMessage,
   SessionSnapshot,
   SessionSummary,
+  TaskPlan,
   ThemeMode,
 } from "./types";
 import { isConversationMessage } from "./components/chat/ChatMessage";
@@ -272,20 +278,512 @@ function mergeSessionsByProject(
 
 function sessionRunStatus(workspace: ReturnType<typeof emptyWorkspace>): AgentRunStatus {
   const projection = buildRuntimeProjection(workspace.timeline);
-  if (selectPendingPermission(projection)) {
+  const terminated = hasTerminalRunEvent(workspace.timeline, workspace.activeRunId);
+  const pendingPermission = terminated ? undefined : selectPendingPermission(projection);
+  if (pendingPermission) {
     return "blocked";
-  }
-  if (workspace.runActive) {
-    return "running";
   }
   const view = selectRuntimeProjectionView(projection, {
     messages: workspace.messages,
     plan: workspace.plan,
+    pendingPermission,
   }).agentRunView;
+  if (terminated) {
+    return view.status;
+  }
+  if (workspace.runActive) {
+    return "running";
+  }
   return view.status;
 }
 
-function visibleConversationMessages(
+function selectPlanCardViews(
+  events: RuntimeEvent[],
+  snapshotPlan: TaskPlan | undefined,
+  fallbackSessionId: string | undefined,
+): PlanCardView[] {
+  const cards = new Map<string, PlanCardView & { order: number }>();
+  const stepOverlays = new Map<
+    string,
+    Pick<PlanCardView["steps"][number], "status" | "evidence">
+  >();
+  const runStarts = new Map<
+    string,
+    { startedAt?: string; turnOrdinal: number; input?: string }
+  >();
+  let order = 0;
+  let runStartOrdinal = 0;
+
+  for (const event of events) {
+    if (event.type !== "run_started") continue;
+    const payload = event.payload as Record<string, unknown>;
+    const runId = event.run_id ?? stringValue(payload.run_id);
+    if (!runId || runStarts.has(runId)) continue;
+    runStarts.set(runId, {
+      startedAt: event.timestamp,
+      turnOrdinal: runStartOrdinal++,
+      input: stringValue(payload.input),
+    });
+  }
+
+  function upsertPlan(plan: TaskPlan, event?: RuntimeEvent) {
+    const sessionId = plan.session_id ?? event?.session_id ?? fallbackSessionId;
+    const runId = plan.run_id;
+    const planId = plan.id;
+    const revision = plan.revision;
+    const key = runId ?? planId ?? `legacy-plan-${order}`;
+    const previous = cards.get(key);
+    const runStart = runId ? runStarts.get(runId) : undefined;
+    const createdAt = previous?.createdAt ?? event?.timestamp ?? plan.updated_at;
+    const updatedAt = plan.updated_at ?? event?.timestamp ?? previous?.updatedAt;
+    const clarification = plan.clarification ?? previous?.clarification;
+    const preserveTerminalProjection =
+      previous &&
+      planCardStatusIsTerminal(previous.status) &&
+      !timestampIsAfter(updatedAt, previous.updatedAt);
+    const baseSteps = preserveTerminalProjection
+      ? previous.steps
+      : plan.steps?.length
+        ? plan.steps
+        : previous?.steps ?? [];
+    const hasLiveStepOverlay = hasStepOverlay(planId, revision, baseSteps);
+    const steps = mergeStepOverlays(
+      planId,
+      revision,
+      baseSteps,
+    );
+    const status = projectPlanStatusFromSteps(
+      steps,
+      preserveTerminalProjection ? previous.status : plan.status ?? previous?.status,
+      hasLiveStepOverlay,
+    );
+    cards.set(key, {
+      key,
+      order: previous?.order ?? order++,
+      sessionId,
+      runId,
+      planId,
+      revision,
+      createdAt,
+      runStartedAt: previous?.runStartedAt ?? runStart?.startedAt,
+      turnOrdinal: previous?.turnOrdinal ?? runStart?.turnOrdinal,
+      goal: plan.goal || previous?.goal || "",
+      summary: plan.summary ?? previous?.summary,
+      status,
+      approvalRequired: Boolean(plan.approval_required ?? previous?.approvalRequired),
+      clarification,
+      steps,
+      updatedAt,
+      actionable: false,
+      actionRef: stablePlanActionRef({
+        sessionId,
+        runId,
+        planId,
+        revision,
+        clarificationId: clarification?.id,
+      }),
+      staleReason: undefined,
+    });
+  }
+
+  function mergeStepOverlays(
+    planId: string | undefined,
+    revision: number | undefined,
+    steps: PlanCardView["steps"],
+  ) {
+    return steps.map((step) => {
+      const stepId = step.step_id ?? `step-${step.id}`;
+      const overlay =
+        planId && revision != null
+          ? stepOverlays.get(planStepOverlayKey(planId, revision, stepId))
+          : undefined;
+      return overlay
+        ? {
+            ...step,
+            status: overlay.status,
+            evidence: overlay.evidence ?? step.evidence,
+          }
+        : step;
+    });
+  }
+
+  function hasStepOverlay(
+    planId: string | undefined,
+    revision: number | undefined,
+    steps: PlanCardView["steps"],
+  ) {
+    return Boolean(
+      planId &&
+        revision != null &&
+        steps.some((step) =>
+          stepOverlays.has(
+            planStepOverlayKey(planId, revision, step.step_id ?? `step-${step.id}`),
+          ),
+        ),
+    );
+  }
+
+  function updatePlanIdentity(
+    event: RuntimeEvent,
+    input: {
+      runId?: string;
+      planId?: string;
+      revision?: number;
+      status?: PlanCardView["status"];
+      approvalRequired?: boolean;
+      clarification?: PlanCardView["clarification"];
+    },
+  ) {
+    const key = input.runId ?? input.planId;
+    if (!key) return;
+    const previous = cards.get(key);
+    if (!previous) return;
+    const clarification = input.clarification ?? previous.clarification;
+    const runId = previous.runId ?? input.runId;
+    const runStart = runId ? runStarts.get(runId) : undefined;
+    cards.set(key, {
+      ...previous,
+      sessionId: previous.sessionId ?? event.session_id ?? fallbackSessionId,
+      runId,
+      planId: previous.planId ?? input.planId,
+      revision: previous.revision ?? input.revision,
+      runStartedAt: previous.runStartedAt ?? runStart?.startedAt,
+      turnOrdinal: previous.turnOrdinal ?? runStart?.turnOrdinal,
+      status: input.status ?? previous.status,
+      approvalRequired: input.approvalRequired ?? previous.approvalRequired,
+      clarification,
+      updatedAt: event.timestamp ?? previous.updatedAt,
+      actionRef: stablePlanActionRef({
+        sessionId: previous.sessionId ?? event.session_id ?? fallbackSessionId,
+        runId: previous.runId ?? input.runId,
+        planId: previous.planId ?? input.planId,
+        revision: previous.revision ?? input.revision,
+        clarificationId: clarification?.id,
+      }),
+    });
+  }
+
+  function applyPlanStepEvent(event: RuntimeEvent) {
+    const payload = event.payload as Record<string, unknown>;
+    const planId = stringValue(payload.plan_id);
+    const revision = numberValue(payload.plan_revision);
+    const stepId = stringValue(payload.step_id);
+    const status = planStepStatusValue(payload.status);
+    if (!planId || revision == null || !stepId || !status) return;
+    const overlay = {
+      status,
+      evidence: stringArrayValue(payload.evidence),
+    };
+    stepOverlays.set(planStepOverlayKey(planId, revision, stepId), overlay);
+    for (const [key, previous] of cards) {
+      if (previous.planId !== planId || previous.revision !== revision) continue;
+      const steps = previous.steps.map((step) => {
+        const currentStepId = step.step_id ?? `step-${step.id}`;
+        return currentStepId === stepId
+          ? {
+              ...step,
+              status,
+              evidence: overlay.evidence ?? step.evidence,
+            }
+          : step;
+      });
+      cards.set(key, {
+        ...previous,
+        steps,
+        status: projectPlanStatusFromSteps(steps, previous.status, true),
+        approvalRequired: false,
+        updatedAt: event.timestamp ?? previous.updatedAt,
+      });
+    }
+  }
+
+  function convergeRunPlanSteps(
+    runId: string | undefined,
+    status: Extract<PlanCardView["status"], "done" | "failed" | "cancelled">,
+    event: RuntimeEvent,
+  ) {
+    if (!runId) return;
+    for (const [key, previous] of cards) {
+      if (previous.runId !== runId) continue;
+      const steps = previous.steps.map((step) => {
+        if (!["pending", "running"].includes(step.status)) return step;
+        const nextStatus =
+          status === "done"
+            ? "done"
+            : status === "failed" && step.status === "running"
+              ? "failed"
+              : status === "cancelled" && step.status === "running"
+                ? "cancelled"
+                : "skipped";
+        return {
+          ...step,
+          status: nextStatus as PlanCardView["steps"][number]["status"],
+          evidence: step.evidence?.length
+            ? step.evidence
+            : [
+                status === "done"
+                  ? "task_run_completed"
+                  : status === "failed"
+                    ? "task_run_failed"
+                    : "task_run_cancelled",
+              ],
+        };
+      });
+      cards.set(key, {
+        ...previous,
+        steps,
+        status,
+        approvalRequired: false,
+        updatedAt: event.timestamp ?? previous.updatedAt,
+      });
+    }
+  }
+
+  for (const event of events) {
+    const plan = planFromRuntimeEvent(event);
+    if (plan) {
+      upsertPlan(plan, event);
+      continue;
+    }
+    const payload = event.payload as Record<string, unknown>;
+    if (
+      event.type === "plan_step_started" ||
+      event.type === "plan_step_completed" ||
+      event.type === "plan_step_failed"
+    ) {
+      applyPlanStepEvent(event);
+    } else if (event.type === "plan_approval_requested") {
+      updatePlanIdentity(event, {
+        runId: stringValue(payload.run_id),
+        planId: stringValue(payload.plan_id),
+        revision: numberValue(payload.plan_revision),
+        status: "awaiting_approval",
+        approvalRequired: true,
+      });
+    } else if (event.type === "plan_clarification_requested") {
+      updatePlanIdentity(event, {
+        runId: stringValue(payload.run_id),
+        planId: stringValue(payload.plan_id),
+        revision: numberValue(payload.plan_revision),
+        status: "blocked",
+        approvalRequired: false,
+        clarification: objectValue(payload.clarification) as PlanCardView["clarification"],
+      });
+    } else if (event.type === "plan_approved" || event.type === "plan_rejected") {
+      const approval = objectValue(payload.approval);
+      updatePlanIdentity(event, {
+        runId: stringValue(approval?.run_id),
+        planId: stringValue(approval?.plan_id),
+        revision: numberValue(approval?.plan_revision),
+        status: event.type === "plan_approved" ? "approved" : "rejected",
+        approvalRequired: false,
+      });
+    } else if (
+      event.type === "task_run_completed" ||
+      event.type === "task_run_failed" ||
+      event.type === "task_run_cancelled"
+    ) {
+      const status =
+        event.type === "task_run_completed"
+          ? "done"
+          : event.type === "task_run_cancelled"
+            ? "cancelled"
+            : "failed";
+      updatePlanIdentity(event, {
+        runId: stringValue(payload.run_id),
+        status,
+        approvalRequired: false,
+      });
+      convergeRunPlanSteps(stringValue(payload.run_id), status, event);
+    } else if (event.type === "cancelled") {
+      const runId = runtimeEventRunId(event);
+      updatePlanIdentity(event, {
+        runId,
+        status: "cancelled",
+        approvalRequired: false,
+      });
+      convergeRunPlanSteps(runId, "cancelled", event);
+    }
+  }
+
+  if (snapshotPlan) {
+    upsertPlan(snapshotPlan);
+  }
+
+  const ordered = [...cards.values()].sort(comparePlanCards);
+  const latestActionableKey = [...ordered]
+    .reverse()
+    .find(
+      (card) =>
+        !planCardStatusIsTerminal(card.status) &&
+        (card.status === "awaiting_approval" || card.clarification),
+    )
+    ?.key;
+  return ordered.map(({ order: _order, ...card }) => {
+    const missingIdentity =
+      !card.sessionId || !card.runId || !card.planId || card.revision == null;
+    const superseded =
+      Boolean(latestActionableKey) &&
+      card.key !== latestActionableKey &&
+      !planCardStatusIsTerminal(card.status) &&
+      (card.status === "awaiting_approval" || Boolean(card.clarification));
+    const staleReason = missingIdentity
+      ? t("planIdentityIncomplete")
+      : superseded
+        ? t("planSuperseded")
+        : card.staleReason;
+    const actionRef = missingIdentity ? undefined : card.actionRef;
+    return {
+      ...card,
+      staleReason,
+      actionRef,
+      actionable:
+        !missingIdentity &&
+        !superseded &&
+        Boolean(latestActionableKey) &&
+        card.key === latestActionableKey,
+    };
+  });
+}
+
+function stablePlanActionRef(input: {
+  sessionId?: string;
+  runId?: string;
+  planId?: string;
+  revision?: number;
+  clarificationId?: string;
+}): PlanActionRef | undefined {
+  if (!input.sessionId || !input.runId || !input.planId || input.revision == null) {
+    return undefined;
+  }
+  return {
+    sessionId: input.sessionId,
+    runId: input.runId,
+    planId: input.planId,
+    revision: input.revision,
+    clarificationId: input.clarificationId,
+  };
+}
+
+function planFromRuntimeEvent(event: RuntimeEvent): TaskPlan | undefined {
+  if (event.type !== "task_plan_created" && event.type !== "task_plan_updated") {
+    return undefined;
+  }
+  const plan = objectValue((event.payload as Record<string, unknown>).plan) as
+    | TaskPlan
+    | undefined;
+  if (!plan) return undefined;
+  return {
+    ...plan,
+    session_id: plan.session_id ?? event.session_id,
+    updated_at: plan.updated_at ?? event.timestamp,
+    steps: Array.isArray(plan.steps) ? plan.steps : [],
+  };
+}
+
+function planStepOverlayKey(planId: string, revision: number, stepId: string) {
+  return `${planId}:${revision}:${stepId}`;
+}
+
+function planStepStatusValue(
+  value: unknown,
+): PlanCardView["steps"][number]["status"] | undefined {
+  return value === "pending" ||
+    value === "running" ||
+    value === "done" ||
+    value === "blocked" ||
+    value === "skipped" ||
+    value === "superseded" ||
+    value === "cancelled" ||
+    value === "failed"
+    ? value
+    : undefined;
+}
+
+function stringArrayValue(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const strings = value.filter((item): item is string => typeof item === "string");
+  return strings.length > 0 ? strings : undefined;
+}
+
+function projectPlanStatusFromSteps(
+  steps: PlanCardView["steps"],
+  fallback: PlanCardView["status"],
+  useStepProjection = false,
+): PlanCardView["status"] {
+  if (!useStepProjection) return fallback;
+  if (steps.some((step) => step.status === "failed")) return "failed";
+  if (steps.some((step) => step.status === "cancelled")) return "cancelled";
+  if (steps.some((step) => step.status === "blocked")) return "blocked";
+  if (steps.some((step) => step.status === "superseded")) return "superseded";
+  if (steps.some((step) => step.status === "running")) return "running";
+  if (
+    steps.length > 0 &&
+    steps.every((step) => step.status === "done" || step.status === "skipped")
+  ) {
+    return "done";
+  }
+  if (steps.some((step) => step.status === "done") && fallback !== "done") return "running";
+  return fallback;
+}
+
+function planCardStatusIsTerminal(status: PlanCardView["status"] | undefined) {
+  return (
+    status === "done" ||
+    status === "failed" ||
+    status === "cancelled" ||
+    status === "rejected" ||
+    status === "superseded"
+  );
+}
+
+function timestampIsAfter(candidate: string | undefined, reference: string | undefined) {
+  const candidateTime = timestampMs(candidate);
+  const referenceTime = timestampMs(reference);
+  if (candidateTime === undefined || referenceTime === undefined) return true;
+  return candidateTime > referenceTime;
+}
+
+function timestampMs(value: string | undefined) {
+  if (!value) return undefined;
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) ? parsed : undefined;
+}
+
+function comparePlanCards(
+  left: PlanCardView & { order: number },
+  right: PlanCardView & { order: number },
+) {
+  if (
+    left.turnOrdinal !== undefined &&
+    right.turnOrdinal !== undefined &&
+    left.turnOrdinal !== right.turnOrdinal
+  ) {
+    return left.turnOrdinal - right.turnOrdinal;
+  }
+  const leftTime = Date.parse(left.createdAt ?? left.runStartedAt ?? left.updatedAt ?? "");
+  const rightTime = Date.parse(right.createdAt ?? right.runStartedAt ?? right.updatedAt ?? "");
+  if (Number.isFinite(leftTime) && Number.isFinite(rightTime) && leftTime !== rightTime) {
+    return leftTime - rightTime;
+  }
+  return left.order - right.order;
+}
+
+function objectValue(value: unknown): Record<string, unknown> | undefined {
+  return typeof value === "object" && value !== null
+    ? (value as Record<string, unknown>)
+    : undefined;
+}
+
+function stringValue(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim() ? value : undefined;
+}
+
+function numberValue(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
+
+export function visibleConversationMessages(
   messages: SessionMessage[],
   submittedMessage: SessionMessage | undefined,
   timeline: RuntimeEvent[],
@@ -297,6 +795,7 @@ function visibleConversationMessages(
     !conversation.some(
       (message) =>
         message.role === "user" &&
+        message.timestamp === submittedMessage.timestamp &&
         message.content.trim() === submittedMessage.content.trim(),
     )
   ) {
@@ -305,9 +804,11 @@ function visibleConversationMessages(
   const fallback = runInProgress ? userMessageFromRunTimeline(timeline) : undefined;
   if (
     fallback &&
+    !fallbackMatchesCurrentUserEcho(fallback, submittedMessage, conversation.at(-1)) &&
     !conversation.some(
       (message) =>
         message.role === "user" &&
+        message.timestamp === fallback.timestamp &&
         message.content.trim() === fallback.content.trim(),
     ) &&
     messageIsNotOlderThan(fallback, conversation.at(-1))
@@ -318,6 +819,36 @@ function visibleConversationMessages(
     return conversation;
   }
   return fallback ? [fallback] : conversation;
+}
+
+function fallbackMatchesCurrentUserEcho(
+  fallback: SessionMessage,
+  submittedMessage: SessionMessage | undefined,
+  lastMessage: SessionMessage | undefined,
+) {
+  if (submittedMessage && messagesHaveSameRoleAndContent(fallback, submittedMessage)) {
+    return true;
+  }
+  return (
+    !!lastMessage &&
+    lastMessage.role === "user" &&
+    messagesHaveSameRoleAndContent(fallback, lastMessage) &&
+    messagesAreSameInFlightEcho(fallback, lastMessage)
+  );
+}
+
+function messagesHaveSameRoleAndContent(left: SessionMessage, right: SessionMessage) {
+  return left.role === right.role && left.content.trim() === right.content.trim();
+}
+
+function messagesAreSameInFlightEcho(fallback: SessionMessage, message: SessionMessage) {
+  if (message.timestamp.startsWith("local-submitted-message-")) {
+    return true;
+  }
+  const fallbackTime = messageTimestampMs(fallback.timestamp);
+  const messageTime = messageTimestampMs(message.timestamp);
+  if (fallbackTime === undefined || messageTime === undefined) return false;
+  return Math.abs(fallbackTime - messageTime) <= 5_000;
 }
 
 function userMessageFromRunTimeline(
@@ -384,7 +915,9 @@ function isBackendRuntimeEvent(event: RuntimeEvent) {
     event.type === "done" ||
     event.type === "error" ||
     event.type === "interrupted" ||
-    event.type === "cancelled"
+    event.type === "cancelled" ||
+    isTaskRunTerminalEvent(event) ||
+    isBlockedFinalResponseRunActivity(event)
   ) {
     return true;
   }
@@ -400,7 +933,7 @@ function isBackendRuntimeEventForActiveRun(
 ) {
   if (!isBackendRuntimeEvent(event)) return false;
   const activeRunId = app.active_run_id?.trim();
-  if (!activeRunId) return !isTerminalRuntimeEvent(event);
+  if (!activeRunId) return !isTerminalRunLifecycleEvent(event);
   return runtimeEventRunId(event) === activeRunId;
 }
 
@@ -412,7 +945,93 @@ function runtimeEventRunId(event: RuntimeEvent) {
 }
 
 function isTerminalRuntimeEvent(event: RuntimeEvent) {
-  return ["done", "error", "interrupted", "cancelled"].includes(event.type);
+  return isDomainTerminalRuntimeEvent(event);
+}
+
+function isTaskRunTerminalEvent(event: RuntimeEvent) {
+  return (
+    event.type === "task_run_completed" ||
+    event.type === "task_run_failed" ||
+    event.type === "task_run_cancelled"
+  );
+}
+
+function isTerminalRunLifecycleEvent(event: RuntimeEvent) {
+  if (isTerminalRuntimeEvent(event) || isTaskRunTerminalEvent(event)) {
+    return true;
+  }
+  if (event.type !== "run_activity") return false;
+  const payload = event.payload as {
+    kind?: string;
+    status?: string;
+  };
+  return (
+    (payload.kind === "final_response" || payload.kind === "error") &&
+    (payload.status === "succeeded" ||
+      payload.status === "failed" ||
+      payload.status === "blocked" ||
+      payload.status === "cancelled")
+  );
+}
+
+function terminalEventPreservesStreamingText(event: RuntimeEvent) {
+  return (
+    event.type === "cancelled" ||
+    event.type === "task_run_cancelled" ||
+    event.type === "interrupted" ||
+    event.type === "error" ||
+    event.type === "task_run_failed"
+  );
+}
+
+function hasTerminalRunEvent(events: RuntimeEvent[], runId: string | undefined) {
+  const targetRunId = runId?.trim();
+  if (targetRunId) {
+    let inTargetRun = false;
+    for (const event of events) {
+      const eventRunId = runtimeEventRunId(event);
+      if (eventStartsRunBoundary(event) && eventRunId && eventRunId !== targetRunId) {
+        inTargetRun = false;
+      }
+      if (eventRunId === targetRunId) {
+        inTargetRun = true;
+      }
+      if (
+        inTargetRun &&
+        isTerminalRunLifecycleEvent(event) &&
+        (!eventRunId || eventRunId === targetRunId)
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+  let boundaryIndex = -1;
+  for (let index = 0; index < events.length; index += 1) {
+    if (eventStartsRunBoundary(events[index])) {
+      boundaryIndex = index;
+    }
+  }
+  return events
+    .slice(boundaryIndex + 1)
+    .some((event) => isTerminalRunLifecycleEvent(event));
+}
+
+function eventStartsRunBoundary(event: RuntimeEvent) {
+  return (
+    event.type === "run_started" ||
+    (event.type === "agent_status" &&
+      (event.payload as { phase?: string }).phase === "submitted")
+  );
+}
+
+function isBlockedFinalResponseRunActivity(event: RuntimeEvent) {
+  if (event.type !== "run_activity") return false;
+  const payload = event.payload as {
+    kind?: string;
+    status?: string;
+  };
+  return payload.kind === "final_response" && payload.status === "blocked";
 }
 
 function isLocalSubmittedOnlyStatus(event: RuntimeEvent) {
@@ -554,6 +1173,7 @@ export function useWorkbenchController({
   );
   const [fileDraft, setFileDraft] = useState("");
   const [modelDraft, setModelDraft] = useState("");
+  const [runModeDraft, setRunModeDraft] = useState<RunMode>("auto");
   const [permissionDraft, setPermissionDraft] = useState<PermissionMode>("ask");
   const [authorizationDraft, setAuthorizationDraft] =
     useState<AuthorizationLevel>("auto");
@@ -621,22 +1241,33 @@ export function useWorkbenchController({
   const composerValue = currentWorkspace.composerDraft;
   const pendingAttachments = currentWorkspace.pendingAttachments;
   const streamingText = currentWorkspace.streamingText;
+  const workspaceRunTerminated = hasTerminalRunEvent(
+    currentWorkspace.timeline,
+    currentWorkspace.activeRunId ?? state.app?.active_run_id,
+  );
   const backendRunInCurrentSession = state.app
     ? appRunMatchesSession(
         state.app,
         selectedSessionId ?? state.app.current_session_id,
+      ) &&
+      !hasTerminalRunEvent(
+        currentWorkspace.timeline,
+        state.app.active_run_id ?? currentWorkspace.activeRunId,
       )
     : false;
+  const workspaceRunActive = currentWorkspace.runActive && !workspaceRunTerminated;
+  const pendingPermissionActive =
+    !workspaceRunTerminated && Boolean(currentWorkspace.pendingPermission);
   const sessionHasActiveRun =
     backendRunInCurrentSession ||
-    currentWorkspace.runActive ||
-    Boolean(currentWorkspace.pendingPermission);
+    workspaceRunActive ||
+    pendingPermissionActive;
   const interactionBusy =
     state.busy || submittingMessage || sessionHasActiveRun;
   const currentRunInProgress =
     backendRunInCurrentSession ||
-    currentWorkspace.runActive ||
-    Boolean(currentWorkspace.pendingPermission);
+    workspaceRunActive ||
+    pendingPermissionActive;
   const runtimeProjection = useMemo(
     () => buildRuntimeProjection(currentWorkspace.timeline),
     [currentWorkspace.timeline],
@@ -647,7 +1278,9 @@ export function useWorkbenchController({
         messages: currentWorkspace.messages,
         plan: currentWorkspace.plan,
         authorizationLevel: state.app?.authorization_level ?? authorizationDraft,
-        pendingPermission: currentWorkspace.pendingPermission,
+        pendingPermission: workspaceRunTerminated
+          ? undefined
+          : currentWorkspace.pendingPermission,
         liveRuns: currentWorkspace.liveRuns,
         activeRunId: currentWorkspace.activeRunId,
         runActive: currentRunInProgress,
@@ -657,6 +1290,7 @@ export function useWorkbenchController({
       currentWorkspace.messages,
       currentWorkspace.plan,
       currentWorkspace.pendingPermission,
+      workspaceRunTerminated,
       currentWorkspace.liveRuns,
       currentWorkspace.activeRunId,
       currentRunInProgress,
@@ -710,6 +1344,23 @@ export function useWorkbenchController({
     ? emptyRuntimeProjectionView.agentRunView
     : runtimeProjectionView.agentRunView;
   const visiblePlan = draftTask ? undefined : currentWorkspace.plan;
+  const visiblePlanCards = useMemo(
+    () =>
+      draftTask
+        ? []
+        : selectPlanCardViews(
+            currentWorkspace.timeline,
+            currentWorkspace.plan,
+            selectedSessionId ?? state.app?.current_session_id,
+          ),
+    [
+      draftTask,
+      currentWorkspace.timeline,
+      currentWorkspace.plan,
+      selectedSessionId,
+      state.app?.current_session_id,
+    ],
+  );
   const visibleTimelineItems = draftTask
     ? []
     : runtimeProjectionView.debugTimeline;
@@ -887,6 +1538,7 @@ export function useWorkbenchController({
     const app = await withTimeout(api.getAppState(sessionId), BOOTSTRAP_TIMEOUT_MS);
     dispatch({ type: "set_app", app });
     syncActiveRunFromApp(sessionId, app);
+    setRunModeDraft(app.run_mode ?? "auto");
     setPermissionDraft(app.permission_mode);
     setAuthorizationDraft(app.authorization_level);
     setModelDraft(app.model);
@@ -985,6 +1637,7 @@ export function useWorkbenchController({
         dispatch({ type: "set_app", app });
         selectProject(app.project_path);
         setModelDraft(app.model);
+        setRunModeDraft(app.run_mode ?? "auto");
         setPermissionDraft(app.permission_mode);
         setAuthorizationDraft(app.authorization_level);
         dispatch({ type: "set_busy", busy: false });
@@ -1121,11 +1774,14 @@ export function useWorkbenchController({
       return;
     }
     const targetSessionId = eventSessionId || currentSessionId;
+    const blockedPlanApproval = isBlockedFinalResponseRunActivity(event);
+    const terminalRunEvent = isTerminalRunLifecycleEvent(event);
     if (
       targetSessionId &&
       (event.type === "agent_status" ||
         event.type === "run_started" ||
-        ["error", "interrupted", "cancelled", "done"].includes(event.type))
+        terminalRunEvent ||
+        blockedPlanApproval)
     ) {
       clearRunConfirmationTimer(targetSessionId);
     }
@@ -1149,6 +1805,21 @@ export function useWorkbenchController({
       type: "runtime_event",
       event: eventSessionId ? event : { ...event, session_id: targetSessionId },
     });
+    if (blockedPlanApproval || terminalRunEvent) {
+      const app = stateRef.current.app;
+      if (app && appRunMatchesSession(app, targetSessionId)) {
+        dispatch({
+          type: "set_app",
+          app: {
+            ...app,
+            active_run: false,
+            active_run_session_id: undefined,
+            active_run_id: undefined,
+            active_run_phase: undefined,
+          },
+        });
+      }
+    }
     if (event.type === "run_started") {
       stoppingSessionsRef.current.delete(targetSessionId ?? STOP_CURRENT_SESSION_KEY);
       setSubmittingMessage(false);
@@ -1165,12 +1836,12 @@ export function useWorkbenchController({
         emptyWorkspace();
       await refreshFiles(workspace.currentDirectory, targetSessionId);
     }
-    if (["error", "interrupted", "cancelled", "done"].includes(event.type)) {
-    dispatch({
-      type: "clear_transient_run_state",
-      sessionId: targetSessionId,
-      preserveStreamingText: ["cancelled", "interrupted", "error"].includes(event.type),
-    });
+    if (terminalRunEvent || blockedPlanApproval) {
+      dispatch({
+        type: "clear_transient_run_state",
+        sessionId: targetSessionId,
+        preserveStreamingText: terminalEventPreservesStreamingText(event),
+      });
       if (["error", "interrupted"].includes(event.type)) {
         await explainErrorFromEvent(event);
       }
@@ -1222,6 +1893,17 @@ export function useWorkbenchController({
       lower.includes("active run") ||
       lower.includes("already has an active") ||
       lower.includes("already in progress")
+    );
+  }
+
+  function isStalePlanError(error: unknown) {
+    const message = error instanceof Error ? error.message : String(error);
+    const lower = message.toLowerCase();
+    return (
+      lower.includes("stale task plan") ||
+      lower.includes("plan_id is required") ||
+      lower.includes("revision is required") ||
+      lower.includes("missing a stable plan")
     );
   }
 
@@ -1362,6 +2044,7 @@ export function useWorkbenchController({
     const app = await api.getAppState(sessionId);
     dispatch({ type: "set_app", app });
     if (!sessionId || sessionId === selectedSessionId) {
+      setRunModeDraft(app.run_mode ?? "auto");
       setPermissionDraft(app.permission_mode);
       setAuthorizationDraft(app.authorization_level);
       setModelDraft(app.model);
@@ -1539,6 +2222,7 @@ export function useWorkbenchController({
         true,
       );
       setModelDraft(app.model);
+      setRunModeDraft(app.run_mode ?? "auto");
       setPermissionDraft(app.permission_mode);
       setAuthorizationDraft(app.authorization_level);
       setDraftTask(false);
@@ -1690,11 +2374,28 @@ export function useWorkbenchController({
     await savePermissionMode(permissionDraft);
   }
 
+  async function saveRunMode(mode: RunMode) {
+    setRunModeDraft(mode);
+    await runAction(async () => {
+      const app = await api.updateSettings(
+        undefined,
+        undefined,
+        selectedSessionId,
+        mode,
+      );
+      dispatch({ type: "set_app", app });
+      setRunModeDraft(app.run_mode ?? "auto");
+      setPermissionDraft(app.permission_mode);
+      setAuthorizationDraft(app.authorization_level);
+    });
+  }
+
   async function savePermissionMode(mode: PermissionMode) {
     setPermissionDraft(mode);
     await runAction(async () => {
       const app = await api.updateSettings(mode, undefined, selectedSessionId);
       dispatch({ type: "set_app", app });
+      setRunModeDraft(app.run_mode ?? "auto");
       setPermissionDraft(app.permission_mode);
       setAuthorizationDraft(app.authorization_level);
     });
@@ -1733,6 +2434,7 @@ export function useWorkbenchController({
     await runAction(async () => {
       const app = await api.updateSettings(undefined, level, sessionId);
       dispatch({ type: "set_app", app });
+      setRunModeDraft(app.run_mode ?? "auto");
       setPermissionDraft(app.permission_mode);
       setAuthorizationDraft(app.authorization_level);
       if (level === "full" && pendingRequestIds.length > 0) {
@@ -2152,6 +2854,7 @@ export function useWorkbenchController({
         true,
       );
       setModelDraft(app.model);
+      setRunModeDraft(app.run_mode ?? "auto");
       setPermissionDraft(app.permission_mode);
       setAuthorizationDraft(app.authorization_level);
       void hydrateWorkbenchModelProviders(targetSessionId).catch(() => {});
@@ -2276,6 +2979,7 @@ export function useWorkbenchController({
         true,
       );
       setModelDraft(app.model);
+      setRunModeDraft(app.run_mode ?? "auto");
       setPermissionDraft(app.permission_mode);
       setAuthorizationDraft(app.authorization_level);
       void hydrateWorkbenchModelProviders(targetSessionId).catch(() => {});
@@ -2332,6 +3036,11 @@ export function useWorkbenchController({
       activeRunId: workspace.activeRunId,
       runActive: workspace.runActive,
     }).agentRunView;
+    const currentRunId =
+      app?.active_run_id ??
+      workspace.activeRunId ??
+      (currentRunView.last_event ? runtimeEventRunId(currentRunView.last_event) : undefined) ??
+      workspace.plan?.run_id;
     const shouldMarkCancelled =
       Boolean(app?.active_run) ||
       ["running", "planning", "blocked"].includes(currentRunView.status);
@@ -2363,9 +3072,13 @@ export function useWorkbenchController({
         type: "runtime_event",
         event: {
           type: "cancelled",
+          ...(currentRunId ? { run_id: currentRunId } : {}),
           timestamp: new Date().toISOString(),
           ...(currentSessionId ? { session_id: currentSessionId } : {}),
-          payload: { message: t("runtimeCancelled") },
+          payload: {
+            message: t("runtimeCancelled"),
+            ...(currentRunId ? { run_id: currentRunId } : {}),
+          },
         },
       });
     }
@@ -2406,13 +3119,136 @@ export function useWorkbenchController({
     }
   }
 
-  async function createPlan(goal: string) {
-    const trimmed = goal.trim();
-    if (!trimmed) return;
-    await runAction(async () => {
-      await api.createTaskPlan(trimmed, selectedSessionId);
-      await refreshSnapshot(selectedSessionId);
-    });
+  async function approvePlan(planRef?: PlanActionRef) {
+    const sessionId = planRef?.sessionId;
+    if (!sessionId || !planRef?.planId || planRef.revision == null || !planRef.runId) {
+      const targetSessionId = sessionId ?? selectedSessionId;
+      dispatch({
+        type: "set_error",
+        sessionId: targetSessionId,
+        error: new Error("Plan is missing a stable run id, plan id, or revision. Refreshing session state."),
+      });
+      if (targetSessionId) {
+        await refreshSnapshot(targetSessionId, { reportError: true });
+        await refreshRuntimeState(targetSessionId);
+      }
+      return;
+    }
+    if (submittingMessage || sessionHasActiveRun) return;
+    dispatch({ type: "set_busy", busy: true });
+    dispatch({ type: "clear_error" });
+    setSubmittingMessage(true);
+    scheduleRunConfirmationReconcile(sessionId);
+    try {
+      const result = await api.submitTaskRunAction(sessionId, planRef.runId, {
+        type: "approve_plan",
+        plan_id: planRef.planId,
+        revision: planRef.revision,
+      });
+      const approved = result.plan;
+      const approvedSessionId = result.session_id ?? approved?.session_id ?? sessionId;
+      chatStickToBottomRef.current = true;
+      dispatch({ type: "clear_error" });
+      const approvedPlanId = approved?.id ?? planRef.planId;
+      const approvedRevision = approved?.revision ?? planRef.revision;
+      if (!approvedPlanId || approvedRevision == null) {
+        throw new Error("Approved plan is missing a stable plan id or revision.");
+      }
+      const app = await api.getAppState(approvedSessionId);
+      dispatch({ type: "set_app", app });
+      setRunModeDraft(app.run_mode ?? "auto");
+      setPermissionDraft(app.permission_mode);
+      setAuthorizationDraft(app.authorization_level);
+      void refreshSnapshot(approvedSessionId).catch(() => {});
+      void hydrateWorkbenchModelProviders(approvedSessionId).catch(() => {});
+      void hydrateRuntimeSurface(approvedSessionId).catch(() => {});
+    } catch (error) {
+      clearRunConfirmationTimer(sessionId);
+      if (isActiveRunError(error)) {
+        await refreshSnapshot(sessionId, { reportError: true });
+        await refreshRuntimeState(sessionId);
+        return;
+      }
+      if (isStalePlanError(error)) {
+        await refreshSnapshot(sessionId, { reportError: true });
+        await refreshRuntimeState(sessionId);
+      }
+      dispatch({ type: "set_error", error });
+      await explainError(error);
+    } finally {
+      setSubmittingMessage(false);
+      dispatch({ type: "set_busy", busy: false });
+    }
+  }
+
+  async function sendPlanClarification(
+    planRef: PlanActionRef | undefined,
+    response: string,
+    responses: PlanClarificationResponseItem[] = [],
+    options: { allowEmpty?: boolean } = {},
+  ) {
+    const message = response.trim();
+    const sessionId = planRef?.sessionId;
+    if (
+      (!message && responses.length === 0 && !options.allowEmpty) ||
+      !sessionId ||
+      submittingMessage ||
+      sessionHasActiveRun
+    ) {
+      return;
+    }
+    const planId = planRef?.planId;
+    const revision = planRef?.revision;
+    const clarificationId = planRef?.clarificationId;
+    if (!planRef?.runId || !planId || revision == null || !clarificationId) {
+      dispatch({
+        type: "set_error",
+        sessionId,
+        error: new Error("Clarification is missing a stable run id, plan id, revision, or clarification id."),
+      });
+      await refreshSnapshot(sessionId, { reportError: true });
+      await refreshRuntimeState(sessionId);
+      return;
+    }
+    chatStickToBottomRef.current = true;
+    dispatch({ type: "set_busy", busy: true });
+    dispatch({ type: "clear_error" });
+    setSubmittingMessage(true);
+    try {
+      scheduleRunConfirmationReconcile(sessionId);
+      await api.submitTaskRunAction(sessionId, planRef.runId, {
+        type: "submit_clarification",
+        plan_id: planId,
+        revision,
+        clarification_id: clarificationId,
+        response: message,
+        responses,
+      });
+      const app = await api.getAppState(sessionId);
+      dispatch({ type: "set_app", app });
+      setRunModeDraft(app.run_mode ?? "auto");
+      setPermissionDraft(app.permission_mode);
+      setAuthorizationDraft(app.authorization_level);
+      void refreshSnapshot(sessionId).catch(() => {});
+      void hydrateWorkbenchModelProviders(sessionId).catch(() => {});
+      void hydrateRuntimeSurface(sessionId).catch(() => {});
+    } catch (error) {
+      clearRunConfirmationTimer(sessionId);
+      if (isActiveRunError(error)) {
+        await refreshSnapshot(sessionId, { reportError: true });
+        await refreshRuntimeState(sessionId);
+        return;
+      }
+      if (isStalePlanError(error)) {
+        await refreshSnapshot(sessionId, { reportError: true });
+        await refreshRuntimeState(sessionId);
+      }
+      dispatch({ type: "set_error", sessionId, error });
+      await explainError(error);
+    } finally {
+      setSubmittingMessage(false);
+      dispatch({ type: "set_busy", busy: false });
+    }
   }
 
   async function restoreCheckpoint(id: string) {
@@ -2495,6 +3331,7 @@ export function useWorkbenchController({
       const app = await api.setActiveModel(provider, model, selectedSessionId);
       dispatch({ type: "set_app", app });
       setModelDraft(app.model);
+      setRunModeDraft(app.run_mode ?? "auto");
       setPermissionDraft(app.permission_mode);
       setAuthorizationDraft(app.authorization_level);
       await hydrateWorkbenchModelProviders(selectedSessionId);
@@ -2605,6 +3442,7 @@ export function useWorkbenchController({
       dispatch({ type: "set_inspector_tab", sessionId, tab: "plan" });
       rememberProject(resolvedProjectPath, undefined, true);
       setModelDraft(app.model);
+      setRunModeDraft(app.run_mode ?? "auto");
       setPermissionDraft(app.permission_mode);
       setAuthorizationDraft(app.authorization_level);
       const snapshot = await refreshSnapshot(sessionId, {
@@ -2651,6 +3489,8 @@ export function useWorkbenchController({
     setComposerValue: setCurrentComposerValue,
     modelDraft,
     setModelDraft,
+    runModeDraft,
+    saveRunMode,
     permissionDraft,
     setPermissionDraft,
     authorizationDraft,
@@ -2687,6 +3527,7 @@ export function useWorkbenchController({
     visibleMessages,
     visibleRunView,
     visiblePlan,
+    visiblePlanCards,
     visibleTimelineItems,
     visibleUserActivityView,
     visibleLiveRunView,
@@ -2745,7 +3586,8 @@ export function useWorkbenchController({
     handleDroppedAttachments,
     stopGeneration,
     respondPermission,
-    createPlan,
+    approvePlan,
+    sendPlanClarification,
     restoreCheckpoint,
     refreshGitStatus,
     gitAdd,

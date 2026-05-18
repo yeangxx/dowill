@@ -21,5 +21,8 @@ export function isTerminalRuntimeEvent(event: RuntimeEventRecord): boolean {
     "cancelled",
     "interrupted",
     "error",
+    "task_run_completed",
+    "task_run_failed",
+    "task_run_cancelled",
   ].includes(event.type);
 }

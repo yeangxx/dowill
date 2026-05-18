@@ -543,6 +543,15 @@
         grid-template-columns: minmax(0, 1fr);
     }
 
+    .plan-progress-panel {
+        right: 16px;
+        bottom: 104px;
+        left: 16px;
+        width: auto;
+        max-height: 38vh;
+        border-radius: 16px;
+    }
+
     .current-heading {
         grid-template-columns: minmax(0, 1fr);
     }
@@ -634,6 +643,14 @@
 .inline-plan-form .field {
     flex: 1;
     margin: 0;
+}
+
+.inline-plan-actions {
+    display: flex;
+    justify-content: flex-end;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-top: 8px;
 }
 
 .subtask-list,
@@ -776,6 +793,233 @@
 .runtime-diagnostic-evidence {
     display: grid;
     gap: 8px;
+}
+
+.plan-progress-panel {
+    position: absolute;
+    left: 24px;
+    bottom: 118px;
+    z-index: 6;
+    display: grid;
+    gap: 14px;
+    width: min(374px, calc(100% - 48px));
+    max-height: min(48vh, 440px);
+    overflow: auto;
+    padding: 18px 20px;
+    border: 1px solid color-mix(in srgb, var(--border-strong) 68%, transparent);
+    border-radius: 22px;
+    background: color-mix(in srgb, var(--panel) 94%, var(--panel-muted) 6%);
+    box-shadow: var(--shadow-lg);
+}
+
+.plan-progress-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    color: var(--text);
+}
+
+.plan-progress-header strong {
+    font-size: 16px;
+    font-weight: 650;
+}
+
+.plan-progress-header span {
+    flex: 0 0 auto;
+    color: var(--muted);
+    font-size: 12px;
+    text-transform: capitalize;
+}
+
+.plan-progress-header-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+}
+
+.plan-progress-toggle {
+    flex: 0 0 auto;
+}
+
+.plan-progress-goal {
+    display: grid;
+    gap: 4px;
+    min-width: 0;
+}
+
+.plan-progress-goal span,
+.plan-progress-goal small {
+    color: var(--muted);
+    font-size: 12px;
+}
+
+.plan-progress-goal strong {
+    min-width: 0;
+    color: var(--text);
+    font-size: 14px;
+    line-height: 1.45;
+    overflow-wrap: anywhere;
+}
+
+.plan-progress-steps {
+    display: grid;
+    gap: 12px;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+}
+
+.plan-progress-step {
+    display: grid;
+    grid-template-columns: 18px minmax(0, 1fr);
+    align-items: start;
+    gap: 10px;
+    color: var(--muted);
+    font-size: 14px;
+    line-height: 1.45;
+}
+
+.plan-progress-step span:last-child {
+    min-width: 0;
+    overflow-wrap: anywhere;
+}
+
+.plan-progress-step-dot {
+    width: 14px;
+    height: 14px;
+    margin-top: 3px;
+    border: 1.5px solid color-mix(in srgb, var(--muted) 78%, transparent);
+    border-radius: 50%;
+}
+
+.plan-progress-step.running .plan-progress-step-dot {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 18%, transparent);
+}
+
+.plan-progress-step.done .plan-progress-step-dot {
+    border-color: var(--success);
+    background: var(--success);
+}
+
+.plan-progress-step.failed .plan-progress-step-dot {
+    border-color: var(--danger);
+    background: var(--danger);
+}
+
+.plan-progress-step.blocked .plan-progress-step-dot {
+    border-color: var(--warning);
+    background: color-mix(in srgb, var(--warning) 72%, transparent);
+}
+
+.plan-progress-step.cancelled .plan-progress-step-dot {
+    border-color: var(--muted);
+    background: color-mix(in srgb, var(--muted) 58%, transparent);
+}
+
+.plan-progress-step.skipped .plan-progress-step-dot,
+.plan-progress-step.superseded .plan-progress-step-dot {
+    border-color: color-mix(in srgb, var(--muted) 62%, transparent);
+    background: color-mix(in srgb, var(--muted) 22%, transparent);
+}
+
+.plan-progress-stale {
+    margin: 0;
+    color: var(--muted);
+    font-size: 12px;
+}
+
+.plan-progress-panel-collapsed {
+    width: 48px;
+    max-width: 48px;
+    min-height: 84px;
+    max-height: min(42vh, 360px);
+    justify-items: center;
+    gap: 10px;
+    overflow: hidden auto;
+    padding: 10px 8px;
+    border-radius: 14px;
+}
+
+.plan-progress-panel-collapsed .plan-progress-toggle {
+    width: 30px;
+    height: 30px;
+}
+
+.plan-progress-rail {
+    display: grid;
+    gap: 10px;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+}
+
+.plan-progress-rail-step {
+    display: grid;
+    place-items: center;
+    width: 30px;
+    height: 22px;
+    padding: 0;
+    border: 0;
+    border-radius: 8px;
+    background: transparent;
+    cursor: pointer;
+}
+
+.plan-progress-rail-step:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+}
+
+.plan-progress-rail-dot {
+    width: 12px;
+    height: 12px;
+    border: 1.5px solid color-mix(in srgb, var(--muted) 78%, transparent);
+    border-radius: 50%;
+    background: var(--panel);
+}
+
+.plan-progress-rail-step.running .plan-progress-rail-dot {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 18%, transparent);
+}
+
+.plan-progress-rail-step.done .plan-progress-rail-dot {
+    border-color: var(--success);
+    background: var(--success);
+}
+
+.plan-progress-rail-step.failed .plan-progress-rail-dot {
+    border-color: var(--danger);
+    background: var(--danger);
+}
+
+.plan-progress-rail-step.blocked .plan-progress-rail-dot {
+    border-color: var(--warning);
+    background: color-mix(in srgb, var(--warning) 72%, transparent);
+}
+
+.plan-progress-rail-step.cancelled .plan-progress-rail-dot {
+    border-color: var(--muted);
+    background: color-mix(in srgb, var(--muted) 58%, transparent);
+}
+
+.plan-progress-rail-step.skipped .plan-progress-rail-dot,
+.plan-progress-rail-step.superseded .plan-progress-rail-dot {
+    border-color: color-mix(in srgb, var(--muted) 62%, transparent);
+    background: color-mix(in srgb, var(--muted) 22%, transparent);
+}
+
+@media (max-width: 760px) {
+    .plan-progress-panel.plan-progress-panel-collapsed {
+        right: auto;
+        bottom: 104px;
+        left: 12px;
+        width: 44px;
+        max-width: 44px;
+        padding: 8px 6px;
+    }
 }
 
 .codex-chat-empty {
@@ -1173,6 +1417,179 @@
 
 .codex-chat .content-card-assistant .content-card-body {
     max-width: 100%;
+}
+
+.content-card-plan .content-card-body {
+    display: grid;
+    gap: 12px;
+}
+
+.plan-approval-header {
+    display: grid;
+    gap: 3px;
+}
+
+.plan-approval-header span,
+.plan-approval-goal span {
+    color: var(--muted);
+    font-size: 12px;
+}
+
+.plan-approval-card {
+    min-width: 0;
+}
+
+.plan-approval-goal {
+    display: grid;
+    gap: 4px;
+}
+
+.plan-approval-goal strong {
+    min-width: 0;
+    overflow-wrap: anywhere;
+}
+
+.plan-approval-steps {
+    display: grid;
+    gap: 10px;
+    padding: 0;
+    margin-top: 0;
+    list-style: none;
+    counter-reset: plan-step;
+}
+
+.plan-approval-step {
+    display: grid;
+    gap: 8px;
+    padding: 12px 14px;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    background: color-mix(in srgb, var(--panel-muted) 72%, transparent);
+    counter-increment: plan-step;
+}
+
+.plan-approval-step-main {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) max-content;
+    gap: 12px;
+    align-items: start;
+}
+
+.plan-approval-step-main strong {
+    min-width: 0;
+    color: var(--text);
+    font-size: 14px;
+    line-height: 1.45;
+    overflow-wrap: anywhere;
+}
+
+.plan-approval-step-main strong::before {
+    content: counter(plan-step) ". ";
+    color: var(--muted);
+}
+
+.plan-approval-step-main span {
+    max-width: 260px;
+    color: var(--muted);
+    font-size: 12px;
+    line-height: 1.45;
+    text-align: right;
+    overflow-wrap: anywhere;
+}
+
+.plan-approval-step-details {
+    display: grid;
+    grid-template-columns: minmax(90px, max-content) minmax(0, 1fr);
+    gap: 4px 12px;
+    margin: 0;
+    color: var(--muted);
+    font-size: 12px;
+    line-height: 1.45;
+}
+
+.plan-approval-step-details dt {
+    color: var(--muted);
+}
+
+.plan-approval-step-details dd {
+    min-width: 0;
+    margin: 0;
+    color: var(--muted);
+    overflow-wrap: anywhere;
+}
+
+.plan-clarification {
+    display: grid;
+    gap: 8px;
+}
+
+.plan-clarification-card {
+    padding: 14px;
+    border: 1px solid color-mix(in srgb, var(--border) 78%, transparent);
+    border-radius: 8px;
+    background: color-mix(in srgb, var(--panel-muted) 62%, transparent);
+}
+
+.plan-clarification-topline {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 12px;
+}
+
+.plan-clarification strong {
+    overflow-wrap: anywhere;
+}
+
+.plan-clarification-topline span {
+    flex: 0 0 auto;
+    color: var(--muted);
+    font-size: 12px;
+}
+
+.plan-clarification-progress {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+}
+
+.plan-clarification-progress-dot {
+    width: 18px;
+    min-width: 18px;
+    height: 12px;
+    min-height: 12px;
+    padding: 0;
+    border: 0;
+    border-radius: var(--radius-full);
+    background: transparent;
+    cursor: pointer;
+}
+
+.plan-clarification-progress-dot-inner {
+    display: block;
+    width: 18px;
+    height: 6px;
+    border-radius: var(--radius-full);
+    background: color-mix(in srgb, var(--muted) 32%, transparent);
+}
+
+.plan-clarification-progress-dot.complete .plan-clarification-progress-dot-inner {
+    background: color-mix(in srgb, var(--success) 72%, transparent);
+}
+
+.plan-clarification-progress-dot.active .plan-clarification-progress-dot-inner {
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 24%, transparent);
+}
+
+.plan-clarification-options,
+.plan-clarification-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+}
+
+.plan-clarification .ui-textarea {
+    min-height: 82px;
 }
 
 .running-progress-inline {

@@ -8,6 +8,8 @@ mod capability_runtime;
 mod intent_compiler;
 mod internal;
 mod orchestrator;
+mod planning_control;
+mod run_control;
 mod synthesizer;
 
 pub use capability_audit::*;

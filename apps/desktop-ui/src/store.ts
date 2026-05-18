@@ -140,6 +140,8 @@ export type WorkbenchAction =
     }
   | { type: "local_run_submitted"; sessionId: string; message: string };
 
+const pendingRunId = "__pending__";
+
 export function createInitialState(theme = getInitialTheme()): WorkbenchState {
   return {
     sessions: [],
@@ -256,7 +258,7 @@ function findUnresolvedPermission(
 }
 
 function isTerminalEvent(event: RuntimeEvent): boolean {
-  return ["cancelled", "done", "error", "interrupted"].includes(event.type);
+  return eventEndsRun(event);
 }
 
 function permissionRequestId(event: RuntimeEvent): string | undefined {
@@ -326,12 +328,18 @@ function workspaceFromSnapshot(
     snapshot.events,
     existing.runActive,
   );
+  const latestRunId = latestRuntimeRunId(timeline);
+  const activeRunId = latestRunId && !runHasTerminalEvent(timeline, latestRunId)
+    ? latestRunId
+    : existing.activeRunId && !runHasTerminalEvent(timeline, existing.activeRunId)
+      ? existing.activeRunId
+      : undefined;
   return {
     ...existing,
     messages: mergeSnapshotMessages(existing.messages, snapshot.messages),
     checkpoints: snapshot.checkpoints,
     timeline,
-    activeRunId: latestRuntimeRunId(timeline) ?? existing.activeRunId,
+    activeRunId,
     plan: snapshot.plan,
     pendingPermission: findUnresolvedPermission(
       timeline,
@@ -686,12 +694,15 @@ export function workbenchReducer(
         action.event,
         state.app?.authorization_level,
       );
+      const globalPendingPermissions = eventEndsRun(action.event)
+        ? state.globalPendingPermissions.filter((item) => item.sessionId !== sessionId)
+        : upsertGlobalPermission(
+            state.globalPendingPermissions,
+            action.event,
+          );
       return {
         ...assignWorkspace(state, sessionId, next),
-        globalPendingPermissions: upsertGlobalPermission(
-          state.globalPendingPermissions,
-          action.event,
-        ),
+        globalPendingPermissions,
       };
     }
     case "clear_permission": {
@@ -751,15 +762,15 @@ export function workbenchReducer(
     case "append_streaming_text": {
       const sessionId = normalizeSessionId(state, action.sessionId);
       const workspace = ensureWorkspace(state, sessionId);
-      const runId = action.runId ?? workspace.activeRunId ?? "__pending__";
+      const runId = action.runId ?? workspace.activeRunId ?? pendingRunId;
       return assignWorkspace(state, sessionId, {
         ...workspace,
         streamingText:
           workspace.streamingText + action.text,
         liveRuns: appendLiveRunDraft(workspace.liveRuns, runId, action.text),
-        activeRunId: runId === "__pending__" ? workspace.activeRunId : runId,
+        activeRunId: runId === pendingRunId ? workspace.activeRunId : runId,
         pendingAssistantDraft:
-          runId === "__pending__"
+          runId === pendingRunId
             ? workspace.pendingAssistantDraft + action.text
             : workspace.pendingAssistantDraft,
         runActive: true,
@@ -787,6 +798,7 @@ export function workbenchReducer(
         pendingAssistantDraft: "",
         runActive: false,
         submittedMessage: undefined,
+        plan: workspace.plan,
       });
     }
     case "local_run_submitted": {
@@ -815,6 +827,9 @@ export function workbenchReducer(
         ],
         streamingText: "",
         pendingAssistantDraft: "",
+        pendingPermission: undefined,
+        activeRunId: undefined,
+        liveRuns: {},
         runActive: true,
         submittedMessage,
         error: "",
@@ -830,12 +845,14 @@ function localAgentStatusEvent(sessionId: string, message: string): RuntimeEvent
   return {
     id: `local-submitted-${sessionId}-${Date.now()}`,
     type: "agent_status",
+    run_id: pendingRunId,
     session_id: sessionId,
     sequence: 0,
     timestamp: new Date().toISOString(),
     payload: {
       phase: "submitted",
       summary: message || t("agentWorking"),
+      run_id: pendingRunId,
       recoverable: false,
       source: "frontend",
     },
@@ -900,7 +917,7 @@ function upsertLiveRunFromEvent(
       };
     }
   }
-  if (event.type === "done") {
+  if (event.type === "done" || event.type === "task_run_completed") {
     next = {
       ...next,
       active: false,
@@ -908,10 +925,10 @@ function upsertLiveRunFromEvent(
       finalText: messageContentFromPayload(event.payload),
     };
   }
-  if (event.type === "cancelled") {
+  if (event.type === "cancelled" || event.type === "task_run_cancelled") {
     next = { ...next, active: false, terminalStatus: "cancelled" };
   }
-  if (event.type === "error" || event.type === "interrupted") {
+  if (event.type === "error" || event.type === "interrupted" || event.type === "task_run_failed") {
     next = { ...next, active: false, terminalStatus: "failed" };
   }
   return { ...liveRuns, [runId]: next };
@@ -1195,6 +1212,10 @@ function latestRuntimeRunId(events: RuntimeEvent[]): string | undefined {
   return undefined;
 }
 
+function runHasTerminalEvent(events: RuntimeEvent[], runId: string): boolean {
+  return events.some((event) => runtimeEventRunId(event) === runId && eventEndsRun(event));
+}
+
 function runtimeEventRunId(event: RuntimeEvent) {
   const payload = event.payload as { run_id?: string; runId?: string };
   return event.run_id ?? payload.run_id ?? payload.runId;
@@ -1385,6 +1406,19 @@ export function applyRuntimeEvent(
     next.submittedMessage = undefined;
   }
   if (
+    event.type === "task_run_completed" ||
+    event.type === "task_run_cancelled" ||
+    event.type === "task_run_failed"
+  ) {
+    next.pendingPermission = undefined;
+    next.pendingAssistantDraft = "";
+    next.runActive = false;
+    next.submittedMessage = undefined;
+    if (event.type === "task_run_completed") {
+      next.streamingText = "";
+    }
+  }
+  if (
     event.type === "agent_status" &&
     (event.payload as { source?: string }).source !== "frontend"
   ) {
@@ -1398,6 +1432,7 @@ export function applyRuntimeEvent(
   }
   if (event.type === "run_activity" && eventEndsRun(event)) {
     const payload = event.payload as Partial<RunActivityPayload>;
+    next.pendingPermission = undefined;
     next.runActive = false;
     next.submittedMessage = undefined;
     if (payload.kind === "error" && payload.status === "blocked") {
@@ -1432,7 +1467,15 @@ export function applyRuntimeEvent(
 }
 
 function eventEndsRun(event: RuntimeEvent) {
-  if (event.type === "done" || event.type === "error" || event.type === "interrupted" || event.type === "cancelled") {
+  if (
+    event.type === "done" ||
+    event.type === "error" ||
+    event.type === "interrupted" ||
+    event.type === "cancelled" ||
+    event.type === "task_run_completed" ||
+    event.type === "task_run_cancelled" ||
+    event.type === "task_run_failed"
+  ) {
     return true;
   }
   if (event.type !== "run_activity") return false;

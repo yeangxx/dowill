@@ -2953,6 +2953,7 @@ name = "opend-app"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "chrono",
  "opend-config",
  "opend-context",
  "opend-core",

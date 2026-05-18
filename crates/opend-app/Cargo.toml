@@ -12,6 +12,7 @@ sqlite = ["opend-session/sqlite"]
 
 [dependencies]
 anyhow.workspace = true
+chrono.workspace = true
 opend-config = { path = "../opend-config" }
 opend-context = { path = "../opend-context" }
 opend-core = { path = "../opend-core" }

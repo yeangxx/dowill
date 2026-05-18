@@ -275,8 +275,34 @@ fn has_mutation_signal(text: &str) -> bool {
             "写成文档",
             "生成文档",
             "生成完善的开发计划",
+            "生成一个word",
+            "生成 word",
+            "生成word",
+            "创建一个word",
+            "创建 word",
+            "做一个word",
+            "制作一个word",
+            "写一个word",
+            "写一份word",
+            "生成ppt",
+            "生成 ppt",
+            "创建ppt",
+            "创建 ppt",
+            "做ppt",
+            "做个ppt",
+            "做一个ppt",
+            "制作ppt",
+            "制作 ppt",
+            "写一个ppt",
+            "换成ppt",
+            "换成 ppt",
+            "改成ppt",
+            "改成 ppt",
+            "pptx",
+            "slide deck",
             "写入",
             "创建文档",
+            "可编辑",
             "配置",
             "fix",
             "modify",
@@ -348,7 +374,51 @@ fn infer_target(text: &str, primary_goal: PrimaryGoal) -> TaskTarget {
             description: "External or currently unavailable capability.".to_owned(),
         };
     }
-    if contains_any(text, &[".md", ".txt", ".docx", "文档", "计划"]) {
+    if contains_any(
+        text,
+        &[
+            ".ppt",
+            ".pptx",
+            "ppt",
+            "powerpoint",
+            "slide deck",
+            "slides",
+            "幻灯片",
+            "演示文稿",
+        ],
+    ) {
+        return TaskTarget {
+            kind: TaskTargetKind::Document,
+            description: "Presentation or slide deck artifact.".to_owned(),
+        };
+    }
+    if contains_any(
+        text,
+        &[
+            ".md", ".txt", ".doc", ".docx", "document", "guide", "manual",
+        ],
+    ) {
+        return TaskTarget {
+            kind: TaskTargetKind::Document,
+            description: "Document or planning artifact.".to_owned(),
+        };
+    }
+    if contains_any(
+        text,
+        &[
+            ".md",
+            ".txt",
+            ".doc",
+            ".docx",
+            "文档",
+            "计划",
+            "word要",
+            "word 文档",
+            "word文档",
+            "可编辑",
+            "指南",
+        ],
+    ) {
         return TaskTarget {
             kind: TaskTargetKind::Document,
             description: "Document or planning artifact.".to_owned(),
@@ -483,6 +553,38 @@ mod tests {
 
     fn goal(input: &str) -> PrimaryGoal {
         compile_task(input).primary_goal
+    }
+
+    #[test]
+    fn task_compilation_classifies_english_document_generation_as_document_target() {
+        let compiled = compile_task("create a large software security training document");
+
+        assert_eq!(compiled.primary_goal, PrimaryGoal::Modify);
+        assert_eq!(compiled.target.kind, TaskTargetKind::Document);
+        assert!(compiled.missing_context.is_empty());
+    }
+
+    #[test]
+    fn task_compilation_classifies_chinese_word_generation_as_document_target() {
+        let compiled =
+            compile_task("给我生成一个word要精美可编辑主要内容是针对网络全软件安全的指南说明");
+
+        assert_eq!(compiled.primary_goal, PrimaryGoal::Modify);
+        assert_eq!(compiled.target.kind, TaskTargetKind::Document);
+        assert!(compiled.missing_context.is_empty());
+    }
+
+    #[test]
+    fn task_compilation_classifies_presentation_generation_as_document_target() {
+        let compiled = compile_task("换成ppt");
+
+        assert_eq!(compiled.primary_goal, PrimaryGoal::Modify);
+        assert_eq!(compiled.target.kind, TaskTargetKind::Document);
+        assert_eq!(
+            compiled.target.description,
+            "Presentation or slide deck artifact."
+        );
+        assert!(compiled.missing_context.is_empty());
     }
 
     #[test]

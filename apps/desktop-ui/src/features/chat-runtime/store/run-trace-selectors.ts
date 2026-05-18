@@ -145,6 +145,12 @@ function buildRunTraceView(
       pendingModelNarration = false;
       continue;
     }
+    const planStep = stepFromPlanControlEvent(event);
+    if (planStep) {
+      settlePlanControlStep(steps, stepIndex, event, runId);
+      upsertStep(steps, stepIndex, planStep);
+      continue;
+    }
     const terminal = terminalStepFromEvent(event);
     if (terminal) {
       upsertStep(steps, stepIndex, terminal);
@@ -175,9 +181,12 @@ function buildRunTraceView(
   const permissions = input.authorizationLevel === "full"
     ? []
     : steps.filter((step) => step.kind === "permission");
-  const finalStep = [...steps].reverse().find(
+  const finalStepCandidate = [...steps].reverse().find(
     (step) => step.kind === "final" || step.kind === "error",
   );
+  const finalStep = finalStepCandidate && !isSupersededBlockedFinalStep(finalStepCandidate, events)
+    ? finalStepCandidate
+    : undefined;
   const mainSteps = steps.filter(
     (step) => step.kind !== "permission" && step.kind !== "final" && step.kind !== "error",
   );
@@ -225,7 +234,9 @@ function stepFromRunActivity(event: RuntimeEvent): RunTraceStep | undefined {
     runId: eventRunId(event),
     kind,
     status: runTraceStatusFromActivity(payload.status),
-    title: titleForStep(kind, payload.title, payload.status, payload.kind),
+    title: kind === "final"
+      ? finalRunActivityTitle(payload)
+      : titleForStep(kind, payload.title, payload.status, payload.kind),
     target: normalizeText(payload.target),
     detail: normalizeText(payload.detail),
     timestamp: event.timestamp,
@@ -388,10 +399,158 @@ function shouldShowActivityStep(step: RunTraceStep): boolean {
   if (step.kind === "thinking" || step.kind === "final" || step.kind === "error") {
     return true;
   }
+  if (step.kind === "plan") {
+    return true;
+  }
   if (step.kind === "permission") {
     return step.status === "blocked" || step.status === "failed" || step.status === "done";
   }
   return Boolean(step.target.trim());
+}
+
+function stepFromPlanControlEvent(event: RuntimeEvent): RunTraceStep | undefined {
+  if (
+    event.type !== "task_plan_created" &&
+    event.type !== "plan_approval_requested" &&
+    event.type !== "plan_approved" &&
+    event.type !== "plan_rejected" &&
+    event.type !== "plan_clarification_requested" &&
+    event.type !== "plan_clarification_received" &&
+    event.type !== "replan_requested" &&
+    event.type !== "task_run_status_changed"
+  ) {
+    return undefined;
+  }
+  const runId = eventRunId(event);
+  const id = planControlStepId(event, runId);
+  const status = planControlStepStatus(event);
+  const title = planControlStepTitle(event);
+  if (!title || !id || !status) {
+    return undefined;
+  }
+  return {
+    id,
+    runId,
+    kind: "plan",
+    status,
+    title,
+    target: planControlStepTarget(event),
+    detail: planControlStepDetail(event),
+    timestamp: event.timestamp,
+    eventIds: event.id ? [event.id] : [],
+    canAct: false,
+    actions: [],
+    debugPayload: event.payload,
+  };
+}
+
+function planControlStepId(event: RuntimeEvent, runId: string): string {
+  if (event.type === "task_plan_created") {
+    return `run:${runId}:plan-created:${planIdentity(event)}`;
+  }
+  if (event.type === "plan_approval_requested") {
+    return planApprovalRequestStepId(runId, planIdentity(event));
+  }
+  if (event.type === "task_run_status_changed") {
+    return `run:${runId}:status:${stringAt(event.payload, "status") ?? "unknown"}`;
+  }
+  return `run:${runId}:${event.type}:${planIdentity(event)}`;
+}
+
+function settlePlanControlStep(
+  steps: RunTraceStep[],
+  stepIndex: Map<string, number>,
+  event: RuntimeEvent,
+  runId: string,
+) {
+  if (event.type !== "plan_approved" && event.type !== "plan_rejected") {
+    return;
+  }
+  const id = planApprovalRequestStepId(runId, planIdentity(event));
+  const index = stepIndex.get(id);
+  if (index === undefined) {
+    return;
+  }
+  const previous = steps[index];
+  steps[index] = {
+    ...previous,
+    status: event.type === "plan_approved" ? "done" : "failed",
+    timestamp: event.timestamp ?? previous.timestamp,
+    eventIds: uniqueStrings([
+      ...previous.eventIds,
+      ...(event.id ? [event.id] : []),
+    ]),
+    canAct: false,
+    actions: [],
+  };
+}
+
+function planApprovalRequestStepId(runId: string, planIdentity: string): string {
+  return `run:${runId}:plan_approval_requested:${planIdentity}`;
+}
+
+function planControlStepStatus(event: RuntimeEvent): RunTraceStepStatus | undefined {
+  if (event.type === "plan_approval_requested" || event.type === "plan_clarification_requested") {
+    return "blocked";
+  }
+  if (event.type === "plan_rejected") {
+    return "failed";
+  }
+  if (event.type === "task_run_status_changed") {
+    const status = stringAt(event.payload, "status");
+    if (status === "ready_to_execute" || status === "planning") {
+      return "done";
+    }
+    return undefined;
+  }
+  return "done";
+}
+
+function planControlStepTitle(event: RuntimeEvent): string | undefined {
+  if (event.type === "task_plan_created") return t("activityPlanCreated");
+  if (event.type === "plan_approval_requested") return t("activityPlanAwaitingApproval");
+  if (event.type === "plan_approved") return t("activityPlanApproved");
+  if (event.type === "plan_rejected") return t("activityPlanRejected");
+  if (event.type === "plan_clarification_requested") return t("activityPlanNeedsClarification");
+  if (event.type === "plan_clarification_received") return t("activityPlanClarificationSubmitted");
+  if (event.type === "replan_requested") return t("activityPlanReplanRequested");
+  if (event.type === "task_run_status_changed") {
+    const status = stringAt(event.payload, "status");
+    if (status === "ready_to_execute") return t("activityPlanResuming");
+    if (status === "planning") return t("activityPlanningWork");
+  }
+  return undefined;
+}
+
+function planControlStepTarget(event: RuntimeEvent): string {
+  return firstNonEmptyString(
+    stringAt(event.payload, "plan.goal"),
+    stringAt(event.payload, "clarification.question"),
+    stringAt(event.payload, "response"),
+    stringAt(event.payload, "reason"),
+    stringAt(event.payload, "plan_id"),
+    stringAt(event.payload, "approval.plan_id"),
+    "",
+  )!;
+}
+
+function planControlStepDetail(event: RuntimeEvent): string {
+  return firstNonEmptyString(
+    stringAt(event.payload, "plan.summary"),
+    stringAt(event.payload, "reason"),
+    stringAt(event.payload, "approval.note"),
+    stringAt(event.payload, "status"),
+    "",
+  )!;
+}
+
+function planIdentity(event: RuntimeEvent): string {
+  return firstNonEmptyString(
+    stringAt(event.payload, "plan.id"),
+    stringAt(event.payload, "plan_id"),
+    stringAt(event.payload, "approval.plan_id"),
+    String(event.sequence ?? event.id ?? event.timestamp ?? "latest"),
+  )!;
 }
 
 function permissionStepFromRequest(
@@ -583,18 +742,29 @@ function traceSummary(input: {
       count: visibleStepCount(input.steps),
     };
   }
+  const blockedStep = [...input.steps].reverse().find(
+    (step) => step.status === "blocked",
+  );
+  if (blockedStep && !input.finalStep && !input.active) {
+    return {
+      title: blockedStep.title,
+      detail: stepSummaryDetail(blockedStep),
+      status: "blocked",
+      count: visibleStepCount(input.steps),
+    };
+  }
+  const running = [...input.steps].reverse().find(
+    (step) => step.status === "running" || step.status === "queued",
+  );
+  if (running && !input.finalStep) {
+    return {
+      title: running.title,
+      detail: stepSummaryDetail(running),
+      status: running.status,
+      count: visibleStepCount(input.steps),
+    };
+  }
   if (input.active) {
-    const running = [...input.steps].reverse().find(
-      (step) => step.status === "running" || step.status === "queued",
-    );
-    if (running) {
-      return {
-        title: running.title,
-        detail: stepSummaryDetail(running),
-        status: running.status,
-        count: visibleStepCount(input.steps),
-      };
-    }
     return {
       title: t("runTraceThinking"),
       detail: "",
@@ -644,6 +814,8 @@ function titleForStep(
   switch (kind) {
     case "thinking":
       return t("runTraceThinking");
+    case "plan":
+      return t("plan");
     case "read":
       if (activityKind === "project_scan") {
         return activityStatus === "succeeded" ? t("activityInspectedProject") : t("activityInspectingProject");
@@ -673,10 +845,21 @@ function titleForStep(
     case "checkpoint":
       return t("activityCheckpointCreated");
     case "final":
-      return t("activityFinalResponseReady");
+      return activityStatus === "blocked" ? t("blocked") : t("activityFinalResponseReady");
     case "error":
       return t("runtimeError");
   }
+}
+
+function finalRunActivityTitle(payload: Partial<RunActivityPayload>): string {
+  if (payload.status !== "blocked") {
+    return t("activityFinalResponseReady");
+  }
+  const detail = normalizeText(payload.detail);
+  if (detail === "plan_awaiting_approval") {
+    return t("activityPlanAwaitingApproval");
+  }
+  return t("blocked");
 }
 
 function webTitle(
@@ -822,7 +1005,17 @@ function adoptLegacyRunGroup(
 }
 
 function hasTerminalEvent(events: RuntimeEvent[]): boolean {
-  return events.some((event) => isTerminalRuntimeEvent(event) || isTerminalRunActivity(event));
+  const terminalIndex = findLastIndex(
+    events,
+    (event) => isTerminalRuntimeEvent(event) || isTerminalRunActivity(event),
+  );
+  if (terminalIndex < 0) {
+    return false;
+  }
+  return !isSupersededBlockedFinalActivity(
+    events[terminalIndex],
+    events.slice(terminalIndex + 1),
+  );
 }
 
 function findLastIndex<T>(items: T[], predicate: (item: T) => boolean): number {
@@ -867,21 +1060,76 @@ function isTerminalRunActivity(event: RuntimeEvent): boolean {
   );
 }
 
+function isSupersededBlockedFinalStep(step: RunTraceStep, events: RuntimeEvent[]): boolean {
+  if (step.kind !== "final" || step.status !== "blocked") {
+    return false;
+  }
+  const sourceIndex = events.findIndex((event) =>
+    event.id ? step.eventIds.includes(event.id) : false,
+  );
+  if (sourceIndex < 0) {
+    return false;
+  }
+  return isSupersededBlockedFinalActivity(
+    events[sourceIndex],
+    events.slice(sourceIndex + 1),
+  );
+}
+
+function isSupersededBlockedFinalActivity(
+  event: RuntimeEvent,
+  laterEvents: RuntimeEvent[],
+): boolean {
+  return isBlockedFinalRunActivity(event) && laterEvents.some(isPostBlockedFinalContinuation);
+}
+
+function isBlockedFinalRunActivity(event: RuntimeEvent): boolean {
+  if (event.type !== "run_activity") {
+    return false;
+  }
+  const payload = event.payload as Partial<RunActivityPayload>;
+  return payload.kind === "final_response" && payload.status === "blocked";
+}
+
+function isPostBlockedFinalContinuation(event: RuntimeEvent): boolean {
+  if (
+    event.type === "plan_approved" ||
+    event.type === "plan_clarification_received" ||
+    event.type === "engine_call_started" ||
+    event.type === "engine_call_delta" ||
+    event.type === "engine_call_finished" ||
+    event.type === "text_delta" ||
+    event.type === "agent_status" ||
+    event.type === "checkpoint_created"
+  ) {
+    return true;
+  }
+  if (event.type === "task_run_status_changed") {
+    const status = stringAt(event.payload, "status");
+    return status === "ready_to_execute" || status === "executing" || status === "verifying";
+  }
+  if (event.type === "run_activity") {
+    const payload = event.payload as Partial<RunActivityPayload>;
+    return payload.kind !== "final_response" && payload.kind !== "error";
+  }
+  return false;
+}
+
 function terminalStatus(event: RuntimeEvent): RunTraceStepStatus {
-  if (event.type === "done") return "done";
-  if (event.type === "cancelled") return "cancelled";
+  if (event.type === "done" || event.type === "task_run_completed") return "done";
+  if (event.type === "cancelled" || event.type === "task_run_cancelled") return "cancelled";
   if (event.type === "interrupted") return "failed";
   return "failed";
 }
 
 function terminalTitle(event: RuntimeEvent): string {
-  if (event.type === "cancelled") return t("agentStopped");
+  if (event.type === "cancelled" || event.type === "task_run_cancelled") return t("agentStopped");
   if (event.type === "interrupted") return t("runtimeInterrupted");
   return t("failed");
 }
 
 function terminalDetail(event: RuntimeEvent): string {
-  if (event.type === "done") {
+  if (event.type === "done" || event.type === "task_run_completed") {
     return "";
   }
   return firstNonEmptyString(

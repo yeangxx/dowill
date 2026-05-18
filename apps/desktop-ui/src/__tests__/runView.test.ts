@@ -102,6 +102,22 @@ describe("run view derivation", () => {
     }).status).toBe("complete");
   });
 
+  it("keeps a cancelled run terminal when stale progress events arrive after stop", () => {
+    const events = [
+      sequencedEvent(1, "run_started", { input: "convert to ppt", run_id: "run-1" }),
+      sequencedEvent(2, "task_run_cancelled", { run_id: "run-1", status: "cancelled" }),
+      sequencedEvent(3, "plan_step_started", {
+        run_id: "run-1",
+        plan_id: "plan-1",
+        plan_revision: 1,
+        step_id: "write",
+        status: "running",
+      }),
+    ];
+
+    expect(deriveAgentRunView({ timeline: events, messages: [] }).status).toBe("cancelled");
+  });
+
   it("treats terminal run_activity after done as the same completed run", () => {
     const events = [
       sequencedEvent(1, "run_started", { input: "hello" }),

@@ -4,8 +4,11 @@ use anyhow::{Context, Result};
 use futures_util::{FutureExt, StreamExt};
 use opend_app::{
     action_summary, build_engine_manager, build_model_gateway as build_shared_model_gateway,
-    capability_runtime_config, credential_source as shared_credential_source,
-    desktop_error_envelope as to_error_envelope, dynamic_tool_policy_input, parse_config_cli_value,
+    credential_source as shared_credential_source, desktop_error_envelope as to_error_envelope,
+    parse_config_cli_value,
+    plan_actions::{
+        approve_plan_action, cancel_task_run_action, submit_clarification_action_with_responses,
+    },
     resolve_project_root_with_env, runtime_config as build_runtime_config,
     session_store as build_session_store, set_nested_value, CredentialScopeMode, PROJECT_ROOT_ENV,
 };
@@ -16,15 +19,10 @@ use opend_config::{
     ModelProviderKind, ModelVariant, ProviderCompatibilityConfig, ToolSchemaCompatibility,
 };
 use opend_core::{
-    build_capability_map, compile_task, deterministic_compiled_intent, evaluate_capabilities,
-    exposed_tools_for_task, permission_decision_record, promotion_allowed, trigger_execution_graph,
-    validate_compiled_intent, AgentRuntime, CapabilityDiagnostic, CapabilityLoadReport,
-    CapabilityManifest, CapabilityMapInput, CapabilityPromotionDecision, CapabilityStatus,
-    CapabilityTrustLevel, CoreError, CoreResult, EventTransport, ExecutionGraphPlanInput,
-    ExecutionGraphRuntimeConfig, ExecutionGraphTriggerInput, FileCapabilityRegistry,
-    IntentCompilerInput, NextActionKind, PermissionEngine, PermissionResolution, PrimaryGoal,
-    RunAgentRequest, StepRunnerTriggerInput, TaskConstraintKind, TaskTargetKind, ToolExposureInput,
-    ToolRegistry,
+    evaluate_capabilities, permission_decision_record, promotion_allowed, AgentRuntime,
+    CapabilityDiagnostic, CapabilityLoadReport, CapabilityManifest, CapabilityPromotionDecision,
+    CapabilityStatus, CapabilityTrustLevel, CoreError, CoreResult, EventTransport,
+    FileCapabilityRegistry, PermissionEngine, PermissionResolution, RunAgentRequest, ToolRegistry,
 };
 use opend_credentials::{redact_json, redact_text};
 use opend_engine::{
@@ -37,14 +35,16 @@ use opend_model::{
 use opend_protocol::{
     path_risk_reason, Action, AgentStatusPayload, AgentStatusPhase, AgentStatusSource,
     AuthorizationLevel, CheckpointCreatedPayload, CheckpointId, CleanupReport, CreateSession,
-    EngineActionDefinition, EngineCallFinishedPayload, EngineResult, ErrorCode, ErrorEnvelope,
-    ErrorPayload, EventPayload, GeneratedToolsLoadMode, InterruptedPayload, MessageAttachment,
-    MessageRole, MutationApplyRequest, MutationApplyResult, MutationOperation, MutationPreview,
+    EngineCallFinishedPayload, EngineResult, ErrorCode, ErrorEnvelope, ErrorPayload, EventPayload,
+    GeneratedToolsLoadMode, InterruptedPayload, MessageAttachment, MessageRole,
+    MutationApplyRequest, MutationApplyResult, MutationOperation, MutationPreview,
     PermissionDecision, PermissionLevel, PermissionMode, PermissionRequest,
-    PermissionResolvedPayload, PermissionRisk, PermissionRule, PermissionRuleScope, RequestId,
-    RunActivityKind, RunActivityPayload, RunActivityStatus, RunActivityVisibility, RunId,
-    RuntimeEvent, RuntimeEventType, SessionId, SessionQuery, TaskPlan, TaskPlanStatus,
-    TaskPlanStep, ToolCallId,
+    PermissionResolvedPayload, PermissionRisk, PermissionRule, PermissionRuleScope,
+    PlanClarificationResponseItem, RequestId, RunActivityKind, RunActivityPayload,
+    RunActivityStatus, RunActivityVisibility, RunId, RunMode, RuntimeEvent, RuntimeEventType,
+    SessionId, SessionQuery, TaskPlan, TaskPlanApprovalDecision, TaskPlanCheckpointPolicy,
+    TaskPlanClarification, TaskPlanLifecycleStatus, TaskPlanStatus, TaskPlanStepKind,
+    TaskPlanStepRisk, TaskRun, TaskRunStatus, TaskRunTerminalPayload, ToolCallId,
 };
 use opend_session::{
     ArtifactRead, CheckpointTrigger, ConfiguredSessionStore, SessionEventDiagnostic,
@@ -371,7 +371,6 @@ pub fn run() {
             new_session,
             resume_session,
             delete_session,
-            preview_request_control,
             list_capabilities,
             inspect_capability,
             validate_capabilities,
@@ -412,8 +411,12 @@ pub fn run() {
             apply_model_calibration,
             explain_error,
             get_task_plan,
-            create_task_plan,
-            clear_task_plan,
+            approve_task_plan,
+            reject_task_plan,
+            submit_clarification,
+            resume_task_plan,
+            submit_task_run_action,
+            cancel_task_run,
             list_logs,
             read_log_file,
             git_status,
@@ -457,6 +460,7 @@ pub struct DesktopAppState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_run_phase: Option<AgentStatusPhase>,
     pub model: String,
+    pub run_mode: RunMode,
     pub permission_mode: PermissionMode,
     pub authorization_level: AuthorizationLevel,
     pub logs_dir: String,
@@ -519,6 +523,10 @@ pub struct SessionSnapshotDto {
     pub checkpoints: Vec<CheckpointDto>,
     pub events: Vec<RuntimeEvent>,
     pub plan: Option<TaskPlanDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub runs: Vec<TaskRun>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub event_log_diagnostics: Vec<SessionEventDiagnostic>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -559,54 +567,6 @@ pub struct SendMessageInput {
     pub message: String,
     #[serde(default)]
     pub attachments: Vec<AttachmentInput>,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-pub struct RequestControlPreviewInput {
-    #[serde(default)]
-    pub session_id: Option<String>,
-    pub message: String,
-}
-
-#[derive(Clone, Debug, Serialize)]
-pub struct RequestControlPreviewDto {
-    pub primary_goal: String,
-    pub target_kind: String,
-    pub target: String,
-    pub constraints: Vec<String>,
-    pub missing_context: Vec<String>,
-    pub next_action: String,
-    pub allow_dynamic_tool: bool,
-    pub done_when: String,
-    pub confidence: f32,
-    pub dynamic_tool_registered: bool,
-    pub dynamic_tool_enabled: bool,
-    pub dynamic_tool_eligible: bool,
-    pub capability_gap: bool,
-    pub needs_web_research: bool,
-    pub needs_skill_draft: bool,
-    pub needs_tool_draft: bool,
-    pub dynamic_tool_config_disabled: bool,
-    pub execution_graph_triggered: bool,
-    pub execution_graph_reasons: Vec<String>,
-    pub execution_graph_status: Option<String>,
-    pub execution_graph_current_node: Option<String>,
-    pub execution_graph_nodes: Vec<String>,
-    pub execution_graph_evidence_count: usize,
-    pub execution_graph_draft_count: usize,
-    pub execution_graph_blocker_count: usize,
-    pub code_step_runner_triggered: bool,
-    pub code_step_runner_reasons: Vec<String>,
-    pub code_step_runner_status: Option<String>,
-    pub code_step_runner_current_stage: Option<String>,
-    pub code_step_runner_completed_steps: usize,
-    pub code_step_runner_evidence_count: usize,
-    pub code_step_runner_file_change_count: usize,
-    pub code_step_runner_test_result_count: usize,
-    pub code_step_runner_continuations_left: u32,
-    pub exposed_tools: Vec<String>,
-    pub hidden_dynamic_tools: Vec<String>,
-    pub unknowns: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -789,6 +749,8 @@ pub struct PermissionResponseInput {
 pub struct SettingsInput {
     #[serde(default)]
     pub session_id: Option<String>,
+    #[serde(default)]
+    pub run_mode: Option<RunMode>,
     pub permission_mode: Option<PermissionMode>,
     #[serde(default)]
     pub authorization_level: Option<AuthorizationLevel>,
@@ -1055,7 +1017,22 @@ pub struct ProviderSettingsTestStep {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct TaskPlanDto {
+    pub session_id: String,
+    pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    pub mode: RunMode,
+    pub status: TaskPlanLifecycleStatus,
     pub goal: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    pub approval_required: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub approved_at: Option<String>,
+    pub approved_by_user: bool,
+    pub revision: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clarification: Option<TaskPlanClarification>,
     pub updated_at: String,
     pub steps: Vec<TaskPlanStepDto>,
 }
@@ -1063,15 +1040,107 @@ pub struct TaskPlanDto {
 #[derive(Clone, Debug, Serialize)]
 pub struct TaskPlanStepDto {
     pub id: u64,
+    pub step_id: String,
     pub title: String,
     pub status: TaskPlanStatus,
+    pub kind: TaskPlanStepKind,
+    pub risk: TaskPlanStepRisk,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub target_refs: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub allowed_tool_groups: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub forbidden_tool_groups: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub expected_effects: Vec<String>,
+    pub checkpoint_policy: TaskPlanCheckpointPolicy,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub done_when: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub evidence: Vec<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
-pub struct CreateTaskPlanInput {
+pub struct ResumeTaskPlanInput {
     #[serde(default)]
     pub session_id: Option<String>,
-    pub goal: String,
+    pub plan_id: String,
+    pub revision: u64,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct SubmitPlanClarificationInput {
+    #[serde(default)]
+    pub session_id: Option<String>,
+    pub plan_id: String,
+    pub revision: u64,
+    pub clarification_id: String,
+    #[serde(default)]
+    pub responses: Vec<PlanClarificationResponseItemInput>,
+    pub response: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct SubmitTaskRunActionInput {
+    #[serde(default)]
+    pub session_id: Option<String>,
+    pub run_id: String,
+    pub action: TaskRunActionInput,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum TaskRunActionInput {
+    ApprovePlan {
+        plan_id: String,
+        revision: u64,
+        #[serde(default)]
+        note: Option<String>,
+    },
+    SubmitClarification {
+        plan_id: String,
+        revision: u64,
+        clarification_id: String,
+        #[serde(default)]
+        response: String,
+        #[serde(default)]
+        responses: Vec<PlanClarificationResponseItemInput>,
+    },
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct TaskRunActionResultDto {
+    pub session_id: String,
+    pub run_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan: Option<TaskPlanDto>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct PlanClarificationResponseItemInput {
+    pub item_id: String,
+    pub response_text: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct RejectTaskPlanInput {
+    #[serde(default)]
+    pub session_id: Option<String>,
+    pub plan_id: String,
+    pub revision: u64,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct CancelTaskRunInput {
+    #[serde(default)]
+    pub session_id: Option<String>,
+    pub run_id: String,
+    pub plan_id: String,
+    pub revision: u64,
+    #[serde(default)]
+    pub reason: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -1239,14 +1308,6 @@ async fn delete_session(id: String, state: State<'_, DesktopState>) -> Result<()
 }
 
 #[tauri::command]
-async fn preview_request_control(
-    input: RequestControlPreviewInput,
-    state: State<'_, DesktopState>,
-) -> Result<RequestControlPreviewDto, String> {
-    state.preview_request_control(input).await.map_err(to_error)
-}
-
-#[tauri::command]
 async fn list_capabilities(
     input: Option<CapabilityScopedInput>,
     state: State<'_, DesktopState>,
@@ -1335,8 +1396,10 @@ async fn stop_generation(
     session_id: Option<String>,
     state: State<'_, DesktopState>,
 ) -> Result<(), String> {
-    state.stop_generation(session_id.as_deref());
-    Ok(())
+    state
+        .stop_generation(session_id.as_deref())
+        .await
+        .map_err(to_error)
 }
 
 #[tauri::command]
@@ -1691,24 +1754,56 @@ async fn get_task_plan(
 }
 
 #[tauri::command]
-async fn create_task_plan(
-    input: CreateTaskPlanInput,
+async fn approve_task_plan(
+    session_id: Option<String>,
+    plan_id: Option<String>,
+    revision: Option<u64>,
     state: State<'_, DesktopState>,
 ) -> Result<TaskPlanDto, String> {
     state
-        .create_task_plan(input.session_id.as_deref(), input.goal)
+        .approve_task_plan(session_id.as_deref(), plan_id.as_deref(), revision)
         .await
         .map_err(to_error)
 }
 
 #[tauri::command]
-async fn clear_task_plan(
-    session_id: Option<String>,
+async fn reject_task_plan(
+    input: RejectTaskPlanInput,
+    state: State<'_, DesktopState>,
+) -> Result<TaskPlanDto, String> {
+    state.reject_task_plan(input).await.map_err(to_error)
+}
+
+#[tauri::command]
+async fn submit_clarification(
+    input: SubmitPlanClarificationInput,
     state: State<'_, DesktopState>,
 ) -> Result<(), String> {
-    state
-        .clear_task_plan(session_id.as_deref())
-        .map_err(to_error)
+    state.submit_clarification(input).await.map_err(to_error)
+}
+
+#[tauri::command]
+async fn resume_task_plan(
+    input: ResumeTaskPlanInput,
+    state: State<'_, DesktopState>,
+) -> Result<(), String> {
+    state.resume_task_plan(input).await.map_err(to_error)
+}
+
+#[tauri::command]
+async fn submit_task_run_action(
+    input: SubmitTaskRunActionInput,
+    state: State<'_, DesktopState>,
+) -> Result<TaskRunActionResultDto, String> {
+    state.submit_task_run_action(input).await.map_err(to_error)
+}
+
+#[tauri::command]
+async fn cancel_task_run(
+    input: CancelTaskRunInput,
+    state: State<'_, DesktopState>,
+) -> Result<TaskPlanDto, String> {
+    state.cancel_task_run(input).await.map_err(to_error)
 }
 
 #[tauri::command]
@@ -1916,6 +2011,7 @@ impl DesktopState {
                 .map(|lane| lane.run_id.as_str().to_owned()),
             active_run_phase: active_lane.as_ref().map(|lane| lane.phase),
             model: resolved_model,
+            run_mode: config.agent.run_mode,
             permission_mode: config.permissions.mode,
             authorization_level: config.permissions.authorization_level,
             logs_dir: self.inner.runtime_paths.logs_dir.display().to_string(),
@@ -2172,6 +2268,8 @@ impl DesktopState {
                 checkpoints: Vec::new(),
                 events: Vec::new(),
                 plan: None,
+                active_run_id: None,
+                runs: Vec::new(),
                 event_log_diagnostics: Vec::new(),
                 event_log_repair: None,
             });
@@ -2205,6 +2303,8 @@ impl DesktopState {
                 checkpoints: Vec::new(),
                 events: Vec::new(),
                 plan: None,
+                active_run_id: None,
+                runs: Vec::new(),
                 event_log_diagnostics: Vec::new(),
                 event_log_repair: None,
             });
@@ -2231,7 +2331,10 @@ impl DesktopState {
                 trace.stage("read_events");
             }
         }
-        let plan = session.plan.as_ref().map(task_plan_dto);
+        let plan = session
+            .plan
+            .as_ref()
+            .map(|plan| task_plan_dto(&session_id, plan));
         let snapshot = SessionSnapshotDto {
             session_id: Some(session.id.as_str().to_owned()),
             messages: session
@@ -2252,6 +2355,10 @@ impl DesktopState {
             checkpoints: checkpoints.into_iter().map(checkpoint_dto).collect(),
             events: event_page.events.into_iter().map(redacted_event).collect(),
             plan,
+            active_run_id: session
+                .active_run_id
+                .map(|run_id| run_id.as_str().to_owned()),
+            runs: session.runs,
             event_log_diagnostics: event_page.diagnostics,
             event_log_repair: event_page.repair,
         };
@@ -2276,9 +2383,21 @@ impl DesktopState {
     async fn send_message(&self, input: SendMessageInput) -> Result<()> {
         let session_id = self.ensure_session(input.session_id.as_deref()).await?;
         let (_, binding) = self.require_session_binding(Some(session_id.as_str()))?;
-        let cancel = CancellationToken::new();
         let run_id = RunId::new();
-        let mut sequence = 1u64;
+        self.start_runtime_run(input, session_id, binding, run_id, true)
+            .await
+    }
+
+    async fn start_runtime_run(
+        &self,
+        input: SendMessageInput,
+        session_id: SessionId,
+        binding: SessionBinding,
+        run_id: RunId,
+        append_user_message: bool,
+    ) -> Result<()> {
+        let cancel = CancellationToken::new();
+        let mut sequence = next_sequence_for_run(&binding.session_store, &session_id, &run_id);
         let started_at = Instant::now();
         let run_lane_id = {
             let mut n = self.inner.next_run_lane_id.lock().unwrap();
@@ -2320,6 +2439,7 @@ impl DesktopState {
                     run_lane_id,
                     started_at,
                 },
+                append_user_message,
             )
             .await
         {
@@ -2327,22 +2447,6 @@ impl DesktopState {
             return Err(error);
         }
         Ok(())
-    }
-
-    async fn preview_request_control(
-        &self,
-        input: RequestControlPreviewInput,
-    ) -> Result<RequestControlPreviewDto> {
-        let (_, binding) = self.binding_for_scope(input.session_id.as_deref())?;
-        let tools = build_engine_manager(&binding.project_path, &binding.config)
-            .await?
-            .list_tools();
-        Ok(request_control_preview_for_tools(
-            &input.message,
-            &binding.project_path,
-            &binding.config,
-            &tools,
-        ))
     }
 
     async fn list_capabilities(
@@ -2580,6 +2684,7 @@ impl DesktopState {
         input: SendMessageInput,
         sequence: &mut u64,
         preflight: SendMessagePreflight,
+        append_user_message: bool,
     ) -> Result<()> {
         let SendMessagePreflight {
             session_id,
@@ -2725,6 +2830,7 @@ impl DesktopState {
                 events,
                 session_id: session_id.clone(),
                 run_lane_id,
+                append_user_message,
                 inner,
             }));
             eprintln!(
@@ -2793,28 +2899,53 @@ impl DesktopState {
         }
     }
 
-    fn stop_generation(&self, session_id: Option<&str>) {
+    async fn stop_generation(&self, session_id: Option<&str>) -> Result<()> {
         let target_session = match session_id {
             Some(raw) => Some(SessionId::from(raw)),
             None => self.inner.current_session.lock().unwrap().clone(),
         };
         let Some(sid) = target_session else {
             eprintln!("[opend-desktop] cmd=stop_generation target_session=<none>");
-            return;
+            return Ok(());
         };
         let target = sid.as_str().to_owned();
-        if let Some(lane) = self.inner.active_runs.lock().unwrap().remove(&sid) {
+        let lane = self.cancel_active_run_lane(&sid);
+        if let Some(lane) = lane.as_ref() {
             eprintln!(
                 "[opend-desktop] cmd=stop_generation target_session={} cancelled=true lane_id={}",
                 target, lane.lane_id
             );
-            lane.cancel.cancel();
         } else {
             eprintln!(
                 "[opend-desktop] cmd=stop_generation target_session={} cancelled=false",
                 target
             );
         }
+        self.inner
+            .permission_hub
+            .deny_pending_for_session(&sid, "generation stopped");
+        let (session_id, binding) = self.require_session_binding(Some(sid.as_str()))?;
+        let session = binding.session_store.load(&session_id)?;
+        if let Some(run_id) =
+            task_run_cancel_target(&session, lane.as_ref().map(|lane| &lane.run_id))
+        {
+            self.append_task_run_cancelled(
+                &binding,
+                &session_id,
+                &run_id,
+                "user stopped generation".to_owned(),
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    fn cancel_active_run_lane(&self, session_id: &SessionId) -> Option<ActiveRunLane> {
+        let lane = self.inner.active_runs.lock().unwrap().remove(session_id);
+        if let Some(lane) = lane.as_ref() {
+            lane.cancel.cancel();
+        }
+        lane
     }
 
     async fn ensure_session(&self, session_query: Option<&str>) -> Result<SessionId> {
@@ -3238,7 +3369,10 @@ impl DesktopState {
     fn update_settings(&self, input: SettingsInput) -> Result<DesktopAppState> {
         let session_query = input.session_id.as_deref();
         let (target_session_id, binding) = self.binding_for_scope(session_query)?;
-        if input.permission_mode.is_some() || input.authorization_level.is_some() {
+        if input.run_mode.is_some()
+            || input.permission_mode.is_some()
+            || input.authorization_level.is_some()
+        {
             persist_project_config(&binding.project_path, &input)?;
         }
         self.refresh_binding_after_config_write(target_session_id.as_ref(), &binding.project_path)?;
@@ -3440,33 +3574,403 @@ impl DesktopState {
             .load(&session_id)?
             .plan
             .as_ref()
-            .map(task_plan_dto))
+            .map(|plan| task_plan_dto(&session_id, plan)))
     }
 
-    async fn create_task_plan(
+    async fn append_plan_action(
+        &self,
+        binding: &SessionBinding,
+        session_id: &SessionId,
+        action: opend_app::plan_actions::PlanAction,
+    ) -> Result<Vec<RuntimeEvent>> {
+        let events = action.append(&binding.session_store, session_id).await?;
+        for event in &events {
+            EventTransport::publish(self.inner.events.as_ref(), event.clone()).await?;
+        }
+        Ok(events)
+    }
+
+    async fn append_task_run_failed(
+        &self,
+        binding: &SessionBinding,
+        session_id: &SessionId,
+        run_id: &RunId,
+        message: String,
+    ) -> Result<()> {
+        self.append_plan_action(
+            binding,
+            session_id,
+            opend_app::plan_actions::PlanAction {
+                run_id: run_id.clone(),
+                payloads: vec![EventPayload::TaskRunFailed(TaskRunTerminalPayload {
+                    run_id: run_id.clone(),
+                    status: TaskRunStatus::Failed,
+                    message: Some(message),
+                })],
+            },
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn append_task_run_cancelled(
+        &self,
+        binding: &SessionBinding,
+        session_id: &SessionId,
+        run_id: &RunId,
+        message: String,
+    ) -> Result<()> {
+        self.append_plan_action(
+            binding,
+            session_id,
+            opend_app::plan_actions::PlanAction {
+                run_id: run_id.clone(),
+                payloads: vec![EventPayload::TaskRunCancelled(TaskRunTerminalPayload {
+                    run_id: run_id.clone(),
+                    status: TaskRunStatus::Cancelled,
+                    message: Some(message),
+                })],
+            },
+        )
+        .await?;
+        Ok(())
+    }
+
+    fn ensure_no_active_run(&self, session_id: &SessionId) -> Result<()> {
+        if self
+            .inner
+            .active_runs
+            .lock()
+            .unwrap()
+            .contains_key(session_id)
+        {
+            anyhow::bail!("session already has an active run");
+        }
+        Ok(())
+    }
+
+    async fn approve_task_plan(
         &self,
         session_query: Option<&str>,
-        goal: String,
+        expected_plan_id: Option<&str>,
+        expected_revision: Option<u64>,
     ) -> Result<TaskPlanDto> {
-        let session_id = self.ensure_session(session_query).await?;
-        let (_, binding) = self.require_session_binding(Some(session_id.as_str()))?;
-        let plan = TaskPlan {
-            goal: goal.clone(),
-            steps: vec![TaskPlanStep {
-                id: 1,
-                title: goal,
-                status: TaskPlanStatus::Pending,
-            }],
-            updated_at: chrono::Utc::now(),
-        };
-        let plan = binding.session_store.set_task_plan(&session_id, plan)?;
-        Ok(task_plan_dto(&plan))
+        let expected_plan_id =
+            expected_plan_id.ok_or_else(|| anyhow::anyhow!("plan_id is required for approval"))?;
+        let expected_revision = expected_revision
+            .ok_or_else(|| anyhow::anyhow!("revision is required for approval"))?;
+        let (session_id, binding) = self.require_session_binding(session_query)?;
+        let session = binding.session_store.load(&session_id)?;
+        self.append_plan_action(
+            &binding,
+            &session_id,
+            approve_plan_action(
+                &session,
+                expected_plan_id,
+                expected_revision,
+                TaskPlanApprovalDecision::Approved,
+                None,
+            )?,
+        )
+        .await?;
+        let session = binding.session_store.load(&session_id)?;
+        let plan = session
+            .plan
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("approved task plan projection missing"))?;
+        Ok(task_plan_dto(&session_id, plan))
     }
 
-    fn clear_task_plan(&self, session_query: Option<&str>) -> Result<()> {
+    async fn approve_task_plan_and_resume(
+        &self,
+        session_query: Option<&str>,
+        expected_run_id: &str,
+        expected_plan_id: &str,
+        expected_revision: u64,
+        note: Option<String>,
+    ) -> Result<TaskRunActionResultDto> {
         let (session_id, binding) = self.require_session_binding(session_query)?;
-        binding.session_store.clear_task_plan(&session_id)?;
-        Ok(())
+        self.ensure_no_active_run(&session_id)?;
+        let session = binding.session_store.load(&session_id)?;
+        let plan = session
+            .plan
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("no task plan for session {}", session_id.as_str()))?;
+        let plan_run_id = plan
+            .run_id
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("task plan has no run_id"))?;
+        if plan_run_id.as_str() != expected_run_id {
+            anyhow::bail!(
+                "stale task run action: expected run {}, found {}",
+                expected_run_id,
+                plan_run_id.as_str()
+            );
+        }
+        let action = approve_plan_action(
+            &session,
+            expected_plan_id,
+            expected_revision,
+            TaskPlanApprovalDecision::Approved,
+            note,
+        )?;
+        let run_id = action.run_id.clone();
+        self.append_plan_action(&binding, &session_id, action)
+            .await?;
+        let session = binding.session_store.load(&session_id)?;
+        let plan = session
+            .plan
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("approved task plan projection missing"))?;
+        if !plan.approved_by_user || plan.status != TaskPlanLifecycleStatus::Approved {
+            anyhow::bail!("task plan must be approved before execution");
+        }
+        let plan_dto = task_plan_dto(&session_id, plan);
+        let input = SendMessageInput {
+            session_id: Some(session_id.as_str().to_owned()),
+            message: plan.goal.clone(),
+            attachments: Vec::new(),
+        };
+        if let Err(error) = self
+            .start_runtime_run(
+                input,
+                session_id.clone(),
+                binding.clone(),
+                run_id.clone(),
+                false,
+            )
+            .await
+        {
+            if is_active_run_error(&error) {
+                return Err(error);
+            }
+            let message = format!("failed to resume approved plan: {error}");
+            self.append_task_run_failed(&binding, &session_id, &run_id, message)
+                .await?;
+            return Err(error);
+        }
+        Ok(TaskRunActionResultDto {
+            session_id: session_id.as_str().to_owned(),
+            run_id: run_id.as_str().to_owned(),
+            plan: Some(plan_dto),
+        })
+    }
+
+    async fn reject_task_plan(&self, input: RejectTaskPlanInput) -> Result<TaskPlanDto> {
+        let (session_id, binding) = self.require_session_binding(input.session_id.as_deref())?;
+        let session = binding.session_store.load(&session_id)?;
+        self.append_plan_action(
+            &binding,
+            &session_id,
+            approve_plan_action(
+                &session,
+                &input.plan_id,
+                input.revision,
+                TaskPlanApprovalDecision::Rejected,
+                input.note,
+            )?,
+        )
+        .await?;
+        let session = binding.session_store.load(&session_id)?;
+        let plan = session
+            .plan
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("rejected task plan projection missing"))?;
+        Ok(task_plan_dto(&session_id, plan))
+    }
+
+    async fn submit_clarification(&self, input: SubmitPlanClarificationInput) -> Result<()> {
+        self.submit_clarification_and_resume(input, None)
+            .await
+            .map(|_| ())
+    }
+
+    async fn submit_clarification_and_resume(
+        &self,
+        input: SubmitPlanClarificationInput,
+        expected_run_id: Option<&str>,
+    ) -> Result<TaskRunActionResultDto> {
+        let message = input.response.trim().to_owned();
+        let responses = input
+            .responses
+            .into_iter()
+            .map(|item| PlanClarificationResponseItem {
+                item_id: item.item_id.into(),
+                response_text: item.response_text,
+            })
+            .collect::<Vec<_>>();
+        let runtime_message = if message.is_empty() {
+            responses
+                .iter()
+                .map(|item| item.response_text.trim())
+                .filter(|item| !item.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n\n")
+        } else {
+            message.clone()
+        };
+        let session_id = self.ensure_session(input.session_id.as_deref()).await?;
+        self.ensure_no_active_run(&session_id)?;
+        let (_, binding) = self.require_session_binding(Some(session_id.as_str()))?;
+        let session = binding.session_store.load(&session_id)?;
+        let action = submit_clarification_action_with_responses(
+            &session,
+            &input.plan_id,
+            input.revision,
+            &input.clarification_id,
+            message.clone(),
+            responses,
+        )?;
+        let run_id = action.run_id.clone();
+        if let Some(expected_run_id) = expected_run_id {
+            if run_id.as_str() != expected_run_id {
+                anyhow::bail!(
+                    "stale task run action: expected run {}, found {}",
+                    expected_run_id,
+                    run_id.as_str()
+                );
+            }
+        }
+        self.append_plan_action(&binding, &session_id, action)
+            .await?;
+        let session = binding.session_store.load(&session_id)?;
+        let plan = session
+            .plan
+            .as_ref()
+            .map(|plan| task_plan_dto(&session_id, plan));
+        let runtime_input = SendMessageInput {
+            session_id: Some(session_id.as_str().to_owned()),
+            message: runtime_message,
+            attachments: Vec::new(),
+        };
+        if let Err(error) = self
+            .start_runtime_run(
+                runtime_input,
+                session_id.clone(),
+                binding.clone(),
+                run_id.clone(),
+                false,
+            )
+            .await
+        {
+            if is_active_run_error(&error) {
+                return Err(error);
+            }
+            let message = format!("failed to resume clarified plan: {error}");
+            self.append_task_run_failed(&binding, &session_id, &run_id, message)
+                .await?;
+            return Err(error);
+        }
+        Ok(TaskRunActionResultDto {
+            session_id: session.id.as_str().to_owned(),
+            run_id: run_id.as_str().to_owned(),
+            plan,
+        })
+    }
+
+    async fn submit_task_run_action(
+        &self,
+        input: SubmitTaskRunActionInput,
+    ) -> Result<TaskRunActionResultDto> {
+        match input.action {
+            TaskRunActionInput::ApprovePlan {
+                plan_id,
+                revision,
+                note,
+            } => {
+                self.approve_task_plan_and_resume(
+                    input.session_id.as_deref(),
+                    &input.run_id,
+                    &plan_id,
+                    revision,
+                    note,
+                )
+                .await
+            }
+            TaskRunActionInput::SubmitClarification {
+                plan_id,
+                revision,
+                clarification_id,
+                response,
+                responses,
+            } => {
+                self.submit_clarification_and_resume(
+                    SubmitPlanClarificationInput {
+                        session_id: input.session_id,
+                        plan_id,
+                        revision,
+                        clarification_id,
+                        responses,
+                        response,
+                    },
+                    Some(&input.run_id),
+                )
+                .await
+            }
+        }
+    }
+
+    async fn resume_task_plan(&self, input: ResumeTaskPlanInput) -> Result<()> {
+        let session_id = self.ensure_session(input.session_id.as_deref()).await?;
+        let (_, binding) = self.require_session_binding(Some(session_id.as_str()))?;
+        let session = binding.session_store.load(&session_id)?;
+        let plan = session
+            .plan
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("no task plan for session {}", session_id.as_str()))?;
+        if plan.id.as_str() != input.plan_id {
+            anyhow::bail!(
+                "stale task plan resume: expected plan {}, found {}",
+                input.plan_id,
+                plan.id.as_str()
+            );
+        }
+        if plan.revision != input.revision {
+            anyhow::bail!(
+                "stale task plan resume: expected revision {}, found {}",
+                input.revision,
+                plan.revision
+            );
+        }
+        if !plan.approved_by_user || plan.status != TaskPlanLifecycleStatus::Approved {
+            anyhow::bail!("task plan must be approved before execution");
+        }
+
+        let run_id = plan
+            .run_id
+            .clone()
+            .ok_or_else(|| anyhow::anyhow!("task plan has no run_id"))?;
+        let input = SendMessageInput {
+            session_id: Some(session_id.as_str().to_owned()),
+            message: plan.goal.clone(),
+            attachments: Vec::new(),
+        };
+        self.start_runtime_run(input, session_id, binding, run_id, false)
+            .await
+    }
+
+    async fn cancel_task_run(&self, input: CancelTaskRunInput) -> Result<TaskPlanDto> {
+        let (session_id, binding) = self.require_session_binding(input.session_id.as_deref())?;
+        let session = binding.session_store.load(&session_id)?;
+        let action = cancel_task_run_action(
+            &session,
+            &input.run_id,
+            &input.plan_id,
+            input.revision,
+            input.reason,
+        )?;
+        self.cancel_active_run_lane(&session_id);
+        self.inner
+            .permission_hub
+            .deny_pending_for_session(&session_id, "task run cancelled");
+        self.append_plan_action(&binding, &session_id, action)
+            .await?;
+        let session = binding.session_store.load(&session_id)?;
+        let plan = session
+            .plan
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("cancelled task plan projection missing"))?;
+        Ok(task_plan_dto(&session_id, plan))
     }
 
     fn save_last_error(&self, session_query: Option<&str>, error: &str) -> Result<()> {
@@ -3835,17 +4339,41 @@ fn artifact_read_dto(read: ArtifactRead) -> ArtifactReadDto {
     }
 }
 
-fn task_plan_dto(plan: &TaskPlan) -> TaskPlanDto {
+fn task_plan_dto(session_id: &SessionId, plan: &TaskPlan) -> TaskPlanDto {
     TaskPlanDto {
+        session_id: session_id.as_str().to_owned(),
+        id: plan.id.as_str().to_owned(),
+        run_id: plan
+            .run_id
+            .as_ref()
+            .map(|run_id| run_id.as_str().to_owned()),
+        mode: plan.mode,
+        status: plan.status,
         goal: plan.goal.clone(),
+        summary: plan.summary.clone(),
+        approval_required: plan.approval_required,
+        approved_at: plan.approved_at.map(|value| value.to_rfc3339()),
+        approved_by_user: plan.approved_by_user,
+        revision: plan.revision,
+        clarification: plan.clarification.clone(),
         updated_at: plan.updated_at.to_rfc3339(),
         steps: plan
             .steps
             .iter()
             .map(|step| TaskPlanStepDto {
                 id: step.id,
+                step_id: step.step_id.clone(),
                 title: step.title.clone(),
                 status: step.status,
+                kind: step.kind,
+                risk: step.risk,
+                target_refs: step.target_refs.clone(),
+                allowed_tool_groups: step.allowed_tool_groups.clone(),
+                forbidden_tool_groups: step.forbidden_tool_groups.clone(),
+                expected_effects: step.expected_effects.clone(),
+                checkpoint_policy: step.checkpoint_policy,
+                done_when: step.done_when.clone(),
+                evidence: step.evidence.clone(),
             })
             .collect(),
     }
@@ -4017,9 +4545,96 @@ fn latest_run_state(
     let terminal_event = events
         .iter()
         .rev()
-        .find(|event| event.run_id == run_id && event.event_type.is_terminal())
+        .find(|event| event.run_id == run_id && runtime_event_is_terminal(event))
         .map(|event| event.event_type);
     Ok(Some((run_id, terminal_event)))
+}
+
+fn runtime_event_is_terminal(event: &RuntimeEvent) -> bool {
+    if event.event_type.is_terminal() {
+        return true;
+    }
+    matches!(
+        &event.payload,
+        EventPayload::RunActivity(payload)
+            if payload.kind == RunActivityKind::FinalResponse
+                && matches!(
+                    payload.status,
+                    RunActivityStatus::Succeeded
+                        | RunActivityStatus::Failed
+                        | RunActivityStatus::Blocked
+                        | RunActivityStatus::Cancelled
+                )
+    )
+}
+
+fn task_run_cancel_target(
+    session: &opend_protocol::Session,
+    lane_run_id: Option<&RunId>,
+) -> Option<RunId> {
+    if let Some(run_id) = lane_run_id {
+        if task_run_needs_cancel(session, run_id) {
+            return Some(run_id.clone());
+        }
+    }
+    if let Some(run_id) = session.active_run_id.as_ref() {
+        if task_run_needs_cancel(session, run_id) {
+            return Some(run_id.clone());
+        }
+    }
+    if let Some(plan_run_id) = session.plan.as_ref().and_then(|plan| plan.run_id.as_ref()) {
+        if task_run_needs_cancel(session, plan_run_id) {
+            return Some(plan_run_id.clone());
+        }
+    }
+    session
+        .runs
+        .iter()
+        .rev()
+        .find(|run| !task_run_status_is_terminal(run.status))
+        .map(|run| run.id.clone())
+}
+
+fn task_run_needs_cancel(session: &opend_protocol::Session, run_id: &RunId) -> bool {
+    let run_status = session
+        .runs
+        .iter()
+        .find(|run| &run.id == run_id)
+        .map(|run| run.status);
+    let run_is_active = session
+        .active_run_id
+        .as_ref()
+        .is_some_and(|active_run_id| active_run_id == run_id)
+        && run_status.is_none();
+    let run_is_non_terminal = run_status.is_some_and(|status| !task_run_status_is_terminal(status));
+    let plan_is_non_terminal = session.plan.as_ref().is_some_and(|plan| {
+        plan.run_id
+            .as_ref()
+            .is_some_and(|plan_run_id| plan_run_id == run_id)
+            && !task_plan_status_is_terminal(plan.status)
+    });
+    run_is_active || run_is_non_terminal || plan_is_non_terminal
+}
+
+fn task_run_status_is_terminal(status: TaskRunStatus) -> bool {
+    matches!(
+        status,
+        TaskRunStatus::Completed
+            | TaskRunStatus::Rejected
+            | TaskRunStatus::Cancelled
+            | TaskRunStatus::Failed
+    )
+}
+
+fn task_plan_status_is_terminal(status: TaskPlanLifecycleStatus) -> bool {
+    matches!(
+        status,
+        TaskPlanLifecycleStatus::Done
+            | TaskPlanLifecycleStatus::Rejected
+            | TaskPlanLifecycleStatus::Cancelled
+            | TaskPlanLifecycleStatus::Superseded
+            | TaskPlanLifecycleStatus::Failed
+    )
 }
 
 async fn interrupt_unfinished_run(
@@ -4063,7 +4678,31 @@ struct RunAgentTask {
     events: Arc<DesktopEventTransport>,
     session_id: SessionId,
     run_lane_id: u64,
+    append_user_message: bool,
     inner: Arc<DesktopStateInner>,
+}
+
+fn next_sequence_for_run(
+    session_store: &ConfiguredSessionStore,
+    session_id: &SessionId,
+    run_id: &RunId,
+) -> u64 {
+    session_store
+        .session_events(SessionEventQuery {
+            session_id: session_id.clone(),
+            tail: None,
+        })
+        .map(|page| {
+            page.events
+                .iter()
+                .filter(|event| &event.run_id == run_id)
+                .map(|event| event.sequence)
+                .max()
+                .unwrap_or(0)
+                .saturating_add(1)
+        })
+        .unwrap_or(1)
+        .max(1)
 }
 
 async fn run_agent_task(task: RunAgentTask) {
@@ -4077,13 +4716,20 @@ async fn run_agent_task(task: RunAgentTask) {
         events,
         session_id,
         run_lane_id,
+        append_user_message,
         inner,
     } = task;
 
     let session_for_panic = session_id.clone();
-    let result = std::panic::AssertUnwindSafe(runtime.run_agent(request, cancel.clone()))
-        .catch_unwind()
-        .await;
+    let result = std::panic::AssertUnwindSafe(async {
+        if append_user_message {
+            runtime.run_agent(request, cancel.clone()).await
+        } else {
+            runtime.resume_approved_plan(request, cancel.clone()).await
+        }
+    })
+    .catch_unwind()
+    .await;
 
     match result {
         Ok(Ok(outcome)) => {
@@ -4439,6 +5085,24 @@ impl DesktopPermissionHub {
             let _ = pending
                 .sender
                 .send(PermissionResolution::deny().with_reason(reason));
+        }
+    }
+
+    fn deny_pending_for_session(&self, session_id: &SessionId, reason: &str) {
+        let mut pending = self.pending.lock().unwrap();
+        let request_ids = pending
+            .iter()
+            .filter(|(_, pending)| {
+                permission_context_session_id(&pending.request) == session_id.as_str()
+            })
+            .map(|(request_id, _)| request_id.clone())
+            .collect::<Vec<_>>();
+        for request_id in request_ids {
+            if let Some(pending) = pending.remove(&request_id) {
+                let _ = pending
+                    .sender
+                    .send(PermissionResolution::deny().with_reason(reason));
+            }
         }
     }
 }
@@ -5233,6 +5897,10 @@ fn persist_project_config(project_path: &Path, input: &SettingsInput) -> Result<
         Value::Object(Default::default())
     };
     let mut updated = false;
+    if let Some(run_mode) = input.run_mode {
+        set_nested_value(&mut value, "agent.run_mode", json!(run_mode));
+        updated = true;
+    }
     if let Some(permission_mode) = input.permission_mode {
         set_nested_value(&mut value, "permissions.mode", json!(permission_mode));
         updated = true;
@@ -5275,195 +5943,6 @@ fn save_last_error_file(project_path: &Path, config: &AppConfig, error: &str) ->
         }))?,
     )?;
     Ok(())
-}
-
-fn request_control_preview_for_tools(
-    message: &str,
-    project_path: &Path,
-    config: &AppConfig,
-    tools: &[EngineActionDefinition],
-) -> RequestControlPreviewDto {
-    let baseline = compile_task(message);
-    let dynamic_policy = dynamic_tool_policy_input(config);
-    let intent = deterministic_compiled_intent(IntentCompilerInput {
-        user_request: message,
-        baseline: &baseline,
-        tools,
-        dynamic_policy: &dynamic_policy,
-    });
-    let task = intent
-        .as_ref()
-        .map(|intent| {
-            validate_compiled_intent(
-                IntentCompilerInput {
-                    user_request: message,
-                    baseline: &baseline,
-                    tools,
-                    dynamic_policy: &dynamic_policy,
-                },
-                intent,
-            )
-            .task
-        })
-        .unwrap_or(baseline);
-    let capability_map = build_capability_map(CapabilityMapInput {
-        tools,
-        dynamic_policy: &dynamic_policy,
-        project_root: Some(project_path),
-        task: &task,
-    });
-    let exposure = exposed_tools_for_task(ToolExposureInput {
-        tools,
-        task: &task,
-        capability_map: &capability_map,
-    });
-    let mut unknowns = capability_map.unknowns.clone();
-    unknowns.extend(capability_map.project.unknowns.clone());
-    let graph_trigger = trigger_execution_graph(ExecutionGraphTriggerInput {
-        user_request: message,
-        task: &task,
-        capability_map: &capability_map,
-        needs_web_research: intent
-            .as_ref()
-            .is_some_and(|intent| intent.needs_web_research),
-        needs_draft_or_replan: intent.as_ref().is_some_and(|intent| {
-            intent.capability_gap || intent.needs_tool_draft || intent.needs_skill_draft
-        }),
-    });
-    let graph_preview = if graph_trigger.should_enter {
-        let capability_runtime = capability_runtime_config(config);
-        let graph_runtime_config = ExecutionGraphRuntimeConfig {
-            max_tool_drafts_per_run: capability_runtime.max_tool_drafts_per_run,
-        };
-        let graph = opend_core::build_execution_graph(ExecutionGraphPlanInput {
-            user_request: message,
-            task: &task,
-            capability_map: &capability_map,
-            needs_web_research: intent
-                .as_ref()
-                .is_some_and(|intent| intent.needs_web_research),
-            needs_tool_draft: intent
-                .as_ref()
-                .is_some_and(|intent| intent.needs_tool_draft),
-            needs_skill_draft: intent
-                .as_ref()
-                .is_some_and(|intent| intent.needs_skill_draft),
-            runtime_config: &graph_runtime_config,
-        });
-        let state = opend_core::ExecutionGraphState::new(&graph, "preview");
-        Some((graph, state))
-    } else {
-        None
-    };
-    let step_trigger = opend_core::trigger_code_step_runner(StepRunnerTriggerInput {
-        user_request: message,
-        task: &task,
-        tools,
-        execution_graph_triggered: graph_trigger.should_enter,
-    });
-    let code_step_state = step_trigger
-        .should_enter
-        .then(|| opend_core::CodeRunState::new("preview", message));
-
-    RequestControlPreviewDto {
-        primary_goal: primary_goal_name(task.primary_goal).to_owned(),
-        target_kind: target_kind_name(task.target.kind).to_owned(),
-        target: task.target.description,
-        constraints: task
-            .constraints
-            .into_iter()
-            .map(|constraint| constraint_name(constraint.kind).to_owned())
-            .collect(),
-        missing_context: task
-            .missing_context
-            .into_iter()
-            .map(|missing| missing.description)
-            .collect(),
-        next_action: next_action_name(task.next_action.kind).to_owned(),
-        allow_dynamic_tool: task.allow_dynamic_tool,
-        done_when: task.done_when.description,
-        confidence: task.confidence,
-        dynamic_tool_registered: capability_map.dynamic_tool_policy.registered,
-        dynamic_tool_enabled: capability_map.dynamic_tool_policy.enabled,
-        dynamic_tool_eligible: capability_map.dynamic_tool_policy.eligible_for_current_task,
-        capability_gap: intent.as_ref().is_some_and(|intent| intent.capability_gap),
-        needs_web_research: intent
-            .as_ref()
-            .is_some_and(|intent| intent.needs_web_research),
-        needs_skill_draft: intent
-            .as_ref()
-            .is_some_and(|intent| intent.needs_skill_draft),
-        needs_tool_draft: intent
-            .as_ref()
-            .is_some_and(|intent| intent.needs_tool_draft),
-        dynamic_tool_config_disabled: task.primary_goal == PrimaryGoal::Extend
-            && !dynamic_policy.enable_dynamic_tool_creation,
-        execution_graph_triggered: graph_trigger.should_enter,
-        execution_graph_reasons: graph_trigger.reasons,
-        execution_graph_status: graph_preview
-            .as_ref()
-            .map(|(_, state)| format!("{:?}", state.status)),
-        execution_graph_current_node: graph_preview
-            .as_ref()
-            .and_then(|(_, state)| state.current_node.clone()),
-        execution_graph_nodes: graph_preview
-            .as_ref()
-            .map(|(graph, _)| {
-                graph
-                    .nodes
-                    .iter()
-                    .map(|node| format!("{:?}:{}", node.kind, node.id))
-                    .collect()
-            })
-            .unwrap_or_default(),
-        execution_graph_evidence_count: graph_preview
-            .as_ref()
-            .map(|(_, state)| state.evidence_pool.len())
-            .unwrap_or(0),
-        execution_graph_draft_count: graph_preview
-            .as_ref()
-            .map(|(_, state)| state.drafts.len())
-            .unwrap_or(0),
-        execution_graph_blocker_count: graph_preview
-            .as_ref()
-            .map(|(_, state)| state.blockers.len())
-            .unwrap_or(0),
-        code_step_runner_triggered: step_trigger.should_enter,
-        code_step_runner_reasons: step_trigger.reasons,
-        code_step_runner_status: code_step_state
-            .as_ref()
-            .map(|state| opend_core::code_status_name(state.status).to_owned()),
-        code_step_runner_current_stage: code_step_state
-            .as_ref()
-            .map(|state| opend_core::code_stage_name(state.current_stage).to_owned()),
-        code_step_runner_completed_steps: code_step_state
-            .as_ref()
-            .map(|state| state.completed_steps.len())
-            .unwrap_or(0),
-        code_step_runner_evidence_count: code_step_state
-            .as_ref()
-            .map(|state| state.tool_evidence.len())
-            .unwrap_or(0),
-        code_step_runner_file_change_count: code_step_state
-            .as_ref()
-            .map(|state| state.file_changes.len())
-            .unwrap_or(0),
-        code_step_runner_test_result_count: code_step_state
-            .as_ref()
-            .map(|state| state.test_results.len())
-            .unwrap_or(0),
-        code_step_runner_continuations_left: code_step_state
-            .as_ref()
-            .map(|state| state.remaining_budget.max_continuations_per_run)
-            .unwrap_or(0),
-        exposed_tools: exposure.tools.into_iter().map(|tool| tool.name).collect(),
-        hidden_dynamic_tools: exposure
-            .hidden_tools
-            .into_iter()
-            .map(|tool| tool.name)
-            .collect(),
-        unknowns,
-    }
 }
 
 fn capability_library_dto(
@@ -5781,47 +6260,6 @@ fn path_string(path: &Path) -> String {
     path.display().to_string()
 }
 
-fn primary_goal_name(goal: PrimaryGoal) -> &'static str {
-    match goal {
-        PrimaryGoal::Modify => "modify",
-        PrimaryGoal::Understand => "understand",
-        PrimaryGoal::Answer => "answer",
-        PrimaryGoal::Extend => "extend",
-    }
-}
-
-fn target_kind_name(kind: TaskTargetKind) -> &'static str {
-    match kind {
-        TaskTargetKind::Code => "code",
-        TaskTargetKind::File => "file",
-        TaskTargetKind::Document => "document",
-        TaskTargetKind::ExternalCapability => "external_capability",
-        TaskTargetKind::Concept => "concept",
-        TaskTargetKind::Project => "project",
-        TaskTargetKind::Unknown => "unknown",
-    }
-}
-
-fn constraint_name(kind: TaskConstraintKind) -> &'static str {
-    match kind {
-        TaskConstraintKind::NoModification => "no_modification",
-        TaskConstraintKind::ExistingCapabilitiesFirst => "existing_capabilities_first",
-        TaskConstraintKind::DynamicToolColdPath => "dynamic_tool_cold_path",
-        TaskConstraintKind::UserSpecified => "user_specified",
-    }
-}
-
-fn next_action_name(kind: NextActionKind) -> &'static str {
-    match kind {
-        NextActionKind::AnswerDirectly => "answer_directly",
-        NextActionKind::InspectWorkspace => "inspect_workspace",
-        NextActionKind::ModifyWorkspace => "modify_workspace",
-        NextActionKind::Diagnose => "diagnose",
-        NextActionKind::ResearchCapabilityGap => "research_capability_gap",
-        NextActionKind::AskClarification => "ask_clarification",
-    }
-}
-
 #[cfg(test)]
 fn safe_project_path(root: &Path, path: &str) -> Result<PathBuf> {
     let candidate = if Path::new(path).is_absolute() {
@@ -5846,6 +6284,12 @@ fn safe_project_path(root: &Path, path: &str) -> Result<PathBuf> {
 
 fn to_error(error: impl std::fmt::Display) -> String {
     error.to_string()
+}
+
+fn is_active_run_error(error: &anyhow::Error) -> bool {
+    error
+        .to_string()
+        .contains("session already has an active run")
 }
 
 #[cfg(test)]
@@ -5900,6 +6344,52 @@ mod tests {
         }
     }
 
+    fn persist_running_plan_session(
+        store: &ConfiguredSessionStore,
+        session_id: &SessionId,
+        run_id: &RunId,
+    ) {
+        let now = Utc::now();
+        let mut session = store.load(session_id).unwrap();
+        session.active_run_id = Some(run_id.clone());
+        session.runs.push(TaskRun {
+            id: run_id.clone(),
+            session_id: session.id.clone(),
+            mode: RunMode::Plan,
+            status: TaskRunStatus::Executing,
+            source: opend_protocol::TaskRunSource::Runtime,
+            active_plan_id: Some(opend_protocol::PlanId::from("plan-stop")),
+            approvals: Vec::new(),
+            created_at: now,
+            updated_at: now,
+        });
+        session.plan = Some(TaskPlan {
+            id: opend_protocol::PlanId::from("plan-stop"),
+            run_id: Some(run_id.clone()),
+            mode: RunMode::Plan,
+            status: TaskPlanLifecycleStatus::Running,
+            goal: "Ship diagnostics".to_owned(),
+            summary: None,
+            steps: vec![opend_protocol::TaskPlanStep::new(
+                1,
+                "Apply changes",
+                TaskPlanStatus::Running,
+            )],
+            approval_required: false,
+            parent_revision: None,
+            revision_reason: None,
+            requires_reapproval: false,
+            replans: Vec::new(),
+            approved_at: Some(now),
+            approved_by_user: true,
+            approvals: Vec::new(),
+            revision: 1,
+            clarification: None,
+            updated_at: now,
+        });
+        store.save_session(&session).unwrap();
+    }
+
     #[test]
     fn safe_project_path_blocks_escape() {
         let dir = tempdir().unwrap();
@@ -5918,162 +6408,6 @@ mod tests {
         assert_eq!(envelope.code, ErrorCode::InvalidInput);
         assert!(envelope.message.contains("path escapes project root"));
         assert_eq!(timeout.code, ErrorCode::Runtime);
-    }
-
-    #[test]
-    fn request_control_preview_blocks_dynamic_for_modify_requests() {
-        let project = tempdir().unwrap();
-        fs::write(project.path().join("Cargo.toml"), "[package]\nname='x'\n").unwrap();
-        let mut config = AppConfig::default();
-        config.tools.dynamic.enable_dynamic_tool_creation = true;
-        let tools = vec![
-            EngineActionDefinition {
-                name: "read_file".to_owned(),
-                description: String::new(),
-                input_schema: json!({"type": "object"}),
-                permission_level: PermissionLevel::Read,
-            },
-            EngineActionDefinition {
-                name: "apply_patch".to_owned(),
-                description: String::new(),
-                input_schema: json!({"type": "object"}),
-                permission_level: PermissionLevel::Write,
-            },
-            EngineActionDefinition {
-                name: "tool_factory_install".to_owned(),
-                description: String::new(),
-                input_schema: json!({"type": "object"}),
-                permission_level: PermissionLevel::Execute,
-            },
-        ];
-
-        let preview = request_control_preview_for_tools(
-            "fix the parser bug across many files",
-            project.path(),
-            &config,
-            &tools,
-        );
-
-        assert_eq!(preview.primary_goal, "modify");
-        assert!(!preview.allow_dynamic_tool);
-        assert!(preview.dynamic_tool_registered);
-        assert!(!preview.dynamic_tool_eligible);
-        assert!(preview
-            .hidden_dynamic_tools
-            .contains(&"tool_factory_install".to_owned()));
-    }
-
-    #[test]
-    fn request_control_preview_allows_only_eligible_extend_preview() {
-        let project = tempdir().unwrap();
-        let mut config = AppConfig::default();
-        config.tools.dynamic.enable_dynamic_tool_creation = true;
-        let tools = vec![
-            EngineActionDefinition {
-                name: "read_file".to_owned(),
-                description: String::new(),
-                input_schema: json!({"type": "object"}),
-                permission_level: PermissionLevel::Read,
-            },
-            EngineActionDefinition {
-                name: "tool_discovery_analysis".to_owned(),
-                description: String::new(),
-                input_schema: json!({"type": "object"}),
-                permission_level: PermissionLevel::Read,
-            },
-            EngineActionDefinition {
-                name: "tool_factory_install".to_owned(),
-                description: String::new(),
-                input_schema: json!({"type": "object"}),
-                permission_level: PermissionLevel::Execute,
-            },
-        ];
-
-        let preview = request_control_preview_for_tools(
-            "create a tool for a not integrated external api",
-            project.path(),
-            &config,
-            &tools,
-        );
-
-        assert_eq!(preview.primary_goal, "extend");
-        assert!(preview.allow_dynamic_tool);
-        assert!(preview.dynamic_tool_eligible);
-        assert!(preview.capability_gap);
-        assert!(preview
-            .exposed_tools
-            .contains(&"tool_discovery_analysis".to_owned()));
-        assert!(preview
-            .hidden_dynamic_tools
-            .contains(&"tool_factory_install".to_owned()));
-    }
-
-    #[test]
-    fn request_control_preview_routes_video_generation_to_extend_cold_path() {
-        let project = tempdir().unwrap();
-        let config = AppConfig::default();
-        let tools = vec![EngineActionDefinition {
-            name: "web_search".to_owned(),
-            description: String::new(),
-            input_schema: json!({"type": "object"}),
-            permission_level: PermissionLevel::Read,
-        }];
-
-        let preview = request_control_preview_for_tools(
-            "我需要一个科比扣篮的视频，尽可能真实",
-            project.path(),
-            &config,
-            &tools,
-        );
-
-        assert_eq!(preview.primary_goal, "extend");
-        assert!(preview.capability_gap);
-        assert!(preview.needs_web_research);
-        assert!(preview.needs_tool_draft);
-        assert!(preview.dynamic_tool_config_disabled);
-        assert!(!preview.allow_dynamic_tool);
-        assert!(!preview.code_step_runner_triggered);
-    }
-
-    #[test]
-    fn request_control_preview_triggers_code_step_runner_for_multistage_code_work() {
-        let project = tempdir().unwrap();
-        let config = AppConfig::default();
-        let tools = vec![
-            EngineActionDefinition {
-                name: "read_file".to_owned(),
-                description: String::new(),
-                input_schema: json!({"type": "object"}),
-                permission_level: PermissionLevel::Read,
-            },
-            EngineActionDefinition {
-                name: "apply_patch".to_owned(),
-                description: String::new(),
-                input_schema: json!({"type": "object"}),
-                permission_level: PermissionLevel::Write,
-            },
-            EngineActionDefinition {
-                name: "run_command".to_owned(),
-                description: String::new(),
-                input_schema: json!({"type": "object"}),
-                permission_level: PermissionLevel::Execute,
-            },
-        ];
-
-        let preview =
-            request_control_preview_for_tools("unicode trigger", project.path(), &config, &tools);
-
-        assert_eq!(preview.primary_goal, "modify");
-        assert!(preview.code_step_runner_triggered);
-        assert_eq!(
-            preview.code_step_runner_current_stage.as_deref(),
-            Some("inspect")
-        );
-        assert_eq!(preview.code_step_runner_status.as_deref(), Some("running"));
-        assert!(preview
-            .code_step_runner_reasons
-            .contains(&"real_file_evidence_needed".to_owned()));
-        assert_eq!(preview.code_step_runner_continuations_left, 2);
     }
 
     #[test]
@@ -6564,7 +6898,7 @@ mod tests {
     }
 
     #[test]
-    fn stop_generation_removes_only_requested_session() {
+    fn cancel_active_run_lane_removes_only_requested_session() {
         let project = tempdir().unwrap();
         let sessions = tempdir().unwrap();
         let runtime = tempdir().unwrap();
@@ -6582,7 +6916,7 @@ mod tests {
                 session_bindings: Mutex::new(HashMap::new()),
                 known_projects: Mutex::new(HashSet::from([project.path().canonicalize().unwrap()])),
                 active_runs: Mutex::new(HashMap::from([
-                    (session_a.clone(), test_active_run_lane(1, cancel_a)),
+                    (session_a.clone(), test_active_run_lane(1, cancel_a.clone())),
                     (session_b.clone(), test_active_run_lane(2, cancel_b)),
                 ])),
                 next_run_lane_id: Mutex::new(2),
@@ -6592,13 +6926,143 @@ mod tests {
             }),
         };
 
-        state.stop_generation(Some(session_a.as_str()));
+        let removed = state.cancel_active_run_lane(&session_a);
 
+        assert!(removed.is_some());
+        assert!(cancel_a.is_cancelled());
         let runs = state.inner.active_runs.lock().unwrap();
         assert!(!runs.contains_key(&session_a));
         assert!(runs.contains_key(&session_b));
         let lane_b = runs.get(&session_b).expect("lane b");
         assert!(!lane_b.cancel.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn stop_generation_persists_cancelled_task_run_without_active_lane() {
+        let project = tempdir().unwrap();
+        let sessions = tempdir().unwrap();
+        let runtime = tempdir().unwrap();
+        let project_path = project.path().canonicalize().unwrap();
+        let store = ConfiguredSessionStore::json(sessions.path()).unwrap();
+        let session = store
+            .create_session(CreateSession {
+                project_path: project_path.display().to_string(),
+                model_name: "gpt-test".to_owned(),
+            })
+            .await
+            .unwrap();
+        let run_id = RunId::from("run-stop");
+        persist_running_plan_session(&store, &session.id, &run_id);
+        let state = test_state(
+            AppConfig::default(),
+            project_path.clone(),
+            store.clone(),
+            Some(session.id.clone()),
+            runtime.path(),
+        );
+        state.inner.session_bindings.lock().unwrap().insert(
+            session.id.clone(),
+            SessionBinding {
+                project_path,
+                config: AppConfig::default(),
+                session_store: store.clone(),
+            },
+        );
+
+        state
+            .stop_generation(Some(session.id.as_str()))
+            .await
+            .unwrap();
+
+        let projected = store.load(&session.id).unwrap();
+        assert_eq!(projected.active_run_id, None);
+        assert_eq!(
+            projected
+                .runs
+                .iter()
+                .find(|run| run.id == run_id)
+                .map(|run| run.status),
+            Some(TaskRunStatus::Cancelled)
+        );
+        assert_eq!(
+            projected.plan.as_ref().map(|plan| plan.status),
+            Some(TaskPlanLifecycleStatus::Cancelled)
+        );
+        let events = store
+            .session_events(SessionEventQuery {
+                session_id: session.id,
+                tail: None,
+            })
+            .unwrap()
+            .events;
+        assert!(events.iter().any(|event| {
+            matches!(
+                &event.payload,
+                EventPayload::TaskRunCancelled(payload) if payload.run_id == run_id
+            )
+        }));
+    }
+
+    #[tokio::test]
+    async fn stop_generation_cancels_lane_and_persists_cancelled_task_run() {
+        let project = tempdir().unwrap();
+        let sessions = tempdir().unwrap();
+        let runtime = tempdir().unwrap();
+        let project_path = project.path().canonicalize().unwrap();
+        let store = ConfiguredSessionStore::json(sessions.path()).unwrap();
+        let session = store
+            .create_session(CreateSession {
+                project_path: project_path.display().to_string(),
+                model_name: "gpt-test".to_owned(),
+            })
+            .await
+            .unwrap();
+        let run_id = RunId::from("run-stop");
+        persist_running_plan_session(&store, &session.id, &run_id);
+        let cancel = CancellationToken::new();
+        let state = test_state(
+            AppConfig::default(),
+            project_path.clone(),
+            store.clone(),
+            Some(session.id.clone()),
+            runtime.path(),
+        );
+        state.inner.session_bindings.lock().unwrap().insert(
+            session.id.clone(),
+            SessionBinding {
+                project_path,
+                config: AppConfig::default(),
+                session_store: store.clone(),
+            },
+        );
+        state.inner.active_runs.lock().unwrap().insert(
+            session.id.clone(),
+            ActiveRunLane {
+                lane_id: 1,
+                run_id: run_id.clone(),
+                phase: AgentStatusPhase::Queued,
+                cancel: cancel.clone(),
+            },
+        );
+
+        state
+            .stop_generation(Some(session.id.as_str()))
+            .await
+            .unwrap();
+
+        assert!(cancel.is_cancelled());
+        assert!(!state
+            .inner
+            .active_runs
+            .lock()
+            .unwrap()
+            .contains_key(&session.id));
+        let projected = store.load(&session.id).unwrap();
+        assert_eq!(projected.active_run_id, None);
+        assert_eq!(
+            projected.plan.as_ref().map(|plan| plan.status),
+            Some(TaskPlanLifecycleStatus::Cancelled)
+        );
     }
 
     #[test]
@@ -6911,6 +7375,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn latest_run_state_detects_blocked_final_response_run_activity() {
+        let project = tempdir().unwrap();
+        let sessions = tempdir().unwrap();
+        let store = ConfiguredSessionStore::json(sessions.path()).unwrap();
+        let session = store
+            .create_session(CreateSession {
+                project_path: project.path().display().to_string(),
+                model_name: "gpt-test".to_owned(),
+            })
+            .await
+            .unwrap();
+        let run_id = RunId::new();
+        store
+            .append_event(RuntimeEvent::new(
+                run_id.clone(),
+                session.id.clone(),
+                1,
+                EventPayload::RunStarted(opend_protocol::RunStartedPayload {
+                    input: None,
+                    attachments: Vec::new(),
+                }),
+            ))
+            .await
+            .unwrap();
+        store
+            .append_event(RuntimeEvent::new(
+                run_id.clone(),
+                session.id.clone(),
+                2,
+                EventPayload::RunActivity(opend_protocol::RunActivityPayload {
+                    activity_id: "run:run-1:plan-approval".to_owned(),
+                    kind: RunActivityKind::FinalResponse,
+                    status: RunActivityStatus::Blocked,
+                    title: "Waiting for approval".to_owned(),
+                    detail: None,
+                    target: None,
+                    visibility: RunActivityVisibility::Summary,
+                    evidence_event_ids: Vec::new(),
+                    engine_call_id: None,
+                    permission_request_id: None,
+                    duration_ms: None,
+                    diagnostics: None,
+                }),
+            ))
+            .await
+            .unwrap();
+
+        let (state_run_id, terminal_event) =
+            latest_run_state(&store, &session.id).unwrap().unwrap();
+
+        assert_eq!(state_run_id, run_id);
+        assert_eq!(terminal_event, Some(RuntimeEventType::RunActivity));
+    }
+
+    #[tokio::test]
     async fn interrupt_unfinished_run_appends_interrupted_terminal_event() {
         let project = tempdir().unwrap();
         let sessions = tempdir().unwrap();
@@ -7133,6 +7652,7 @@ permissions:
         let snapshot = state
             .update_settings(SettingsInput {
                 session_id: None,
+                run_mode: None,
                 permission_mode: Some(PermissionMode::Auto),
                 authorization_level: None,
             })
@@ -7147,6 +7667,48 @@ permissions:
         assert_eq!(persisted["model"]["default"], "gpt-original");
         assert_eq!(persisted["permissions"]["mode"], "auto");
         assert_eq!(persisted["context"]["max_tokens"], 1234);
+    }
+
+    #[tokio::test]
+    async fn update_settings_persists_run_mode_without_touching_permission_mode() {
+        let project = tempdir().unwrap();
+        let sessions = tempdir().unwrap();
+        let runtime = tempdir().unwrap();
+        fs::create_dir_all(project.path().join(".opend")).unwrap();
+        fs::write(
+            project.path().join(".opend").join("config.yaml"),
+            format!(
+                "model:\n  default: gpt-original\npermissions:\n  mode: ask\nsession:\n  save_dir: \"{}\"\n",
+                sessions.path().display()
+            ),
+        )
+        .unwrap();
+        let config = ConfigLoader::load(Some(project.path())).unwrap();
+        let state = test_state(
+            config,
+            project.path().to_path_buf(),
+            ConfiguredSessionStore::json(sessions.path()).unwrap(),
+            None,
+            runtime.path(),
+        );
+
+        let snapshot = state
+            .update_settings(SettingsInput {
+                session_id: None,
+                run_mode: Some(RunMode::Plan),
+                permission_mode: None,
+                authorization_level: None,
+            })
+            .unwrap();
+        let persisted = serde_yaml::from_str::<serde_json::Value>(
+            &fs::read_to_string(project.path().join(".opend").join("config.yaml")).unwrap(),
+        )
+        .unwrap();
+
+        assert_eq!(snapshot.run_mode, RunMode::Plan);
+        assert_eq!(snapshot.permission_mode, PermissionMode::Ask);
+        assert_eq!(persisted["agent"]["run_mode"], "plan");
+        assert_eq!(persisted["permissions"]["mode"], "ask");
     }
 
     #[tokio::test]
@@ -7632,6 +8194,7 @@ model:
         state
             .update_settings(SettingsInput {
                 session_id: Some(session_two.id.as_str().to_owned()),
+                run_mode: None,
                 permission_mode: Some(PermissionMode::Auto),
                 authorization_level: Some(AuthorizationLevel::Full),
             })

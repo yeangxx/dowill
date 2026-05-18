@@ -39,6 +39,11 @@ macro_rules! id_type {
 
 id_type!(EventId);
 id_type!(RunId);
+id_type!(PlanId);
+id_type!(ApprovalId);
+id_type!(ClarificationId);
+id_type!(ClarificationItemId);
+id_type!(ReplanId);
 id_type!(SessionId);
 id_type!(ToolCallId);
 id_type!(RequestId);

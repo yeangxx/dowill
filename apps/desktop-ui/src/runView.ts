@@ -63,6 +63,9 @@ const terminalEventTypes = new Set([
   "cancelled",
   "interrupted",
   "done",
+  "task_run_completed",
+  "task_run_failed",
+  "task_run_cancelled",
 ]);
 
 const verificationPatterns = [
@@ -155,12 +158,21 @@ export function mergeAssistantTurns(messages: SessionMessage[]): SessionMessage[
 }
 
 export function deriveAgentRunView(input: RunViewInput): AgentRunView {
-  const events = latestRunActivityEvents(normalizeRuntimeEvents(input.timeline))
+  const normalizedEvents = normalizeRuntimeEvents(input.timeline)
     .filter((event) => event.type !== "text_delta");
+  const events = latestRunActivityEvents(normalizedEvents);
   const timeline = deriveDebugTimeline(events);
   const verification = deriveVerificationSummary(timeline);
   const lastEvent = events.at(-1);
+  const terminalEvent = currentRunTerminalEvent(normalizedEvents);
   const finalText = finalAssistantText(input.messages, events);
+
+  if (terminalEvent) {
+    const status = agentStatusFromTerminalEvent(terminalEvent);
+    if (status) {
+      return runView(status, taskTitle(input, events), terminalEvent, events.length, verification, finalText);
+    }
+  }
 
   if (input.pendingPermission) {
     const phase = deriveAgentPhase(events, input.pendingPermission);
@@ -415,7 +427,7 @@ export function deriveUserActivityView(events: RuntimeEvent[]): UserActivityView
       return;
     }
 
-    if (event.type === "done" || event.type === "cancelled" || event.type === "error" || event.type === "interrupted") {
+    if (isRunTerminalEvent(event)) {
       state.terminal = userActivityFromTerminal(event);
     }
   });
@@ -1567,7 +1579,49 @@ function isRunTerminalEvent(event: RuntimeEvent) {
     event.type === "cancelled" ||
     event.type === "error" ||
     event.type === "interrupted" ||
+    event.type === "task_run_completed" ||
+    event.type === "task_run_cancelled" ||
+    event.type === "task_run_failed" ||
     isTerminalRunActivityEvent(event);
+}
+
+function currentRunTerminalEvent(events: RuntimeEvent[]): RuntimeEvent | undefined {
+  let boundaryIndex = -1;
+  for (let index = 0; index < events.length; index += 1) {
+    if (isRunActivityBoundary(events[index])) {
+      boundaryIndex = index;
+    }
+  }
+  for (let index = events.length - 1; index > boundaryIndex; index -= 1) {
+    if (isRunTerminalEvent(events[index])) {
+      return events[index];
+    }
+  }
+  return undefined;
+}
+
+function agentStatusFromTerminalEvent(
+  event: RuntimeEvent,
+): AgentRunView["status"] | undefined {
+  if (event.type === "done" || event.type === "task_run_completed") {
+    return "complete";
+  }
+  if (event.type === "cancelled" || event.type === "task_run_cancelled") {
+    return "cancelled";
+  }
+  if (
+    event.type === "error" ||
+    event.type === "interrupted" ||
+    event.type === "task_run_failed"
+  ) {
+    return "failed";
+  }
+  const status = terminalRunActivityStatus(event);
+  if (status === "succeeded") return "complete";
+  if (status === "cancelled") return "cancelled";
+  if (status === "blocked") return "blocked";
+  if (status === "failed") return "failed";
+  return undefined;
 }
 
 function isTerminalRunActivityEvent(event: RuntimeEvent | undefined) {
@@ -1683,10 +1737,10 @@ function userActivityFromEvent(
 }
 
 function userActivityFromTerminal(event: RuntimeEvent): UserActivityItem {
-  if (event.type === "done") {
+  if (event.type === "done" || event.type === "task_run_completed") {
     return userActivityFromEvent(event, "complete", t("agentComplete"), "", "done");
   }
-  if (event.type === "cancelled") {
+  if (event.type === "cancelled" || event.type === "task_run_cancelled") {
     return userActivityFromEvent(event, "failed", t("agentStopped"), "", "cancelled");
   }
   return userActivityFromEvent(event, "failed", t("agentNeedsAttention"), userSafeDetail(eventSummary(event)), "failed");

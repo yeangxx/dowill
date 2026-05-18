@@ -4,7 +4,7 @@ use chrono::{DateTime, Utc};
 use opend_protocol::{
     Action, AuthorizationLevel, EngineActionDefinition, GeneratedToolsLoadMode, PermissionDecision,
     PermissionMode, PermissionRequest, PermissionRisk, PermissionRule, PermissionRuleAction,
-    PermissionRuleEffect, PermissionRuleScope,
+    PermissionRuleEffect, PermissionRuleScope, RunMode,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -477,6 +477,8 @@ pub struct AgentConfig {
     /// ```
     #[serde(default = "default_max_iterations")]
     pub max_iterations: usize,
+    #[serde(default)]
+    pub run_mode: RunMode,
 }
 
 fn default_max_iterations() -> usize {
@@ -487,6 +489,7 @@ impl Default for AgentConfig {
     fn default() -> Self {
         Self {
             max_iterations: default_max_iterations(),
+            run_mode: RunMode::Auto,
         }
     }
 }
@@ -2182,6 +2185,8 @@ mod tests {
             r#"
 model:
   default: gpt-test
+agent:
+  run_mode: plan
 permissions:
   mode: auto
 context:
@@ -2192,8 +2197,16 @@ context:
 
         assert_eq!(config.model.active_provider.as_deref(), Some("default"));
         assert_eq!(config.model.active_model.as_deref(), Some("gpt-test"));
+        assert_eq!(config.agent.run_mode, RunMode::Plan);
         assert_eq!(config.permissions.mode, PermissionMode::Auto);
         assert_eq!(config.context.max_output_lines, 50);
+    }
+
+    #[test]
+    fn default_agent_run_mode_is_auto() {
+        let config = parse_config_text(Path::new("config.yaml"), "{}").unwrap();
+
+        assert_eq!(config.agent.run_mode, RunMode::Auto);
     }
 
     #[test]

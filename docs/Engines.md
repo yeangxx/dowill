@@ -146,6 +146,26 @@ There are no standalone v1 `tool_result` or `file_change` events. File changes,
 command output, web evidence, and other observations are derived from
 `EngineCallFinished.result.artifacts` and `EngineCallFinished.result.effects`.
 
+## Run Control
+
+Agent run control is separate from engine permissions. `agent.run_mode` controls
+task flow:
+
+- `auto`: execute clear, low-risk requests through the normal runtime loop, but
+  ask for clarification or draft a plan when the target, context, capability, or
+  risk is uncertain.
+- `plan`: create a visible `TaskPlan` for each user request and wait for explicit
+  approval before write, command, or mutation work proceeds.
+
+`permissions.mode` remains the safety policy for engine calls. It is still used
+to decide whether a specific read, write, execute, plugin, MCP, or generated-tool
+action may run. Changing run mode must not bypass permission checks.
+
+`TaskPlan` is the durable session shape for run control. It includes `mode`,
+`status`, `summary`, step states, and approval metadata so Desktop, CLI, and
+future background modes can resume the same workflow without inferring approval
+from natural-language text alone.
+
 ## Engine Responsibilities
 
 - File engine: text reads return text artifacts and read effects. Mutations

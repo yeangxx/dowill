@@ -7,9 +7,11 @@ use opend_core::{CoreError, CoreResult, SessionStore};
 #[cfg(feature = "sqlite")]
 use opend_protocol::RuntimeEventType;
 use opend_protocol::{
-    ArtifactRef, CheckpointId, CheckpointSummary, CreateSession, Message, MessageAttachment,
-    MessageAttachmentKind, MessageRole, RuntimeEvent, Session, SessionId, SessionMessage,
-    SessionQuery, SessionSummary, TaskPlan, TaskPlanStatus, TokenUsage, ToolCallId, ToolCallInfo,
+    ArtifactRef, CheckpointId, CheckpointSummary, CreateSession, EventPayload, Message,
+    MessageAttachment, MessageAttachmentKind, MessageRole, RunId, RunMode, RuntimeEvent, Session,
+    SessionId, SessionMessage, SessionQuery, SessionSummary, TaskPlan, TaskPlanApprovalDecision,
+    TaskPlanApprovalRecord, TaskPlanLifecycleStatus, TaskPlanReplanRecord, TaskPlanStatus, TaskRun,
+    TaskRunSource, TaskRunStatus, TokenUsage, ToolCallId, ToolCallInfo,
 };
 #[cfg(feature = "sqlite")]
 use rusqlite::OptionalExtension;
@@ -363,7 +365,11 @@ impl LocalSessionStore {
         self.save_session(&session)
     }
 
-    pub fn set_task_plan(&self, id: &SessionId, mut plan: TaskPlan) -> SessionResult<TaskPlan> {
+    pub fn set_task_plan_legacy_snapshot(
+        &self,
+        id: &SessionId,
+        mut plan: TaskPlan,
+    ) -> SessionResult<TaskPlan> {
         let mut session = self.load(id)?;
         plan.updated_at = Utc::now();
         session.plan = Some(plan.clone());
@@ -372,7 +378,7 @@ impl LocalSessionStore {
         Ok(plan)
     }
 
-    pub fn update_task_plan_step(
+    pub fn update_task_plan_step_legacy_snapshot(
         &self,
         id: &SessionId,
         step_id: u64,
@@ -397,11 +403,231 @@ impl LocalSessionStore {
         Ok(plan)
     }
 
-    pub fn clear_task_plan(&self, id: &SessionId) -> SessionResult<()> {
+    pub fn clear_task_plan_legacy_snapshot(&self, id: &SessionId) -> SessionResult<()> {
         let mut session = self.load(id)?;
         session.plan = None;
         session.updated_at = Utc::now();
         self.save_session(&session)
+    }
+
+    fn project_task_plan_event(&self, event: &RuntimeEvent) -> SessionResult<()> {
+        if !matches!(
+            event.payload,
+            EventPayload::TaskRunCreated(_)
+                | EventPayload::TaskRunStatusChanged(_)
+                | EventPayload::TaskPlanCreated(_)
+                | EventPayload::TaskPlanUpdated(_)
+                | EventPayload::PlanApproved(_)
+                | EventPayload::PlanRejected(_)
+                | EventPayload::PlanClarificationRequested(_)
+                | EventPayload::PlanClarificationReceived(_)
+                | EventPayload::PlanStepStarted(_)
+                | EventPayload::PlanStepCompleted(_)
+                | EventPayload::PlanStepFailed(_)
+                | EventPayload::ReplanRequested(_)
+                | EventPayload::TaskRunCompleted(_)
+                | EventPayload::TaskRunFailed(_)
+                | EventPayload::TaskRunCancelled(_)
+        ) {
+            return Ok(());
+        }
+
+        let Ok(mut session) = self.load(&event.session_id) else {
+            return Ok(());
+        };
+        let mut changed = false;
+
+        match &event.payload {
+            EventPayload::TaskRunCreated(payload) => {
+                let mut run = payload.run.clone();
+                run.updated_at = event.timestamp;
+                changed |= project_task_run(&mut session, run);
+            }
+            EventPayload::TaskRunStatusChanged(payload) => {
+                changed |= project_task_run_status(
+                    &mut session,
+                    &payload.run_id,
+                    payload.status,
+                    event.timestamp,
+                );
+            }
+            EventPayload::TaskPlanCreated(payload) | EventPayload::TaskPlanUpdated(payload) => {
+                let mut plan = payload.plan.clone();
+                plan.updated_at = event.timestamp;
+                if stale_plan_update_after_terminal(session.plan.as_ref(), &plan, event.timestamp) {
+                    return Ok(());
+                }
+                if let Some(run_id) = plan.run_id.clone() {
+                    let status = {
+                        let run = ensure_task_run(&mut session, &run_id, event.timestamp);
+                        run.mode = plan.mode;
+                        run.active_plan_id = Some(plan.id.clone());
+                        run.updated_at = event.timestamp;
+                        run.status
+                    };
+                    update_active_run(&mut session, &run_id, status);
+                }
+                session.plan = Some(plan);
+                changed = true;
+            }
+            EventPayload::PlanApproved(payload) => {
+                if let Some(plan) = session.plan.as_mut() {
+                    changed |= project_plan_approval(plan, &payload.approval, event.timestamp);
+                }
+                changed |= project_task_run_approval(
+                    &mut session,
+                    &payload.approval,
+                    TaskRunStatus::ReadyToExecute,
+                    event.timestamp,
+                );
+            }
+            EventPayload::PlanRejected(payload) => {
+                if let Some(plan) = session.plan.as_mut() {
+                    changed |= project_plan_approval(plan, &payload.approval, event.timestamp);
+                }
+                changed |= project_task_run_approval(
+                    &mut session,
+                    &payload.approval,
+                    TaskRunStatus::Rejected,
+                    event.timestamp,
+                );
+            }
+            EventPayload::PlanClarificationRequested(payload) => {
+                if let Some(plan) = session.plan.as_mut() {
+                    if plan.id == payload.plan_id && plan.revision == payload.plan_revision {
+                        plan.run_id = Some(payload.run_id.clone());
+                        plan.status = TaskPlanLifecycleStatus::Blocked;
+                        plan.approval_required = false;
+                        plan.clarification = Some(payload.clarification.clone());
+                        mark_plan_blocked_step(plan);
+                        plan.updated_at = event.timestamp;
+                        changed = true;
+                    }
+                }
+                changed |= project_task_run_status(
+                    &mut session,
+                    &payload.run_id,
+                    TaskRunStatus::BlockedOnClarification,
+                    event.timestamp,
+                );
+            }
+            EventPayload::PlanClarificationReceived(payload) => {
+                if let Some(plan) = session.plan.as_mut() {
+                    if plan.id == payload.plan_id && plan.revision == payload.plan_revision {
+                        plan.clarification = None;
+                        if !task_plan_lifecycle_is_terminal(plan.status) {
+                            plan.status = TaskPlanLifecycleStatus::Draft;
+                        }
+                        plan.updated_at = event.timestamp;
+                        changed = true;
+                    }
+                }
+                changed |= project_task_run_status(
+                    &mut session,
+                    &payload.run_id,
+                    TaskRunStatus::Planning,
+                    event.timestamp,
+                );
+            }
+            EventPayload::ReplanRequested(payload) => {
+                if let Some(plan) = session.plan.as_mut() {
+                    if plan.id == payload.plan_id && plan.revision == payload.from_revision {
+                        if !plan.replans.iter().any(|record| {
+                            record.run_id == payload.run_id
+                                && record.plan_id == payload.plan_id
+                                && record.from_revision == payload.from_revision
+                                && record.reason == payload.reason
+                        }) {
+                            plan.replans.push(TaskPlanReplanRecord {
+                                id: opend_protocol::ReplanId::new(),
+                                run_id: payload.run_id.clone(),
+                                plan_id: payload.plan_id.clone(),
+                                from_revision: payload.from_revision,
+                                to_revision: payload.from_revision.saturating_add(1),
+                                reason: payload.reason.clone(),
+                                requires_reapproval: true,
+                                created_at: event.timestamp,
+                            });
+                        }
+                        plan.status = TaskPlanLifecycleStatus::Superseded;
+                        converge_plan_steps_for_terminal(plan, TaskPlanLifecycleStatus::Superseded);
+                        plan.updated_at = event.timestamp;
+                        changed = true;
+                    }
+                }
+                changed |= project_task_run_status(
+                    &mut session,
+                    &payload.run_id,
+                    TaskRunStatus::Replanning,
+                    event.timestamp,
+                );
+            }
+            EventPayload::PlanStepStarted(payload)
+            | EventPayload::PlanStepCompleted(payload)
+            | EventPayload::PlanStepFailed(payload) => {
+                if let Some(plan) = session.plan.as_mut() {
+                    if plan.id == payload.plan_id && plan.revision == payload.plan_revision {
+                        if let Some(step) = plan
+                            .steps
+                            .iter_mut()
+                            .find(|step| step.step_id == payload.step_id)
+                        {
+                            step.status = payload.status;
+                            if !payload.evidence.is_empty() {
+                                step.evidence = payload.evidence.clone();
+                            }
+                            if matches!(payload.status, TaskPlanStatus::Running)
+                                && !task_plan_lifecycle_is_terminal(plan.status)
+                            {
+                                plan.status = TaskPlanLifecycleStatus::Running;
+                                plan.approval_required = false;
+                            }
+                            plan.updated_at = event.timestamp;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            EventPayload::TaskRunCompleted(payload)
+            | EventPayload::TaskRunFailed(payload)
+            | EventPayload::TaskRunCancelled(payload) => {
+                changed |= project_task_run_status(
+                    &mut session,
+                    &payload.run_id,
+                    payload.status,
+                    event.timestamp,
+                );
+                if let Some(plan) = session.plan.as_mut() {
+                    if plan
+                        .run_id
+                        .as_ref()
+                        .is_some_and(|run_id| run_id == &payload.run_id)
+                    {
+                        let terminal_plan_status = match payload.status {
+                            TaskRunStatus::Completed => Some(TaskPlanLifecycleStatus::Done),
+                            TaskRunStatus::Failed => Some(TaskPlanLifecycleStatus::Failed),
+                            TaskRunStatus::Cancelled => Some(TaskPlanLifecycleStatus::Cancelled),
+                            _ => None,
+                        };
+                        if let Some(status) = terminal_plan_status {
+                            converge_plan_steps_for_terminal(plan, status);
+                            plan.status = status;
+                        }
+                        plan.approval_required = false;
+                        plan.requires_reapproval = false;
+                        plan.updated_at = event.timestamp;
+                        changed = true;
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        if changed {
+            session.updated_at = Utc::now();
+            self.save_session(&session)?;
+        }
+        Ok(())
     }
 
     pub fn stage_attachments(
@@ -1525,32 +1751,36 @@ impl ConfiguredSessionStore {
         }
     }
 
-    pub fn set_task_plan(&self, id: &SessionId, plan: TaskPlan) -> SessionResult<TaskPlan> {
+    pub fn set_task_plan_legacy_snapshot(
+        &self,
+        id: &SessionId,
+        plan: TaskPlan,
+    ) -> SessionResult<TaskPlan> {
         match self {
-            Self::Json(store) => store.set_task_plan(id, plan),
+            Self::Json(store) => store.set_task_plan_legacy_snapshot(id, plan),
             #[cfg(feature = "sqlite")]
-            Self::Sqlite(store) => store.set_task_plan(id, plan),
+            Self::Sqlite(store) => store.set_task_plan_legacy_snapshot(id, plan),
         }
     }
 
-    pub fn update_task_plan_step(
+    pub fn update_task_plan_step_legacy_snapshot(
         &self,
         id: &SessionId,
         step_id: u64,
         status: TaskPlanStatus,
     ) -> SessionResult<TaskPlan> {
         match self {
-            Self::Json(store) => store.update_task_plan_step(id, step_id, status),
+            Self::Json(store) => store.update_task_plan_step_legacy_snapshot(id, step_id, status),
             #[cfg(feature = "sqlite")]
-            Self::Sqlite(store) => store.update_task_plan_step(id, step_id, status),
+            Self::Sqlite(store) => store.update_task_plan_step_legacy_snapshot(id, step_id, status),
         }
     }
 
-    pub fn clear_task_plan(&self, id: &SessionId) -> SessionResult<()> {
+    pub fn clear_task_plan_legacy_snapshot(&self, id: &SessionId) -> SessionResult<()> {
         match self {
-            Self::Json(store) => store.clear_task_plan(id),
+            Self::Json(store) => store.clear_task_plan_legacy_snapshot(id),
             #[cfg(feature = "sqlite")]
-            Self::Sqlite(store) => store.clear_task_plan(id),
+            Self::Sqlite(store) => store.clear_task_plan_legacy_snapshot(id),
         }
     }
 
@@ -1990,27 +2220,33 @@ impl SqliteSessionStore {
         self.save_session(&session)
     }
 
-    pub fn set_task_plan(&self, id: &SessionId, plan: TaskPlan) -> SessionResult<TaskPlan> {
-        let plan = self.json.set_task_plan(id, plan)?;
+    pub fn set_task_plan_legacy_snapshot(
+        &self,
+        id: &SessionId,
+        plan: TaskPlan,
+    ) -> SessionResult<TaskPlan> {
+        let plan = self.json.set_task_plan_legacy_snapshot(id, plan)?;
         let session = self.json.load(id)?;
         self.upsert_session(&session)?;
         Ok(plan)
     }
 
-    pub fn update_task_plan_step(
+    pub fn update_task_plan_step_legacy_snapshot(
         &self,
         id: &SessionId,
         step_id: u64,
         status: TaskPlanStatus,
     ) -> SessionResult<TaskPlan> {
-        let plan = self.json.update_task_plan_step(id, step_id, status)?;
+        let plan = self
+            .json
+            .update_task_plan_step_legacy_snapshot(id, step_id, status)?;
         let session = self.json.load(id)?;
         self.upsert_session(&session)?;
         Ok(plan)
     }
 
-    pub fn clear_task_plan(&self, id: &SessionId) -> SessionResult<()> {
-        self.json.clear_task_plan(id)?;
+    pub fn clear_task_plan_legacy_snapshot(&self, id: &SessionId) -> SessionResult<()> {
+        self.json.clear_task_plan_legacy_snapshot(id)?;
         let session = self.json.load(id)?;
         self.upsert_session(&session)
     }
@@ -2715,6 +2951,8 @@ impl SessionStore for SqliteSessionStore {
             model_name: input.model_name,
             cost_usd: 0.0,
             plan: None,
+            active_run_id: None,
+            runs: Vec::new(),
             runtime_state: Value::Null,
         };
         self.save_session(&session).map_err(CoreError::from)?;
@@ -2790,6 +3028,291 @@ impl SessionStore for SqliteSessionStore {
     }
 }
 
+fn project_task_run(session: &mut Session, run: TaskRun) -> bool {
+    let run_id = run.id.clone();
+    let status = run.status;
+    if let Some(existing) = session
+        .runs
+        .iter_mut()
+        .find(|existing| existing.id == run_id)
+    {
+        *existing = run;
+    } else {
+        session.runs.push(run);
+    }
+    update_active_run(session, &run_id, status);
+    true
+}
+
+fn project_task_run_status(
+    session: &mut Session,
+    run_id: &RunId,
+    status: TaskRunStatus,
+    timestamp: DateTime<Utc>,
+) -> bool {
+    let run = ensure_task_run(session, run_id, timestamp);
+    run.status = status;
+    run.updated_at = timestamp;
+    update_active_run(session, run_id, status);
+    true
+}
+
+fn project_task_run_approval(
+    session: &mut Session,
+    approval: &TaskPlanApprovalRecord,
+    status: TaskRunStatus,
+    timestamp: DateTime<Utc>,
+) -> bool {
+    let run = ensure_task_run(session, &approval.run_id, timestamp);
+    if !run
+        .approvals
+        .iter()
+        .any(|existing| existing.id == approval.id)
+    {
+        run.approvals.push(approval.clone());
+    }
+    run.active_plan_id = Some(approval.plan_id.clone());
+    run.status = status;
+    run.updated_at = timestamp;
+    update_active_run(session, &approval.run_id, status);
+    true
+}
+
+fn ensure_task_run<'a>(
+    session: &'a mut Session,
+    run_id: &RunId,
+    timestamp: DateTime<Utc>,
+) -> &'a mut TaskRun {
+    if let Some(index) = session.runs.iter().position(|run| &run.id == run_id) {
+        return &mut session.runs[index];
+    }
+    session.runs.push(TaskRun {
+        id: run_id.clone(),
+        session_id: session.id.clone(),
+        mode: session
+            .plan
+            .as_ref()
+            .map(|plan| plan.mode)
+            .unwrap_or(RunMode::Auto),
+        status: TaskRunStatus::Intake,
+        source: TaskRunSource::Runtime,
+        active_plan_id: session.plan.as_ref().map(|plan| plan.id.clone()),
+        approvals: Vec::new(),
+        created_at: timestamp,
+        updated_at: timestamp,
+    });
+    session.runs.last_mut().expect("task run just inserted")
+}
+
+fn update_active_run(session: &mut Session, run_id: &RunId, status: TaskRunStatus) {
+    if task_run_status_is_terminal(status) {
+        if session
+            .active_run_id
+            .as_ref()
+            .is_some_and(|active| active == run_id)
+        {
+            session.active_run_id = None;
+        }
+    } else {
+        session.active_run_id = Some(run_id.clone());
+    }
+}
+
+fn task_run_status_is_terminal(status: TaskRunStatus) -> bool {
+    matches!(
+        status,
+        TaskRunStatus::Completed
+            | TaskRunStatus::Rejected
+            | TaskRunStatus::Cancelled
+            | TaskRunStatus::Failed
+    )
+}
+
+fn task_plan_lifecycle_is_terminal(status: TaskPlanLifecycleStatus) -> bool {
+    matches!(
+        status,
+        TaskPlanLifecycleStatus::Done
+            | TaskPlanLifecycleStatus::Rejected
+            | TaskPlanLifecycleStatus::Cancelled
+            | TaskPlanLifecycleStatus::Superseded
+            | TaskPlanLifecycleStatus::Failed
+    )
+}
+
+fn task_plan_step_is_terminal(status: TaskPlanStatus) -> bool {
+    matches!(
+        status,
+        TaskPlanStatus::Done
+            | TaskPlanStatus::Blocked
+            | TaskPlanStatus::Skipped
+            | TaskPlanStatus::Superseded
+            | TaskPlanStatus::Cancelled
+            | TaskPlanStatus::Failed
+    )
+}
+
+fn stale_plan_update_after_terminal(
+    existing: Option<&TaskPlan>,
+    candidate: &TaskPlan,
+    timestamp: DateTime<Utc>,
+) -> bool {
+    let Some(existing) = existing else {
+        return false;
+    };
+    let same_identity = existing.id == candidate.id
+        && existing.run_id == candidate.run_id
+        && existing.revision >= candidate.revision;
+    same_identity
+        && task_plan_lifecycle_is_terminal(existing.status)
+        && !task_plan_lifecycle_is_terminal(candidate.status)
+        && timestamp <= existing.updated_at
+}
+
+fn mark_plan_blocked_step(plan: &mut TaskPlan) {
+    let index = plan
+        .steps
+        .iter()
+        .position(|step| matches!(step.status, TaskPlanStatus::Running))
+        .or_else(|| {
+            plan.steps
+                .iter()
+                .position(|step| matches!(step.status, TaskPlanStatus::Pending))
+        });
+    if let Some(index) = index {
+        let step = &mut plan.steps[index];
+        step.status = TaskPlanStatus::Blocked;
+        if step.evidence.is_empty() {
+            step.evidence.push("clarification_required".to_owned());
+        }
+    }
+}
+
+fn converge_plan_steps_for_terminal(plan: &mut TaskPlan, status: TaskPlanLifecycleStatus) {
+    for step in &mut plan.steps {
+        if task_plan_step_is_terminal(step.status) {
+            continue;
+        }
+        match status {
+            TaskPlanLifecycleStatus::Done => {
+                step.status = TaskPlanStatus::Done;
+                if step.evidence.is_empty() {
+                    step.evidence.push("task_run_completed".to_owned());
+                }
+            }
+            TaskPlanLifecycleStatus::Failed => {
+                step.status = if matches!(step.status, TaskPlanStatus::Running) {
+                    TaskPlanStatus::Failed
+                } else {
+                    TaskPlanStatus::Skipped
+                };
+                if step.evidence.is_empty() {
+                    step.evidence.push("task_run_failed".to_owned());
+                }
+            }
+            TaskPlanLifecycleStatus::Cancelled => {
+                step.status = if matches!(step.status, TaskPlanStatus::Running) {
+                    TaskPlanStatus::Cancelled
+                } else {
+                    TaskPlanStatus::Skipped
+                };
+                if step.evidence.is_empty() {
+                    step.evidence.push("task_run_cancelled".to_owned());
+                }
+            }
+            TaskPlanLifecycleStatus::Superseded => {
+                step.status = TaskPlanStatus::Superseded;
+                if step.evidence.is_empty() {
+                    step.evidence.push("plan_superseded".to_owned());
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn materialize_legacy_task_run_projection(mut session: Session) -> Session {
+    let Some(plan) = session.plan.as_mut() else {
+        return session;
+    };
+    if plan.run_id.is_some() {
+        return session;
+    }
+    let run_id = RunId::from(format!(
+        "legacy-{}-rev-{}",
+        session.id.as_str(),
+        plan.revision.max(1)
+    ));
+    plan.run_id = Some(run_id.clone());
+    let status = task_run_status_from_plan(plan.status);
+    let run = TaskRun {
+        id: run_id.clone(),
+        session_id: session.id.clone(),
+        mode: plan.mode,
+        status,
+        source: TaskRunSource::LegacyProjection,
+        active_plan_id: Some(plan.id.clone()),
+        approvals: plan.approvals.clone(),
+        created_at: session.created_at,
+        updated_at: plan.updated_at,
+    };
+    project_task_run(&mut session, run);
+    session
+}
+
+fn task_run_status_from_plan(status: TaskPlanLifecycleStatus) -> TaskRunStatus {
+    match status {
+        TaskPlanLifecycleStatus::Draft => TaskRunStatus::Planning,
+        TaskPlanLifecycleStatus::AwaitingApproval => TaskRunStatus::AwaitingPlanApproval,
+        TaskPlanLifecycleStatus::Approved => TaskRunStatus::ReadyToExecute,
+        TaskPlanLifecycleStatus::Running => TaskRunStatus::Executing,
+        TaskPlanLifecycleStatus::Done => TaskRunStatus::Completed,
+        TaskPlanLifecycleStatus::Blocked => TaskRunStatus::BlockedOnClarification,
+        TaskPlanLifecycleStatus::Rejected | TaskPlanLifecycleStatus::Superseded => {
+            TaskRunStatus::Rejected
+        }
+        TaskPlanLifecycleStatus::Cancelled => TaskRunStatus::Cancelled,
+        TaskPlanLifecycleStatus::Failed => TaskRunStatus::Failed,
+    }
+}
+
+fn project_plan_approval(
+    plan: &mut TaskPlan,
+    approval: &TaskPlanApprovalRecord,
+    timestamp: DateTime<Utc>,
+) -> bool {
+    if plan.id != approval.plan_id || plan.revision != approval.plan_revision {
+        return false;
+    }
+    plan.run_id = Some(approval.run_id.clone());
+    if !plan
+        .approvals
+        .iter()
+        .any(|existing| existing.id == approval.id)
+    {
+        plan.approvals.push(approval.clone());
+    }
+    match approval.decision {
+        TaskPlanApprovalDecision::Approved => {
+            plan.status = TaskPlanLifecycleStatus::Approved;
+            plan.approval_required = false;
+            plan.requires_reapproval = false;
+            plan.approved_by_user = true;
+            plan.approved_at = Some(approval.created_at);
+            plan.clarification = None;
+        }
+        TaskPlanApprovalDecision::Rejected | TaskPlanApprovalDecision::RequestChanges => {
+            plan.status = TaskPlanLifecycleStatus::Rejected;
+            plan.approval_required = false;
+            plan.requires_reapproval = false;
+            plan.approved_by_user = false;
+            plan.approved_at = None;
+            plan.clarification = None;
+        }
+    }
+    plan.updated_at = timestamp;
+    true
+}
+
 #[async_trait]
 impl SessionStore for LocalSessionStore {
     async fn create_session(&self, input: CreateSession) -> CoreResult<Session> {
@@ -2804,6 +3327,8 @@ impl SessionStore for LocalSessionStore {
             model_name: input.model_name,
             cost_usd: 0.0,
             plan: None,
+            active_run_id: None,
+            runs: Vec::new(),
             runtime_state: Value::Null,
         };
         self.save_session(&session).map_err(CoreError::from)?;
@@ -2868,6 +3393,8 @@ impl SessionStore for LocalSessionStore {
                 .to_string(),
             )
         })?;
+        self.project_task_plan_event(&event)
+            .map_err(CoreError::from)?;
         Ok(())
     }
 
@@ -3570,7 +4097,7 @@ fn write_event_log(path: &Path, events: &[RuntimeEvent]) -> SessionResult<()> {
 
 fn read_session_file(path: &Path) -> SessionResult<Session> {
     match read_json::<Session>(path) {
-        Ok(session) => Ok(session),
+        Ok(session) => Ok(materialize_legacy_task_run_projection(session)),
         Err(SessionError::Json { .. }) => parse_legacy_session(path),
         Err(error) => Err(error),
     }
@@ -3614,6 +4141,8 @@ fn parse_legacy_session(path: &Path) -> SessionResult<Session> {
             .to_owned(),
         cost_usd: data.get("cost_usd").and_then(Value::as_f64).unwrap_or(0.0),
         plan: None,
+        active_run_id: None,
+        runs: Vec::new(),
         runtime_state: Value::Null,
     })
 }
@@ -3785,6 +4314,22 @@ fn checkpoint_trigger_name(trigger: CheckpointTrigger) -> &'static str {
 fn event_type_name(event_type: RuntimeEventType) -> &'static str {
     match event_type {
         RuntimeEventType::RunStarted => "run_started",
+        RuntimeEventType::TaskRunCreated => "task_run_created",
+        RuntimeEventType::TaskRunStatusChanged => "task_run_status_changed",
+        RuntimeEventType::TaskPlanCreated => "task_plan_created",
+        RuntimeEventType::TaskPlanUpdated => "task_plan_updated",
+        RuntimeEventType::PlanApprovalRequested => "plan_approval_requested",
+        RuntimeEventType::PlanApproved => "plan_approved",
+        RuntimeEventType::PlanRejected => "plan_rejected",
+        RuntimeEventType::PlanClarificationRequested => "plan_clarification_requested",
+        RuntimeEventType::PlanClarificationReceived => "plan_clarification_received",
+        RuntimeEventType::PlanStepStarted => "plan_step_started",
+        RuntimeEventType::PlanStepCompleted => "plan_step_completed",
+        RuntimeEventType::PlanStepFailed => "plan_step_failed",
+        RuntimeEventType::ReplanRequested => "replan_requested",
+        RuntimeEventType::TaskRunCompleted => "task_run_completed",
+        RuntimeEventType::TaskRunFailed => "task_run_failed",
+        RuntimeEventType::TaskRunCancelled => "task_run_cancelled",
         RuntimeEventType::AgentStatus => "agent_status",
         RuntimeEventType::TextDelta => "text_delta",
         RuntimeEventType::AssistantMessageCompleted => "assistant_message_completed",
@@ -3810,7 +4355,9 @@ mod tests {
     use opend_core::SessionStore;
     use opend_protocol::{
         EngineCall, EngineCallDeltaPayload, EngineCallFinishedPayload, EngineCallStartedPayload,
-        EngineResult, EventPayload, RunId, RuntimeEvent, TextDeltaPayload, ToolCallId,
+        EngineResult, EventPayload, PlanApprovedPayload, PlanStepStatusPayload,
+        ReplanRequestedPayload, RunId, RuntimeEvent, TaskPlanApprovalRecord, TaskPlanPayload,
+        TaskPlanStep, TaskRunTerminalPayload, TextDeltaPayload, ToolCallId,
     };
     use serde_json::json;
     use tempfile::tempdir;
@@ -4602,24 +5149,393 @@ mod tests {
             .await
             .unwrap();
         let plan = TaskPlan {
+            id: opend_protocol::PlanId::new(),
+            run_id: None,
+            mode: opend_protocol::RunMode::Plan,
+            status: opend_protocol::TaskPlanLifecycleStatus::Draft,
             goal: "Ship diagnostics".to_owned(),
-            steps: vec![opend_protocol::TaskPlanStep {
-                id: 1,
-                title: "Run doctor".to_owned(),
-                status: TaskPlanStatus::Pending,
-            }],
+            summary: None,
+            steps: vec![opend_protocol::TaskPlanStep::new(
+                1,
+                "Run doctor",
+                TaskPlanStatus::Pending,
+            )],
+            approval_required: false,
+            parent_revision: None,
+            revision_reason: None,
+            requires_reapproval: false,
+            replans: Vec::new(),
+            approved_at: None,
+            approved_by_user: false,
+            approvals: Vec::new(),
+            revision: 1,
+            clarification: None,
             updated_at: Utc::now(),
         };
 
-        store.set_task_plan(&session.id, plan).unwrap();
+        store
+            .set_task_plan_legacy_snapshot(&session.id, plan)
+            .unwrap();
         let updated = store
-            .update_task_plan_step(&session.id, 1, TaskPlanStatus::Done)
+            .update_task_plan_step_legacy_snapshot(&session.id, 1, TaskPlanStatus::Done)
             .unwrap();
         assert_eq!(updated.steps[0].status, TaskPlanStatus::Done);
         assert!(store.load(&session.id).unwrap().plan.is_some());
 
-        store.clear_task_plan(&session.id).unwrap();
+        store.clear_task_plan_legacy_snapshot(&session.id).unwrap();
         assert!(store.load(&session.id).unwrap().plan.is_none());
+    }
+
+    #[tokio::test]
+    async fn task_plan_events_update_session_projection() {
+        let dir = tempdir().unwrap();
+        let store = LocalSessionStore::new(dir.path()).unwrap();
+        let session = store
+            .create_session(CreateSession {
+                project_path: "project-a".to_owned(),
+                model_name: "gpt-test".to_owned(),
+            })
+            .await
+            .unwrap();
+        let run_id = RunId::from("run-1");
+        let mut plan = TaskPlan {
+            id: opend_protocol::PlanId::from("plan-1"),
+            run_id: Some(run_id.clone()),
+            mode: opend_protocol::RunMode::Plan,
+            status: TaskPlanLifecycleStatus::AwaitingApproval,
+            goal: "Ship diagnostics".to_owned(),
+            summary: None,
+            steps: vec![opend_protocol::TaskPlanStep::new(
+                1,
+                "Run doctor",
+                TaskPlanStatus::Pending,
+            )],
+            approval_required: true,
+            parent_revision: None,
+            revision_reason: None,
+            requires_reapproval: true,
+            replans: Vec::new(),
+            approved_at: None,
+            approved_by_user: false,
+            approvals: Vec::new(),
+            revision: 1,
+            clarification: None,
+            updated_at: Utc::now(),
+        };
+
+        store
+            .append_event(RuntimeEvent::new(
+                run_id.clone(),
+                session.id.clone(),
+                1,
+                EventPayload::TaskPlanCreated(TaskPlanPayload { plan: plan.clone() }),
+            ))
+            .await
+            .unwrap();
+        let projected = store.load(&session.id).unwrap().plan.unwrap();
+        assert_eq!(projected.id, plan.id);
+        assert_eq!(projected.status, TaskPlanLifecycleStatus::AwaitingApproval);
+
+        let approval = TaskPlanApprovalRecord {
+            id: opend_protocol::ApprovalId::from("approval-1"),
+            run_id: run_id.clone(),
+            plan_id: plan.id.clone(),
+            plan_revision: plan.revision,
+            decision: TaskPlanApprovalDecision::Approved,
+            note: None,
+            created_at: Utc::now(),
+        };
+        store
+            .append_event(RuntimeEvent::new(
+                run_id.clone(),
+                session.id.clone(),
+                2,
+                EventPayload::PlanApproved(PlanApprovedPayload {
+                    approval: approval.clone(),
+                }),
+            ))
+            .await
+            .unwrap();
+        let projected = store.load(&session.id).unwrap().plan.unwrap();
+        assert_eq!(projected.status, TaskPlanLifecycleStatus::Approved);
+        assert_eq!(projected.approvals.len(), 1);
+        assert!(projected.approved_by_user);
+
+        plan.status = TaskPlanLifecycleStatus::Running;
+        store
+            .set_task_plan_legacy_snapshot(&session.id, plan.clone())
+            .unwrap();
+        store
+            .append_event(RuntimeEvent::new(
+                run_id,
+                session.id.clone(),
+                3,
+                EventPayload::PlanStepCompleted(PlanStepStatusPayload {
+                    run_id: RunId::from("run-1"),
+                    plan_id: plan.id,
+                    plan_revision: 1,
+                    step_id: "step-1".to_owned(),
+                    status: TaskPlanStatus::Done,
+                    evidence: vec!["doctor passed".to_owned()],
+                }),
+            ))
+            .await
+            .unwrap();
+        let projected = store.load(&session.id).unwrap().plan.unwrap();
+        assert_eq!(projected.steps[0].status, TaskPlanStatus::Done);
+        assert_eq!(projected.steps[0].evidence, vec!["doctor passed"]);
+    }
+
+    #[tokio::test]
+    async fn replan_requested_updates_run_and_plan_projection() {
+        let dir = tempdir().unwrap();
+        let store = LocalSessionStore::new(dir.path()).unwrap();
+        let session = store
+            .create_session(CreateSession {
+                project_path: "project-a".to_owned(),
+                model_name: "gpt-test".to_owned(),
+            })
+            .await
+            .unwrap();
+        let run_id = RunId::from("run-1");
+        let plan = TaskPlan {
+            id: opend_protocol::PlanId::from("plan-1"),
+            run_id: Some(run_id.clone()),
+            mode: opend_protocol::RunMode::Plan,
+            status: TaskPlanLifecycleStatus::AwaitingApproval,
+            goal: "Ship diagnostics".to_owned(),
+            summary: None,
+            steps: vec![opend_protocol::TaskPlanStep::new(
+                1,
+                "Run doctor",
+                TaskPlanStatus::Pending,
+            )],
+            approval_required: true,
+            parent_revision: None,
+            revision_reason: None,
+            requires_reapproval: true,
+            replans: Vec::new(),
+            approved_at: None,
+            approved_by_user: false,
+            approvals: Vec::new(),
+            revision: 1,
+            clarification: None,
+            updated_at: Utc::now(),
+        };
+
+        store
+            .append_event(RuntimeEvent::new(
+                run_id.clone(),
+                session.id.clone(),
+                1,
+                EventPayload::TaskPlanCreated(TaskPlanPayload { plan }),
+            ))
+            .await
+            .unwrap();
+        store
+            .append_event(RuntimeEvent::new(
+                run_id.clone(),
+                session.id.clone(),
+                2,
+                EventPayload::ReplanRequested(ReplanRequestedPayload {
+                    run_id: run_id.clone(),
+                    plan_id: opend_protocol::PlanId::from("plan-1"),
+                    from_revision: 1,
+                    reason: "material_revision".to_owned(),
+                }),
+            ))
+            .await
+            .unwrap();
+
+        let projected = store.load(&session.id).unwrap();
+        let plan = projected.plan.unwrap();
+        assert_eq!(plan.status, TaskPlanLifecycleStatus::Superseded);
+        assert_eq!(plan.steps[0].status, TaskPlanStatus::Superseded);
+        assert_eq!(plan.replans.len(), 1);
+        assert_eq!(plan.replans[0].from_revision, 1);
+        assert_eq!(plan.replans[0].to_revision, 2);
+        assert_eq!(projected.active_run_id.as_ref(), Some(&run_id));
+        assert_eq!(
+            projected
+                .runs
+                .iter()
+                .find(|run| run.id == run_id)
+                .map(|run| run.status),
+            Some(TaskRunStatus::Replanning)
+        );
+    }
+
+    #[tokio::test]
+    async fn task_run_cancelled_clears_active_run_and_cancels_running_plan_step() {
+        let dir = tempdir().unwrap();
+        let store = LocalSessionStore::new(dir.path()).unwrap();
+        let session = store
+            .create_session(CreateSession {
+                project_path: "project-a".to_owned(),
+                model_name: "gpt-test".to_owned(),
+            })
+            .await
+            .unwrap();
+        let run_id = RunId::from("run-1");
+        let mut plan = TaskPlan {
+            id: opend_protocol::PlanId::from("plan-1"),
+            run_id: Some(run_id.clone()),
+            mode: RunMode::Plan,
+            status: TaskPlanLifecycleStatus::Running,
+            goal: "Ship diagnostics".to_owned(),
+            summary: None,
+            steps: vec![
+                TaskPlanStep::new(1, "Inspect files", TaskPlanStatus::Done),
+                TaskPlanStep::new(2, "Apply changes", TaskPlanStatus::Running),
+                TaskPlanStep::new(3, "Verify result", TaskPlanStatus::Pending),
+            ],
+            approval_required: false,
+            parent_revision: None,
+            revision_reason: None,
+            requires_reapproval: false,
+            replans: Vec::new(),
+            approved_at: None,
+            approved_by_user: true,
+            approvals: Vec::new(),
+            revision: 1,
+            clarification: None,
+            updated_at: Utc::now(),
+        };
+        plan.steps[1].evidence.clear();
+        store
+            .set_task_plan_legacy_snapshot(&session.id, plan)
+            .unwrap();
+        let mut session = store.load(&session.id).unwrap();
+        session.active_run_id = Some(run_id.clone());
+        session.runs.push(TaskRun {
+            id: run_id.clone(),
+            session_id: session.id.clone(),
+            mode: RunMode::Plan,
+            status: TaskRunStatus::Executing,
+            source: TaskRunSource::Runtime,
+            active_plan_id: Some(opend_protocol::PlanId::from("plan-1")),
+            approvals: Vec::new(),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        });
+        store.save_session(&session).unwrap();
+
+        store
+            .append_event(RuntimeEvent::new(
+                run_id.clone(),
+                session.id.clone(),
+                10,
+                EventPayload::TaskRunCancelled(TaskRunTerminalPayload {
+                    run_id: run_id.clone(),
+                    status: TaskRunStatus::Cancelled,
+                    message: Some("user stopped generation".to_owned()),
+                }),
+            ))
+            .await
+            .unwrap();
+
+        let projected = store.load(&session.id).unwrap();
+        assert_eq!(projected.active_run_id, None);
+        assert_eq!(
+            projected
+                .runs
+                .iter()
+                .find(|run| run.id == run_id)
+                .map(|run| run.status),
+            Some(TaskRunStatus::Cancelled)
+        );
+        let projected_plan = projected.plan.unwrap();
+        assert_eq!(projected_plan.status, TaskPlanLifecycleStatus::Cancelled);
+        assert_eq!(projected_plan.steps[0].status, TaskPlanStatus::Done);
+        assert_eq!(projected_plan.steps[1].status, TaskPlanStatus::Cancelled);
+        assert_eq!(projected_plan.steps[2].status, TaskPlanStatus::Skipped);
+        assert_eq!(
+            projected_plan.steps[1].evidence,
+            vec!["task_run_cancelled".to_owned()]
+        );
+    }
+
+    #[tokio::test]
+    async fn task_run_completed_converges_pending_plan_steps_and_ignores_stale_plan_update() {
+        let dir = tempdir().unwrap();
+        let store = LocalSessionStore::new(dir.path()).unwrap();
+        let session = store
+            .create_session(CreateSession {
+                project_path: "project-a".to_owned(),
+                model_name: "gpt-test".to_owned(),
+            })
+            .await
+            .unwrap();
+        let run_id = RunId::from("run-1");
+        let plan = TaskPlan {
+            id: opend_protocol::PlanId::from("plan-1"),
+            run_id: Some(run_id.clone()),
+            mode: RunMode::Plan,
+            status: TaskPlanLifecycleStatus::AwaitingApproval,
+            goal: "Ship diagnostics".to_owned(),
+            summary: None,
+            steps: vec![
+                TaskPlanStep::new(1, "Inspect files", TaskPlanStatus::Done),
+                TaskPlanStep::new(2, "Apply changes", TaskPlanStatus::Running),
+                TaskPlanStep::new(3, "Verify result", TaskPlanStatus::Pending),
+            ],
+            approval_required: true,
+            parent_revision: None,
+            revision_reason: None,
+            requires_reapproval: true,
+            replans: Vec::new(),
+            approved_at: None,
+            approved_by_user: false,
+            approvals: Vec::new(),
+            revision: 1,
+            clarification: None,
+            updated_at: Utc::now(),
+        };
+
+        store
+            .append_event(RuntimeEvent::new(
+                run_id.clone(),
+                session.id.clone(),
+                1,
+                EventPayload::TaskPlanCreated(TaskPlanPayload { plan: plan.clone() }),
+            ))
+            .await
+            .unwrap();
+        store
+            .append_event(RuntimeEvent::new(
+                run_id.clone(),
+                session.id.clone(),
+                2,
+                EventPayload::TaskRunCompleted(TaskRunTerminalPayload {
+                    run_id: run_id.clone(),
+                    status: TaskRunStatus::Completed,
+                    message: Some("done".to_owned()),
+                }),
+            ))
+            .await
+            .unwrap();
+
+        let projected = store.load(&session.id).unwrap();
+        assert_eq!(projected.active_run_id, None);
+        let projected_plan = projected.plan.clone().unwrap();
+        assert_eq!(projected_plan.status, TaskPlanLifecycleStatus::Done);
+        assert!(!projected_plan.approval_required);
+        assert!(projected_plan
+            .steps
+            .iter()
+            .all(|step| step.status == TaskPlanStatus::Done));
+
+        let mut stale_update = RuntimeEvent::new(
+            run_id,
+            session.id.clone(),
+            3,
+            EventPayload::TaskPlanUpdated(TaskPlanPayload { plan }),
+        );
+        stale_update.timestamp = projected_plan.updated_at - chrono::Duration::seconds(1);
+        store.append_event(stale_update).await.unwrap();
+        let after_stale_update = store.load(&session.id).unwrap().plan.unwrap();
+        assert_eq!(after_stale_update.status, TaskPlanLifecycleStatus::Done);
+        assert!(!after_stale_update.approval_required);
     }
 
     #[tokio::test]
@@ -4681,6 +5597,8 @@ mod tests {
             model_name: "gpt-test".to_owned(),
             cost_usd: 0.0,
             plan: None,
+            active_run_id: None,
+            runs: Vec::new(),
             runtime_state: Value::Null,
         };
         store.save_session(&session).unwrap();
@@ -4955,6 +5873,8 @@ mod tests {
             model_name: "m".to_owned(),
             cost_usd: 0.0,
             plan: None,
+            active_run_id: None,
+            runs: Vec::new(),
             runtime_state: Value::Null,
         };
         let mut second = first.clone();

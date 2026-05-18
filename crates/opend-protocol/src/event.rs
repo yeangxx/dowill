@@ -2,9 +2,11 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::{
-    CheckpointId, EngineCall, EngineResult, ErrorEnvelope, EventId, Message, MessageAttachment,
-    PermissionDecision, PermissionDecisionRecord, PermissionRequest, ProtocolError, ProtocolResult,
-    RequestId, RunId, SessionId, TokenUsage, ToolCallId,
+    CheckpointId, ClarificationId, EngineCall, EngineResult, ErrorEnvelope, EventId, Message,
+    MessageAttachment, PermissionDecision, PermissionDecisionRecord, PermissionRequest,
+    PlanClarificationResponseItem, PlanId, ProtocolError, ProtocolResult, RequestId, RunId,
+    SessionId, TaskPlan, TaskPlanApprovalRecord, TaskPlanClarification, TaskPlanStatus, TaskRun,
+    TaskRunStatus, TokenUsage, ToolCallId,
 };
 
 pub const RUNTIME_EVENT_PROTOCOL_VERSION: u16 = 3;
@@ -17,6 +19,22 @@ fn runtime_event_protocol_version() -> u16 {
 #[serde(rename_all = "snake_case")]
 pub enum RuntimeEventType {
     RunStarted,
+    TaskRunCreated,
+    TaskRunStatusChanged,
+    TaskPlanCreated,
+    TaskPlanUpdated,
+    PlanApprovalRequested,
+    PlanApproved,
+    PlanRejected,
+    PlanClarificationRequested,
+    PlanClarificationReceived,
+    PlanStepStarted,
+    PlanStepCompleted,
+    PlanStepFailed,
+    ReplanRequested,
+    TaskRunCompleted,
+    TaskRunFailed,
+    TaskRunCancelled,
     AgentStatus,
     TextDelta,
     AssistantMessageCompleted,
@@ -39,7 +57,10 @@ impl RuntimeEventType {
     pub fn is_terminal(self) -> bool {
         matches!(
             self,
-            RuntimeEventType::Done
+            RuntimeEventType::TaskRunCompleted
+                | RuntimeEventType::TaskRunFailed
+                | RuntimeEventType::TaskRunCancelled
+                | RuntimeEventType::Done
                 | RuntimeEventType::Cancelled
                 | RuntimeEventType::Interrupted
                 | RuntimeEventType::Error
@@ -130,6 +151,54 @@ fn deserialize_event_payload(
         RuntimeEventType::RunStarted => {
             serde_json::from_value(payload).map(EventPayload::RunStarted)
         }
+        RuntimeEventType::TaskRunCreated => {
+            serde_json::from_value(payload).map(EventPayload::TaskRunCreated)
+        }
+        RuntimeEventType::TaskRunStatusChanged => {
+            serde_json::from_value(payload).map(EventPayload::TaskRunStatusChanged)
+        }
+        RuntimeEventType::TaskPlanCreated => {
+            serde_json::from_value(payload).map(EventPayload::TaskPlanCreated)
+        }
+        RuntimeEventType::TaskPlanUpdated => {
+            serde_json::from_value(payload).map(EventPayload::TaskPlanUpdated)
+        }
+        RuntimeEventType::PlanApprovalRequested => {
+            serde_json::from_value(payload).map(EventPayload::PlanApprovalRequested)
+        }
+        RuntimeEventType::PlanApproved => {
+            serde_json::from_value(payload).map(EventPayload::PlanApproved)
+        }
+        RuntimeEventType::PlanRejected => {
+            serde_json::from_value(payload).map(EventPayload::PlanRejected)
+        }
+        RuntimeEventType::PlanClarificationRequested => {
+            serde_json::from_value(payload).map(EventPayload::PlanClarificationRequested)
+        }
+        RuntimeEventType::PlanClarificationReceived => {
+            serde_json::from_value(payload).map(EventPayload::PlanClarificationReceived)
+        }
+        RuntimeEventType::PlanStepStarted => {
+            serde_json::from_value(payload).map(EventPayload::PlanStepStarted)
+        }
+        RuntimeEventType::PlanStepCompleted => {
+            serde_json::from_value(payload).map(EventPayload::PlanStepCompleted)
+        }
+        RuntimeEventType::PlanStepFailed => {
+            serde_json::from_value(payload).map(EventPayload::PlanStepFailed)
+        }
+        RuntimeEventType::ReplanRequested => {
+            serde_json::from_value(payload).map(EventPayload::ReplanRequested)
+        }
+        RuntimeEventType::TaskRunCompleted => {
+            serde_json::from_value(payload).map(EventPayload::TaskRunCompleted)
+        }
+        RuntimeEventType::TaskRunFailed => {
+            serde_json::from_value(payload).map(EventPayload::TaskRunFailed)
+        }
+        RuntimeEventType::TaskRunCancelled => {
+            serde_json::from_value(payload).map(EventPayload::TaskRunCancelled)
+        }
         RuntimeEventType::AgentStatus => {
             serde_json::from_value(payload).map(EventPayload::AgentStatus)
         }
@@ -177,6 +246,22 @@ fn deserialize_event_payload(
 #[serde(untagged)]
 pub enum EventPayload {
     RunStarted(RunStartedPayload),
+    TaskRunCreated(TaskRunPayload),
+    TaskRunStatusChanged(TaskRunStatusChangedPayload),
+    TaskPlanCreated(TaskPlanPayload),
+    TaskPlanUpdated(TaskPlanPayload),
+    PlanApprovalRequested(PlanApprovalRequestedPayload),
+    PlanApproved(PlanApprovedPayload),
+    PlanRejected(PlanRejectedPayload),
+    PlanClarificationRequested(PlanClarificationRequestedPayload),
+    PlanClarificationReceived(PlanClarificationReceivedPayload),
+    PlanStepStarted(PlanStepStatusPayload),
+    PlanStepCompleted(PlanStepStatusPayload),
+    PlanStepFailed(PlanStepStatusPayload),
+    ReplanRequested(ReplanRequestedPayload),
+    TaskRunCompleted(TaskRunTerminalPayload),
+    TaskRunFailed(TaskRunTerminalPayload),
+    TaskRunCancelled(TaskRunTerminalPayload),
     AgentStatus(AgentStatusPayload),
     TextDelta(TextDeltaPayload),
     AssistantMessageCompleted(AssistantMessageCompletedPayload),
@@ -199,6 +284,26 @@ impl EventPayload {
     pub fn event_type(&self) -> RuntimeEventType {
         match self {
             EventPayload::RunStarted(_) => RuntimeEventType::RunStarted,
+            EventPayload::TaskRunCreated(_) => RuntimeEventType::TaskRunCreated,
+            EventPayload::TaskRunStatusChanged(_) => RuntimeEventType::TaskRunStatusChanged,
+            EventPayload::TaskPlanCreated(_) => RuntimeEventType::TaskPlanCreated,
+            EventPayload::TaskPlanUpdated(_) => RuntimeEventType::TaskPlanUpdated,
+            EventPayload::PlanApprovalRequested(_) => RuntimeEventType::PlanApprovalRequested,
+            EventPayload::PlanApproved(_) => RuntimeEventType::PlanApproved,
+            EventPayload::PlanRejected(_) => RuntimeEventType::PlanRejected,
+            EventPayload::PlanClarificationRequested(_) => {
+                RuntimeEventType::PlanClarificationRequested
+            }
+            EventPayload::PlanClarificationReceived(_) => {
+                RuntimeEventType::PlanClarificationReceived
+            }
+            EventPayload::PlanStepStarted(_) => RuntimeEventType::PlanStepStarted,
+            EventPayload::PlanStepCompleted(_) => RuntimeEventType::PlanStepCompleted,
+            EventPayload::PlanStepFailed(_) => RuntimeEventType::PlanStepFailed,
+            EventPayload::ReplanRequested(_) => RuntimeEventType::ReplanRequested,
+            EventPayload::TaskRunCompleted(_) => RuntimeEventType::TaskRunCompleted,
+            EventPayload::TaskRunFailed(_) => RuntimeEventType::TaskRunFailed,
+            EventPayload::TaskRunCancelled(_) => RuntimeEventType::TaskRunCancelled,
             EventPayload::AgentStatus(_) => RuntimeEventType::AgentStatus,
             EventPayload::TextDelta(_) => RuntimeEventType::TextDelta,
             EventPayload::AssistantMessageCompleted(_) => {
@@ -223,6 +328,22 @@ impl EventPayload {
     pub fn name(&self) -> &'static str {
         match self {
             EventPayload::RunStarted(_) => "RunStartedPayload",
+            EventPayload::TaskRunCreated(_) => "TaskRunPayload",
+            EventPayload::TaskRunStatusChanged(_) => "TaskRunStatusChangedPayload",
+            EventPayload::TaskPlanCreated(_) => "TaskPlanPayload",
+            EventPayload::TaskPlanUpdated(_) => "TaskPlanPayload",
+            EventPayload::PlanApprovalRequested(_) => "PlanApprovalRequestedPayload",
+            EventPayload::PlanApproved(_) => "PlanApprovedPayload",
+            EventPayload::PlanRejected(_) => "PlanRejectedPayload",
+            EventPayload::PlanClarificationRequested(_) => "PlanClarificationRequestedPayload",
+            EventPayload::PlanClarificationReceived(_) => "PlanClarificationReceivedPayload",
+            EventPayload::PlanStepStarted(_) => "PlanStepStatusPayload",
+            EventPayload::PlanStepCompleted(_) => "PlanStepStatusPayload",
+            EventPayload::PlanStepFailed(_) => "PlanStepStatusPayload",
+            EventPayload::ReplanRequested(_) => "ReplanRequestedPayload",
+            EventPayload::TaskRunCompleted(_) => "TaskRunTerminalPayload",
+            EventPayload::TaskRunFailed(_) => "TaskRunTerminalPayload",
+            EventPayload::TaskRunCancelled(_) => "TaskRunTerminalPayload",
             EventPayload::AgentStatus(_) => "AgentStatusPayload",
             EventPayload::TextDelta(_) => "TextDeltaPayload",
             EventPayload::AssistantMessageCompleted(_) => "AssistantMessageCompletedPayload",
@@ -250,6 +371,100 @@ pub struct RunStartedPayload {
     pub input: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<MessageAttachment>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskRunPayload {
+    pub run: TaskRun,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskRunStatusChangedPayload {
+    pub run_id: RunId,
+    pub previous_status: TaskRunStatus,
+    pub status: TaskRunStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskPlanPayload {
+    pub plan: TaskPlan,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlanApprovalRequestedPayload {
+    pub run_id: RunId,
+    pub plan_id: PlanId,
+    pub plan_revision: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlanApprovedPayload {
+    pub approval: TaskPlanApprovalRecord,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlanRejectedPayload {
+    pub approval: TaskPlanApprovalRecord,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlanClarificationRequestedPayload {
+    pub run_id: RunId,
+    pub plan_id: PlanId,
+    pub plan_revision: u64,
+    pub clarification: TaskPlanClarification,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlanClarificationReceivedPayload {
+    pub run_id: RunId,
+    pub plan_id: PlanId,
+    pub plan_revision: u64,
+    pub clarification_id: ClarificationId,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub responses: Vec<PlanClarificationResponseItem>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub response: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlanStepStatusPayload {
+    pub run_id: RunId,
+    pub plan_id: PlanId,
+    pub plan_revision: u64,
+    pub step_id: String,
+    pub status: TaskPlanStatus,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evidence: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReplanRequestedPayload {
+    pub run_id: RunId,
+    pub plan_id: PlanId,
+    pub from_revision: u64,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskRunTerminalPayload {
+    pub run_id: RunId,
+    pub status: TaskRunStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

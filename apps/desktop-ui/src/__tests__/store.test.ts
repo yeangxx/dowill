@@ -1019,6 +1019,56 @@ describe("workbench state", () => {
     );
   });
 
+  it("starts a local submitted run without inheriting stale run progress", () => {
+    const initial = workbenchReducer(createInitialState("light"), {
+      type: "set_selected_session",
+      sessionId: "session-1",
+    });
+    const oldRun = workbenchReducer(initial, {
+      type: "runtime_event",
+      event: {
+        type: "run_started",
+        run_id: "run-old",
+        session_id: "session-1",
+        payload: { input: "previous plan" },
+      },
+    });
+    const oldDraft = workbenchReducer(oldRun, {
+      type: "append_streaming_text",
+      sessionId: "session-1",
+      runId: "run-old",
+      text: "old progress",
+    });
+    const oldPermission = workbenchReducer(oldDraft, {
+      type: "runtime_event",
+      event: {
+        type: "permission_request",
+        run_id: "run-old",
+        session_id: "session-1",
+        payload: { id: "perm-old", action: "write", risk: "write" },
+      },
+    });
+
+    const submitted = workbenchReducer(oldPermission, {
+      type: "local_run_submitted",
+      sessionId: "session-1",
+      message: "hello",
+    });
+
+    const workspace = submitted.sessionWorkspaces["session-1"];
+    expect(workspace?.pendingPermission).toBeUndefined();
+    expect(workspace?.activeRunId).toBeUndefined();
+    expect(workspace?.liveRuns).toEqual({});
+    expect(workspace?.timeline.at(-1)).toMatchObject({
+      type: "agent_status",
+      run_id: "__pending__",
+      payload: {
+        source: "frontend",
+        run_id: "__pending__",
+      },
+    });
+  });
+
   it("keeps optimistic submitted status after stale terminal snapshot events", () => {
     const initial = workbenchReducer(createInitialState("light"), {
       type: "set_selected_session",

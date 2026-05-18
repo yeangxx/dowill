@@ -21,12 +21,18 @@ pub use event::{
     AgentStatusPayload, AgentStatusPhase, AgentStatusSource, AssistantMessageCompletedPayload,
     CancelledPayload, CheckpointCreatedPayload, ContextCompactedPayload, DonePayload,
     EngineCallDeltaPayload, EngineCallFinishedPayload, EngineCallStartedPayload, ErrorPayload,
-    EventPayload, InterruptedPayload, PermissionResolvedPayload, RunActivityKind,
+    EventPayload, InterruptedPayload, PermissionResolvedPayload, PlanApprovalRequestedPayload,
+    PlanApprovedPayload, PlanClarificationReceivedPayload, PlanClarificationRequestedPayload,
+    PlanRejectedPayload, PlanStepStatusPayload, ReplanRequestedPayload, RunActivityKind,
     RunActivityPayload, RunActivityStatus, RunActivityVisibility, RunDiagnostics,
-    RunStartedPayload, RuntimeEvent, RuntimeEventType, TextDeltaPayload, UsageUpdatedPayload,
+    RunStartedPayload, RuntimeEvent, RuntimeEventType, TaskPlanPayload, TaskRunPayload,
+    TaskRunStatusChangedPayload, TaskRunTerminalPayload, TextDeltaPayload, UsageUpdatedPayload,
     RUNTIME_EVENT_PROTOCOL_VERSION,
 };
-pub use ids::{ChangeId, CheckpointId, EventId, RequestId, RunId, SessionId, ToolCallId};
+pub use ids::{
+    ApprovalId, ChangeId, CheckpointId, ClarificationId, ClarificationItemId, EventId, PlanId,
+    ReplanId, RequestId, RunId, SessionId, ToolCallId,
+};
 pub use mcp::{McpAdapterConfig, McpServerConfig};
 pub use message::{Message, MessageAttachment, MessageAttachmentKind, MessageRole, ToolCallInfo};
 pub use permission::{
@@ -40,8 +46,12 @@ pub use plugin::{
 };
 pub use security::{is_sensitive_path, path_escapes_project_root, path_risk_reason};
 pub use session::{
-    CheckpointSummary, CreateSession, Session, SessionMessage, SessionQuery, SessionSummary,
-    TaskPlan, TaskPlanStatus, TaskPlanStep,
+    CheckpointSummary, CreateSession, PlanClarificationResponseItem, RunMode, Session,
+    SessionMessage, SessionQuery, SessionSummary, TaskPlan, TaskPlanApprovalDecision,
+    TaskPlanApprovalRecord, TaskPlanCheckpointPolicy, TaskPlanClarification,
+    TaskPlanClarificationItem, TaskPlanClarificationKind, TaskPlanClarificationOption,
+    TaskPlanClarificationSubmitMode, TaskPlanLifecycleStatus, TaskPlanReplanRecord, TaskPlanStatus,
+    TaskPlanStep, TaskPlanStepKind, TaskPlanStepRisk, TaskRun, TaskRunSource, TaskRunStatus,
 };
 pub use tool::{
     ArtifactRef, CapabilityGapReport, CleanupReport, CommandOutput, EngineActionDefinition,

@@ -27,9 +27,71 @@ describe("ipc api", () => {
     await api.getSessionHistory("session-1", undefined, true);
 
     expect(invoke).toHaveBeenCalledWith("get_session_history", {
+      sessionId: "session-1",
+      eventTail: undefined,
+      includeAllEvents: true,
+    });
+  });
+
+  it("uses Tauri direct command argument names for plan approval", async () => {
+    invoke.mockResolvedValueOnce({
       session_id: "session-1",
-      event_tail: undefined,
-      include_all_events: true,
+      id: "plan-2",
+      run_id: "run-2",
+      revision: 1,
+      goal: "second plan",
+      updated_at: "2026-05-01T00:00:00Z",
+      steps: [],
+    });
+    const { api } = await import("../ipc");
+
+    await api.approveTaskPlan("session-1", "plan-2", 1);
+
+    expect(invoke).toHaveBeenCalledWith("approve_task_plan", {
+      sessionId: "session-1",
+      planId: "plan-2",
+      revision: 1,
+    });
+  });
+
+  it("submits typed task run actions through one IPC command", async () => {
+    invoke.mockResolvedValueOnce({
+      session_id: "session-1",
+      run_id: "run-2",
+    });
+    const { api } = await import("../ipc");
+
+    await api.submitTaskRunAction("session-1", "run-2", {
+      type: "approve_plan",
+      plan_id: "plan-2",
+      revision: 1,
+    });
+
+    expect(invoke).toHaveBeenCalledWith("submit_task_run_action", {
+      input: {
+        session_id: "session-1",
+        run_id: "run-2",
+        action: {
+          type: "approve_plan",
+          plan_id: "plan-2",
+          revision: 1,
+        },
+      },
+    });
+  });
+
+  it("uses Tauri direct command argument names for plan reads and stop", async () => {
+    invoke.mockResolvedValueOnce(undefined).mockResolvedValueOnce(undefined);
+    const { api } = await import("../ipc");
+
+    await api.getTaskPlan("session-1");
+    await api.stopGeneration("session-1");
+
+    expect(invoke).toHaveBeenNthCalledWith(1, "get_task_plan", {
+      sessionId: "session-1",
+    });
+    expect(invoke).toHaveBeenNthCalledWith(2, "stop_generation", {
+      sessionId: "session-1",
     });
   });
 

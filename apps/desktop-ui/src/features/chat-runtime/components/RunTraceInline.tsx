@@ -75,7 +75,10 @@ function summaryTitle(trace: RunTraceView) {
     return `${t("agentStopped")} - ${trace.summary.title}`;
   }
   if (trace.summary.status === "blocked") {
-    return `${t("agentWaitingPermission")} - ${trace.summary.title}`;
+    if (trace.permissions.some((step) => step.status === "blocked")) {
+      return `${t("agentWaitingPermission")} - ${trace.summary.title}`;
+    }
+    return trace.summary.title || t("blocked");
   }
   if (trace.active) {
     return `${t("agentWorking")} - ${trace.summary.title}`;

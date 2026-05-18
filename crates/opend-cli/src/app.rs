@@ -1,10 +1,15 @@
 use anyhow::{Context, Result};
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Parser, Subcommand};
 use opend_app::{
     action_summary, build_engine_manager, build_model_gateway as build_shared_model_gateway,
     cli_error_envelope, cost_ledger, credential_source as shared_credential_source,
-    parse_config_cli_value, runtime_config as build_runtime_config,
-    session_store as build_session_store, set_nested_value, CredentialScopeMode,
+    parse_config_cli_value,
+    plan_actions::{
+        approve_plan_action, cancel_task_run_action, submit_clarification_action,
+        validate_plan_identity,
+    },
+    runtime_config as build_runtime_config, session_store as build_session_store, set_nested_value,
+    CredentialScopeMode,
 };
 use opend_config::{
     diagnose_model_config, evaluate_permission_rules, explain_error_text, AppConfig, ConfigLoader,
@@ -25,7 +30,7 @@ use opend_protocol::{
     AuthorizationLevel, CheckpointId, ContextCompactedPayload, CreateSession, ErrorCode,
     ErrorEnvelope, EventPayload, MessageAttachment, PermissionMode, PermissionRequest,
     PermissionRisk, PermissionRule, PermissionRuleScope, RunId, RuntimeEvent, Session, SessionId,
-    SessionQuery, TaskPlan, TaskPlanStatus, TaskPlanStep,
+    SessionQuery, TaskPlan, TaskPlanApprovalDecision, TaskPlanLifecycleStatus,
 };
 use opend_session::{
     CheckpointTrigger, ConfiguredSessionStore, ImportBundleOptions, SessionBundle,
@@ -229,24 +234,58 @@ enum ErrorsCommand {
 
 #[derive(Debug, Subcommand)]
 enum PlanCommand {
-    Create {
-        goal: String,
-    },
     Show {
         #[arg(long)]
         session: Option<String>,
     },
-    Update {
+    Approve {
         #[arg(long)]
         session: Option<String>,
         #[arg(long)]
-        step: u64,
+        plan_id: String,
         #[arg(long)]
-        status: PlanStatusArg,
+        revision: u64,
     },
-    Clear {
+    Reject {
         #[arg(long)]
         session: Option<String>,
+        #[arg(long)]
+        plan_id: String,
+        #[arg(long)]
+        revision: u64,
+        #[arg(long)]
+        note: Option<String>,
+    },
+    Clarify {
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long)]
+        plan_id: String,
+        #[arg(long)]
+        revision: u64,
+        #[arg(long)]
+        clarification_id: String,
+        response: String,
+    },
+    Resume {
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long)]
+        plan_id: String,
+        #[arg(long)]
+        revision: u64,
+    },
+    Cancel {
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long)]
+        run_id: String,
+        #[arg(long)]
+        plan_id: String,
+        #[arg(long)]
+        revision: u64,
+        #[arg(long)]
+        reason: Option<String>,
     },
 }
 
@@ -271,25 +310,6 @@ enum CapabilitiesCommand {
         reason: String,
     },
     Evals,
-}
-
-#[derive(Clone, Copy, Debug, ValueEnum)]
-enum PlanStatusArg {
-    Pending,
-    Running,
-    Done,
-    Failed,
-}
-
-impl From<PlanStatusArg> for TaskPlanStatus {
-    fn from(value: PlanStatusArg) -> Self {
-        match value {
-            PlanStatusArg::Pending => TaskPlanStatus::Pending,
-            PlanStatusArg::Running => TaskPlanStatus::Running,
-            PlanStatusArg::Done => TaskPlanStatus::Done,
-            PlanStatusArg::Failed => TaskPlanStatus::Failed,
-        }
-    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1679,20 +1699,6 @@ async fn handle_plan_command(
 ) -> Result<()> {
     let store = build_session_store(config)?;
     match action {
-        PlanCommand::Create { goal } => {
-            let session = resolve_session(&store, project_path, config, None).await?;
-            let plan = TaskPlan {
-                goal: goal.clone(),
-                steps: vec![TaskPlanStep {
-                    id: 1,
-                    title: goal,
-                    status: TaskPlanStatus::Pending,
-                }],
-                updated_at: chrono::Utc::now(),
-            };
-            let plan = store.set_task_plan(&session.id, plan)?;
-            print_task_plan(&session.id, &plan, json_output)?;
-        }
         PlanCommand::Show { session } => {
             let session = resolve_existing_session(&store, project_path, session.as_deref())?;
             if let Some(plan) = session.plan {
@@ -1705,25 +1711,165 @@ async fn handle_plan_command(
                 }
             }
         }
-        PlanCommand::Update {
+        PlanCommand::Approve {
             session,
-            step,
-            status,
+            plan_id,
+            revision,
         } => {
             let session = resolve_existing_session(&store, project_path, session.as_deref())?;
-            let plan = store.update_task_plan_step(&session.id, step, status.into())?;
-            print_task_plan(&session.id, &plan, json_output)?;
+            approve_plan_action(
+                &session,
+                &plan_id,
+                revision,
+                TaskPlanApprovalDecision::Approved,
+                None,
+            )?
+            .append(&store, &session.id)
+            .await?;
+            let session = store.load(&session.id)?;
+            let plan = session.plan.as_ref().context("approved plan missing")?;
+            print_task_plan(&session.id, plan, json_output)?;
         }
-        PlanCommand::Clear { session } => {
+        PlanCommand::Reject {
+            session,
+            plan_id,
+            revision,
+            note,
+        } => {
             let session = resolve_existing_session(&store, project_path, session.as_deref())?;
-            store.clear_task_plan(&session.id)?;
-            if json_output {
-                print_json_value(
-                    json!({"session": session.id.as_str(), "plan": null, "cleared": true}),
-                )?;
-            } else {
-                println!("plan=cleared session={}", session.id.as_str());
+            approve_plan_action(
+                &session,
+                &plan_id,
+                revision,
+                TaskPlanApprovalDecision::Rejected,
+                note,
+            )?
+            .append(&store, &session.id)
+            .await?;
+            let session = store.load(&session.id)?;
+            let plan = session.plan.as_ref().context("rejected plan missing")?;
+            print_task_plan(&session.id, plan, json_output)?;
+        }
+        PlanCommand::Clarify {
+            session,
+            plan_id,
+            revision,
+            clarification_id,
+            response,
+        } => {
+            let session = resolve_existing_session(&store, project_path, session.as_deref())?;
+            let action = submit_clarification_action(
+                &session,
+                &plan_id,
+                revision,
+                &clarification_id,
+                response.clone(),
+            )?;
+            let run_id = action.run_id.clone();
+            action.append(&store, &session.id).await?;
+            let session_store = Arc::new(store.clone());
+            let tools = Arc::new(build_engine_manager(project_path, config).await?);
+            let model = build_model_gateway(project_path, config).await?;
+            let permissions = Arc::new(CliPermissionEngine::new(
+                config.permissions.authorization_level,
+                config.permissions.auto_allow.clone(),
+                config.permissions.rules.clone(),
+            ));
+            let runtime = AgentRuntime::new(
+                model,
+                session_store,
+                tools,
+                permissions,
+                Arc::new(CliEventTransport),
+                build_runtime_config(config),
+            );
+            let _outcome = runtime
+                .resume_approved_plan(
+                    RunAgentRequest {
+                        session_id: session.id.clone(),
+                        project_root: project_path.display().to_string(),
+                        input: response,
+                        attachments: Vec::new(),
+                        run_id: Some(run_id),
+                        sequence_start: None,
+                    },
+                    CancellationToken::new(),
+                )
+                .await?;
+            let session = store.load(&session.id)?;
+            let plan = session.plan.as_ref().context("clarified plan missing")?;
+            print_task_plan(&session.id, plan, json_output)?;
+        }
+        PlanCommand::Resume {
+            session,
+            plan_id,
+            revision,
+        } => {
+            let session = resolve_existing_session(&store, project_path, session.as_deref())?;
+            let Some(plan) = session.plan.as_ref() else {
+                anyhow::bail!("no task plan for session {}", session.id.as_str());
+            };
+            validate_plan_identity(plan, &plan_id, revision, "resume")?;
+            if !plan.approved_by_user || plan.status != TaskPlanLifecycleStatus::Approved {
+                anyhow::bail!("task plan must be approved before execution");
             }
+            let run_id = plan
+                .run_id
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("task plan has no run_id"))?;
+            let session_store = Arc::new(store.clone());
+            let tools = Arc::new(build_engine_manager(project_path, config).await?);
+            let model = build_model_gateway(project_path, config).await?;
+            let permissions = Arc::new(CliPermissionEngine::new(
+                config.permissions.authorization_level,
+                config.permissions.auto_allow.clone(),
+                config.permissions.rules.clone(),
+            ));
+            let runtime = AgentRuntime::new(
+                model,
+                session_store,
+                tools,
+                permissions,
+                Arc::new(CliEventTransport),
+                build_runtime_config(config),
+            );
+            let outcome = runtime
+                .resume_approved_plan(
+                    RunAgentRequest {
+                        session_id: session.id.clone(),
+                        project_root: project_path.display().to_string(),
+                        input: plan.goal.clone(),
+                        attachments: Vec::new(),
+                        run_id: Some(run_id),
+                        sequence_start: None,
+                    },
+                    CancellationToken::new(),
+                )
+                .await?;
+            if json_output {
+                print_json_value(json!({
+                    "session": outcome.session_id.as_str(),
+                    "run_id": outcome.run_id.as_str(),
+                    "finish_reason": outcome.finish_reason,
+                    "cancelled": outcome.cancelled,
+                    "interrupted": outcome.interrupted
+                }))?;
+            }
+        }
+        PlanCommand::Cancel {
+            session,
+            run_id,
+            plan_id,
+            revision,
+            reason,
+        } => {
+            let session = resolve_existing_session(&store, project_path, session.as_deref())?;
+            cancel_task_run_action(&session, &run_id, &plan_id, revision, reason)?
+                .append(&store, &session.id)
+                .await?;
+            let session = store.load(&session.id)?;
+            let plan = session.plan.as_ref().context("cancelled plan missing")?;
+            print_task_plan(&session.id, plan, json_output)?;
         }
     }
     Ok(())
@@ -2709,17 +2855,28 @@ mod tests {
             })
         ));
 
-        let plan =
-            Cli::try_parse_from(["opend", "plan", "update", "--step", "1", "--status", "done"])
-                .unwrap();
+        let plan = Cli::try_parse_from([
+            "opend",
+            "plan",
+            "cancel",
+            "--run-id",
+            "run-1",
+            "--plan-id",
+            "plan-1",
+            "--revision",
+            "1",
+        ])
+        .unwrap();
         assert!(matches!(
             plan.command,
             Some(Command::Plan {
-                action: PlanCommand::Update {
-                    status: PlanStatusArg::Done,
+                action: PlanCommand::Cancel {
+                    run_id,
+                    plan_id,
+                    revision: 1,
                     ..
                 }
-            })
+            }) if run_id == "run-1" && plan_id == "plan-1"
         ));
 
         let capabilities =
@@ -3010,6 +3167,8 @@ mod tests {
             model_name: "gpt-test".to_owned(),
             cost_usd: 0.0,
             plan: None,
+            active_run_id: None,
+            runs: Vec::new(),
             runtime_state: serde_json::Value::Null,
         };
         for index in 0..25 {
