@@ -1280,6 +1280,18 @@ impl AgentRuntime {
                 .current_plan_step_context(&run_id, &request.session_id)
                 .await?;
             let controller = crate::run_control::RunController::default();
+            if let Some(outcome) = self
+                .block_current_plan_clarification_step_if_needed(
+                    &run_id,
+                    &request.session_id,
+                    &mut sequence,
+                    plan_step_context.as_ref(),
+                    cancellation.clone(),
+                )
+                .await?
+            {
+                return Ok(outcome);
+            }
             let round_exposed_tools =
                 controller.filter_tools_for_step(&exposed_tools, plan_step_context.as_ref());
             let round_messages =
@@ -3215,28 +3227,51 @@ impl AgentRuntime {
                 | ModelEvent::ToolCallCompleted(_) => {}
             }
         }
+        parse_task_clarification_model_output(&text).map(task_clarification_from_model_output)
+    }
+
+    async fn generate_plan_step_clarification_with_model(
+        &self,
+        run_id: &RunId,
+        session_id: &SessionId,
+        context: &crate::run_control::CurrentPlanStepContext,
+        cancellation: CancellationToken,
+    ) -> Option<TaskPlanClarification> {
+        let request = plan_step_clarification_model_request(context);
+        let model_context = ModelCallContext::new(
+            session_id.clone(),
+            run_id.clone(),
+            "opend-core::plan_step_clarification",
+            ModelCallPurpose::Summarization,
+        );
+        let mut stream = self
+            .model
+            .stream_model(model_context, request, cancellation)
+            .await
+            .ok()?;
+        let mut text = String::new();
+        while let Some(event) = stream.next().await {
+            match event.ok()? {
+                ModelEvent::TextDelta(delta) => text.push_str(&delta),
+                ModelEvent::Done(done) => {
+                    if let Some(content) = done.message.content {
+                        text.push_str(&content);
+                    }
+                    break;
+                }
+                ModelEvent::Usage(_)
+                | ModelEvent::ToolCallDelta(_)
+                | ModelEvent::ToolCallCompleted(_) => {}
+            }
+        }
         let output = parse_task_clarification_model_output(&text)?;
-        let items = if output.items.is_empty() {
-            vec![TaskPlanClarificationItem {
-                id: opend_protocol::ClarificationItemId::new(),
-                question: output.question.clone(),
-                options: output.options.clone(),
-                allow_free_text: true,
-                required: true,
-                default_response: None,
-            }]
-        } else {
-            output.items
-        };
-        Some(TaskPlanClarification {
-            id: opend_protocol::ClarificationId::new(),
-            kind: output.kind,
-            submit_mode: output.submit_mode,
-            question: output.question,
-            options: output.options,
-            allow_free_text: true,
-            items,
-        })
+        let mut clarification = task_clarification_from_model_output(output);
+        clarification.items.truncate(4);
+        clarification.allow_free_text = true;
+        for item in &mut clarification.items {
+            item.allow_free_text = true;
+        }
+        plan_step_clarification_is_usable(&clarification).then_some(clarification)
     }
 
     async fn block_plan_clarification_response_if_needed(
@@ -3266,33 +3301,60 @@ impl AgentRuntime {
         else {
             return Ok(None);
         };
-        let question = question.chars().take(500).collect::<String>();
-        let options = vec![
-            TaskPlanClarificationOption {
-                label: "Continue".to_owned(),
-                response_text: "Continue with the approved plan.".to_owned(),
-            },
-            TaskPlanClarificationOption {
-                label: "Revise".to_owned(),
-                response_text: "I will provide corrections before execution continues.".to_owned(),
-            },
-        ];
-        let clarification = TaskPlanClarification {
-            id: opend_protocol::ClarificationId::new(),
-            kind: TaskPlanClarificationKind::Clarification,
-            submit_mode: TaskPlanClarificationSubmitMode::AllRequired,
-            question: question.clone(),
-            options: options.clone(),
-            allow_free_text: true,
-            items: vec![TaskPlanClarificationItem {
-                id: opend_protocol::ClarificationItemId::new(),
-                question,
-                options,
-                allow_free_text: true,
-                required: true,
-                default_response: None,
-            }],
+        let clarification = clarification_for_plan_step(context, Some(question));
+        self.emit(
+            run_id,
+            session_id,
+            sequence,
+            EventPayload::TaskRunStatusChanged(TaskRunStatusChangedPayload {
+                run_id: run_id.clone(),
+                previous_status: TaskRunStatus::Executing,
+                status: TaskRunStatus::BlockedOnClarification,
+                reason: Some("clarification_required".to_owned()),
+            }),
+        )
+        .await?;
+        self.emit(
+            run_id,
+            session_id,
+            sequence,
+            EventPayload::PlanClarificationRequested(PlanClarificationRequestedPayload {
+                run_id: run_id.clone(),
+                plan_id: context.plan_id.clone(),
+                plan_revision: context.plan_revision,
+                clarification,
+            }),
+        )
+        .await?;
+        self.finish_blocked_control_run(FinishBlockedControlRunInput {
+            run_id,
+            session_id,
+            sequence,
+            finish_reason: "clarification_required",
+            activity_title: "Clarification required",
+        })
+        .await
+        .map(Some)
+    }
+
+    async fn block_current_plan_clarification_step_if_needed(
+        &self,
+        run_id: &RunId,
+        session_id: &SessionId,
+        sequence: &mut u64,
+        context: Option<&crate::run_control::CurrentPlanStepContext>,
+        cancellation: CancellationToken,
+    ) -> CoreResult<Option<RunOutcome>> {
+        let Some(context) = context else {
+            return Ok(None);
         };
+        if context.kind != TaskPlanStepKind::Clarify {
+            return Ok(None);
+        }
+        let clarification = self
+            .generate_plan_step_clarification_with_model(run_id, session_id, context, cancellation)
+            .await
+            .unwrap_or_else(|| clarification_for_plan_step(context, None));
         self.emit(
             run_id,
             session_id,
@@ -7108,6 +7170,363 @@ fn messages_with_plan_step_context(
     round_messages
 }
 
+fn clarification_for_plan_step(
+    context: &crate::run_control::CurrentPlanStepContext,
+    question_override: Option<&str>,
+) -> TaskPlanClarification {
+    let text = plan_step_context_text(context);
+    let cjk = contains_cjk(&text);
+    let domain = plan_step_clarification_domain(&text);
+    let question = question_override
+        .map(str::trim)
+        .filter(|question| !question.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| plan_step_clarification_question(domain, cjk))
+        .chars()
+        .take(500)
+        .collect::<String>();
+    let items = match domain {
+        PlanStepClarificationDomain::Presentation => presentation_clarification_items(cjk),
+        PlanStepClarificationDomain::Document => document_clarification_items(cjk),
+        PlanStepClarificationDomain::Generic => generic_clarification_items(&question, cjk),
+    };
+    TaskPlanClarification {
+        id: opend_protocol::ClarificationId::new(),
+        kind: TaskPlanClarificationKind::Clarification,
+        submit_mode: TaskPlanClarificationSubmitMode::AllRequired,
+        question,
+        options: Vec::new(),
+        allow_free_text: true,
+        items,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PlanStepClarificationDomain {
+    Document,
+    Presentation,
+    Generic,
+}
+
+fn plan_step_context_text(context: &crate::run_control::CurrentPlanStepContext) -> String {
+    let mut parts = vec![context.plan_goal.clone(), context.title.clone()];
+    parts.push(context.target_refs.join("; "));
+    parts.push(context.expected_effects.join("; "));
+    parts.push(context.done_when.join("; "));
+    parts.join("\n")
+}
+
+fn plan_step_clarification_domain(text: &str) -> PlanStepClarificationDomain {
+    let lowered = text.to_ascii_lowercase();
+    if lowered.contains("presentation")
+        || lowered.contains("slide")
+        || lowered.contains("deck")
+        || lowered.contains("ppt")
+        || text.contains("演示")
+        || text.contains("幻灯")
+    {
+        PlanStepClarificationDomain::Presentation
+    } else if lowered.contains("document")
+        || lowered.contains("word")
+        || lowered.contains("docx")
+        || text.contains("文档")
+        || text.contains("报告")
+    {
+        PlanStepClarificationDomain::Document
+    } else {
+        PlanStepClarificationDomain::Generic
+    }
+}
+
+fn plan_step_clarification_question(domain: PlanStepClarificationDomain, cjk: bool) -> String {
+    match (domain, cjk) {
+        (PlanStepClarificationDomain::Presentation, true) => {
+            "确认演示文稿的关键内容偏好".to_owned()
+        }
+        (PlanStepClarificationDomain::Presentation, false) => {
+            "Confirm the presentation content preferences".to_owned()
+        }
+        (PlanStepClarificationDomain::Document, true) => "确认文档的关键内容偏好".to_owned(),
+        (PlanStepClarificationDomain::Document, false) => {
+            "Confirm the document content preferences".to_owned()
+        }
+        (PlanStepClarificationDomain::Generic, true) => "补充继续执行前需要确认的信息".to_owned(),
+        (PlanStepClarificationDomain::Generic, false) => {
+            "Clarify the information needed before continuing".to_owned()
+        }
+    }
+}
+
+fn document_clarification_items(cjk: bool) -> Vec<TaskPlanClarificationItem> {
+    if cjk {
+        return vec![
+            clarification_item(
+                "audience",
+                "这份文档主要给谁看？",
+                vec![
+                    clarification_option("技术团队", "受众：技术团队，需要可执行的细节和检查点。"),
+                    clarification_option("管理层", "受众：管理层，需要结论、风险和决策点优先。"),
+                    clarification_option(
+                        "普通读者",
+                        "受众：普通读者，需要背景清晰、术语解释充分。",
+                    ),
+                ],
+            ),
+            clarification_item(
+                "scope",
+                "文档内容应该覆盖到什么深度？",
+                vec![
+                    clarification_option(
+                        "入门概览",
+                        "范围：入门概览，突出背景、核心概念和主要结论。",
+                    ),
+                    clarification_option(
+                        "实施指南",
+                        "范围：实施指南，包含步骤、注意事项和可执行建议。",
+                    ),
+                    clarification_option(
+                        "深度说明",
+                        "范围：深度说明，覆盖原理、边界条件和验证标准。",
+                    ),
+                ],
+            ),
+            clarification_item(
+                "purpose",
+                "这份文档更像哪种用途？",
+                vec![
+                    clarification_option("正式报告", "用途：正式报告，结构完整、语气正式。"),
+                    clarification_option("操作手册", "用途：操作手册，步骤清晰、便于照做。"),
+                    clarification_option("检查清单", "用途：检查清单，突出条目、标准和完成条件。"),
+                ],
+            ),
+        ];
+    }
+    vec![
+        clarification_item(
+            "audience",
+            "Who is the document primarily for?",
+            vec![
+                clarification_option(
+                    "Technical team",
+                    "Audience: technical team; include actionable details and checkpoints.",
+                ),
+                clarification_option(
+                    "Leadership",
+                    "Audience: leadership; prioritize conclusions, risks, and decisions.",
+                ),
+                clarification_option(
+                    "General readers",
+                    "Audience: general readers; explain context and terms clearly.",
+                ),
+            ],
+        ),
+        clarification_item(
+            "scope",
+            "How deep should the document go?",
+            vec![
+                clarification_option(
+                    "Overview",
+                    "Scope: overview; focus on background, core concepts, and key conclusions.",
+                ),
+                clarification_option(
+                    "Implementation guide",
+                    "Scope: implementation guide; include steps, caveats, and recommendations.",
+                ),
+                clarification_option(
+                    "Deep dive",
+                    "Scope: deep dive; cover principles, edge cases, and validation criteria.",
+                ),
+            ],
+        ),
+        clarification_item(
+            "purpose",
+            "What kind of document should this feel like?",
+            vec![
+                clarification_option(
+                    "Formal report",
+                    "Purpose: formal report; use a complete structure and formal tone.",
+                ),
+                clarification_option(
+                    "Runbook",
+                    "Purpose: runbook; make the steps clear and easy to follow.",
+                ),
+                clarification_option(
+                    "Checklist",
+                    "Purpose: checklist; emphasize items, standards, and completion criteria.",
+                ),
+            ],
+        ),
+    ]
+}
+
+fn presentation_clarification_items(cjk: bool) -> Vec<TaskPlanClarificationItem> {
+    if cjk {
+        return vec![
+            clarification_item(
+                "audience",
+                "这份演示主要面向谁？",
+                vec![
+                    clarification_option(
+                        "团队同步",
+                        "受众：内部团队，用于快速对齐背景、进展和行动。",
+                    ),
+                    clarification_option("管理汇报", "受众：管理层，突出结论、风险和决策点。"),
+                    clarification_option("外部沟通", "受众：客户或外部读者，表达正式、背景完整。"),
+                ],
+            ),
+            clarification_item(
+                "length",
+                "希望演示大概多长？",
+                vec![
+                    clarification_option("精简版", "页数：精简版，约 5-8 页。"),
+                    clarification_option("标准版", "页数：标准版，约 10-12 页。"),
+                    clarification_option("详细版", "页数：详细版，约 15 页以上。"),
+                ],
+            ),
+            clarification_item(
+                "focus",
+                "演示重点更偏向哪一类？",
+                vec![
+                    clarification_option("结论优先", "重点：结论优先，先给判断和建议。"),
+                    clarification_option("过程说明", "重点：过程说明，展示依据、步骤和推导。"),
+                    clarification_option("培训材料", "重点：培训材料，便于学习、复盘和传播。"),
+                ],
+            ),
+        ];
+    }
+    vec![
+        clarification_item(
+            "audience",
+            "Who is the presentation primarily for?",
+            vec![
+                clarification_option(
+                    "Team sync",
+                    "Audience: internal team sync; align context, progress, and actions quickly.",
+                ),
+                clarification_option(
+                    "Leadership update",
+                    "Audience: leadership; emphasize conclusions, risks, and decisions.",
+                ),
+                clarification_option(
+                    "External audience",
+                    "Audience: customers or external readers; use formal wording and clear context.",
+                ),
+            ],
+        ),
+        clarification_item(
+            "length",
+            "How long should the presentation be?",
+            vec![
+                clarification_option("Concise", "Length: concise version, around 5-8 slides."),
+                clarification_option("Standard", "Length: standard version, around 10-12 slides."),
+                clarification_option("Detailed", "Length: detailed version, 15 or more slides."),
+            ],
+        ),
+        clarification_item(
+            "focus",
+            "What should the presentation emphasize?",
+            vec![
+                clarification_option("Conclusion first", "Focus: conclusion first; lead with judgment and recommendations."),
+                clarification_option("Process", "Focus: process explanation; show evidence, steps, and reasoning."),
+                clarification_option("Training", "Focus: training material; make it easy to learn, revisit, and share."),
+            ],
+        ),
+    ]
+}
+
+fn generic_clarification_items(question: &str, cjk: bool) -> Vec<TaskPlanClarificationItem> {
+    let options = if cjk {
+        vec![
+            clarification_option(
+                "沿用计划默认值",
+                "请基于当前计划和已有上下文，按最安全的默认假设继续。",
+            ),
+            clarification_option("我来补充", "我会补充这个澄清项后再继续执行。"),
+        ]
+    } else {
+        vec![
+            clarification_option(
+                "Use plan defaults",
+                "Please continue using the current plan and the safest available assumptions.",
+            ),
+            clarification_option(
+                "I'll specify",
+                "I will provide the missing clarification before execution continues.",
+            ),
+        ]
+    };
+    vec![clarification_item("details", question, options)]
+}
+
+fn clarification_item(
+    id: &str,
+    question: impl Into<String>,
+    options: Vec<TaskPlanClarificationOption>,
+) -> TaskPlanClarificationItem {
+    TaskPlanClarificationItem {
+        id: opend_protocol::ClarificationItemId::from(id.to_owned()),
+        question: question.into(),
+        options,
+        allow_free_text: true,
+        required: true,
+        default_response: None,
+    }
+}
+
+fn clarification_option(
+    label: impl Into<String>,
+    response_text: impl Into<String>,
+) -> TaskPlanClarificationOption {
+    TaskPlanClarificationOption {
+        label: label.into(),
+        response_text: response_text.into(),
+    }
+}
+
+fn plan_step_clarification_is_usable(clarification: &TaskPlanClarification) -> bool {
+    !contains_system_delivery_detail(&clarification.question)
+        && (2..=4).contains(&clarification.items.len())
+        && clarification.items.iter().all(|item| {
+            !item.question.trim().is_empty()
+                && item.options.len() >= 2
+                && !contains_system_delivery_detail(&item.question)
+                && item.options.iter().all(|option| {
+                    !option.label.trim().is_empty()
+                        && !option.response_text.trim().is_empty()
+                        && !contains_system_delivery_detail(&option.label)
+                        && !contains_system_delivery_detail(&option.response_text)
+                })
+        })
+}
+
+fn contains_system_delivery_detail(value: &str) -> bool {
+    let lowered = value.to_ascii_lowercase();
+    [
+        "output path",
+        "delivery path",
+        "file path",
+        "save path",
+        "where to save",
+        "editable format",
+        "editable file format",
+        "file format",
+    ]
+    .iter()
+    .any(|needle| lowered.contains(needle))
+        || [
+            "输出路径",
+            "交付路径",
+            "保存路径",
+            "文件路径",
+            "存放位置",
+            "可编辑格式",
+            "编辑格式",
+            "文件格式",
+        ]
+        .iter()
+        .any(|needle| value.contains(needle))
+}
+
 fn model_output_was_likely_truncated(
     source: &serde_json::Error,
     completion: &ModelCompletion,
@@ -8303,20 +8722,24 @@ fn document_plan_step_specs(
     let format_label = document_format_label(user_request, task);
     let needs_clarification = !task.missing_context.is_empty()
         || task.next_action.kind == crate::NextActionKind::AskClarification;
+    let cjk = contains_cjk(user_request);
+    if plan_deliverable_kind(user_request, task) == Some(PlanDeliverableKind::Presentation) && cjk {
+        return cjk_presentation_plan_step_specs(&topic, format_label, needs_clarification);
+    }
     if plan_deliverable_kind(user_request, task) == Some(PlanDeliverableKind::Presentation) {
         if contains_cjk(user_request) {
             let first = if needs_clarification {
-                format!("澄清 {format_label} 演示文稿的受众、页数、输出路径和可编辑格式")
+                format!("补充{format_label}演示文稿的受众、页数和重点")
             } else {
-                format!("确认 {format_label} 演示文稿的受众、页数、输出路径和可编辑格式")
+                format!("确认{format_label}演示文稿的受众、页数和重点")
             };
             return vec![
                 document_step(
                     first,
                     TaskPlanStepKind::Clarify,
                     TaskPlanStepRisk::Low,
-                    "记录可执行的演示交付约束",
-                    "受众、页数、输出路径和可编辑格式已明确",
+                    "记录可执行的演示内容偏好",
+                    "受众、页数和重点已明确",
                     TaskPlanCheckpointPolicy::NotNeeded,
                 ),
                 document_step(
@@ -8356,27 +8779,23 @@ fn document_plan_step_specs(
                     TaskPlanStepKind::Verify,
                     TaskPlanStepRisk::Medium,
                     "记录交付验证证据",
-                    "已检查页面完整性、格式一致性和文件路径",
+                    "已检查页面完整性、格式一致性和文件可编辑性",
                     TaskPlanCheckpointPolicy::Optional,
                 ),
             ];
         }
         let first = if needs_clarification {
-            format!(
-                "Clarify the {format_label} deck audience, slide count, output path, and editable format"
-            )
+            format!("Clarify the {format_label} deck audience, slide count, and emphasis")
         } else {
-            format!(
-                "Confirm the {format_label} deck audience, slide count, output path, and editable format"
-            )
+            format!("Confirm the {format_label} deck audience, slide count, and emphasis")
         };
         return vec![
             document_step(
                 first,
                 TaskPlanStepKind::Clarify,
                 TaskPlanStepRisk::Low,
-                "delivery constraints recorded",
-                "audience, slide count, output path, and editable format are clear",
+                "presentation content preferences recorded",
+                "audience, slide count, and emphasis are clear",
                 TaskPlanCheckpointPolicy::NotNeeded,
             ),
             document_step(
@@ -8410,7 +8829,7 @@ fn document_plan_step_specs(
                 TaskPlanStepKind::Modify,
                 TaskPlanStepRisk::High,
                 "delivery file created or updated",
-                "the file exists in the requested editable format",
+                "the delivery file exists and can be edited",
                 TaskPlanCheckpointPolicy::RequiredBefore,
             ),
             document_step(
@@ -8418,25 +8837,29 @@ fn document_plan_step_specs(
                 TaskPlanStepKind::Verify,
                 TaskPlanStepRisk::Medium,
                 "delivery verification recorded",
-                "layout, completeness, editability, and output path are checked",
+                "layout, completeness, and file editability are checked",
                 TaskPlanCheckpointPolicy::Optional,
             ),
         ];
     }
 
+    if cjk {
+        return cjk_document_plan_step_specs(&topic, format_label, needs_clarification);
+    }
+
     if contains_cjk(user_request) {
         let first = if needs_clarification {
-            format!("澄清 {format_label} 文档的受众、范围、输出路径和可编辑格式")
+            format!("补充{format_label}文档的受众、范围和用途")
         } else {
-            format!("确认 {format_label} 文档的受众、范围、输出路径和可编辑格式")
+            format!("确认{format_label}文档的受众、范围和用途")
         };
         return vec![
             document_step(
                 first,
                 TaskPlanStepKind::Clarify,
                 TaskPlanStepRisk::Low,
-                "记录可执行的文档交付约束",
-                "受众、范围、输出路径和可编辑格式已明确",
+                "记录可执行的文档内容偏好",
+                "受众、范围和用途已明确",
                 TaskPlanCheckpointPolicy::NotNeeded,
             ),
             document_step(
@@ -8472,32 +8895,28 @@ fn document_plan_step_specs(
                 TaskPlanCheckpointPolicy::RequiredBefore,
             ),
             document_step(
-                "检查格式、完整性、文件可编辑性和交付路径".to_owned(),
+                "检查格式、内容完整性和交付文档".to_owned(),
                 TaskPlanStepKind::Verify,
                 TaskPlanStepRisk::Medium,
                 "记录交付验证证据",
-                "已检查格式、内容完整性、可编辑性和输出路径",
+                "已检查格式、内容完整性和文件可编辑性",
                 TaskPlanCheckpointPolicy::Optional,
             ),
         ];
     }
 
     let first = if needs_clarification {
-        format!(
-            "Clarify the {format_label} document audience, scope, output path, and editable format"
-        )
+        format!("Clarify the {format_label} document audience, scope, and purpose")
     } else {
-        format!(
-            "Confirm the {format_label} document audience, scope, output path, and editable format"
-        )
+        format!("Confirm the {format_label} document audience, scope, and purpose")
     };
     vec![
         document_step(
             first,
             TaskPlanStepKind::Clarify,
             TaskPlanStepRisk::Low,
-            "delivery constraints recorded",
-            "audience, scope, output path, and editable format are clear",
+            "document content preferences recorded",
+            "audience, scope, and purpose are clear",
             TaskPlanCheckpointPolicy::NotNeeded,
         ),
         document_step(
@@ -8529,15 +8948,139 @@ fn document_plan_step_specs(
             TaskPlanStepKind::Modify,
             TaskPlanStepRisk::High,
             "delivery document created or updated",
-            "the file exists in the requested editable format",
+            "the delivery document exists and can be edited",
             TaskPlanCheckpointPolicy::RequiredBefore,
         ),
         document_step(
-            "Review formatting, completeness, editability, and delivery path".to_owned(),
+            "Review formatting, completeness, and delivery document".to_owned(),
             TaskPlanStepKind::Verify,
             TaskPlanStepRisk::Medium,
             "delivery verification recorded",
-            "formatting, completeness, editability, and output path are checked",
+            "formatting, completeness, and file editability are checked",
+            TaskPlanCheckpointPolicy::Optional,
+        ),
+    ]
+}
+
+fn cjk_presentation_plan_step_specs(
+    topic: &str,
+    format_label: &str,
+    needs_clarification: bool,
+) -> Vec<DocumentPlanStepSpec> {
+    let first = if needs_clarification {
+        format!("补充{format_label}演示文稿的受众、页数和重点")
+    } else {
+        format!("确认{format_label}演示文稿的受众、页数和重点")
+    };
+    vec![
+        document_step(
+            first,
+            TaskPlanStepKind::Clarify,
+            TaskPlanStepRisk::Low,
+            "记录可执行的演示内容偏好",
+            "受众、页数和重点已明确",
+            TaskPlanCheckpointPolicy::NotNeeded,
+        ),
+        document_step(
+            format!("梳理{topic}的资料来源、参考入口和内容边界"),
+            TaskPlanStepKind::Inspect,
+            TaskPlanStepRisk::Low,
+            "收集生成演示所需的上下文",
+            "已获得足够资料来确定页面内容和结构",
+            TaskPlanCheckpointPolicy::NotNeeded,
+        ),
+        document_step(
+            format!("设计{topic}的页面结构、章节顺序和视觉重点"),
+            TaskPlanStepKind::Plan,
+            TaskPlanStepRisk::Medium,
+            "形成可审计的页面大纲和视觉策略",
+            "页面顺序、每页重点和版式方向已确定",
+            TaskPlanCheckpointPolicy::Optional,
+        ),
+        document_step(
+            format!("撰写可编辑的 {format_label} 页面文案和讲述逻辑"),
+            TaskPlanStepKind::Modify,
+            TaskPlanStepRisk::High,
+            "生成演示正文内容",
+            "每页标题、要点和叙事逻辑已完成",
+            TaskPlanCheckpointPolicy::RequiredBefore,
+        ),
+        document_step(
+            format!("排版并生成可编辑的 {format_label} 文件"),
+            TaskPlanStepKind::Modify,
+            TaskPlanStepRisk::High,
+            "创建或更新可交付文件",
+            "交付文件已生成并可编辑",
+            TaskPlanCheckpointPolicy::RequiredBefore,
+        ),
+        document_step(
+            "检查版式一致性、内容完整性和交付文件".to_owned(),
+            TaskPlanStepKind::Verify,
+            TaskPlanStepRisk::Medium,
+            "记录交付验证证据",
+            "已检查页面完整性、格式一致性和文件可编辑性",
+            TaskPlanCheckpointPolicy::Optional,
+        ),
+    ]
+}
+
+fn cjk_document_plan_step_specs(
+    topic: &str,
+    format_label: &str,
+    needs_clarification: bool,
+) -> Vec<DocumentPlanStepSpec> {
+    let first = if needs_clarification {
+        format!("补充{format_label}文档的受众、范围和用途")
+    } else {
+        format!("确认{format_label}文档的受众、范围和用途")
+    };
+    vec![
+        document_step(
+            first,
+            TaskPlanStepKind::Clarify,
+            TaskPlanStepRisk::Low,
+            "记录可执行的文档内容偏好",
+            "受众、范围和用途已明确",
+            TaskPlanCheckpointPolicy::NotNeeded,
+        ),
+        document_step(
+            format!("梳理{topic}的资料来源、章节边界和写作口径"),
+            TaskPlanStepKind::Inspect,
+            TaskPlanStepRisk::Low,
+            "收集文档正文所需上下文",
+            "已获得足够资料来确定章节和内容范围",
+            TaskPlanCheckpointPolicy::NotNeeded,
+        ),
+        document_step(
+            format!("设计{topic}的章节结构、重点内容和检查清单"),
+            TaskPlanStepKind::Plan,
+            TaskPlanStepRisk::Medium,
+            "形成文档大纲和验收清单",
+            "章节、关键要点和交付检查项已确定",
+            TaskPlanCheckpointPolicy::Optional,
+        ),
+        document_step(
+            format!("撰写可编辑的 {format_label} 正文内容"),
+            TaskPlanStepKind::Modify,
+            TaskPlanStepRisk::High,
+            "生成文档正文",
+            "正文覆盖计划章节和重点内容",
+            TaskPlanCheckpointPolicy::RequiredBefore,
+        ),
+        document_step(
+            format!("排版并生成可编辑的 {format_label} 文档"),
+            TaskPlanStepKind::Modify,
+            TaskPlanStepRisk::High,
+            "创建或更新可交付文档文件",
+            "交付文档已生成并可编辑",
+            TaskPlanCheckpointPolicy::RequiredBefore,
+        ),
+        document_step(
+            "检查格式、内容完整性和交付文档".to_owned(),
+            TaskPlanStepKind::Verify,
+            TaskPlanStepRisk::Medium,
+            "记录交付验证证据",
+            "已检查格式、内容完整性和文件可编辑性",
             TaskPlanCheckpointPolicy::Optional,
         ),
     ]
@@ -8800,6 +9343,61 @@ fn task_clarification_model_request(
     }
 }
 
+fn plan_step_clarification_model_request(
+    context: &crate::run_control::CurrentPlanStepContext,
+) -> ModelRequest {
+    let targets = context.target_refs.join("; ");
+    let expected_effects = context.expected_effects.join("; ");
+    let done_when = context.done_when.join("; ");
+    let prompt = format!(
+        concat!(
+            "You are OpenD's approved-plan clarification assistant. Return exactly one JSON object and no markdown. ",
+            "The approved plan is paused on a Clarify step. Ask only for user intent or acceptance details that materially change execution. ",
+            "Prefer 2 to 4 separate items instead of one combined question. ",
+            "Every item must have one concise question, 2 or 3 mutually exclusive click options, allow_free_text=true, and required=true. ",
+            "Do not ask for output path, delivery path, save path, file path, editable file format, or where to save unless the user explicitly asked to choose those. ",
+            "The system will infer editable document formats and default delivery paths. ",
+            "Write every user-visible value in the user's own language style from the plan goal and step wording. ",
+            "Each response_text must be a complete answer that can be stored as the user's clarification. ",
+            "Plan goal: {plan_goal}\n",
+            "Current step: {step_title}\n",
+            "Step kind: {step_kind:?}\n",
+            "Targets: {targets}\n",
+            "Expected effects: {expected_effects}\n",
+            "Done when: {done_when}\n",
+            "Schema: {{\"kind\":\"clarification|confirmation|choice|review\",",
+            "\"submit_mode\":\"all_required|any_one|optional\",",
+            "\"question\":\"short fallback heading\",",
+            "\"options\":[{{\"label\":\"short label\",\"response_text\":\"full user response\"}}],",
+            "\"items\":[{{\"id\":\"stable-slug\",",
+            "\"question\":\"one concise question\",",
+            "\"options\":[{{\"label\":\"short label\",\"response_text\":\"full user response\"}}],",
+            "\"allow_free_text\":true,\"required\":true,\"default_response\":null}}],",
+            "\"allow_free_text\":true}}"
+        ),
+        plan_goal = context.plan_goal.as_str(),
+        step_title = context.title.as_str(),
+        step_kind = context.kind,
+        targets = targets,
+        expected_effects = expected_effects,
+        done_when = done_when,
+    );
+    ModelRequest {
+        messages: vec![Message {
+            role: MessageRole::User,
+            content: Some(prompt),
+            reasoning_content: None,
+            attachments: Vec::new(),
+            tool_calls: Vec::new(),
+            engine_call_id: None,
+        }],
+        tools: Vec::new(),
+        temperature: Some(0.2),
+        max_tokens: Some(900),
+        tool_choice: ToolChoice::Auto,
+    }
+}
+
 fn parse_task_plan_model_output(text: &str) -> Option<TaskPlanModelOutput> {
     let value = serde_json::from_str::<Value>(text.trim())
         .ok()
@@ -9040,6 +9638,32 @@ fn parse_task_clarification_model_output(text: &str) -> Option<TaskClarification
             options,
             items,
         })
+    }
+}
+
+fn task_clarification_from_model_output(
+    output: TaskClarificationModelOutput,
+) -> TaskPlanClarification {
+    let items = if output.items.is_empty() {
+        vec![TaskPlanClarificationItem {
+            id: opend_protocol::ClarificationItemId::new(),
+            question: output.question.clone(),
+            options: output.options.clone(),
+            allow_free_text: true,
+            required: true,
+            default_response: None,
+        }]
+    } else {
+        output.items
+    };
+    TaskPlanClarification {
+        id: opend_protocol::ClarificationId::new(),
+        kind: output.kind,
+        submit_mode: output.submit_mode,
+        question: output.question,
+        options: output.options,
+        allow_free_text: true,
+        items,
     }
 }
 
@@ -10237,6 +10861,7 @@ mod tests {
                     if plan.id == payload.plan_id && plan.revision == payload.plan_revision {
                         plan.status = TaskPlanLifecycleStatus::Blocked;
                         plan.clarification = Some(payload.clarification.clone());
+                        mark_mock_plan_blocked_step(plan);
                     }
                 }
                 project_mock_run_status(
@@ -10247,6 +10872,16 @@ mod tests {
                 );
             }
             EventPayload::PlanClarificationReceived(payload) => {
+                if let Some(plan) = session.plan.as_mut() {
+                    if plan.id == payload.plan_id && plan.revision == payload.plan_revision {
+                        plan.clarification = None;
+                        if plan.approved_by_user && complete_mock_blocked_clarification_step(plan) {
+                            plan.status = TaskPlanLifecycleStatus::Approved;
+                        } else {
+                            plan.status = TaskPlanLifecycleStatus::Draft;
+                        }
+                    }
+                }
                 project_mock_run_status(
                     session,
                     &payload.run_id,
@@ -10330,6 +10965,42 @@ mod tests {
             _ => {}
         }
         session.updated_at = event.timestamp;
+    }
+
+    fn mark_mock_plan_blocked_step(plan: &mut TaskPlan) {
+        let index = plan
+            .steps
+            .iter()
+            .position(|step| matches!(step.status, TaskPlanStatus::Running))
+            .or_else(|| {
+                plan.steps
+                    .iter()
+                    .position(|step| matches!(step.status, TaskPlanStatus::Pending))
+            });
+        if let Some(index) = index {
+            let step = &mut plan.steps[index];
+            step.status = TaskPlanStatus::Blocked;
+            if step.evidence.is_empty() {
+                step.evidence.push("clarification_required".to_owned());
+            }
+        }
+    }
+
+    fn complete_mock_blocked_clarification_step(plan: &mut TaskPlan) -> bool {
+        let Some(step) = plan.steps.iter_mut().find(|step| {
+            matches!(
+                step.status,
+                TaskPlanStatus::Blocked | TaskPlanStatus::Running
+            ) && step.kind == TaskPlanStepKind::Clarify
+        }) else {
+            return false;
+        };
+        step.status = TaskPlanStatus::Done;
+        if step.evidence.is_empty() {
+            step.evidence
+                .push("clarification_response_recorded".to_owned());
+        }
+        true
     }
 
     fn project_mock_plan_approval(plan: &mut TaskPlan, approval: &TaskPlanApprovalRecord) {
@@ -13079,14 +13750,21 @@ mod tests {
                 .map(|step| step.title.as_str())
             .collect::<Vec<_>>(),
             vec![
-                "Confirm the Word document audience, scope, output path, and editable format",
+                "Confirm the Word document audience, scope, and purpose",
                 "Review source material, section boundaries, and writing criteria for Create an editable security guide document",
                 "Outline the sections, key points, and acceptance checklist for Create an editable security guide document",
                 "Draft the editable Word document content",
                 "Format and generate the editable Word document",
-                "Review formatting, completeness, editability, and delivery path",
+                "Review formatting, completeness, and delivery document",
             ]
         );
+        assert!(plan.steps.iter().all(|step| {
+            !step.title.contains("output path")
+                && !step.title.contains("editable format")
+                && step.done_when.iter().all(|done_when| {
+                    !done_when.contains("output path") && !done_when.contains("editable format")
+                })
+        }));
         assert_eq!(plan.steps.len(), 6);
         assert!(plan.steps.iter().any(|step| {
             step.kind == TaskPlanStepKind::Modify
@@ -13312,16 +13990,17 @@ mod tests {
             let mut session = session("session-1", ".", "gpt-test");
             let mut step = TaskPlanStep::new(
                 1,
-                "Confirm deployment target".to_owned(),
+                "Confirm document content preferences".to_owned(),
                 TaskPlanStatus::Pending,
             );
             step.kind = TaskPlanStepKind::Clarify;
+            step.target_refs = vec!["Word document".to_owned()];
             session.plan = Some(TaskPlan {
                 id: opend_protocol::PlanId::from("plan-1"),
                 run_id: Some(RunId::from("run-1")),
                 mode: RunMode::Plan,
                 status: TaskPlanLifecycleStatus::Approved,
-                goal: "Deploy the application".to_owned(),
+                goal: "Create an editable Word guide about security".to_owned(),
                 summary: None,
                 steps: vec![step],
                 approval_required: false,
@@ -13339,10 +14018,11 @@ mod tests {
             *guard = Some(session);
         }
         let runtime = runtime_with_model(
-            vec![vec![
-                ModelEvent::TextDelta("Which deployment target should I use?".to_owned()),
-                ModelEvent::Done(completion("", "stop", Vec::new())),
-            ]],
+            vec![vec![ModelEvent::Done(completion(
+                r#"{"kind":"clarification","submit_mode":"all_required","question":"Confirm document preferences","items":[{"id":"audience","question":"Who is the document for?","options":[{"label":"Technical team","response_text":"Audience: technical team."},{"label":"Leadership","response_text":"Audience: leadership."}],"allow_free_text":true,"required":true},{"id":"scope","question":"What depth should it cover?","options":[{"label":"Overview","response_text":"Scope: overview."},{"label":"Deep dive","response_text":"Scope: deep dive."}],"allow_free_text":true,"required":true}],"allow_free_text":true}"#,
+                "stop",
+                Vec::new(),
+            ))]],
             session_store.clone(),
             transport.clone(),
             RuntimeConfig {
@@ -13354,7 +14034,7 @@ mod tests {
         let outcome = runtime
             .resume_approved_plan(
                 RunAgentRequest {
-                    input: "Deploy the application".to_owned(),
+                    input: "Create an editable Word guide about security".to_owned(),
                     run_id: Some(RunId::from("run-1")),
                     ..run_request()
                 },
@@ -13375,11 +14055,15 @@ mod tests {
         assert!(persisted.messages.is_empty());
         let plan = persisted.plan.expect("blocked plan");
         assert_eq!(plan.status, TaskPlanLifecycleStatus::Blocked);
+        assert_eq!(plan.steps[0].status, TaskPlanStatus::Blocked);
         let clarification = plan.clarification.expect("clarification");
-        assert_eq!(
-            clarification.question,
-            "Which deployment target should I use?"
-        );
+        assert_eq!(clarification.question, "Confirm document preferences");
+        assert_eq!(clarification.items.len(), 2);
+        assert!(clarification
+            .items
+            .iter()
+            .all(|item| item.options.len() >= 2 && item.allow_free_text));
+        assert!(clarification.options.is_empty());
 
         let events = transport.events.lock().unwrap();
         let event_types = non_activity_event_types(&events);
@@ -13387,6 +14071,147 @@ mod tests {
         assert!(!event_types.contains(&RuntimeEventType::TextDelta));
         assert!(!event_types.contains(&RuntimeEventType::AssistantMessageCompleted));
         assert!(!event_types.contains(&RuntimeEventType::Done));
+    }
+
+    #[test]
+    fn document_plan_step_clarification_fallback_omits_delivery_system_details() {
+        let context = crate::run_control::CurrentPlanStepContext {
+            plan_id: opend_protocol::PlanId::from("plan-1"),
+            plan_revision: 1,
+            plan_goal: "Create an editable Word document about security".to_owned(),
+            step_id: "step-1".to_owned(),
+            title: "Confirm document content preferences".to_owned(),
+            kind: TaskPlanStepKind::Clarify,
+            risk: TaskPlanStepRisk::Low,
+            target_refs: vec!["Word document".to_owned()],
+            allowed_tool_groups: Vec::new(),
+            forbidden_tool_groups: Vec::new(),
+            expected_effects: vec!["document content preferences recorded".to_owned()],
+            checkpoint_policy: TaskPlanCheckpointPolicy::NotNeeded,
+            done_when: vec!["audience, scope, and purpose are clear".to_owned()],
+        };
+
+        let clarification = clarification_for_plan_step(&context, None);
+
+        assert_eq!(clarification.items.len(), 3);
+        assert!(clarification.items.iter().all(|item| {
+            item.allow_free_text
+                && item.options.len() >= 2
+                && !contains_system_delivery_detail(&item.question)
+        }));
+    }
+
+    #[tokio::test]
+    async fn approved_plan_clarification_response_resumes_next_step() {
+        let session_store = Arc::new(MockSessionStore::default());
+        let transport = Arc::new(CapturingTransport::default());
+        let clarification_id = opend_protocol::ClarificationId::from("clarification-1");
+        {
+            let mut guard = session_store.session.lock().unwrap();
+            let mut session = session("session-1", ".", "gpt-test");
+            let mut clarify = TaskPlanStep::new(
+                1,
+                "Confirm document constraints".to_owned(),
+                TaskPlanStatus::Blocked,
+            );
+            clarify.kind = TaskPlanStepKind::Clarify;
+            let mut inspect =
+                TaskPlanStep::new(2, "Inspect source material", TaskPlanStatus::Pending);
+            inspect.kind = TaskPlanStepKind::Inspect;
+            session.plan = Some(TaskPlan {
+                id: opend_protocol::PlanId::from("plan-1"),
+                run_id: Some(RunId::from("run-1")),
+                mode: RunMode::Plan,
+                status: TaskPlanLifecycleStatus::Blocked,
+                goal: "Create an editable document".to_owned(),
+                summary: None,
+                steps: vec![clarify, inspect],
+                approval_required: false,
+                parent_revision: None,
+                revision_reason: None,
+                requires_reapproval: false,
+                replans: Vec::new(),
+                approved_at: Some(Utc::now()),
+                approved_by_user: true,
+                approvals: Vec::new(),
+                revision: 1,
+                clarification: Some(TaskPlanClarification {
+                    id: clarification_id.clone(),
+                    kind: TaskPlanClarificationKind::Clarification,
+                    submit_mode: TaskPlanClarificationSubmitMode::AllRequired,
+                    question: "Confirm document constraints".to_owned(),
+                    options: Vec::new(),
+                    allow_free_text: true,
+                    items: Vec::new(),
+                }),
+                updated_at: Utc::now(),
+            });
+            *guard = Some(session);
+        }
+        session_store
+            .append_event(RuntimeEvent::new(
+                RunId::from("run-1"),
+                SessionId::from("session-1"),
+                1,
+                EventPayload::PlanClarificationReceived(
+                    opend_protocol::PlanClarificationReceivedPayload {
+                        run_id: RunId::from("run-1"),
+                        plan_id: opend_protocol::PlanId::from("plan-1"),
+                        plan_revision: 1,
+                        clarification_id,
+                        responses: Vec::new(),
+                        response: "Audience: engineers. Output: security-guide.docx.".to_owned(),
+                    },
+                ),
+            ))
+            .await
+            .unwrap();
+        let runtime = runtime_with_tools(
+            vec![
+                vec![ModelEvent::Done(completion(
+                    "",
+                    "tool_calls",
+                    vec![ToolCallInfo {
+                        id: ToolCallId::from("call-read"),
+                        call_id: None,
+                        name: "read_file".to_owned(),
+                        arguments: r#"{"path":"README.md"}"#.to_owned(),
+                    }],
+                ))],
+                vec![ModelEvent::Done(completion(
+                    "inspection complete",
+                    "stop",
+                    Vec::new(),
+                ))],
+            ],
+            session_store.clone(),
+            transport,
+            RuntimeConfig {
+                run_mode: RunMode::Plan,
+                ..RuntimeConfig::default()
+            },
+            Arc::new(CodeWorkflowTools),
+        );
+
+        runtime
+            .resume_approved_plan(
+                RunAgentRequest {
+                    run_id: Some(RunId::from("run-1")),
+                    ..run_request()
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        let persisted = session_store
+            .load_session(SessionId::from("session-1"))
+            .await
+            .unwrap();
+        let plan = persisted.plan.expect("plan");
+        assert_eq!(plan.status, TaskPlanLifecycleStatus::Done);
+        assert_eq!(plan.steps[0].status, TaskPlanStatus::Done);
+        assert_eq!(plan.steps[1].status, TaskPlanStatus::Done);
     }
 
     #[tokio::test]

@@ -79,6 +79,7 @@ import {
   defaultListenRuntimeEvent,
   type ListenRuntimeEvent,
 } from "./runtimeEvents";
+import { planCardCanSubmitClarification } from "./planCardState";
 import { findSessionById, sessionTitle } from "./utils";
 
 const BUILT_IN_TOOL_FALLBACKS: Omit<
@@ -336,7 +337,18 @@ function selectPlanCardViews(
     const runStart = runId ? runStarts.get(runId) : undefined;
     const createdAt = previous?.createdAt ?? event?.timestamp ?? plan.updated_at;
     const updatedAt = plan.updated_at ?? event?.timestamp ?? previous?.updatedAt;
-    const clarification = plan.clarification ?? previous?.clarification;
+    const planClarificationAlreadySubmitted = clarificationMatchesSubmitted(
+      plan.clarification,
+      previous?.submittedClarification,
+    );
+    const clarification = plan.clarification && !planClarificationAlreadySubmitted
+      ? plan.clarification
+      : previous?.submittedClarification
+        ? undefined
+        : previous?.clarification;
+    const submittedClarification = clarification
+      ? undefined
+      : previous?.submittedClarification;
     const preserveTerminalProjection =
       previous &&
       planCardStatusIsTerminal(previous.status) &&
@@ -352,9 +364,13 @@ function selectPlanCardViews(
       revision,
       baseSteps,
     );
+    const statusFallback =
+      preserveTerminalProjection || planClarificationAlreadySubmitted
+        ? previous?.status
+        : plan.status ?? previous?.status;
     const status = projectPlanStatusFromSteps(
       steps,
-      preserveTerminalProjection ? previous.status : plan.status ?? previous?.status,
+      statusFallback,
       hasLiveStepOverlay,
     );
     cards.set(key, {
@@ -372,6 +388,7 @@ function selectPlanCardViews(
       status,
       approvalRequired: Boolean(plan.approval_required ?? previous?.approvalRequired),
       clarification,
+      submittedClarification,
       steps,
       updatedAt,
       actionable: false,
@@ -432,13 +449,27 @@ function selectPlanCardViews(
       status?: PlanCardView["status"];
       approvalRequired?: boolean;
       clarification?: PlanCardView["clarification"];
+      clearClarification?: boolean;
+      submittedClarification?: PlanCardView["submittedClarification"];
+      clearSubmittedClarification?: boolean;
     },
   ) {
     const key = input.runId ?? input.planId;
     if (!key) return;
     const previous = cards.get(key);
     if (!previous) return;
-    const clarification = input.clarification ?? previous.clarification;
+    const clarification = input.clearClarification
+      ? undefined
+      : input.clarification ?? previous.clarification;
+    const submittedClarification = input.submittedClarification
+      ? {
+          ...input.submittedClarification,
+          clarification:
+            input.submittedClarification.clarification ?? previous.clarification,
+        }
+      : input.clearSubmittedClarification
+        ? undefined
+      : previous.submittedClarification;
     const runId = previous.runId ?? input.runId;
     const runStart = runId ? runStarts.get(runId) : undefined;
     cards.set(key, {
@@ -452,6 +483,7 @@ function selectPlanCardViews(
       status: input.status ?? previous.status,
       approvalRequired: input.approvalRequired ?? previous.approvalRequired,
       clarification,
+      submittedClarification,
       updatedAt: event.timestamp ?? previous.updatedAt,
       actionRef: stablePlanActionRef({
         sessionId: previous.sessionId ?? event.session_id ?? fallbackSessionId,
@@ -568,6 +600,21 @@ function selectPlanCardViews(
         status: "blocked",
         approvalRequired: false,
         clarification: objectValue(payload.clarification) as PlanCardView["clarification"],
+        clearSubmittedClarification: true,
+      });
+    } else if (event.type === "plan_clarification_received") {
+      updatePlanIdentity(event, {
+        runId: stringValue(payload.run_id),
+        planId: stringValue(payload.plan_id),
+        revision: numberValue(payload.plan_revision),
+        status: "running",
+        approvalRequired: false,
+        clearClarification: true,
+        submittedClarification: {
+          clarificationId: stringValue(payload.clarification_id),
+          response: stringValue(payload.response),
+          responses: planClarificationResponseItemsValue(payload.responses),
+        },
       });
     } else if (event.type === "plan_approved" || event.type === "plan_rejected") {
       const approval = objectValue(payload.approval);
@@ -593,6 +640,7 @@ function selectPlanCardViews(
         runId: stringValue(payload.run_id),
         status,
         approvalRequired: false,
+        clearClarification: true,
       });
       convergeRunPlanSteps(stringValue(payload.run_id), status, event);
     } else if (event.type === "cancelled") {
@@ -601,6 +649,7 @@ function selectPlanCardViews(
         runId,
         status: "cancelled",
         approvalRequired: false,
+        clearClarification: true,
       });
       convergeRunPlanSteps(runId, "cancelled", event);
     }
@@ -663,6 +712,23 @@ function stablePlanActionRef(input: {
     revision: input.revision,
     clarificationId: input.clarificationId,
   };
+}
+
+function planActionRefsMatch(
+  left: PlanActionRef | undefined,
+  right: PlanActionRef | undefined,
+) {
+  return Boolean(
+    left &&
+      right &&
+      left.sessionId === right.sessionId &&
+      left.runId === right.runId &&
+      left.planId === right.planId &&
+      left.revision === right.revision &&
+      (!left.clarificationId ||
+        !right.clarificationId ||
+        left.clarificationId === right.clarificationId),
+  );
 }
 
 function planFromRuntimeEvent(event: RuntimeEvent): TaskPlan | undefined {
@@ -781,6 +847,36 @@ function stringValue(value: unknown): string | undefined {
 
 function numberValue(value: unknown): number | undefined {
   return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
+
+function planClarificationResponseItemsValue(
+  value: unknown,
+): PlanClarificationResponseItem[] {
+  if (!Array.isArray(value)) return [];
+  return value
+    .map((item) => {
+      const object = objectValue(item);
+      const itemId = stringValue(object?.item_id);
+      const responseText = stringValue(object?.response_text);
+      return itemId && responseText
+        ? {
+            item_id: itemId,
+            response_text: responseText,
+          }
+        : undefined;
+    })
+    .filter(Boolean) as PlanClarificationResponseItem[];
+}
+
+function clarificationMatchesSubmitted(
+  clarification: PlanCardView["clarification"],
+  submitted: PlanCardView["submittedClarification"],
+) {
+  return Boolean(
+    clarification?.id &&
+      submitted?.clarificationId &&
+      clarification.id === submitted.clarificationId,
+  );
 }
 
 export function visibleConversationMessages(
@@ -1360,6 +1456,10 @@ export function useWorkbenchController({
       selectedSessionId,
       state.app?.current_session_id,
     ],
+  );
+  const activeClarificationPlanCard = useMemo(
+    () => visiblePlanCards.find(planCardCanSubmitClarification),
+    [visiblePlanCards],
   );
   const visibleTimelineItems = draftTask
     ? []
@@ -2793,7 +2893,8 @@ export function useWorkbenchController({
     if (
       (!message && pendingAttachments.length === 0) ||
       submittingMessage ||
-      sessionHasActiveRun
+      sessionHasActiveRun ||
+      activeClarificationPlanCard
     ) {
       return;
     }
@@ -2941,7 +3042,7 @@ export function useWorkbenchController({
   }
 
   async function sendAgentAction(message: string) {
-    if (submittingMessage || sessionHasActiveRun) return;
+    if (submittingMessage || sessionHasActiveRun || activeClarificationPlanCard) return;
     chatStickToBottomRef.current = true;
     dispatch({ type: "clear_error" });
     setSubmittingMessage(true);
@@ -3189,11 +3290,15 @@ export function useWorkbenchController({
   ) {
     const message = response.trim();
     const sessionId = planRef?.sessionId;
+    const submittingActiveClarification = planActionRefsMatch(
+      activeClarificationPlanCard?.actionRef,
+      planRef,
+    );
     if (
       (!message && responses.length === 0 && !options.allowEmpty) ||
       !sessionId ||
       submittingMessage ||
-      sessionHasActiveRun
+      (sessionHasActiveRun && !submittingActiveClarification)
     ) {
       return;
     }

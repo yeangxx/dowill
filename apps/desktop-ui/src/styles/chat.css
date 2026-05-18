@@ -1547,6 +1547,13 @@
     font-size: 12px;
 }
 
+.plan-clarification-note {
+    margin: 0;
+    color: var(--muted);
+    font-size: 13px;
+    line-height: 1.5;
+}
+
 .plan-clarification-progress {
     display: flex;
     flex-wrap: wrap;
@@ -1590,6 +1597,35 @@
 
 .plan-clarification .ui-textarea {
     min-height: 82px;
+}
+
+.plan-clarification-answer-list {
+    display: grid;
+    gap: 8px;
+}
+
+.plan-clarification-answer {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) max-content;
+    gap: 10px;
+    align-items: flex-start;
+    padding: 10px;
+    border: 1px solid color-mix(in srgb, var(--border) 72%, transparent);
+    border-radius: 8px;
+    background: color-mix(in srgb, var(--panel) 72%, transparent);
+}
+
+.plan-clarification-answer p {
+    margin: 4px 0 0;
+    color: var(--text);
+    font-size: 13px;
+    line-height: 1.5;
+    overflow-wrap: anywhere;
+    white-space: pre-wrap;
+}
+
+.plan-clarification-submitted {
+    border-color: color-mix(in srgb, var(--success) 34%, var(--border));
 }
 
 .running-progress-inline {

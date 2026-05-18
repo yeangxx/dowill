@@ -1,5 +1,5 @@
 import type React from "react";
-import { Fragment, useMemo, useState } from "react";
+import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import {
   ChevronLeft,
   ChevronRight,
@@ -20,6 +20,7 @@ import { MessageBookmarks } from "./MessageBookmarks";
 import { StreamingText } from "./StreamingText";
 import { RunTraceInline } from "../../features/chat-runtime";
 import { api as defaultApi } from "../../ipc";
+import { planCardCanSubmitClarification } from "../../planCardState";
 import {
   streamingTextLooksLikeFinalAnswer,
   streamingTextLooksLikeRunProgress,
@@ -128,7 +129,7 @@ export function OverviewView({
     response: string,
     responses?: PlanClarificationResponseItem[],
     options?: { allowEmpty?: boolean },
-  ) => void;
+  ) => void | Promise<void>;
   composerRef: React.RefObject<HTMLTextAreaElement | null>;
   draftTask: boolean;
   chatScrollRef: React.RefObject<HTMLDivElement | null>;
@@ -230,6 +231,9 @@ export function OverviewView({
       ),
     [planCards, runInProgress, runTraceView.runId, runView.status],
   );
+  const clarificationInputActive = planCardCanSubmitClarification(
+    runPlanViewState.actionablePlanCard,
+  );
   const [planProgressCollapsed, setPlanProgressCollapsed] = useState(
     readPlanProgressCollapsed,
   );
@@ -242,7 +246,7 @@ export function OverviewView({
   function handleKeyDown(event: React.KeyboardEvent<HTMLTextAreaElement>) {
     if (event.key === "Enter" && !event.shiftKey) {
       event.preventDefault();
-      if (canSubmit && !busy) {
+      if (canSubmit && !busy && !clarificationInputActive) {
         event.currentTarget.form?.requestSubmit();
       }
     }
@@ -543,71 +547,73 @@ export function OverviewView({
         )}
       </div>
 
-      <div className="codex-composer">
-        <div className="codex-composer-layout">
-          {hasMessageBookmarks ? (
-            <div className="codex-composer-bookmark-spacer" aria-hidden="true" />
-          ) : null}
-          <div className="codex-composer-shell">
-            {pendingAttachments.length > 0 ? (
-              <div className="composer-attachments">
-                {pendingAttachments.map((attachment) => (
-                  <span key={attachment.path} className="composer-attachment">
-                    <FileText size={14} aria-hidden="true" />
-                    <span>{attachment.name}</span>
-                    <small>{attachmentDetail(attachment)}</small>
-                    <IconButton
-                      type="button"
-                      size="sm"
-                      aria-label={`${t("delete")} ${attachment.name}`}
-                      onClick={() => onRemoveAttachment(attachment.path)}
-                    >
-                      <X size={13} aria-hidden="true" />
-                    </IconButton>
-                  </span>
-                ))}
-              </div>
+      {!clarificationInputActive ? (
+        <div className="codex-composer">
+          <div className="codex-composer-layout">
+            {hasMessageBookmarks ? (
+              <div className="codex-composer-bookmark-spacer" aria-hidden="true" />
             ) : null}
-            <form
-              className="codex-composer-form"
-              onSubmit={onSubmit}
-              onDragOver={(event) => event.preventDefault()}
-              onDrop={handleDrop}
-            >
-              <IconButton
-                type="button"
-                size="md"
-                className="codex-attach-btn"
-                aria-label={t("addAttachment")}
-                title={t("addAttachment")}
-                disabled={busy}
-                onClick={onAttachFiles}
+            <div className="codex-composer-shell">
+              {pendingAttachments.length > 0 ? (
+                <div className="composer-attachments">
+                  {pendingAttachments.map((attachment) => (
+                    <span key={attachment.path} className="composer-attachment">
+                      <FileText size={14} aria-hidden="true" />
+                      <span>{attachment.name}</span>
+                      <small>{attachmentDetail(attachment)}</small>
+                      <IconButton
+                        type="button"
+                        size="sm"
+                        aria-label={`${t("delete")} ${attachment.name}`}
+                        onClick={() => onRemoveAttachment(attachment.path)}
+                      >
+                        <X size={13} aria-hidden="true" />
+                      </IconButton>
+                    </span>
+                  ))}
+                </div>
+              ) : null}
+              <form
+                className="codex-composer-form"
+                onSubmit={onSubmit}
+                onDragOver={(event) => event.preventDefault()}
+                onDrop={handleDrop}
               >
-                <Paperclip size={17} aria-hidden="true" />
-              </IconButton>
-              <Textarea
-                ref={composerRef}
-                aria-label={t("askOpenD")}
-                value={composerValue}
-                rows={1}
-                placeholder={t("askOpenD")}
-                onChange={(event) => onComposerChange(event.target.value)}
-                onKeyDown={handleKeyDown}
-              />
-              <IconButton
-                type="submit"
-                size="md"
-                className="codex-send-btn"
-                aria-label={t("send")}
-                disabled={busy || !canSubmit}
-              >
-                <Send size={17} aria-hidden="true" />
-                <span className="sr-only">{t("send")}</span>
-              </IconButton>
-            </form>
+                <IconButton
+                  type="button"
+                  size="md"
+                  className="codex-attach-btn"
+                  aria-label={t("addAttachment")}
+                  title={t("addAttachment")}
+                  disabled={busy}
+                  onClick={onAttachFiles}
+                >
+                  <Paperclip size={17} aria-hidden="true" />
+                </IconButton>
+                <Textarea
+                  ref={composerRef}
+                  aria-label={t("askOpenD")}
+                  value={composerValue}
+                  rows={1}
+                  placeholder={t("askOpenD")}
+                  onChange={(event) => onComposerChange(event.target.value)}
+                  onKeyDown={handleKeyDown}
+                />
+                <IconButton
+                  type="submit"
+                  size="md"
+                  className="codex-send-btn"
+                  aria-label={t("send")}
+                  disabled={busy || !canSubmit}
+                >
+                  <Send size={17} aria-hidden="true" />
+                  <span className="sr-only">{t("send")}</span>
+                </IconButton>
+              </form>
+            </div>
           </div>
         </div>
-      </div>
+      ) : null}
     </div>
   );
 }
@@ -932,7 +938,7 @@ function PlanApprovalCard({
     response: string,
     responses?: PlanClarificationResponseItem[],
     options?: { allowEmpty?: boolean },
-  ) => void;
+  ) => void | Promise<void>;
 }) {
   const clarification = planCard.clarification;
   const canApprove =
@@ -941,10 +947,14 @@ function PlanApprovalCard({
     planCard.approvalRequired &&
     planCard.status === "awaiting_approval";
   const canClarify =
-    planCard.actionable &&
-    Boolean(planCard.actionRef) &&
-    planCard.status === "blocked" &&
-    Boolean(clarification?.id);
+    planCardCanSubmitClarification(planCard);
+  const clarificationActionRef =
+    canClarify && clarification?.id
+      ? {
+          ...planCard.actionRef,
+          clarificationId: clarification.id,
+        }
+      : undefined;
   return (
     <article className="content-card content-card-assistant content-card-plan plan-approval-card">
       <div className="content-card-header">
@@ -978,7 +988,11 @@ function PlanApprovalCard({
         ) : (
           <div className="muted">{t("noPlan")}</div>
         )}
-        {clarification ? (
+        {planCard.submittedClarification ? (
+          <PlanClarificationSubmittedReview
+            submitted={planCard.submittedClarification}
+          />
+        ) : clarification ? (
           <PlanClarificationReview
             key={`${planCard.key}:${clarification.id ?? "clarification"}`}
             clarification={clarification}
@@ -986,9 +1000,9 @@ function PlanApprovalCard({
             runInProgress={runInProgress}
             canClarify={canClarify}
             onSubmit={(response, responses) =>
-              planCard.actionRef
+              clarificationActionRef
                 ? onPlanClarification?.(
-                    planCard.actionRef,
+                    clarificationActionRef,
                     response,
                     responses,
                     { allowEmpty: clarification.submit_mode === "optional" },
@@ -1030,7 +1044,10 @@ function PlanClarificationReview({
   busy: boolean;
   runInProgress: boolean;
   canClarify: boolean;
-  onSubmit: (response: string, responses: PlanClarificationResponseItem[]) => void;
+  onSubmit: (
+    response: string,
+    responses: PlanClarificationResponseItem[],
+  ) => void | Promise<void>;
 }) {
   const items = useMemo(
     () => clarificationItems(clarification),
@@ -1038,7 +1055,15 @@ function PlanClarificationReview({
   );
   const [activeIndex, setActiveIndex] = useState(0);
   const [responses, setResponses] = useState<Record<string, string>>({});
+  const [reviewing, setReviewing] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
   const activeItem = items[Math.min(activeIndex, Math.max(0, items.length - 1))];
+  const activeTextRef = useRef<HTMLTextAreaElement>(null);
+  useEffect(() => {
+    if (canClarify && !submitting && !reviewing && activeItem?.allowFreeText) {
+      activeTextRef.current?.focus();
+    }
+  }, [activeItem, canClarify, reviewing, submitting]);
   if (!activeItem) return null;
 
   const activeKey = clarificationItemKey(activeItem, activeIndex);
@@ -1059,42 +1084,74 @@ function PlanClarificationReview({
         ? answeredCount === 0
         : false;
   const submitDisabled =
-    busy ||
-    runInProgress ||
+    submitting ||
     !canClarify ||
     responseRequirementUnmet;
+  const answerSummaries = clarificationAnswerSummaries(items, itemAnswer);
 
   function updateActiveResponse(value: string) {
+    setReviewing(false);
     setResponses((current) => ({
       ...current,
       [activeKey]: value,
     }));
   }
 
-  function submit() {
-    const responseItems = items
-      .filter((item) => item.structured)
-      .map((item, index) => {
-        const answer = (responses[clarificationItemKey(item, index)] ?? item.defaultResponse ?? "").trim();
-        return answer
-          ? {
-              item_id: item.id,
-              response_text: answer,
-            }
-          : undefined;
-      })
-      .filter(Boolean) as PlanClarificationResponseItem[];
-    const response = items
-      .map((item, index) => {
-        const answer = (responses[clarificationItemKey(item, index)] ?? item.defaultResponse ?? "").trim();
-        if (!answer) return undefined;
-        return items.length === 1 ? answer : `${index + 1}. ${item.question}\n${answer}`;
-      })
-      .filter(Boolean)
-      .join("\n\n");
+  function editAnswer(index: number) {
+    setActiveIndex(index);
+    setReviewing(false);
+  }
+
+  async function submit() {
+    if (submitDisabled) return;
+    const responseItems = clarificationResponseItems(items, itemAnswer);
+    const response = clarificationResponseText(items, itemAnswer);
     if (response || responseItems.length > 0 || submitMode === "optional") {
-      onSubmit(response, responseItems);
+      setSubmitting(true);
+      try {
+        await onSubmit(response, responseItems);
+      } finally {
+        setSubmitting(false);
+      }
     }
+  }
+
+  if (reviewing) {
+    return (
+      <section className="plan-clarification plan-clarification-card">
+        <div className="plan-clarification-topline">
+          <strong>{t("reviewClarificationAnswers")}</strong>
+          <span>
+            {answeredCount} / {items.length}
+          </span>
+        </div>
+        <p className="plan-clarification-note">{t("clarificationAnswersReady")}</p>
+        <ClarificationAnswerList
+          answers={answerSummaries}
+          editable
+          onEdit={editAnswer}
+        />
+        <div className="plan-clarification-actions">
+          <Button
+            type="button"
+            variant="secondary"
+            disabled={submitting}
+            onClick={() => setReviewing(false)}
+          >
+            <ChevronLeft size={14} aria-hidden="true" />
+            {t("previous")}
+          </Button>
+          <Button
+            type="button"
+            variant="primary"
+            disabled={submitDisabled}
+            onClick={() => void submit()}
+          >
+            {t("submitClarification")}
+          </Button>
+        </div>
+      </section>
+    );
   }
 
   return (
@@ -1118,8 +1175,11 @@ function PlanClarificationReview({
                 className={`plan-clarification-progress-dot ${index === activeIndex ? "active" : ""} ${completed ? "complete" : ""}`}
                 aria-label={`${index + 1}. ${item.question}`}
                 aria-current={index === activeIndex ? "step" : undefined}
-                onClick={() => setActiveIndex(index)}
-                disabled={busy || runInProgress}
+                onClick={() => {
+                  setActiveIndex(index);
+                  setReviewing(false);
+                }}
+                disabled={submitting}
               >
                 <span className="plan-clarification-progress-dot-inner" aria-hidden="true" />
               </IconButton>
@@ -1136,7 +1196,7 @@ function PlanClarificationReview({
                 key={`${option.label}:${option.response_text}`}
                 type="button"
                 variant={selected ? "primary" : "secondary"}
-                disabled={busy || runInProgress || !canClarify}
+                disabled={submitting || !canClarify}
                 onClick={() => updateActiveResponse(option.response_text)}
               >
                 {option.label}
@@ -1147,10 +1207,12 @@ function PlanClarificationReview({
       ) : null}
       {activeItem.allowFreeText ? (
         <Textarea
+          ref={activeTextRef}
+          aria-label={activeItem.question}
           value={activeResponse}
           onChange={(event) => updateActiveResponse(event.target.value)}
           rows={3}
-          disabled={busy || runInProgress || !canClarify}
+          disabled={submitting || !canClarify}
           placeholder={t("clarificationFreeTextPlaceholder")}
         />
       ) : null}
@@ -1158,7 +1220,7 @@ function PlanClarificationReview({
         <Button
           type="button"
           variant="secondary"
-          disabled={!canGoBack || busy || runInProgress}
+          disabled={!canGoBack || submitting}
           onClick={() => setActiveIndex((current) => Math.max(0, current - 1))}
         >
           <ChevronLeft size={14} aria-hidden="true" />
@@ -1168,7 +1230,7 @@ function PlanClarificationReview({
           <Button
             type="button"
             variant="secondary"
-            disabled={!canGoForward || busy || runInProgress}
+            disabled={!canGoForward || submitting}
             onClick={() =>
               setActiveIndex((current) => Math.min(items.length - 1, current + 1))
             }
@@ -1181,14 +1243,168 @@ function PlanClarificationReview({
             type="button"
             variant="primary"
             disabled={submitDisabled}
-            onClick={submit}
+            onClick={() => (items.length > 1 ? setReviewing(true) : void submit())}
           >
-            {t("submitClarification")}
+            {items.length > 1 ? t("reviewClarificationAnswers") : t("submitClarification")}
           </Button>
         )}
       </div>
     </section>
   );
+}
+
+type ClarificationItemView = ReturnType<typeof clarificationItems>[number];
+
+interface ClarificationAnswerSummary {
+  key: string;
+  question: string;
+  answer: string;
+  itemIndex?: number;
+}
+
+function PlanClarificationSubmittedReview({
+  submitted,
+}: {
+  submitted: NonNullable<PlanCardView["submittedClarification"]>;
+}) {
+  const answers = submittedClarificationAnswerSummaries(submitted);
+  return (
+    <section className="plan-clarification plan-clarification-card plan-clarification-submitted">
+      <div className="plan-clarification-topline">
+        <strong>{t("submittedClarificationAnswers")}</strong>
+        <span>{answers.length}</span>
+      </div>
+      <p className="plan-clarification-note">{t("clarificationAnswerRecorded")}</p>
+      <ClarificationAnswerList answers={answers} />
+    </section>
+  );
+}
+
+function ClarificationAnswerList({
+  answers,
+  editable = false,
+  onEdit,
+}: {
+  answers: ClarificationAnswerSummary[];
+  editable?: boolean;
+  onEdit?: (index: number) => void;
+}) {
+  if (answers.length === 0) {
+    return <p className="muted">{t("empty")}</p>;
+  }
+  return (
+    <div className="plan-clarification-answer-list">
+      {answers.map((answer, index) => (
+        <div key={answer.key} className="plan-clarification-answer">
+          <div>
+            <strong>{answer.question}</strong>
+            <p>{answer.answer}</p>
+          </div>
+          {editable && answer.itemIndex != null ? (
+            <Button
+              type="button"
+              variant="secondary"
+              onClick={() => onEdit?.(answer.itemIndex ?? index)}
+            >
+              {t("editAnswer")}
+            </Button>
+          ) : null}
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function clarificationAnswerSummaries(
+  items: ClarificationItemView[],
+  itemAnswer: (item: ClarificationItemView, index: number) => string,
+): ClarificationAnswerSummary[] {
+  return items
+    .map((item, index) => ({
+      key: clarificationItemKey(item, index),
+      question: item.question,
+      answer: itemAnswer(item, index),
+      itemIndex: index,
+    }))
+    .filter((item) => item.answer.trim().length > 0);
+}
+
+function submittedClarificationAnswerSummaries(
+  submitted: NonNullable<PlanCardView["submittedClarification"]>,
+): ClarificationAnswerSummary[] {
+  const items = submitted.clarification
+    ? clarificationItems(submitted.clarification)
+    : [];
+  const structuredAnswers = (submitted.responses ?? [])
+    .map((response, index) => {
+      const itemIndex = items.findIndex((item) => item.id === response.item_id);
+      const item = itemIndex >= 0 ? items[itemIndex] : undefined;
+      const answer = response.response_text.trim();
+      return answer
+        ? {
+            key: response.item_id || `submitted-${index}`,
+            question: item?.question ?? response.item_id,
+            answer,
+            itemIndex: itemIndex >= 0 ? itemIndex : undefined,
+          }
+        : undefined;
+    })
+    .filter(Boolean) as ClarificationAnswerSummary[];
+  if (structuredAnswers.length > 0) return structuredAnswers;
+
+  const response = submitted.response?.trim();
+  if (!response) return [];
+  if (items.length === 1) {
+    return [
+      {
+        key: clarificationItemKey(items[0], 0),
+        question: items[0].question,
+        answer: response,
+        itemIndex: 0,
+      },
+    ];
+  }
+  return [
+    {
+      key: submitted.clarificationId ?? "submitted-clarification",
+      question: submitted.clarification?.question ?? t("submittedClarificationAnswers"),
+      answer: response,
+    },
+  ];
+}
+
+function clarificationResponseItems(
+  items: ClarificationItemView[],
+  itemAnswer: (item: ClarificationItemView, index: number) => string,
+): PlanClarificationResponseItem[] {
+  return items
+    .filter((item) => item.structured)
+    .map((item, index) => {
+      const answer = itemAnswer(item, index);
+      return answer
+        ? {
+            item_id: item.id,
+            response_text: answer,
+          }
+        : undefined;
+    })
+    .filter(Boolean) as PlanClarificationResponseItem[];
+}
+
+function clarificationResponseText(
+  items: ClarificationItemView[],
+  itemAnswer: (item: ClarificationItemView, index: number) => string,
+) {
+  return items
+    .map((item, index) => {
+      const answer = itemAnswer(item, index);
+      if (!answer) return undefined;
+      return items.length === 1
+        ? answer
+        : `${index + 1}. ${item.question}\n${answer}`;
+    })
+    .filter(Boolean)
+    .join("\n\n");
 }
 
 function clarificationItems(clarification: TaskPlanClarification) {

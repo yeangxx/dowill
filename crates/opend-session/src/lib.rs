@@ -10,8 +10,8 @@ use opend_protocol::{
     ArtifactRef, CheckpointId, CheckpointSummary, CreateSession, EventPayload, Message,
     MessageAttachment, MessageAttachmentKind, MessageRole, RunId, RunMode, RuntimeEvent, Session,
     SessionId, SessionMessage, SessionQuery, SessionSummary, TaskPlan, TaskPlanApprovalDecision,
-    TaskPlanApprovalRecord, TaskPlanLifecycleStatus, TaskPlanReplanRecord, TaskPlanStatus, TaskRun,
-    TaskRunSource, TaskRunStatus, TokenUsage, ToolCallId, ToolCallInfo,
+    TaskPlanApprovalRecord, TaskPlanLifecycleStatus, TaskPlanReplanRecord, TaskPlanStatus,
+    TaskPlanStepKind, TaskRun, TaskRunSource, TaskRunStatus, TokenUsage, ToolCallId, ToolCallInfo,
 };
 #[cfg(feature = "sqlite")]
 use rusqlite::OptionalExtension;
@@ -515,7 +515,11 @@ impl LocalSessionStore {
                 if let Some(plan) = session.plan.as_mut() {
                     if plan.id == payload.plan_id && plan.revision == payload.plan_revision {
                         plan.clarification = None;
-                        if !task_plan_lifecycle_is_terminal(plan.status) {
+                        let approved_step_clarification =
+                            plan.approved_by_user && complete_blocked_clarification_step(plan);
+                        if approved_step_clarification {
+                            plan.status = TaskPlanLifecycleStatus::Approved;
+                        } else if !task_plan_lifecycle_is_terminal(plan.status) {
                             plan.status = TaskPlanLifecycleStatus::Draft;
                         }
                         plan.updated_at = event.timestamp;
@@ -3185,6 +3189,23 @@ fn mark_plan_blocked_step(plan: &mut TaskPlan) {
             step.evidence.push("clarification_required".to_owned());
         }
     }
+}
+
+fn complete_blocked_clarification_step(plan: &mut TaskPlan) -> bool {
+    let Some(step) = plan.steps.iter_mut().find(|step| {
+        matches!(
+            step.status,
+            TaskPlanStatus::Blocked | TaskPlanStatus::Running
+        ) && step.kind == TaskPlanStepKind::Clarify
+    }) else {
+        return false;
+    };
+    step.status = TaskPlanStatus::Done;
+    if step.evidence.is_empty() {
+        step.evidence
+            .push("clarification_response_recorded".to_owned());
+    }
+    true
 }
 
 fn converge_plan_steps_for_terminal(plan: &mut TaskPlan, status: TaskPlanLifecycleStatus) {

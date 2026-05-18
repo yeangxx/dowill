@@ -30,6 +30,7 @@ impl Default for RunController {
 pub(crate) struct PlanExecutionCursor {
     pub plan_id: PlanId,
     pub plan_revision: u64,
+    pub plan_goal: String,
     pub step: TaskPlanStep,
 }
 
@@ -37,6 +38,7 @@ pub(crate) struct PlanExecutionCursor {
 pub(crate) struct CurrentPlanStepContext {
     pub plan_id: PlanId,
     pub plan_revision: u64,
+    pub plan_goal: String,
     pub step_id: String,
     pub title: String,
     pub kind: TaskPlanStepKind,
@@ -130,6 +132,7 @@ impl RunController {
         Some(CurrentPlanStepContext {
             plan_id: cursor.plan_id,
             plan_revision: cursor.plan_revision,
+            plan_goal: cursor.plan_goal,
             step_id: step.step_id,
             title: step.title,
             kind: step.kind,
@@ -161,6 +164,7 @@ impl RunController {
         Some(PlanExecutionCursor {
             plan_id: plan.id.clone(),
             plan_revision: plan.revision,
+            plan_goal: plan.goal.clone(),
             step: step.clone(),
         })
     }
@@ -387,9 +391,8 @@ impl RunController {
         let has_command_evidence = result.command_output().is_some_and(command_succeeded);
 
         let complete = match step.kind {
-            TaskPlanStepKind::Clarify | TaskPlanStepKind::Inspect | TaskPlanStepKind::Plan => {
-                has_read_evidence
-            }
+            TaskPlanStepKind::Clarify => false,
+            TaskPlanStepKind::Inspect | TaskPlanStepKind::Plan => has_read_evidence,
             TaskPlanStepKind::Modify => has_mutation_evidence,
             TaskPlanStepKind::Command => {
                 *permission_level == PermissionLevel::Execute && has_command_evidence

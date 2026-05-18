@@ -4246,6 +4246,7 @@ describe("App", () => {
     render(<App api={api} listenRuntimeEvent={async () => () => undefined} />);
 
     const option = await screen.findByRole("button", { name: /Inspect first/ });
+    expect(screen.queryByRole("textbox", { name: /Ask DoWill/ })).not.toBeInTheDocument();
     fireEvent.click(option);
     fireEvent.click(
       screen.getByRole("button", { name: /Submit clarification/ }),
@@ -4263,6 +4264,64 @@ describe("App", () => {
     );
     expect(api.submitClarification).not.toHaveBeenCalled();
     expect(api.sendMessage).not.toHaveBeenCalled();
+  });
+
+  it("allows a blocked active run to submit its clarification answer", async () => {
+    const api = createApi({
+      getAppState: vi.fn().mockResolvedValue({
+        ...appState,
+        active_run: true,
+        active_run_id: "run-1",
+        active_run_session_id: "session-1",
+      }),
+      getSessionSnapshot: vi.fn().mockResolvedValue({
+        session_id: "session-1",
+        messages: [],
+        checkpoints: [],
+        events: [],
+        plan: {
+          session_id: "session-1",
+          id: "plan-active",
+          run_id: "run-1",
+          revision: 1,
+          goal: "Create the document",
+          status: "blocked",
+          approval_required: false,
+          updated_at: "2026-05-01T00:00:00Z",
+          clarification: {
+            id: "clarify-active",
+            question: "Who is the audience?",
+            allow_free_text: true,
+            options: [
+              {
+                label: "Engineering",
+                response_text: "Audience: engineering team.",
+              },
+            ],
+          },
+          steps: [{ id: 1, title: "Clarify requirements", status: "blocked" }],
+        },
+      }),
+    });
+    render(<App api={api} listenRuntimeEvent={async () => () => undefined} />);
+
+    const option = await screen.findByRole("button", { name: "Engineering" });
+    expect(option).toBeEnabled();
+    fireEvent.click(option);
+    fireEvent.click(
+      screen.getByRole("button", { name: "Submit clarification" }),
+    );
+
+    await waitFor(() =>
+      expect(api.submitTaskRunAction).toHaveBeenCalledWith("session-1", "run-1", {
+        type: "submit_clarification",
+        plan_id: "plan-active",
+        revision: 1,
+        clarification_id: "clarify-active",
+        response: "Audience: engineering team.",
+        responses: [],
+      }),
+    );
   });
 
   it("shows identity-incomplete plans as read-only progress", async () => {
@@ -4621,6 +4680,7 @@ describe("App", () => {
       expect(card).toBeTruthy();
       return card as HTMLElement;
     });
+    expect(screen.queryByRole("textbox", { name: /Ask DoWill/ })).not.toBeInTheDocument();
     fireEvent.click(within(planCard).getByRole("button", { name: "Internal team" }));
     const answer = within(planCard).getByPlaceholderText(
       "Type or edit your answer",
@@ -4636,6 +4696,11 @@ describe("App", () => {
     fireEvent.click(within(planCard).getByRole("button", { name: "Previous" }));
     expect(within(planCard).getByText("Who is the document for?")).toBeInTheDocument();
     fireEvent.click(within(planCard).getByRole("button", { name: "Next" }));
+    fireEvent.click(
+      within(planCard).getByRole("button", { name: "Review answers" }),
+    );
+    expect(within(planCard).getByText("Audience: internal engineering team.")).toBeInTheDocument();
+    expect(within(planCard).getByText("Scope: security basics.")).toBeInTheDocument();
     fireEvent.click(
       within(planCard).getByRole("button", { name: "Submit clarification" }),
     );
@@ -4666,6 +4731,125 @@ describe("App", () => {
       }),
     );
     expect(api.submitClarification).not.toHaveBeenCalled();
+  });
+
+  it("shows submitted clarification answers and does not revive the stale form", async () => {
+    const clarification = {
+      id: "clarify-submitted",
+      question: "Confirm document details",
+      allow_free_text: true,
+      items: [
+        {
+          id: "audience",
+          question: "Who is the document for?",
+          allow_free_text: true,
+          options: [
+            {
+              label: "Internal team",
+              response_text: "Audience: internal team.",
+            },
+          ],
+        },
+        {
+          id: "scope",
+          question: "What scope should it cover?",
+          allow_free_text: true,
+          options: [
+            {
+              label: "Basics",
+              response_text: "Scope: security basics.",
+            },
+          ],
+        },
+      ],
+    };
+    const stalePlan = {
+      session_id: "session-1",
+      id: "plan-submitted",
+      run_id: "run-submitted",
+      revision: 1,
+      goal: "Create the document",
+      status: "blocked" as const,
+      approval_required: false,
+      updated_at: "2026-05-01T00:00:00Z",
+      clarification,
+      steps: [{ id: 1, title: "Clarify requirements", status: "blocked" }],
+    };
+    const api = createApi({
+      getSessionSnapshot: vi.fn().mockResolvedValue({
+        session_id: "session-1",
+        messages: [],
+        checkpoints: [],
+        events: [
+          {
+            ...sequencedRuntimeEvent(1, "task_plan_created", {
+              plan: stalePlan,
+            }),
+            id: "plan-submitted-created",
+            run_id: "run-submitted",
+            session_id: "session-1",
+          },
+          {
+            ...sequencedRuntimeEvent(2, "plan_clarification_requested", {
+              run_id: "run-submitted",
+              plan_id: "plan-submitted",
+              plan_revision: 1,
+              clarification,
+            }),
+            id: "clarify-submitted-requested",
+            run_id: "run-submitted",
+            session_id: "session-1",
+          },
+          {
+            ...sequencedRuntimeEvent(3, "plan_clarification_received", {
+              run_id: "run-submitted",
+              plan_id: "plan-submitted",
+              plan_revision: 1,
+              clarification_id: "clarify-submitted",
+              response: [
+                "1. Who is the document for?",
+                "Audience: internal engineering team.",
+                "",
+                "2. What scope should it cover?",
+                "Scope: security basics.",
+              ].join("\n"),
+              responses: [
+                {
+                  item_id: "audience",
+                  response_text: "Audience: internal engineering team.",
+                },
+                {
+                  item_id: "scope",
+                  response_text: "Scope: security basics.",
+                },
+              ],
+            }),
+            id: "clarify-submitted-received",
+            run_id: "run-submitted",
+            session_id: "session-1",
+          },
+        ],
+        plan: stalePlan,
+      }),
+    });
+
+    render(<App api={api} listenRuntimeEvent={async () => () => undefined} />);
+
+    const planCard = await waitFor(() => {
+      const card = document.querySelector(".plan-approval-card");
+      expect(card).toBeTruthy();
+      return card as HTMLElement;
+    });
+    expect(within(planCard).getByText("Submitted clarification")).toBeInTheDocument();
+    expect(within(planCard).getByText("Audience: internal engineering team.")).toBeInTheDocument();
+    expect(within(planCard).getByText("Scope: security basics.")).toBeInTheDocument();
+    expect(
+      within(planCard).queryByRole("button", { name: "Internal team" }),
+    ).not.toBeInTheDocument();
+    expect(
+      within(planCard).queryByRole("button", { name: "Submit clarification" }),
+    ).not.toBeInTheDocument();
+    expect(screen.getByRole("textbox", { name: /Ask DoWill/ })).toBeInTheDocument();
   });
 
   it("submits optional structured clarification without forcing free text", async () => {

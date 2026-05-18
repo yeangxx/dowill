@@ -671,11 +671,19 @@ export interface PlanCardView {
   status?: TaskPlan["status"];
   approvalRequired: boolean;
   clarification?: TaskPlanClarification;
+  submittedClarification?: PlanSubmittedClarification;
   steps: TaskPlanStep[];
   updatedAt?: string;
   actionable: boolean;
   staleReason?: string;
   actionRef?: PlanActionRef;
+}
+
+export interface PlanSubmittedClarification {
+  clarificationId?: string;
+  response?: string;
+  responses?: PlanClarificationResponseItem[];
+  clarification?: TaskPlanClarification;
 }
 
 export interface TaskRun {
