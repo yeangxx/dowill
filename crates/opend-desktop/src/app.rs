@@ -2383,9 +2383,38 @@ impl DesktopState {
     async fn send_message(&self, input: SendMessageInput) -> Result<()> {
         let session_id = self.ensure_session(input.session_id.as_deref()).await?;
         let (_, binding) = self.require_session_binding(Some(session_id.as_str()))?;
+        self.seal_orphaned_task_run_before_new_message(&binding, &session_id)
+            .await?;
         let run_id = RunId::new();
         self.start_runtime_run(input, session_id, binding, run_id, true)
             .await
+    }
+
+    async fn seal_orphaned_task_run_before_new_message(
+        &self,
+        binding: &SessionBinding,
+        session_id: &SessionId,
+    ) -> Result<()> {
+        if self
+            .inner
+            .active_runs
+            .lock()
+            .unwrap()
+            .contains_key(session_id)
+        {
+            return Ok(());
+        }
+        let session = binding.session_store.load(session_id)?;
+        if let Some(run_id) = task_run_cancel_target(&session, None) {
+            self.append_task_run_cancelled(
+                binding,
+                session_id,
+                &run_id,
+                "superseded by new user message".to_owned(),
+            )
+            .await?;
+        }
+        Ok(())
     }
 
     async fn start_runtime_run(
@@ -6781,6 +6810,71 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("session already has an active run"));
+    }
+
+    #[tokio::test]
+    async fn send_message_seals_orphaned_task_run_before_starting_new_run() {
+        let project = tempdir().unwrap();
+        let sessions = tempdir().unwrap();
+        let runtime = tempdir().unwrap();
+        let project_path = project.path().canonicalize().unwrap();
+        let mut config = AppConfig::default();
+        config.session.save_dir = sessions.path().display().to_string();
+        let session_store = ConfiguredSessionStore::json(&config.session.save_dir).unwrap();
+        let session = session_store
+            .create_session(CreateSession {
+                project_path: project_path.display().to_string(),
+                model_name: "gpt-test".to_owned(),
+            })
+            .await
+            .unwrap();
+        let old_run_id = RunId::from("run-orphan");
+        persist_running_plan_session(&session_store, &session.id, &old_run_id);
+        let state = test_state(
+            config,
+            project_path,
+            session_store.clone(),
+            Some(session.id.clone()),
+            runtime.path(),
+        );
+
+        let result = state
+            .send_message(SendMessageInput {
+                session_id: Some(session.id.as_str().to_owned()),
+                message: "hi".to_owned(),
+                attachments: vec![AttachmentInput {
+                    path: project.path().join("missing.txt").display().to_string(),
+                }],
+            })
+            .await;
+
+        assert!(result.is_err());
+        let projected = session_store.load(&session.id).unwrap();
+        assert_eq!(
+            projected
+                .runs
+                .iter()
+                .find(|run| run.id == old_run_id)
+                .map(|run| run.status),
+            Some(TaskRunStatus::Cancelled)
+        );
+        assert_eq!(
+            projected.plan.as_ref().map(|plan| plan.status),
+            Some(TaskPlanLifecycleStatus::Cancelled)
+        );
+        let events = session_store
+            .session_events(SessionEventQuery {
+                session_id: session.id,
+                tail: None,
+            })
+            .unwrap()
+            .events;
+        assert!(events.iter().any(|event| {
+            matches!(
+                &event.payload,
+                EventPayload::TaskRunCancelled(payload) if payload.run_id == old_run_id
+            )
+        }));
     }
 
     #[tokio::test]

@@ -111,11 +111,18 @@ fn intent_model_request(input: &IntentCompilerInput<'_>) -> ModelRequest {
         .map(|tool| format!("{}:{:?}", tool.name, tool.permission_level))
         .collect::<Vec<_>>()
         .join(", ");
+    let conversation_context = input
+        .conversation_context
+        .filter(|context| !context.trim().is_empty())
+        .unwrap_or("No prior task context supplied.");
     let prompt = format!(
         concat!(
             "You are OpenD's built-in system Intent Compiler. ",
             "Return exactly one JSON object and no markdown. ",
             "Classify the user request for routing, not for final answering. ",
+            "Classify the current user request first. ",
+            "Use prior conversation context only to resolve explicit references, continuations, or pronouns. ",
+            "Do not continue a prior task unless the current request clearly asks to continue or modify that task. ",
             "Use primary_goal modify, understand, answer, or extend. ",
             "Use extend when the user asks for an artifact or action that needs a missing capability, ",
             "such as video/audio/image generation, external APIs, connectors, messaging, or format conversion. ",
@@ -123,6 +130,7 @@ fn intent_model_request(input: &IntentCompilerInput<'_>) -> ModelRequest {
             "Available tools: {tool_names}\n",
             "Dynamic creation enabled: {dynamic_enabled}\n",
             "Baseline primary goal: {baseline:?}\n",
+            "Prior conversation context: {conversation_context}\n",
             "User request: {user_request}\n",
             "Schema: {{\"primary_goal\":\"modify|understand|answer|extend\",",
             "\"requested_artifact\":string|null,\"capability_gap\":boolean,",
@@ -134,6 +142,7 @@ fn intent_model_request(input: &IntentCompilerInput<'_>) -> ModelRequest {
         tool_names = tool_names,
         dynamic_enabled = input.dynamic_policy.enable_dynamic_tool_creation,
         baseline = input.baseline.primary_goal,
+        conversation_context = conversation_context,
         user_request = input.user_request,
     );
     ModelRequest {

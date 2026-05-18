@@ -1322,6 +1322,7 @@ export function useWorkbenchController({
   const pendingLegacyEventsRef = useRef<RuntimeEvent[]>([]);
   const runConfirmationTimersRef = useRef<Record<string, number>>({});
   const stoppingSessionsRef = useRef<Set<string>>(new Set());
+  const stopGenerationPromisesRef = useRef<Record<string, Promise<void>>>({});
   const snapshotRefreshesRef = useRef<Record<string, SnapshotRefreshQueue>>({});
   const runtimeRefreshesRef = useRef<Record<string, RuntimeRefreshQueue>>({});
   const composerRef = useRef<HTMLTextAreaElement>(null);
@@ -2157,6 +2158,18 @@ export function useWorkbenchController({
     }
   }
 
+  async function waitForStopBarrier(sessionId?: string) {
+    const keys = new Set<string>([STOP_CURRENT_SESSION_KEY]);
+    if (sessionId) {
+      keys.add(sessionId);
+    }
+    const pending = [...keys]
+      .map((key) => stopGenerationPromisesRef.current[key])
+      .filter((promise): promise is Promise<void> => Boolean(promise));
+    if (pending.length === 0) return;
+    await Promise.all(pending);
+  }
+
   async function refreshFiles(
     path = currentWorkspace.currentDirectory,
     sessionId = selectedSessionId,
@@ -2898,17 +2911,18 @@ export function useWorkbenchController({
     ) {
       return;
     }
-    chatStickToBottomRef.current = true;
-    dispatch({ type: "set_composer", sessionId: selectedSessionId, value: "" });
-    dispatch({
-      type: "clear_transient_run_state",
-      sessionId: selectedSessionId,
-      commitStreamingText: true,
-    });
-    dispatch({ type: "clear_error" });
-    setSubmittingMessage(true);
     let targetSessionId = selectedSessionId ?? stateRef.current.app?.current_session_id;
+    setSubmittingMessage(true);
     try {
+      await waitForStopBarrier(targetSessionId);
+      chatStickToBottomRef.current = true;
+      dispatch({ type: "set_composer", sessionId: selectedSessionId, value: "" });
+      dispatch({
+        type: "clear_transient_run_state",
+        sessionId: selectedSessionId,
+        commitStreamingText: true,
+      });
+      dispatch({ type: "clear_error" });
       const switched = shouldActivateSelectedProjectForDraft()
         ? await activateProjectIfNeeded(selectedProjectPath)
         : false;
@@ -3043,11 +3057,12 @@ export function useWorkbenchController({
 
   async function sendAgentAction(message: string) {
     if (submittingMessage || sessionHasActiveRun || activeClarificationPlanCard) return;
-    chatStickToBottomRef.current = true;
-    dispatch({ type: "clear_error" });
+    let targetSessionId = selectedSessionId ?? stateRef.current.app?.current_session_id;
     setSubmittingMessage(true);
     try {
-      let targetSessionId = selectedSessionId ?? stateRef.current.app?.current_session_id;
+      await waitForStopBarrier(targetSessionId);
+      chatStickToBottomRef.current = true;
+      dispatch({ type: "clear_error" });
       const switched = shouldActivateSelectedProjectForDraft()
         ? await activateProjectIfNeeded(selectedProjectPath)
         : false;
@@ -3149,6 +3164,7 @@ export function useWorkbenchController({
       type: "clear_transient_run_state",
       sessionId: currentSessionId,
       preserveStreamingText: true,
+      clearRunIdentity: true,
     });
     dispatch({ type: "set_run_active", sessionId: currentSessionId, active: false });
     dispatch({ type: "clear_permission", sessionId: currentSessionId });
@@ -3184,7 +3200,7 @@ export function useWorkbenchController({
       });
     }
     invalidateSnapshot(currentSessionId);
-    api.stopGeneration(currentSessionId)
+    const stopPromise = api.stopGeneration(currentSessionId)
       .then(async () => {
         invalidateSnapshot(currentSessionId);
         await refreshRuntimeState(currentSessionId);
@@ -3192,7 +3208,9 @@ export function useWorkbenchController({
       .catch(() => {})
       .finally(() => {
         stoppingSessionsRef.current.delete(stopKey);
+        delete stopGenerationPromisesRef.current[stopKey];
       });
+    stopGenerationPromisesRef.current[stopKey] = stopPromise;
   }
 
   async function respondPermission(

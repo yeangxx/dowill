@@ -349,6 +349,51 @@ describe("workbench state", () => {
     expect(cleared.sessionWorkspaces["session-1"]?.pendingAssistantDraft).toBe("");
   });
 
+  it("clears stale run identity when clearing transient state for stop", () => {
+    const initial = workbenchReducer(createInitialState("light"), {
+      type: "set_selected_session",
+      sessionId: "session-1",
+    });
+    const running = workbenchReducer(initial, {
+      type: "runtime_event",
+      event: {
+        type: "run_started",
+        run_id: "run-old",
+        session_id: "session-1",
+        payload: { input: "old task" },
+      },
+    });
+    const streaming = workbenchReducer(running, {
+      type: "append_streaming_text",
+      sessionId: "session-1",
+      runId: "run-old",
+      text: "old progress",
+    });
+    const permission = workbenchReducer(streaming, {
+      type: "runtime_event",
+      event: {
+        type: "permission_request",
+        run_id: "run-old",
+        session_id: "session-1",
+        payload: { id: "perm-old", action: "write", risk: "write" },
+      },
+    });
+
+    const cleared = workbenchReducer(permission, {
+      type: "clear_transient_run_state",
+      sessionId: "session-1",
+      preserveStreamingText: true,
+      clearRunIdentity: true,
+    });
+
+    const workspace = cleared.sessionWorkspaces["session-1"];
+    expect(workspace?.streamingText).toBe("old progress");
+    expect(workspace?.pendingPermission).toBeUndefined();
+    expect(workspace?.activeRunId).toBeUndefined();
+    expect(workspace?.liveRuns).toEqual({});
+    expect(workspace?.runActive).toBe(false);
+  });
+
   it("commits preserved streamed text before starting the next local run", () => {
     const initial = workbenchReducer(createInitialState("light"), {
       type: "set_selected_session",

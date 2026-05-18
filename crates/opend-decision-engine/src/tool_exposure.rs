@@ -1,7 +1,7 @@
 //! Runtime tool exposure policy for the su1 execution contract.
 
-use crate::{CapabilityMap, PrimaryGoal, TaskCompilation};
-use opend_protocol::EngineActionDefinition;
+use crate::{CapabilityMap, NextActionKind, PrimaryGoal, TaskCompilation};
+use opend_protocol::{EngineActionDefinition, PermissionLevel};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HiddenToolReason {
@@ -31,6 +31,15 @@ pub struct ToolExposureInput<'a> {
 pub fn exposed_tools_for_task(input: ToolExposureInput<'_>) -> ToolExposure {
     let mut exposed = Vec::new();
     let mut hidden = Vec::new();
+    let expose_read_only = matches!(
+        input.task.next_action.kind,
+        NextActionKind::InspectWorkspace
+    );
+    let expose_read_or_execute = matches!(input.task.next_action.kind, NextActionKind::Diagnose);
+    let expose_all_registered = matches!(
+        input.task.next_action.kind,
+        NextActionKind::ModifyWorkspace | NextActionKind::ResearchCapabilityGap
+    );
 
     for tool in input.tools {
         if is_dynamic_factory_tool_name(&tool.name) {
@@ -52,7 +61,16 @@ pub fn exposed_tools_for_task(input: ToolExposureInput<'_>) -> ToolExposure {
             continue;
         }
 
-        exposed.push(tool.clone());
+        if expose_all_registered
+            || (expose_read_only && tool.permission_level == PermissionLevel::Read)
+            || (expose_read_or_execute
+                && matches!(
+                    tool.permission_level,
+                    PermissionLevel::Read | PermissionLevel::Execute
+                ))
+        {
+            exposed.push(tool.clone());
+        }
     }
 
     ToolExposure {
@@ -114,6 +132,7 @@ mod tests {
         ];
         let mut task = compile_task("implement the config change");
         task.primary_goal = PrimaryGoal::Modify;
+        task.next_action.kind = NextActionKind::ModifyWorkspace;
         task.allow_dynamic_tool = false;
         let policy = DynamicToolPolicyInput {
             enable_dynamic_tool_creation: true,
@@ -141,6 +160,62 @@ mod tests {
             vec!["read_file"]
         );
         assert_eq!(exposure.hidden_tools.len(), 3);
+    }
+
+    #[test]
+    fn tool_exposure_hides_tools_for_direct_answer_tasks() {
+        let tools = vec![
+            tool("read_file", PermissionLevel::Read),
+            tool("run_command", PermissionLevel::Execute),
+        ];
+        let task = compile_task("hello");
+        let policy = DynamicToolPolicyInput::default();
+        let capability_map = build_capability_map(CapabilityMapInput {
+            tools: &tools,
+            dynamic_policy: &policy,
+            project_root: None,
+            task: &task,
+        });
+
+        let exposure = exposed_tools_for_task(ToolExposureInput {
+            tools: &tools,
+            task: &task,
+            capability_map: &capability_map,
+        });
+
+        assert!(exposure.tools.is_empty());
+    }
+
+    #[test]
+    fn tool_exposure_allows_read_and_execute_tools_for_diagnosis_tasks() {
+        let tools = vec![
+            tool("read_file", PermissionLevel::Read),
+            tool("write_file", PermissionLevel::Write),
+            tool("run_command", PermissionLevel::Execute),
+        ];
+        let task = compile_task("analyze the project without changing code");
+        let policy = DynamicToolPolicyInput::default();
+        let capability_map = build_capability_map(CapabilityMapInput {
+            tools: &tools,
+            dynamic_policy: &policy,
+            project_root: None,
+            task: &task,
+        });
+
+        let exposure = exposed_tools_for_task(ToolExposureInput {
+            tools: &tools,
+            task: &task,
+            capability_map: &capability_map,
+        });
+
+        assert_eq!(
+            exposure
+                .tools
+                .iter()
+                .map(|tool| tool.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["read_file", "run_command"]
+        );
     }
 
     #[test]

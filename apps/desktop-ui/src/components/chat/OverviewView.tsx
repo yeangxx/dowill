@@ -1575,7 +1575,11 @@ function selectRunPlanViewState(
   actionablePlanCard?: PlanCardView;
 } {
   const actionablePlanCard = selectActionablePlanCard(planCards);
-  const progressPlanCard = selectProgressPlanCard(planCards, currentRunId);
+  const progressPlanCard = selectProgressPlanCard(
+    planCards,
+    currentRunId,
+    runInProgress,
+  );
   const terminalReason = runIsTerminal(runStatus) ? runStatus : undefined;
   return {
     runStatus,
@@ -1602,14 +1606,20 @@ function selectActionablePlanCard(planCards: PlanCardView[]): PlanCardView | und
 function selectProgressPlanCard(
   planCards: PlanCardView[],
   currentRunId?: string,
+  runInProgress = false,
 ): PlanCardView | undefined {
   const candidates = [...planCards]
     .reverse()
     .filter((card) => planStatusKeepsProgressVisible(card.status));
-  if (currentRunId && currentRunId !== pendingRunId) {
+  if (currentRunId) {
+    if (currentRunId === pendingRunId) {
+      return runInProgress ? undefined : candidates[0];
+    }
     const currentRunPlan = candidates.find((card) => card.runId === currentRunId);
-    if (currentRunPlan) return currentRunPlan;
+    if (runInProgress) return currentRunPlan;
+    return currentRunPlan ?? candidates[0];
   }
+  if (runInProgress) return undefined;
   return candidates[0];
 }
 

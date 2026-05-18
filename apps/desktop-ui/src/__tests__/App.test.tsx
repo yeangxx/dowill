@@ -4324,7 +4324,7 @@ describe("App", () => {
     );
   });
 
-  it("shows identity-incomplete plans as read-only progress", async () => {
+  it("shows identity-incomplete plans as read-only progress until a new message is pending", async () => {
     let resolveSend: (() => void) | undefined;
     const sendMessage = vi.fn(
       () =>
@@ -4355,6 +4355,7 @@ describe("App", () => {
       expect(screen.getAllByText("生成一个 Word 安全指南").length).toBeGreaterThan(0),
     );
     expect(screen.queryByRole("button", { name: /Start execution/ })).not.toBeInTheDocument();
+    expect(document.querySelector(".plan-progress-panel")).not.toBeNull();
 
     const composer = screen.getByRole("textbox", { name: /Ask DoWill/ });
     fireEvent.change(composer, { target: { value: "换成ppt吧" } });
@@ -4364,7 +4365,7 @@ describe("App", () => {
       expect(sendMessage).toHaveBeenCalledWith("换成ppt吧", [], "session-1"),
     );
     expect(screen.queryByRole("button", { name: /Start execution/ })).not.toBeInTheDocument();
-    expect(document.querySelector(".plan-progress-panel")).not.toBeNull();
+    expect(document.querySelector(".plan-progress-panel")).toBeNull();
 
     await act(async () => {
       resolveSend?.();
@@ -5569,7 +5570,12 @@ describe("App", () => {
 
   it("hides the floating plan progress panel immediately when stopping a run", async () => {
     const api = createApi({
-      getAppState: vi.fn().mockResolvedValue({ ...appState, active_run: true }),
+      getAppState: vi.fn().mockResolvedValue({
+        ...appState,
+        active_run: true,
+        active_run_session_id: "session-1",
+        active_run_id: "run-stop",
+      }),
       getSessionSnapshot: vi.fn().mockResolvedValue({
         session_id: "session-1",
         messages: [],
@@ -5606,6 +5612,124 @@ describe("App", () => {
     await waitFor(() => expect(api.stopGeneration).toHaveBeenCalledWith("session-1"));
     await waitFor(() => {
       expect(document.querySelector(".plan-progress-panel")).toBeNull();
+    });
+  });
+
+  it("waits for stop persistence before sending the next ordinary message", async () => {
+    let resolveStop: () => void = () => {};
+    const stopGeneration = vi.fn(
+      () => new Promise<void>((resolve) => {
+        resolveStop = resolve;
+      }),
+    );
+    const api = createApi({
+      getAppState: vi
+        .fn()
+        .mockResolvedValueOnce({
+          ...appState,
+          active_run: true,
+          active_run_session_id: "session-1",
+          active_run_id: "run-stop",
+        })
+        .mockResolvedValue({ ...appState, active_run: false }),
+      getSessionSnapshot: vi.fn().mockResolvedValue({
+        session_id: "session-1",
+        messages: [],
+        checkpoints: [],
+        events: [],
+        plan: {
+          session_id: "session-1",
+          id: "plan-stop",
+          run_id: "run-stop",
+          revision: 1,
+          goal: "old plan",
+          status: "running",
+          approval_required: false,
+          updated_at: "2026-05-01T00:00:00Z",
+          steps: [
+            {
+              id: 1,
+              step_id: "write",
+              title: "Write document",
+              status: "running",
+            },
+          ],
+        },
+      }),
+      stopGeneration,
+    });
+    render(<App api={api} listenRuntimeEvent={async () => () => undefined} />);
+
+    fireEvent.click(await screen.findByRole("button", { name: /Stop|鍋滄/ }));
+    await waitFor(() => expect(api.stopGeneration).toHaveBeenCalledWith("session-1"));
+
+    const composer = await screen.findByRole("textbox", { name: /Ask DoWill/ });
+    fireEvent.change(composer, { target: { value: "hi" } });
+    fireEvent.click(screen.getByRole("button", { name: /Send/ }));
+
+    expect(api.sendMessage).not.toHaveBeenCalled();
+    expect(composer).toHaveValue("hi");
+
+    await act(async () => {
+      resolveStop();
+    });
+
+    await waitFor(() =>
+      expect(api.sendMessage).toHaveBeenCalledWith("hi", [], "session-1"),
+    );
+    expect(document.querySelector(".plan-progress-panel")).toBeNull();
+  });
+
+  it("hides stale plan progress while a new ordinary message is pending", async () => {
+    let resolveSend: () => void = () => {};
+    const api = createApi({
+      sendMessage: vi.fn(
+        () => new Promise<void>((resolve) => {
+          resolveSend = resolve;
+        }),
+      ),
+      getSessionSnapshot: vi.fn().mockResolvedValue({
+        session_id: "session-1",
+        messages: [],
+        checkpoints: [],
+        events: [],
+        plan: {
+          session_id: "session-1",
+          id: "plan-old",
+          run_id: "run-old",
+          revision: 1,
+          goal: "old plan",
+          status: "approved",
+          approval_required: false,
+          updated_at: "2026-05-01T00:00:00Z",
+          steps: [
+            {
+              id: 1,
+              step_id: "write",
+              title: "Write document",
+              status: "pending",
+            },
+          ],
+        },
+      }),
+    });
+    render(<App api={api} listenRuntimeEvent={async () => () => undefined} />);
+
+    await waitFor(() => {
+      expect(document.querySelector(".plan-progress-panel")).toBeTruthy();
+    });
+
+    const composer = await screen.findByRole("textbox", { name: /Ask DoWill/ });
+    fireEvent.change(composer, { target: { value: "hi" } });
+    fireEvent.click(screen.getByRole("button", { name: /Send/ }));
+
+    await waitFor(() =>
+      expect(api.sendMessage).toHaveBeenCalledWith("hi", [], "session-1"),
+    );
+    expect(document.querySelector(".plan-progress-panel")).toBeNull();
+
+    await act(async () => {
+      resolveSend();
     });
   });
 

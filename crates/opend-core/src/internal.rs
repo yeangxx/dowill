@@ -3,15 +3,15 @@
 use crate::{
     compile_task, completion_decision, deterministic_compiled_intent, evidence_record,
     final_guard_decision, final_guard_outcome_name, graph_error_code_name, guard_final_answer,
-    is_dynamic_factory_tool_name, node_result, research_capability_gap, should_use_intent_compiler,
-    tool_draft_spec, tool_evidence_followup_message, validate_compiled_intent,
-    validate_execution_graph, BlockerRecord, CapabilityMap, CapabilityResearchInput,
-    CapabilityResearchResult, CapabilityRuntimeConfig, CompletionDecision, CompletionEvidence,
-    DecisionEngine, DecisionInput, DraftRecord, DynamicToolPolicyInput, EvidenceKind,
-    EvidenceValidity, ExecutionGraphPlanInput, ExecutionGraphRuntimeConfig, ExecutionGraphState,
-    ExecutionGraphStatus, FinalGuardOutcome, GraphErrorCode, GraphNodeKind, GraphValidationInput,
-    GraphValidationResult, IntentCompilationOutcome, IntentCompilerInput, NodeResultStatus,
-    PrimaryGoal,
+    is_dynamic_factory_tool_name, node_result, research_capability_gap,
+    should_include_turn_context, should_use_intent_compiler, tool_draft_spec,
+    tool_evidence_followup_message, validate_compiled_intent, validate_execution_graph,
+    BlockerRecord, CapabilityMap, CapabilityResearchInput, CapabilityResearchResult,
+    CapabilityRuntimeConfig, CompletionDecision, CompletionEvidence, DecisionEngine, DecisionInput,
+    DraftRecord, DynamicToolPolicyInput, EvidenceKind, EvidenceValidity, ExecutionGraphPlanInput,
+    ExecutionGraphRuntimeConfig, ExecutionGraphState, ExecutionGraphStatus, FinalGuardOutcome,
+    GraphErrorCode, GraphNodeKind, GraphValidationInput, GraphValidationResult,
+    IntentCompilationOutcome, IntentCompilerInput, NodeResultStatus, PrimaryGoal,
 };
 use async_trait::async_trait;
 use chrono::Utc;
@@ -719,9 +719,20 @@ struct RunControlInput<'a> {
     cancellation: CancellationToken,
 }
 
+struct RuntimeIntentCompileInput<'a> {
+    run_id: &'a RunId,
+    session_id: &'a SessionId,
+    user_request: &'a str,
+    conversation_context: Option<&'a str>,
+    baseline: &'a crate::TaskCompilation,
+    tools: &'a [EngineActionDefinition],
+    cancellation: CancellationToken,
+}
+
 #[derive(Clone, Copy)]
 struct RunAgentOptions {
     append_user_message: bool,
+    include_current_plan_context: bool,
 }
 
 struct FinishBlockedControlRunInput<'a> {
@@ -822,6 +833,7 @@ impl AgentRuntime {
             cancellation,
             RunAgentOptions {
                 append_user_message: true,
+                include_current_plan_context: false,
             },
         )
         .await
@@ -837,6 +849,7 @@ impl AgentRuntime {
             cancellation,
             RunAgentOptions {
                 append_user_message: false,
+                include_current_plan_context: true,
             },
         )
         .await
@@ -854,10 +867,13 @@ impl AgentRuntime {
             .sessions
             .load_session(request.session_id.clone())
             .await?;
+        let explicit_execution_plan = executable_plan_for_run(&session, &run_id).cloned();
+        let current_context_run_id = options.include_current_plan_context.then_some(&run_id);
         let context = build_context_messages(
             &request.project_root,
             &session,
             &self.config.context_options,
+            current_context_run_id,
         );
         let mut messages = context.messages;
         let user_message = Message {
@@ -878,24 +894,50 @@ impl AgentRuntime {
                 )
                 .await?;
         }
-        let baseline_task_compilation = compile_task(&request.input);
+        let restored_code_task_goal = restored_code_task_goal_for_run(&session, &run_id);
+        let continued_task_goal = continuation_task_goal_for_run(&session, &run_id, &request.input);
+        let task_request = restored_code_task_goal
+            .or(continued_task_goal.as_deref())
+            .unwrap_or(&request.input);
+        let baseline_task_compilation = compile_task(task_request);
         let available_tools = self.tools.list_tools();
+        let intent_user_request =
+            if restored_code_task_goal.is_some() || continued_task_goal.is_some() {
+                task_request
+            } else {
+                request.input.as_str()
+            };
+        let turn_context_candidate = if options.include_current_plan_context {
+            None
+        } else {
+            turn_intent_context_for_run(&session, &run_id)
+        };
+        let turn_context = turn_context_candidate.filter(|context| {
+            should_include_turn_context(&IntentCompilerInput {
+                user_request: intent_user_request,
+                conversation_context: Some(context.as_str()),
+                baseline: &baseline_task_compilation,
+                tools: &available_tools,
+                dynamic_policy: &self.config.dynamic_tool_policy,
+            })
+        });
         let intent_outcome = self
-            .compile_runtime_intent(
-                &run_id,
-                &request.session_id,
-                &request.input,
-                &baseline_task_compilation,
-                &available_tools,
-                cancellation.clone(),
-            )
+            .compile_runtime_intent(RuntimeIntentCompileInput {
+                run_id: &run_id,
+                session_id: &request.session_id,
+                user_request: intent_user_request,
+                conversation_context: turn_context.as_deref(),
+                baseline: &baseline_task_compilation,
+                tools: &available_tools,
+                cancellation: cancellation.clone(),
+            })
             .await;
         let task_compilation = intent_outcome.task;
         let engine_descriptors = self.tools.engine_descriptors();
         let registered_tools = self.tools.registered_tools();
         let mut completion_evidence = CompletionEvidence::default();
         let runtime_decision = DecisionEngine::new().decide_runtime(DecisionInput {
-            user_request: &request.input,
+            user_request: task_request,
             task: &task_compilation,
             tools: &available_tools,
             engine_descriptors: &engine_descriptors,
@@ -907,11 +949,26 @@ impl AgentRuntime {
         });
         let capability_map = runtime_decision.capability_map.clone();
         let tool_exposure = runtime_decision.tool_exposure.clone();
-        let exposed_tools = tool_exposure.tools;
+        let exposed_tools = if explicit_execution_plan.is_some()
+            && task_compilation.primary_goal == PrimaryGoal::Extend
+        {
+            tool_exposure.tools
+        } else if explicit_execution_plan.is_some() || restored_code_task_goal.is_some() {
+            plan_execution_exposed_tools(&available_tools)
+        } else {
+            tool_exposure.tools
+        };
         let mut tool_evidence_retries = 0usize;
         let mut code_step_evidence_retries = 0usize;
         let mut code_step_state: Option<crate::CodeRunState> = None;
         let restored_code_step_state = restored_code_run_state(&session, &run_id, &request.input);
+        let current_run_plan = explicit_execution_plan.as_ref().or_else(|| {
+            session.plan.as_ref().filter(|plan| {
+                current_context_run_id.is_some_and(|context_run_id| {
+                    task_plan_is_current_for_run(plan, context_run_id)
+                })
+            })
+        });
 
         let run_started_event = self
             .emit(
@@ -935,10 +992,8 @@ impl AgentRuntime {
                     mode: self.config.run_mode,
                     status: TaskRunStatus::Classifying,
                     source: TaskRunSource::Runtime,
-                    active_plan_id: session.plan.as_ref().map(|plan| plan.id.clone()),
-                    approvals: session
-                        .plan
-                        .as_ref()
+                    active_plan_id: current_run_plan.map(|plan| plan.id.clone()),
+                    approvals: current_run_plan
                         .map(|plan| plan.approvals.clone())
                         .unwrap_or_default(),
                     created_at: Utc::now(),
@@ -977,7 +1032,7 @@ impl AgentRuntime {
             .apply_run_control(RunControlInput {
                 run_id: &run_id,
                 session_id: &request.session_id,
-                user_request: &request.input,
+                user_request: task_request,
                 session: &session,
                 task: &task_compilation,
                 runtime_decision: &runtime_decision,
@@ -992,7 +1047,7 @@ impl AgentRuntime {
         let orchestration_config = self.orchestration_runtime_config();
         if orchestration_config.enabled_for_multi_worker() {
             let orchestration_plan = OrchestrationEngine::new().plan(OrchestrationInput {
-                user_request: &request.input,
+                user_request: task_request,
                 task: &task_compilation,
                 runtime_decision: &runtime_decision,
                 tools: &available_tools,
@@ -1007,7 +1062,7 @@ impl AgentRuntime {
                         run_id: &run_id,
                         session_id: &request.session_id,
                         project_root: &request.project_root,
-                        user_request: &request.input,
+                        user_request: task_request,
                         task: &task_compilation,
                         runtime_decision: &runtime_decision,
                         tools: &available_tools,
@@ -1034,7 +1089,7 @@ impl AgentRuntime {
                     run_id: &run_id,
                     session_id: &request.session_id,
                     project_root: &request.project_root,
-                    user_request: &request.input,
+                    user_request: task_request,
                     task: &task_compilation,
                     tools: &available_tools,
                     capability_map: &capability_map,
@@ -1174,7 +1229,7 @@ impl AgentRuntime {
             .await?;
             code_step_state = Some(state);
         } else if step_trigger.should_enter {
-            let mut state = crate::CodeRunState::new(run_id.as_str(), request.input.as_str());
+            let mut state = crate::CodeRunState::new(run_id.as_str(), task_request);
             state.last_model_partial = Some(format!(
                 "trigger_reasons={}",
                 step_trigger.reasons.join(",")
@@ -3131,6 +3186,7 @@ impl AgentRuntime {
                 )
             })
             .collect::<Vec<_>>();
+        let steps = plan_steps_for_lifecycle(steps, options.status, user_request);
         if steps.is_empty() {
             return fallback;
         }
@@ -3746,30 +3802,26 @@ impl AgentRuntime {
 
     async fn compile_runtime_intent(
         &self,
-        run_id: &RunId,
-        session_id: &SessionId,
-        user_request: &str,
-        baseline: &crate::TaskCompilation,
-        tools: &[EngineActionDefinition],
-        cancellation: CancellationToken,
+        compile: RuntimeIntentCompileInput<'_>,
     ) -> IntentCompilationOutcome {
         let input = IntentCompilerInput {
-            user_request,
-            baseline,
-            tools,
+            user_request: compile.user_request,
+            conversation_context: compile.conversation_context,
+            baseline: compile.baseline,
+            tools: compile.tools,
             dynamic_policy: &self.config.dynamic_tool_policy,
         };
         if should_use_intent_compiler(&input) {
             let model_outcome = crate::compile_intent_with_model(
                 self.model.clone(),
                 ModelCallContext::new(
-                    session_id.clone(),
-                    run_id.clone(),
+                    compile.session_id.clone(),
+                    compile.run_id.clone(),
                     "opend-core::intent_compiler",
                     ModelCallPurpose::IntentCompile,
                 ),
                 input.clone(),
-                cancellation,
+                compile.cancellation.clone(),
             )
             .await;
             if model_outcome.intent.is_some() {
@@ -3800,13 +3852,13 @@ impl AgentRuntime {
         crate::compile_intent_with_model(
             self.model.clone(),
             ModelCallContext::new(
-                session_id.clone(),
-                run_id.clone(),
+                compile.session_id.clone(),
+                compile.run_id.clone(),
                 "opend-core::intent_compiler",
                 ModelCallPurpose::IntentCompile,
             ),
             input,
-            cancellation,
+            compile.cancellation,
         )
         .await
     }
@@ -7176,36 +7228,23 @@ fn clarification_for_plan_step(
 ) -> TaskPlanClarification {
     let text = plan_step_context_text(context);
     let cjk = contains_cjk(&text);
-    let domain = plan_step_clarification_domain(&text);
     let question = question_override
         .map(str::trim)
         .filter(|question| !question.is_empty())
         .map(str::to_owned)
-        .unwrap_or_else(|| plan_step_clarification_question(domain, cjk))
+        .unwrap_or_else(|| context.title.clone())
         .chars()
         .take(500)
         .collect::<String>();
-    let items = match domain {
-        PlanStepClarificationDomain::Presentation => presentation_clarification_items(cjk),
-        PlanStepClarificationDomain::Document => document_clarification_items(cjk),
-        PlanStepClarificationDomain::Generic => generic_clarification_items(&question, cjk),
-    };
     TaskPlanClarification {
         id: opend_protocol::ClarificationId::new(),
         kind: TaskPlanClarificationKind::Clarification,
         submit_mode: TaskPlanClarificationSubmitMode::AllRequired,
-        question,
+        question: question.clone(),
         options: Vec::new(),
         allow_free_text: true,
-        items,
+        items: generic_clarification_items(&question, cjk),
     }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PlanStepClarificationDomain {
-    Document,
-    Presentation,
-    Generic,
 }
 
 fn plan_step_context_text(context: &crate::run_control::CurrentPlanStepContext) -> String {
@@ -7216,242 +7255,24 @@ fn plan_step_context_text(context: &crate::run_control::CurrentPlanStepContext) 
     parts.join("\n")
 }
 
-fn plan_step_clarification_domain(text: &str) -> PlanStepClarificationDomain {
-    let lowered = text.to_ascii_lowercase();
-    if lowered.contains("presentation")
-        || lowered.contains("slide")
-        || lowered.contains("deck")
-        || lowered.contains("ppt")
-        || text.contains("演示")
-        || text.contains("幻灯")
-    {
-        PlanStepClarificationDomain::Presentation
-    } else if lowered.contains("document")
-        || lowered.contains("word")
-        || lowered.contains("docx")
-        || text.contains("文档")
-        || text.contains("报告")
-    {
-        PlanStepClarificationDomain::Document
-    } else {
-        PlanStepClarificationDomain::Generic
-    }
-}
-
-fn plan_step_clarification_question(domain: PlanStepClarificationDomain, cjk: bool) -> String {
-    match (domain, cjk) {
-        (PlanStepClarificationDomain::Presentation, true) => {
-            "确认演示文稿的关键内容偏好".to_owned()
-        }
-        (PlanStepClarificationDomain::Presentation, false) => {
-            "Confirm the presentation content preferences".to_owned()
-        }
-        (PlanStepClarificationDomain::Document, true) => "确认文档的关键内容偏好".to_owned(),
-        (PlanStepClarificationDomain::Document, false) => {
-            "Confirm the document content preferences".to_owned()
-        }
-        (PlanStepClarificationDomain::Generic, true) => "补充继续执行前需要确认的信息".to_owned(),
-        (PlanStepClarificationDomain::Generic, false) => {
-            "Clarify the information needed before continuing".to_owned()
-        }
-    }
-}
-
-fn document_clarification_items(cjk: bool) -> Vec<TaskPlanClarificationItem> {
-    if cjk {
-        return vec![
-            clarification_item(
-                "audience",
-                "这份文档主要给谁看？",
-                vec![
-                    clarification_option("技术团队", "受众：技术团队，需要可执行的细节和检查点。"),
-                    clarification_option("管理层", "受众：管理层，需要结论、风险和决策点优先。"),
-                    clarification_option(
-                        "普通读者",
-                        "受众：普通读者，需要背景清晰、术语解释充分。",
-                    ),
-                ],
-            ),
-            clarification_item(
-                "scope",
-                "文档内容应该覆盖到什么深度？",
-                vec![
-                    clarification_option(
-                        "入门概览",
-                        "范围：入门概览，突出背景、核心概念和主要结论。",
-                    ),
-                    clarification_option(
-                        "实施指南",
-                        "范围：实施指南，包含步骤、注意事项和可执行建议。",
-                    ),
-                    clarification_option(
-                        "深度说明",
-                        "范围：深度说明，覆盖原理、边界条件和验证标准。",
-                    ),
-                ],
-            ),
-            clarification_item(
-                "purpose",
-                "这份文档更像哪种用途？",
-                vec![
-                    clarification_option("正式报告", "用途：正式报告，结构完整、语气正式。"),
-                    clarification_option("操作手册", "用途：操作手册，步骤清晰、便于照做。"),
-                    clarification_option("检查清单", "用途：检查清单，突出条目、标准和完成条件。"),
-                ],
-            ),
-        ];
-    }
-    vec![
-        clarification_item(
-            "audience",
-            "Who is the document primarily for?",
-            vec![
-                clarification_option(
-                    "Technical team",
-                    "Audience: technical team; include actionable details and checkpoints.",
-                ),
-                clarification_option(
-                    "Leadership",
-                    "Audience: leadership; prioritize conclusions, risks, and decisions.",
-                ),
-                clarification_option(
-                    "General readers",
-                    "Audience: general readers; explain context and terms clearly.",
-                ),
-            ],
-        ),
-        clarification_item(
-            "scope",
-            "How deep should the document go?",
-            vec![
-                clarification_option(
-                    "Overview",
-                    "Scope: overview; focus on background, core concepts, and key conclusions.",
-                ),
-                clarification_option(
-                    "Implementation guide",
-                    "Scope: implementation guide; include steps, caveats, and recommendations.",
-                ),
-                clarification_option(
-                    "Deep dive",
-                    "Scope: deep dive; cover principles, edge cases, and validation criteria.",
-                ),
-            ],
-        ),
-        clarification_item(
-            "purpose",
-            "What kind of document should this feel like?",
-            vec![
-                clarification_option(
-                    "Formal report",
-                    "Purpose: formal report; use a complete structure and formal tone.",
-                ),
-                clarification_option(
-                    "Runbook",
-                    "Purpose: runbook; make the steps clear and easy to follow.",
-                ),
-                clarification_option(
-                    "Checklist",
-                    "Purpose: checklist; emphasize items, standards, and completion criteria.",
-                ),
-            ],
-        ),
-    ]
-}
-
-fn presentation_clarification_items(cjk: bool) -> Vec<TaskPlanClarificationItem> {
-    if cjk {
-        return vec![
-            clarification_item(
-                "audience",
-                "这份演示主要面向谁？",
-                vec![
-                    clarification_option(
-                        "团队同步",
-                        "受众：内部团队，用于快速对齐背景、进展和行动。",
-                    ),
-                    clarification_option("管理汇报", "受众：管理层，突出结论、风险和决策点。"),
-                    clarification_option("外部沟通", "受众：客户或外部读者，表达正式、背景完整。"),
-                ],
-            ),
-            clarification_item(
-                "length",
-                "希望演示大概多长？",
-                vec![
-                    clarification_option("精简版", "页数：精简版，约 5-8 页。"),
-                    clarification_option("标准版", "页数：标准版，约 10-12 页。"),
-                    clarification_option("详细版", "页数：详细版，约 15 页以上。"),
-                ],
-            ),
-            clarification_item(
-                "focus",
-                "演示重点更偏向哪一类？",
-                vec![
-                    clarification_option("结论优先", "重点：结论优先，先给判断和建议。"),
-                    clarification_option("过程说明", "重点：过程说明，展示依据、步骤和推导。"),
-                    clarification_option("培训材料", "重点：培训材料，便于学习、复盘和传播。"),
-                ],
-            ),
-        ];
-    }
-    vec![
-        clarification_item(
-            "audience",
-            "Who is the presentation primarily for?",
-            vec![
-                clarification_option(
-                    "Team sync",
-                    "Audience: internal team sync; align context, progress, and actions quickly.",
-                ),
-                clarification_option(
-                    "Leadership update",
-                    "Audience: leadership; emphasize conclusions, risks, and decisions.",
-                ),
-                clarification_option(
-                    "External audience",
-                    "Audience: customers or external readers; use formal wording and clear context.",
-                ),
-            ],
-        ),
-        clarification_item(
-            "length",
-            "How long should the presentation be?",
-            vec![
-                clarification_option("Concise", "Length: concise version, around 5-8 slides."),
-                clarification_option("Standard", "Length: standard version, around 10-12 slides."),
-                clarification_option("Detailed", "Length: detailed version, 15 or more slides."),
-            ],
-        ),
-        clarification_item(
-            "focus",
-            "What should the presentation emphasize?",
-            vec![
-                clarification_option("Conclusion first", "Focus: conclusion first; lead with judgment and recommendations."),
-                clarification_option("Process", "Focus: process explanation; show evidence, steps, and reasoning."),
-                clarification_option("Training", "Focus: training material; make it easy to learn, revisit, and share."),
-            ],
-        ),
-    ]
-}
-
 fn generic_clarification_items(question: &str, cjk: bool) -> Vec<TaskPlanClarificationItem> {
     let options = if cjk {
         vec![
             clarification_option(
                 "沿用计划默认值",
-                "请基于当前计划和已有上下文，按最安全的默认假设继续。",
+                "请基于已批准计划和已有上下文，按最安全的执行假设处理这一项。",
             ),
-            clarification_option("我来补充", "我会补充这个澄清项后再继续执行。"),
+            clarification_option("我来补充", "我会补充这个澄清项的具体执行要求。"),
         ]
     } else {
         vec![
             clarification_option(
                 "Use plan defaults",
-                "Please continue using the current plan and the safest available assumptions.",
+                "Use the approved plan and the safest available execution assumptions for this item.",
             ),
             clarification_option(
                 "I'll specify",
-                "I will provide the missing clarification before execution continues.",
+                "I will provide the specific execution requirement for this item.",
             ),
         ]
     };
@@ -7857,6 +7678,17 @@ fn restored_code_run_state(
     run_id: &RunId,
     user_goal: &str,
 ) -> Option<crate::CodeRunState> {
+    let checkpoint_run_id = session.runtime_state.get("run_id")?.as_str()?;
+    if checkpoint_run_id != run_id.as_str() {
+        return None;
+    }
+    if !session
+        .active_run_id
+        .as_ref()
+        .is_some_and(|active_run_id| active_run_id.as_str() == checkpoint_run_id)
+    {
+        return None;
+    }
     let value = session.runtime_state.get("code_run")?;
     if value.is_null() {
         return None;
@@ -7884,6 +7716,27 @@ fn restored_code_run_state(
         None => "restored_checkpoint".to_owned(),
     });
     Some(state)
+}
+
+fn restored_code_task_goal_for_run<'a>(session: &'a Session, run_id: &RunId) -> Option<&'a str> {
+    let checkpoint_run_id = session.runtime_state.get("run_id")?.as_str()?;
+    if checkpoint_run_id != run_id.as_str() {
+        return None;
+    }
+    if !session
+        .active_run_id
+        .as_ref()
+        .is_some_and(|active_run_id| active_run_id.as_str() == checkpoint_run_id)
+    {
+        return None;
+    }
+    session
+        .runtime_state
+        .get("code_run")?
+        .get("user_goal")?
+        .as_str()
+        .map(str::trim)
+        .filter(|goal| !goal.is_empty())
 }
 
 fn code_step_restore_context_message(state: &crate::CodeRunState) -> Message {
@@ -8329,6 +8182,7 @@ fn build_context_messages(
     project_root: &str,
     session: &Session,
     options: &ContextAssemblerOptions,
+    current_context_run_id: Option<&RunId>,
 ) -> ContextBuildOutcome {
     let history_limit = history_window_size(options.trim_strategy);
     let session_summary = if session.messages.len() > history_limit {
@@ -8350,11 +8204,9 @@ fn build_context_messages(
         tool_calls: Vec::new(),
         engine_call_id: None,
     });
-    if let Some(plan) = session
-        .plan
-        .as_ref()
-        .filter(|plan| task_plan_is_current(plan))
-    {
+    if let Some(plan) = session.plan.as_ref().filter(|plan| {
+        current_context_run_id.is_some_and(|run_id| task_plan_is_current_for_run(plan, run_id))
+    }) {
         messages.push(Message {
             role: MessageRole::System,
             content: Some(task_plan_context(plan)),
@@ -8364,7 +8216,7 @@ fn build_context_messages(
             engine_call_id: None,
         });
     }
-    if let Some(context) = code_task_runtime_context(session) {
+    if let Some(context) = code_task_runtime_context(session, current_context_run_id) {
         messages.push(Message {
             role: MessageRole::System,
             content: Some(context),
@@ -8400,6 +8252,115 @@ fn build_context_messages(
         messages,
         compacted,
     }
+}
+
+fn turn_intent_context(session: &Session) -> Option<String> {
+    let mut lines = Vec::new();
+    if let Some(plan) = session.plan.as_ref() {
+        lines.push(format!(
+            "Latest task plan: status={:?}; goal={}; run_id={}",
+            plan.status,
+            truncate_chars(&plan.goal, 160),
+            plan.run_id
+                .as_ref()
+                .map(|run_id| run_id.as_str())
+                .unwrap_or("none"),
+        ));
+    }
+    if let Some(run_id) = session.active_run_id.as_ref() {
+        lines.push(format!("Session active_run_id: {}", run_id.as_str()));
+    }
+
+    let mut recent = session
+        .messages
+        .iter()
+        .rev()
+        .filter_map(|entry| match entry.message.role {
+            MessageRole::User | MessageRole::Assistant => entry
+                .message
+                .content
+                .as_deref()
+                .map(str::trim)
+                .filter(|content| !content.is_empty())
+                .map(|content| {
+                    format!("{:?}: {}", entry.message.role, truncate_chars(content, 180))
+                }),
+            MessageRole::Tool => None,
+            MessageRole::System => None,
+        })
+        .take(6)
+        .collect::<Vec<_>>();
+    recent.reverse();
+    if !recent.is_empty() {
+        lines.push(format!("Recent conversation:\n{}", recent.join("\n")));
+    }
+
+    (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+fn turn_intent_context_for_run(session: &Session, run_id: &RunId) -> Option<String> {
+    if session
+        .active_run_id
+        .as_ref()
+        .is_some_and(|active_run_id| active_run_id == run_id)
+    {
+        return None;
+    }
+    if session.plan.as_ref().is_some_and(|plan| {
+        plan.run_id
+            .as_ref()
+            .is_some_and(|plan_run_id| plan_run_id == run_id)
+            && task_plan_is_current(plan)
+    }) {
+        return None;
+    }
+    turn_intent_context(session)
+}
+
+fn continuation_task_goal_for_run(
+    session: &Session,
+    run_id: &RunId,
+    user_request: &str,
+) -> Option<String> {
+    if !is_bare_continue_request(user_request) {
+        return None;
+    }
+    if session
+        .active_run_id
+        .as_ref()
+        .is_some_and(|active_run_id| active_run_id == run_id)
+    {
+        return None;
+    }
+    let plan = session.plan.as_ref()?;
+    if plan
+        .run_id
+        .as_ref()
+        .is_some_and(|plan_run_id| plan_run_id == run_id)
+    {
+        return None;
+    }
+    if !matches!(
+        plan.status,
+        TaskPlanLifecycleStatus::Cancelled
+            | TaskPlanLifecycleStatus::Failed
+            | TaskPlanLifecycleStatus::Superseded
+    ) {
+        return None;
+    }
+    let goal = plan.goal.trim();
+    (!goal.is_empty()).then(|| goal.to_owned())
+}
+
+fn is_bare_continue_request(user_request: &str) -> bool {
+    let normalized = user_request
+        .trim()
+        .trim_matches(|ch: char| ch.is_whitespace() || matches!(ch, '.' | '。' | '!' | '！'))
+        .to_ascii_lowercase();
+    matches!(
+        normalized.as_str(),
+        "continue" | "resume" | "go on" | "keep going" | "carry on"
+    ) || matches!(user_request.trim(), "继续" | "接着" | "继续吧" | "接着来")
 }
 
 fn recent_context_history(session: &Session, max_messages: usize) -> Vec<Message> {
@@ -8571,12 +8532,50 @@ fn task_plan_is_current(plan: &opend_protocol::TaskPlan) -> bool {
     )
 }
 
+fn task_plan_is_current_for_run(plan: &opend_protocol::TaskPlan, run_id: &RunId) -> bool {
+    task_plan_is_current(plan)
+        && plan
+            .run_id
+            .as_ref()
+            .is_some_and(|plan_run_id| plan_run_id == run_id)
+}
+
+fn executable_plan_for_run<'a>(
+    session: &'a Session,
+    run_id: &RunId,
+) -> Option<&'a opend_protocol::TaskPlan> {
+    let plan = session.plan.as_ref()?;
+    if !matches!(
+        plan.status,
+        TaskPlanLifecycleStatus::Approved | TaskPlanLifecycleStatus::Running
+    ) {
+        return None;
+    }
+    plan.run_id
+        .as_ref()
+        .is_some_and(|plan_run_id| plan_run_id == run_id)
+        .then_some(plan)
+}
+
+fn plan_execution_exposed_tools(tools: &[EngineActionDefinition]) -> Vec<EngineActionDefinition> {
+    tools
+        .iter()
+        .filter(|tool| !is_dynamic_factory_tool_name(&tool.name))
+        .cloned()
+        .collect()
+}
+
 fn build_task_plan(
     user_request: &str,
     task: &crate::TaskCompilation,
     runtime_decision: &crate::RuntimeDecision,
     options: PlanBuildOptions,
 ) -> TaskPlan {
+    let steps = plan_steps_for_lifecycle(
+        task_plan_steps(user_request, task, runtime_decision),
+        options.status,
+        user_request,
+    );
     TaskPlan {
         id: opend_protocol::PlanId::new(),
         run_id: options.run_id,
@@ -8584,7 +8583,7 @@ fn build_task_plan(
         status: options.status,
         goal: user_request.trim().to_owned(),
         summary: Some(task_plan_summary(user_request, task, runtime_decision)),
-        steps: task_plan_steps(user_request, task, runtime_decision),
+        steps,
         approval_required: options.approval_required,
         parent_revision: if options.revision > 1 {
             Some(options.revision - 1)
@@ -8603,6 +8602,61 @@ fn build_task_plan(
         revision: options.revision,
         clarification: options.clarification,
         updated_at: Utc::now(),
+    }
+}
+
+fn plan_steps_for_lifecycle(
+    steps: Vec<TaskPlanStep>,
+    status: TaskPlanLifecycleStatus,
+    user_request: &str,
+) -> Vec<TaskPlanStep> {
+    if status != TaskPlanLifecycleStatus::AwaitingApproval {
+        return steps;
+    }
+    let had_steps = !steps.is_empty();
+    let mut executable_steps = steps
+        .into_iter()
+        .filter(|step| step.kind != TaskPlanStepKind::Clarify)
+        .collect::<Vec<_>>();
+    if executable_steps.is_empty() && had_steps {
+        executable_steps.push(non_blocking_assumption_step(user_request));
+    }
+    renumber_plan_steps(&mut executable_steps);
+    executable_steps
+}
+
+fn non_blocking_assumption_step(user_request: &str) -> TaskPlanStep {
+    let cjk = contains_cjk(user_request);
+    let mut step = TaskPlanStep::new(
+        1,
+        if cjk {
+            "梳理已知需求并记录执行假设"
+        } else {
+            "Resolve known requirements and execution assumptions"
+        },
+        TaskPlanStatus::Pending,
+    );
+    step.kind = TaskPlanStepKind::Inspect;
+    step.risk = TaskPlanStepRisk::Low;
+    step.expected_effects = vec![if cjk {
+        "已基于当前请求记录可执行假设".to_owned()
+    } else {
+        "execution assumptions are recorded from the current request".to_owned()
+    }];
+    step.done_when = vec![if cjk {
+        "可在不追加用户确认的情况下继续执行".to_owned()
+    } else {
+        "execution can continue without another user confirmation".to_owned()
+    }];
+    step.checkpoint_policy = TaskPlanCheckpointPolicy::NotNeeded;
+    step
+}
+
+fn renumber_plan_steps(steps: &mut [TaskPlanStep]) {
+    for (index, step) in steps.iter_mut().enumerate() {
+        let id = index as u64 + 1;
+        step.id = id;
+        step.step_id = format!("step-{id}");
     }
 }
 
@@ -9229,6 +9283,8 @@ fn task_plan_model_request(
             "Make the steps specific to the requested deliverable. ",
             "Return 5 to 8 steps for non-trivial work, with each step carrying a concrete target, expected effect, allowed tool groups, and observable completion condition. ",
             "Avoid generic steps such as collect context, prepare answer, or validate path unless they name the concrete target. ",
+            "Do not include user clarification, user confirmation, or preference-collection steps in an approval plan. ",
+            "If the request lacks critical information, ask clarification before planning; otherwise record safe assumptions in the summary and continue with executable inspect/plan/modify/verify steps. ",
             "Write every user-visible value in the user's own wording and language style; preserve mixed-language terms exactly when they matter. ",
             "For document tasks, include research/outline/drafting/review steps as appropriate. ",
             "For code tasks, include inspect/change/verify steps as appropriate.\n",
@@ -9830,7 +9886,14 @@ fn extract_json_object(text: &str) -> Option<String> {
     (start <= end).then(|| text[start..=end].to_owned())
 }
 
-fn code_task_runtime_context(session: &Session) -> Option<String> {
+fn code_task_runtime_context(
+    session: &Session,
+    current_context_run_id: Option<&RunId>,
+) -> Option<String> {
+    let checkpoint_run_id = session.runtime_state.get("run_id")?.as_str()?;
+    if !current_context_run_id.is_some_and(|run_id| run_id.as_str() == checkpoint_run_id) {
+        return None;
+    }
     let value = session.runtime_state.get("code_run")?;
     if value.is_null() {
         return None;
@@ -11775,6 +11838,7 @@ mod tests {
         };
         let input = IntentCompilerInput {
             user_request: "create a realistic training video",
+            conversation_context: None,
             baseline: &baseline,
             tools: &tools,
             dynamic_policy: &dynamic_policy,
@@ -11853,6 +11917,255 @@ mod tests {
             .map(|tool| tool.name.as_str())
             .collect::<Vec<_>>();
         assert_eq!(tool_names, vec!["read_file"]);
+    }
+
+    #[tokio::test]
+    async fn run_agent_does_not_continue_cancelled_plan_for_direct_chat_turn() {
+        let session_store = Arc::new(MockSessionStore::default());
+        seed_cancelled_document_history(&session_store);
+        let transport = Arc::new(CapturingTransport::default());
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let runtime = AgentRuntime::new(
+            Arc::new(RecordingModel {
+                runs: Mutex::new(vec![vec![ModelEvent::Done(completion(
+                    "Hello. What would you like to work on next?",
+                    "stop",
+                    Vec::new(),
+                ))]]),
+                requests: requests.clone(),
+            }),
+            session_store,
+            Arc::new(CodeWorkflowTools),
+            Arc::new(AllowPermissions),
+            transport.clone(),
+            RuntimeConfig {
+                run_mode: RunMode::Plan,
+                ..RuntimeConfig::default()
+            },
+        );
+
+        runtime
+            .run_agent(
+                RunAgentRequest {
+                    input: "hello".to_owned(),
+                    run_id: Some(RunId::from("new-run")),
+                    ..run_request()
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+
+        let agent_request = &requests[0];
+        assert!(agent_request.tools.is_empty());
+        assert!(agent_request.messages.iter().all(|message| {
+            !message
+                .content
+                .as_deref()
+                .is_some_and(|content| content.contains("Current task plan"))
+        }));
+        assert!(transport
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|event| { !matches!(event.payload, EventPayload::EngineCallStarted(_)) }));
+    }
+
+    #[tokio::test]
+    async fn run_agent_uses_model_intent_to_start_fresh_plan_for_continuation_turn() {
+        let session_store = Arc::new(MockSessionStore::default());
+        seed_cancelled_document_history(&session_store);
+        let transport = Arc::new(CapturingTransport::default());
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let runtime = AgentRuntime::new(
+            Arc::new(RecordingModel {
+                runs: Mutex::new(vec![
+                    vec![ModelEvent::Done(completion(
+                        r#"{"primary_goal":"modify","requested_artifact":"editable Word document","capability_gap":false,"needs_web_research":false,"needs_skill_draft":false,"needs_tool_draft":false,"allow_dynamic_tool_requested":false,"confidence":0.89,"evidence":["current request explicitly asks to continue the prior document task"],"next_action":"modify_workspace"}"#,
+                        "stop",
+                        Vec::new(),
+                    ))],
+                    vec![ModelEvent::Done(completion(
+                        r#"{"goal":"Continue the editable Word document task as a new run","summary":"Create a fresh plan from the explicit continuation request and prior context.","steps":["Confirm the latest document scope","Draft the editable Word document content","Review the generated document"]}"#,
+                        "stop",
+                        Vec::new(),
+                    ))],
+                ]),
+                requests: requests.clone(),
+            }),
+            session_store.clone(),
+            Arc::new(CodeWorkflowTools),
+            Arc::new(AllowPermissions),
+            transport,
+            RuntimeConfig {
+                run_mode: RunMode::Plan,
+                ..RuntimeConfig::default()
+            },
+        );
+
+        let outcome = runtime
+            .run_agent(
+                RunAgentRequest {
+                    input: "continue the prior document task".to_owned(),
+                    run_id: Some(RunId::from("new-run")),
+                    ..run_request()
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            outcome.finish_reason.as_deref(),
+            Some("plan_awaiting_approval")
+        );
+        let persisted = session_store
+            .load_session(SessionId::from("session-1"))
+            .await
+            .unwrap();
+        let plan = persisted.plan.expect("fresh continuation plan");
+        assert_eq!(plan.run_id.as_ref().map(|id| id.as_str()), Some("new-run"));
+        assert_eq!(plan.status, TaskPlanLifecycleStatus::AwaitingApproval);
+        assert_eq!(plan.revision, 1);
+        assert_eq!(plan.parent_revision, None);
+        assert!(!plan.approved_by_user);
+        assert!(plan.goal.contains("new run"));
+
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        let intent_prompt = requests[0]
+            .messages
+            .first()
+            .and_then(|message| message.content.as_deref())
+            .unwrap();
+        assert!(intent_prompt.contains("Latest task plan: status=Cancelled"));
+        let plan_prompt = requests[1]
+            .messages
+            .first()
+            .and_then(|message| message.content.as_deref())
+            .unwrap();
+        assert!(plan_prompt.contains("Latest user message: continue the prior document task"));
+    }
+
+    #[tokio::test]
+    async fn bare_continue_after_cancelled_plan_creates_fresh_plan_from_prior_goal() {
+        let session_store = Arc::new(MockSessionStore::default());
+        seed_cancelled_document_history(&session_store);
+        let transport = Arc::new(CapturingTransport::default());
+        let runtime = AgentRuntime::new(
+            Arc::new(TimeoutModel),
+            session_store.clone(),
+            Arc::new(CodeWorkflowTools),
+            Arc::new(AllowPermissions),
+            transport,
+            RuntimeConfig {
+                run_mode: RunMode::Plan,
+                ..RuntimeConfig::default()
+            },
+        );
+
+        let outcome = runtime
+            .run_agent(
+                RunAgentRequest {
+                    input: "继续".to_owned(),
+                    run_id: Some(RunId::from("new-run")),
+                    ..run_request()
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            outcome.finish_reason.as_deref(),
+            Some("plan_awaiting_approval")
+        );
+        assert!(outcome.message.is_none());
+        let persisted = session_store
+            .load_session(SessionId::from("session-1"))
+            .await
+            .unwrap();
+        let plan = persisted.plan.expect("fresh continuation plan");
+        assert_eq!(plan.run_id.as_ref().map(|id| id.as_str()), Some("new-run"));
+        assert_eq!(plan.status, TaskPlanLifecycleStatus::AwaitingApproval);
+        assert!(plan
+            .goal
+            .contains("Create an editable Word document about network security"));
+        assert!(plan
+            .steps
+            .iter()
+            .all(|step| step.kind != TaskPlanStepKind::Clarify));
+    }
+
+    #[tokio::test]
+    async fn bare_continue_after_cancelled_plan_routes_intent_from_prior_goal() {
+        let session_store = Arc::new(MockSessionStore::default());
+        seed_cancelled_document_history(&session_store);
+        let transport = Arc::new(CapturingTransport::default());
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let runtime = AgentRuntime::new(
+            Arc::new(RecordingModel {
+                runs: Mutex::new(vec![vec![ModelEvent::Done(completion(
+                    r#"{"goal":"Create an editable Word document about network security","summary":"Continue the stopped document work as a fresh approval plan.","steps":["Review source material for the network security document","Outline the network security guide","Draft the editable Word document","Review formatting and completeness"]}"#,
+                    "stop",
+                    Vec::new(),
+                ))]]),
+                requests: requests.clone(),
+            }),
+            session_store.clone(),
+            Arc::new(CodeWorkflowTools),
+            Arc::new(AllowPermissions),
+            transport,
+            RuntimeConfig {
+                run_mode: RunMode::Plan,
+                ..RuntimeConfig::default()
+            },
+        );
+
+        let outcome = runtime
+            .run_agent(
+                RunAgentRequest {
+                    input: "继续".to_owned(),
+                    run_id: Some(RunId::from("new-run")),
+                    ..run_request()
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            outcome.finish_reason.as_deref(),
+            Some("plan_awaiting_approval")
+        );
+        let persisted = session_store
+            .load_session(SessionId::from("session-1"))
+            .await
+            .unwrap();
+        let plan = persisted.plan.expect("fresh continuation plan");
+        assert_eq!(plan.run_id.as_ref().map(|id| id.as_str()), Some("new-run"));
+        assert_eq!(plan.status, TaskPlanLifecycleStatus::AwaitingApproval);
+        assert!(plan
+            .steps
+            .iter()
+            .all(|step| step.kind != TaskPlanStepKind::Clarify));
+
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 1);
+        let prompt = requests[0]
+            .messages
+            .first()
+            .and_then(|message| message.content.as_deref())
+            .unwrap();
+        assert!(prompt.contains("OpenD's planning assistant"));
+        assert!(prompt.contains(
+            "Latest user message: Create an editable Word document about network security"
+        ));
+        assert!(!prompt.contains("Intent Compiler"));
     }
 
     #[tokio::test]
@@ -12958,7 +13271,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn restored_code_step_state_blocks_out_of_stage_tool_before_execution() {
+    async fn restored_code_step_state_does_not_cross_run_boundary() {
         let session_store = Arc::new(MockSessionStore::default());
         let transport = Arc::new(CapturingTransport::default());
         let write_calls = Arc::new(Mutex::new(0usize));
@@ -12970,6 +13283,7 @@ mod tests {
             change_id: "change-1".to_owned(),
         });
         let mut restored = session("session-1", ".", "gpt-test");
+        restored.active_run_id = Some(RunId::from("old-run"));
         restored.runtime_state = json!({
             "run_id": "old-run",
             "code_run": code_state,
@@ -13017,14 +13331,7 @@ mod tests {
 
         assert_eq!(*write_calls.lock().unwrap(), 0);
         let events = transport.events.lock().unwrap();
-        assert!(events.iter().any(|event| {
-            matches!(
-                &event.payload,
-                EventPayload::EngineCallFinished(payload)
-                    if payload.result.data["error_kind"] == json!("stage_contract_violation")
-            )
-        }));
-        assert!(events.iter().any(|event| {
+        assert!(!events.iter().any(|event| {
             matches!(
                 &event.payload,
                 EventPayload::RunActivity(payload)
@@ -13035,18 +13342,6 @@ mod tests {
                                 .iter()
                                 .any(|reason| reason == "checkpoint_restored")
                         })
-            )
-        }));
-        assert!(events.iter().any(|event| {
-            matches!(
-                &event.payload,
-                EventPayload::RunActivity(payload)
-                    if payload.title == "Code StepRunner"
-                        && payload
-                            .diagnostics
-                            .as_ref()
-                            .is_some_and(|diagnostics| diagnostics.stage.as_deref() == Some("blocked")
-                                && diagnostics.blocker_count == Some(1))
             )
         }));
     }
@@ -13448,11 +13743,18 @@ mod tests {
         let transport = Arc::new(CapturingTransport::default());
         let runtime = AgentRuntime::new(
             Arc::new(RecordingModel {
-                runs: Mutex::new(vec![vec![ModelEvent::Done(completion(
-                    r#"{"goal":"Change the new request to an editable PPT deck","summary":"Create a fresh plan for the latest request only.","steps":["Confirm the PPT scope","Design the PPT outline","Draft editable PPT content","Review coverage and formatting"]}"#,
-                    "stop",
-                    Vec::new(),
-                ))]]),
+                runs: Mutex::new(vec![
+                    vec![ModelEvent::Done(completion(
+                        r#"{"primary_goal":"modify","requested_artifact":"editable PPT deck","capability_gap":false,"needs_web_research":false,"needs_skill_draft":false,"needs_tool_draft":false,"allow_dynamic_tool_requested":false,"confidence":0.88,"evidence":["current request asks to change the pending artifact to PPT"],"next_action":"modify_workspace"}"#,
+                        "stop",
+                        Vec::new(),
+                    ))],
+                    vec![ModelEvent::Done(completion(
+                        r#"{"goal":"Change the new request to an editable PPT deck","summary":"Create a fresh plan for the latest request only.","steps":["Confirm the PPT scope","Design the PPT outline","Draft editable PPT content","Review coverage and formatting"]}"#,
+                        "stop",
+                        Vec::new(),
+                    ))],
+                ]),
                 requests: requests.clone(),
             }),
             session_store.clone(),
@@ -13496,7 +13798,13 @@ mod tests {
             .collect::<Vec<_>>();
         assert!(titles.iter().any(|title| title.contains("PPT")));
         let requests = requests.lock().unwrap();
-        let prompt = requests[0]
+        let intent_prompt = requests[0]
+            .messages
+            .first()
+            .and_then(|message| message.content.as_deref())
+            .unwrap();
+        assert!(intent_prompt.contains("Prior conversation context"));
+        let prompt = requests[1]
             .messages
             .first()
             .and_then(|message| message.content.as_deref())
@@ -13597,6 +13905,10 @@ mod tests {
             .steps
             .iter()
             .any(|step| step.title.contains("Word 正文内容")));
+        assert!(plan
+            .steps
+            .iter()
+            .all(|step| step.kind != TaskPlanStepKind::Clarify));
         assert!(!plan
             .steps
             .iter()
@@ -13750,7 +14062,6 @@ mod tests {
                 .map(|step| step.title.as_str())
             .collect::<Vec<_>>(),
             vec![
-                "Confirm the Word document audience, scope, and purpose",
                 "Review source material, section boundaries, and writing criteria for Create an editable security guide document",
                 "Outline the sections, key points, and acceptance checklist for Create an editable security guide document",
                 "Draft the editable Word document content",
@@ -13758,6 +14069,10 @@ mod tests {
                 "Review formatting, completeness, and delivery document",
             ]
         );
+        assert!(plan
+            .steps
+            .iter()
+            .all(|step| step.kind != TaskPlanStepKind::Clarify));
         assert!(plan.steps.iter().all(|step| {
             !step.title.contains("output path")
                 && !step.title.contains("editable format")
@@ -13765,7 +14080,7 @@ mod tests {
                     !done_when.contains("output path") && !done_when.contains("editable format")
                 })
         }));
-        assert_eq!(plan.steps.len(), 6);
+        assert_eq!(plan.steps.len(), 5);
         assert!(plan.steps.iter().any(|step| {
             step.kind == TaskPlanStepKind::Modify
                 && step.risk == TaskPlanStepRisk::High
@@ -13982,27 +14297,31 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn approved_plan_clarify_step_blocks_with_structured_clarification() {
+    async fn approved_plan_execution_skips_legacy_clarify_steps() {
         let session_store = Arc::new(MockSessionStore::default());
         let transport = Arc::new(CapturingTransport::default());
         {
             let mut guard = session_store.session.lock().unwrap();
             let mut session = session("session-1", ".", "gpt-test");
-            let mut step = TaskPlanStep::new(
+            let mut clarify = TaskPlanStep::new(
                 1,
-                "Confirm document content preferences".to_owned(),
+                "Confirm README inspection scope".to_owned(),
                 TaskPlanStatus::Pending,
             );
-            step.kind = TaskPlanStepKind::Clarify;
-            step.target_refs = vec!["Word document".to_owned()];
+            clarify.kind = TaskPlanStepKind::Clarify;
+            clarify.target_refs = vec!["README.md".to_owned()];
+            let mut inspect =
+                TaskPlanStep::new(2, "Inspect README.md".to_owned(), TaskPlanStatus::Pending);
+            inspect.kind = TaskPlanStepKind::Inspect;
+            inspect.target_refs = vec!["README.md".to_owned()];
             session.plan = Some(TaskPlan {
                 id: opend_protocol::PlanId::from("plan-1"),
                 run_id: Some(RunId::from("run-1")),
                 mode: RunMode::Plan,
                 status: TaskPlanLifecycleStatus::Approved,
-                goal: "Create an editable Word guide about security".to_owned(),
+                goal: "inspect README".to_owned(),
                 summary: None,
-                steps: vec![step],
+                steps: vec![clarify, inspect],
                 approval_required: false,
                 parent_revision: None,
                 revision_reason: None,
@@ -14018,11 +14337,23 @@ mod tests {
             *guard = Some(session);
         }
         let runtime = runtime_with_model(
-            vec![vec![ModelEvent::Done(completion(
-                r#"{"kind":"clarification","submit_mode":"all_required","question":"Confirm document preferences","items":[{"id":"audience","question":"Who is the document for?","options":[{"label":"Technical team","response_text":"Audience: technical team."},{"label":"Leadership","response_text":"Audience: leadership."}],"allow_free_text":true,"required":true},{"id":"scope","question":"What depth should it cover?","options":[{"label":"Overview","response_text":"Scope: overview."},{"label":"Deep dive","response_text":"Scope: deep dive."}],"allow_free_text":true,"required":true}],"allow_free_text":true}"#,
-                "stop",
-                Vec::new(),
-            ))]],
+            vec![
+                vec![ModelEvent::Done(completion(
+                    "",
+                    "tool_calls",
+                    vec![ToolCallInfo {
+                        id: ToolCallId::from("call-1"),
+                        call_id: None,
+                        name: "read_file".to_owned(),
+                        arguments: r#"{"path":"README.md"}"#.to_owned(),
+                    }],
+                ))],
+                vec![ModelEvent::Done(completion(
+                    "Inspected the README.",
+                    "stop",
+                    Vec::new(),
+                ))],
+            ],
             session_store.clone(),
             transport.clone(),
             RuntimeConfig {
@@ -14034,7 +14365,7 @@ mod tests {
         let outcome = runtime
             .resume_approved_plan(
                 RunAgentRequest {
-                    input: "Create an editable Word guide about security".to_owned(),
+                    input: "inspect README".to_owned(),
                     run_id: Some(RunId::from("run-1")),
                     ..run_request()
                 },
@@ -14043,34 +14374,27 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(
-            outcome.finish_reason.as_deref(),
-            Some("clarification_required")
-        );
-        assert!(outcome.message.is_none());
+        assert_eq!(outcome.finish_reason.as_deref(), Some("stop"));
         let persisted = session_store
             .load_session(SessionId::from("session-1"))
             .await
             .unwrap();
-        assert!(persisted.messages.is_empty());
-        let plan = persisted.plan.expect("blocked plan");
-        assert_eq!(plan.status, TaskPlanLifecycleStatus::Blocked);
-        assert_eq!(plan.steps[0].status, TaskPlanStatus::Blocked);
-        let clarification = plan.clarification.expect("clarification");
-        assert_eq!(clarification.question, "Confirm document preferences");
-        assert_eq!(clarification.items.len(), 2);
-        assert!(clarification
-            .items
+        let plan = persisted.plan.expect("completed plan");
+        assert!(plan
+            .steps
             .iter()
-            .all(|item| item.options.len() >= 2 && item.allow_free_text));
-        assert!(clarification.options.is_empty());
+            .all(|step| step.kind != TaskPlanStepKind::Clarify));
 
         let events = transport.events.lock().unwrap();
         let event_types = non_activity_event_types(&events);
-        assert!(event_types.contains(&RuntimeEventType::PlanClarificationRequested));
-        assert!(!event_types.contains(&RuntimeEventType::TextDelta));
-        assert!(!event_types.contains(&RuntimeEventType::AssistantMessageCompleted));
-        assert!(!event_types.contains(&RuntimeEventType::Done));
+        assert!(!event_types.contains(&RuntimeEventType::PlanClarificationRequested));
+        assert!(event_types.contains(&RuntimeEventType::Done));
+        assert!(events.iter().any(|event| {
+            matches!(
+                &event.payload,
+                EventPayload::PlanStepStarted(payload) if payload.step_id == "step-2"
+            )
+        }));
     }
 
     #[test]
@@ -14093,7 +14417,11 @@ mod tests {
 
         let clarification = clarification_for_plan_step(&context, None);
 
-        assert_eq!(clarification.items.len(), 3);
+        assert_eq!(
+            clarification.question,
+            "Confirm document content preferences"
+        );
+        assert_eq!(clarification.items.len(), 1);
         assert!(clarification.items.iter().all(|item| {
             item.allow_free_text
                 && item.options.len() >= 2
@@ -14210,8 +14538,11 @@ mod tests {
             .unwrap();
         let plan = persisted.plan.expect("plan");
         assert_eq!(plan.status, TaskPlanLifecycleStatus::Done);
+        assert!(plan
+            .steps
+            .iter()
+            .all(|step| step.kind != TaskPlanStepKind::Clarify));
         assert_eq!(plan.steps[0].status, TaskPlanStatus::Done);
-        assert_eq!(plan.steps[1].status, TaskPlanStatus::Done);
     }
 
     #[tokio::test]
@@ -14521,17 +14852,19 @@ mod tests {
             .await
             .unwrap();
 
-        let requests = requests.lock().unwrap();
-        assert_eq!(requests.len(), 2);
-        assert_eq!(requests[0].tool_choice, ToolChoice::Required);
-        assert_eq!(requests[1].tool_choice, ToolChoice::Auto);
-        assert!(requests[0].messages.iter().any(|message| {
-            message.role == MessageRole::System
-                && message
-                    .content
-                    .as_deref()
-                    .is_some_and(|content| content.contains("Current step: step-1"))
-        }));
+        {
+            let requests = requests.lock().unwrap();
+            assert_eq!(requests.len(), 2);
+            assert_eq!(requests[0].tool_choice, ToolChoice::Required);
+            assert_eq!(requests[1].tool_choice, ToolChoice::Auto);
+            assert!(requests[0].messages.iter().any(|message| {
+                message.role == MessageRole::System
+                    && message
+                        .content
+                        .as_deref()
+                        .is_some_and(|content| content.contains("Current step: step-1"))
+            }));
+        }
 
         let persisted = session_store
             .load_session(SessionId::from("session-1"))
@@ -16189,6 +16522,34 @@ mod tests {
     #[tokio::test]
     async fn run_agent_emits_file_change_artifacts_from_engine_results() {
         let session_store = Arc::new(MockSessionStore::default());
+        {
+            let mut guard = session_store.session.lock().unwrap();
+            let mut session = session("session-1", ".", "gpt-test");
+            let mut modify = TaskPlanStep::new(1, "Apply file change", TaskPlanStatus::Pending);
+            modify.kind = TaskPlanStepKind::Modify;
+            modify.allowed_tool_groups = vec!["file_write".to_owned()];
+            session.plan = Some(TaskPlan {
+                id: opend_protocol::PlanId::from("plan-1"),
+                run_id: Some(RunId::from("approved-run")),
+                mode: RunMode::Auto,
+                status: TaskPlanLifecycleStatus::Approved,
+                goal: "write src/main.rs".to_owned(),
+                summary: None,
+                steps: vec![modify],
+                approval_required: false,
+                parent_revision: None,
+                revision_reason: None,
+                requires_reapproval: false,
+                replans: Vec::new(),
+                approved_at: Some(Utc::now()),
+                approved_by_user: true,
+                approvals: Vec::new(),
+                revision: 1,
+                clarification: None,
+                updated_at: Utc::now(),
+            });
+            *guard = Some(session);
+        }
         let transport = Arc::new(CapturingTransport::default());
         let runtime = runtime_with_tools(
             vec![
@@ -16202,7 +16563,11 @@ mod tests {
                         arguments: r#"{"path":"src/main.rs","content":"fn main() {}"}"#.to_owned(),
                     }],
                 ))],
-                vec![ModelEvent::Done(completion("done?", "stop", Vec::new()))],
+                vec![ModelEvent::Done(completion(
+                    "Updated src/main.rs.",
+                    "stop",
+                    Vec::new(),
+                ))],
             ],
             session_store,
             transport.clone(),
@@ -16466,6 +16831,7 @@ mod tests {
             &dir.path().display().to_string(),
             &session,
             &ContextAssemblerOptions::default(),
+            None,
         );
         let messages = outcome.messages;
 
@@ -16508,6 +16874,7 @@ mod tests {
             &dir.path().display().to_string(),
             &session,
             &ContextAssemblerOptions::default(),
+            None,
         );
         let messages = outcome.messages;
 
@@ -16546,6 +16913,7 @@ mod tests {
             &dir.path().display().to_string(),
             &session,
             &ContextAssemblerOptions::default(),
+            None,
         );
         let messages = outcome.messages;
 
@@ -16620,6 +16988,7 @@ mod tests {
             &dir.path().display().to_string(),
             &session,
             &ContextAssemblerOptions::default(),
+            None,
         );
         let messages = outcome.messages;
 
@@ -16709,6 +17078,7 @@ mod tests {
             &dir.path().display().to_string(),
             &session,
             &ContextAssemblerOptions::default(),
+            None,
         );
         let messages = outcome.messages;
 
@@ -16754,6 +17124,7 @@ mod tests {
             &dir.path().display().to_string(),
             &session,
             &ContextAssemblerOptions::default(),
+            None,
         );
         let messages = outcome.messages;
 
@@ -16827,6 +17198,7 @@ mod tests {
             &dir.path().display().to_string(),
             &session,
             &ContextAssemblerOptions::default(),
+            None,
         );
         let messages = outcome.messages;
 
@@ -16868,6 +17240,7 @@ mod tests {
             &dir.path().display().to_string(),
             &session,
             &ContextAssemblerOptions::default(),
+            None,
         );
         let messages = outcome.messages;
 
@@ -16892,12 +17265,13 @@ mod tests {
     }
 
     #[test]
-    fn context_messages_include_task_plan() {
+    fn context_messages_include_task_plan_for_matching_run_context() {
         let dir = tempfile::tempdir().unwrap();
         let mut session = session("session-1", dir.path().display().to_string(), "gpt-test");
+        let run_id = RunId::from("run-plan");
         session.plan = Some(opend_protocol::TaskPlan {
             id: opend_protocol::PlanId::new(),
-            run_id: None,
+            run_id: Some(run_id.clone()),
             mode: RunMode::Plan,
             status: TaskPlanLifecycleStatus::Draft,
             goal: "Fix model config".to_owned(),
@@ -16924,6 +17298,7 @@ mod tests {
             &dir.path().display().to_string(),
             &session,
             &ContextAssemblerOptions::default(),
+            Some(&run_id),
         );
         let messages = outcome.messages;
 
@@ -16932,6 +17307,50 @@ mod tests {
             .as_deref()
             .unwrap()
             .contains("Current task plan"));
+    }
+
+    #[test]
+    fn context_messages_skip_task_plan_without_matching_run_context() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = session("session-1", dir.path().display().to_string(), "gpt-test");
+        session.plan = Some(opend_protocol::TaskPlan {
+            id: opend_protocol::PlanId::new(),
+            run_id: Some(RunId::from("old-run")),
+            mode: RunMode::Plan,
+            status: TaskPlanLifecycleStatus::Running,
+            goal: "Fix model config".to_owned(),
+            summary: None,
+            steps: vec![opend_protocol::TaskPlanStep::new(
+                1,
+                "Run model doctor".to_owned(),
+                opend_protocol::TaskPlanStatus::Running,
+            )],
+            approval_required: false,
+            parent_revision: None,
+            revision_reason: None,
+            requires_reapproval: false,
+            replans: Vec::new(),
+            approved_at: None,
+            approved_by_user: false,
+            approvals: Vec::new(),
+            revision: 1,
+            clarification: None,
+            updated_at: Utc::now(),
+        });
+
+        let outcome = build_context_messages(
+            &dir.path().display().to_string(),
+            &session,
+            &ContextAssemblerOptions::default(),
+            None,
+        );
+
+        assert!(outcome.messages.iter().all(|message| {
+            !message
+                .content
+                .as_deref()
+                .is_some_and(|content| content.contains("Current task plan"))
+        }));
     }
 
     #[test]
@@ -16967,6 +17386,7 @@ mod tests {
             &dir.path().display().to_string(),
             &session,
             &ContextAssemblerOptions::default(),
+            None,
         );
 
         assert!(outcome.messages.iter().all(|message| {
@@ -16981,6 +17401,7 @@ mod tests {
     fn context_messages_include_code_task_runtime_state() {
         let dir = tempfile::tempdir().unwrap();
         let mut session = session("session-1", dir.path().display().to_string(), "gpt-test");
+        let run_id = RunId::from("run-1");
         let mut state = crate::CodeRunState::new("run-1", "fix src/main.rs");
         state.current_stage = crate::CodeRunStage::Verify;
         state.file_changes.push(crate::CodeFileChangeRecord {
@@ -17006,6 +17427,7 @@ mod tests {
             &dir.path().display().to_string(),
             &session,
             &ContextAssemblerOptions::default(),
+            Some(&run_id),
         );
 
         let runtime_context = outcome
@@ -17023,6 +17445,31 @@ mod tests {
         assert!(content.contains("Recent changed files: src/main.rs"));
         assert!(content.contains("cargo test -p opend-core"));
         assert!(content.contains("Latest blocker: compile_error"));
+    }
+
+    #[test]
+    fn context_messages_skip_code_task_runtime_state_without_run_context() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = session("session-1", dir.path().display().to_string(), "gpt-test");
+        let state = crate::CodeRunState::new("run-1", "fix src/main.rs");
+        session.runtime_state = json!({
+            "run_id": "run-1",
+            "code_run": state,
+        });
+
+        let outcome = build_context_messages(
+            &dir.path().display().to_string(),
+            &session,
+            &ContextAssemblerOptions::default(),
+            None,
+        );
+
+        assert!(outcome.messages.iter().all(|message| {
+            !message
+                .content
+                .as_deref()
+                .is_some_and(|content| content.contains("Current code-task runtime state"))
+        }));
     }
 
     #[tokio::test]
@@ -17564,6 +18011,68 @@ mod tests {
         });
         current.active_run_id = Some(run_id);
         *guard = Some(current);
+    }
+
+    fn seed_cancelled_document_history(session_store: &Arc<MockSessionStore>) {
+        let now = Utc::now();
+        let old_run_id = RunId::from("old-run");
+        let old_call_id = ToolCallId::from("old-call");
+        let mut session = session("session-1", ".", "gpt-test");
+        session.messages.push(session_message(Message {
+            role: MessageRole::User,
+            content: Some("Create an editable Word document about network security".to_owned()),
+            reasoning_content: None,
+            attachments: Vec::new(),
+            tool_calls: Vec::new(),
+            engine_call_id: None,
+        }));
+        session.messages.push(session_message(Message {
+            role: MessageRole::Assistant,
+            content: Some("I will create the requested document.".to_owned()),
+            reasoning_content: None,
+            attachments: Vec::new(),
+            tool_calls: vec![ToolCallInfo {
+                id: old_call_id.clone(),
+                call_id: None,
+                name: "run_command".to_owned(),
+                arguments: r#"{"command":"python -c \"import docx\""}"#.to_owned(),
+            }],
+            engine_call_id: None,
+        }));
+        session.messages.push(session_message(Message {
+            role: MessageRole::Tool,
+            content: Some("python-docx generated the draft document".to_owned()),
+            reasoning_content: None,
+            attachments: Vec::new(),
+            tool_calls: Vec::new(),
+            engine_call_id: Some(old_call_id),
+        }));
+        session.plan = Some(TaskPlan {
+            id: opend_protocol::PlanId::new(),
+            run_id: Some(old_run_id),
+            mode: RunMode::Plan,
+            status: TaskPlanLifecycleStatus::Cancelled,
+            goal: "Create an editable Word document about network security".to_owned(),
+            summary: Some("Stopped by the user before completion.".to_owned()),
+            steps: vec![TaskPlanStep::new(
+                1,
+                "Draft the editable Word document".to_owned(),
+                TaskPlanStatus::Cancelled,
+            )],
+            approval_required: false,
+            parent_revision: None,
+            revision_reason: None,
+            requires_reapproval: false,
+            replans: Vec::new(),
+            approved_at: None,
+            approved_by_user: false,
+            approvals: Vec::new(),
+            revision: 1,
+            clarification: None,
+            updated_at: now,
+        });
+        session.active_run_id = None;
+        *session_store.session.lock().unwrap() = Some(session);
     }
 
     fn run_request() -> RunAgentRequest {

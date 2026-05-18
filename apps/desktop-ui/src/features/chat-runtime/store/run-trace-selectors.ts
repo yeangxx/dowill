@@ -42,7 +42,7 @@ export function selectRunTraceView(
 ): RunTraceView {
   const groups = groupedRunEvents(state.orderedEvents);
   const group = input.activeRunId
-    ? groups.find((item) => item.runId === input.activeRunId) ?? groups.at(-1)
+    ? groups.find((item) => item.runId === input.activeRunId)
     : groups.at(-1);
   if (group) {
     return buildRunTraceView(group.events, {
@@ -912,13 +912,10 @@ function permissionTarget(event: RuntimeEvent): string {
 
 function latestRunEvents(events: RuntimeEvent[], activeRunId?: string): RuntimeEvent[] {
   if (activeRunId) {
-    const scoped = events.filter((event) => {
+    return events.filter((event) => {
       const runId = eventRunId(event);
       return runId === "__pending__" || runId === activeRunId;
     });
-    if (scoped.length > 0) {
-      return scoped;
-    }
   }
   let start = 0;
   for (let index = events.length - 1; index >= 0; index -= 1) {

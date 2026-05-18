@@ -96,6 +96,7 @@ impl RunController {
         run_id: &RunId,
         mut plan: TaskPlan,
     ) -> (TaskPlan, Vec<EventPayload>) {
+        plan.steps.retain(is_material_execution_step);
         plan.status = TaskPlanLifecycleStatus::Running;
         plan.approval_required = false;
         plan.clarification = None;
@@ -155,11 +156,14 @@ impl RunController {
         let step = plan
             .steps
             .iter()
-            .find(|step| matches!(step.status, TaskPlanStatus::Running))
+            .find(|step| {
+                matches!(step.status, TaskPlanStatus::Running) && is_material_execution_step(step)
+            })
             .or_else(|| {
-                plan.steps
-                    .iter()
-                    .find(|step| matches!(step.status, TaskPlanStatus::Pending))
+                plan.steps.iter().find(|step| {
+                    matches!(step.status, TaskPlanStatus::Pending)
+                        && is_material_execution_step(step)
+                })
             })?;
         Some(PlanExecutionCursor {
             plan_id: plan.id.clone(),
@@ -539,9 +543,13 @@ fn active_or_pending_plan_for_run<'a>(
 }
 
 fn first_pending_step(plan: &TaskPlan) -> Option<&TaskPlanStep> {
-    plan.steps
-        .iter()
-        .find(|step| matches!(step.status, TaskPlanStatus::Pending))
+    plan.steps.iter().find(|step| {
+        matches!(step.status, TaskPlanStatus::Pending) && is_material_execution_step(step)
+    })
+}
+
+fn is_material_execution_step(step: &TaskPlanStep) -> bool {
+    step.kind != TaskPlanStepKind::Clarify
 }
 
 fn command_succeeded(command: &opend_protocol::CommandOutput) -> bool {
@@ -593,7 +601,7 @@ fn unresolved_step_reason(plan: &TaskPlan, evidence: &PlanVerificationEvidence) 
         matches!(
             step.status,
             TaskPlanStatus::Pending | TaskPlanStatus::Running
-        )
+        ) && is_material_execution_step(step)
     }) {
         match step.kind {
             TaskPlanStepKind::Report if final_response_present => continue,
@@ -675,7 +683,14 @@ fn infer_step_kind(
     runtime_decision: &crate::RuntimeDecision,
 ) -> TaskPlanStepKind {
     let title = title.to_ascii_lowercase();
-    if title.contains("clarif") || title.contains("confirm") {
+    if title.contains("clarif")
+        || title.contains("ask user")
+        || title.contains("user confirmation")
+        || title.contains("confirm with user")
+        || title.contains("向用户确认")
+        || title.contains("用户确认")
+        || title.contains("补充确认")
+    {
         return TaskPlanStepKind::Clarify;
     }
     if title.contains("inspect")
@@ -683,6 +698,8 @@ fn infer_step_kind(
         || title.contains("research")
         || title.contains("collect")
         || title.contains("read")
+        || title.contains("confirm")
+        || title.contains("确认")
     {
         return TaskPlanStepKind::Inspect;
     }

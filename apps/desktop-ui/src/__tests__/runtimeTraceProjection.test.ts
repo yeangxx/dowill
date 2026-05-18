@@ -139,6 +139,37 @@ describe("runtime trace projection", () => {
     expect(selectRunTraceView(projection).runId).toBe("run-new");
   });
 
+  it("does not fall back to a stale trace for a pending active run", () => {
+    const events: RuntimeEvent[] = [
+      {
+        ...event(1, "run_started", { input: "previous document task" }),
+        id: "run-old-start",
+        run_id: "run-old",
+        timestamp: "2026-05-01T00:00:00Z",
+      },
+      {
+        ...event(2, "task_run_cancelled", {
+          run_id: "run-old",
+          status: "cancelled",
+          message: "user stopped generation",
+        }),
+        id: "run-old-cancelled",
+        run_id: "run-old",
+        timestamp: "2026-05-01T00:00:03Z",
+      },
+    ];
+
+    const view = selectRunTraceView(buildRuntimeProjection(events), {
+      activeRunId: "run-new",
+      runActive: true,
+    });
+
+    expect(view.runId).toBe("run-new");
+    expect(view.active).toBe(true);
+    expect(view.finalStep).toBeUndefined();
+    expect(view.debugEvents).toEqual([]);
+  });
+
   it("projects plain text completion without treating text_delta as a step", () => {
     const view = trace([
       event(1, "run_started", { input: "hello" }),

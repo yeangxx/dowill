@@ -137,6 +137,7 @@ export type WorkbenchAction =
       sessionId?: string;
       preserveStreamingText?: boolean;
       commitStreamingText?: boolean;
+      clearRunIdentity?: boolean;
     }
   | { type: "local_run_submitted"; sessionId: string; message: string };
 
@@ -798,6 +799,9 @@ export function workbenchReducer(
         pendingAssistantDraft: "",
         runActive: false,
         submittedMessage: undefined,
+        pendingPermission: action.clearRunIdentity ? undefined : workspace.pendingPermission,
+        activeRunId: action.clearRunIdentity ? undefined : workspace.activeRunId,
+        liveRuns: action.clearRunIdentity ? {} : workspace.liveRuns,
         plan: workspace.plan,
       });
     }

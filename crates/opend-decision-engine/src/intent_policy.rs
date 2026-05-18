@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, PartialEq)]
 pub struct IntentCompilerInput<'a> {
     pub user_request: &'a str,
+    pub conversation_context: Option<&'a str>,
     pub baseline: &'a TaskCompilation,
     pub tools: &'a [EngineActionDefinition],
     pub dynamic_policy: &'a DynamicToolPolicyInput,
@@ -72,11 +73,68 @@ pub struct IntentPolicyDecision {
     pub reasons: Vec<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TurnContextDecision {
+    Include,
+    Suppress,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TurnContextPolicyDecision {
+    pub decision: TurnContextDecision,
+    pub reasons: Vec<String>,
+}
+
 pub fn should_use_intent_compiler(input: &IntentCompilerInput<'_>) -> bool {
     if input.baseline.primary_goal == PrimaryGoal::Extend {
         return false;
     }
+    if should_include_turn_context(input) {
+        return true;
+    }
     looks_like_key_request(input.user_request)
+}
+
+pub fn should_include_turn_context(input: &IntentCompilerInput<'_>) -> bool {
+    decide_turn_context(input).decision == TurnContextDecision::Include
+}
+
+pub fn decide_turn_context(input: &IntentCompilerInput<'_>) -> TurnContextPolicyDecision {
+    let has_context = input
+        .conversation_context
+        .is_some_and(|context| !context.trim().is_empty());
+    if !has_context {
+        return TurnContextPolicyDecision {
+            decision: TurnContextDecision::Suppress,
+            reasons: vec!["no_prior_context".to_owned()],
+        };
+    }
+    if turn_references_prior_context(input.user_request) {
+        return TurnContextPolicyDecision {
+            decision: TurnContextDecision::Include,
+            reasons: vec!["current_turn_references_prior_context".to_owned()],
+        };
+    }
+    if input.baseline.primary_goal == PrimaryGoal::Answer
+        && input.baseline.next_action.kind == NextActionKind::AnswerDirectly
+    {
+        return TurnContextPolicyDecision {
+            decision: TurnContextDecision::Suppress,
+            reasons: vec!["current_turn_is_context_independent_direct_answer".to_owned()],
+        };
+    }
+    if !input.baseline.missing_context.is_empty()
+        || input.baseline.target.kind == TaskTargetKind::Unknown
+    {
+        return TurnContextPolicyDecision {
+            decision: TurnContextDecision::Include,
+            reasons: vec!["current_turn_needs_context_resolution".to_owned()],
+        };
+    }
+    TurnContextPolicyDecision {
+        decision: TurnContextDecision::Suppress,
+        reasons: vec!["current_turn_is_self_contained".to_owned()],
+    }
 }
 
 pub fn validate_compiled_intent(
@@ -92,8 +150,13 @@ pub fn validate_compiled_intent(
         input.baseline.primary_goal,
         PrimaryGoal::Modify | PrimaryGoal::Understand
     ) && !capability_gap;
+    let preserve_context_independent_answer =
+        should_preserve_context_independent_answer(&input, requested_goal, capability_gap);
 
-    let final_goal = if requested_goal == PrimaryGoal::Extend
+    let final_goal = if preserve_context_independent_answer {
+        reasons.push("policy preserved context-independent direct answer".to_owned());
+        input.baseline.primary_goal
+    } else if requested_goal == PrimaryGoal::Extend
         && capability_gap
         && !protected_non_extend
         && !has_existing_tool
@@ -126,11 +189,11 @@ pub fn validate_compiled_intent(
         };
         task.done_when = DoneWhen {
             description:
-                "The capability gap is confirmed and a research result, draft, or blocker is reported."
+            "The capability gap is confirmed and a research result, draft, or blocker is reported."
                     .to_owned(),
         };
         task.missing_context = Vec::new();
-    } else {
+    } else if !preserve_context_independent_answer {
         task.next_action = next_action_from_intent(intent.next_action, task.next_action.clone());
     }
 
@@ -189,6 +252,18 @@ pub fn deterministic_compiled_intent(input: IntentCompilerInput<'_>) -> Option<C
         });
     }
     None
+}
+
+fn should_preserve_context_independent_answer(
+    input: &IntentCompilerInput<'_>,
+    requested_goal: PrimaryGoal,
+    capability_gap: bool,
+) -> bool {
+    requested_goal != PrimaryGoal::Answer
+        && (requested_goal != PrimaryGoal::Extend || !capability_gap)
+        && input.baseline.primary_goal == PrimaryGoal::Answer
+        && input.baseline.next_action.kind == NextActionKind::AnswerDirectly
+        && !turn_references_prior_context(input.user_request)
 }
 
 fn extract_json_object(text: &str) -> Option<&str> {
@@ -289,6 +364,58 @@ fn looks_like_key_request(input: &str) -> bool {
         )
 }
 
+fn turn_references_prior_context(input: &str) -> bool {
+    let text = normalize(input);
+    contains_any(
+        &text,
+        &[
+            "carry on",
+            "keep going",
+            "go on",
+            "last task",
+            "last plan",
+            "previous task",
+            "previous plan",
+            "prior task",
+            "prior plan",
+            "same task",
+            "same plan",
+            "this task",
+            "this plan",
+            "that task",
+            "that plan",
+            "do it",
+            "change it",
+            "update it",
+            "fix it",
+            "make it",
+            "上一个",
+            "上个",
+            "上条",
+            "上次",
+            "上面的",
+            "刚才",
+            "之前",
+            "前面",
+            "原计划",
+            "旧计划",
+            "同一个",
+            "这个任务",
+            "这个计划",
+            "那个任务",
+            "那个计划",
+            "继续",
+            "接着",
+        ],
+    ) || contains_word(&text, "continue")
+        || contains_word(&text, "resume")
+        || contains_word(&text, "previous")
+        || contains_word(&text, "prior")
+        || contains_word(&text, "above")
+        || contains_word(&text, "earlier")
+        || contains_word(&text, "same")
+}
+
 fn request_implies_external_artifact(text: &str) -> bool {
     request_implies_video(text)
         || contains_any(
@@ -357,6 +484,11 @@ fn contains_any(text: &str, needles: &[&str]) -> bool {
     needles.iter().any(|needle| text.contains(needle))
 }
 
+fn contains_word(text: &str, needle: &str) -> bool {
+    text.split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
+        .any(|token| token == needle)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -381,6 +513,23 @@ mod tests {
     ) -> IntentCompilerInput<'a> {
         IntentCompilerInput {
             user_request: text,
+            conversation_context: None,
+            baseline,
+            tools,
+            dynamic_policy: policy,
+        }
+    }
+
+    fn input_with_context<'a>(
+        text: &'a str,
+        context: &'a str,
+        baseline: &'a TaskCompilation,
+        tools: &'a [EngineActionDefinition],
+        policy: &'a DynamicToolPolicyInput,
+    ) -> IntentCompilerInput<'a> {
+        IntentCompilerInput {
+            user_request: text,
+            conversation_context: Some(context),
             baseline,
             tools,
             dynamic_policy: policy,
@@ -416,6 +565,142 @@ mod tests {
             text, &baseline, &tools, &policy
         )));
         assert!(deterministic_compiled_intent(input(text, &baseline, &tools, &policy)).is_none());
+    }
+
+    #[test]
+    fn intent_compiler_skips_prior_context_for_standalone_direct_answer() {
+        let text = "hello";
+        let baseline = compile_task(text);
+        let tools = vec![tool("read_file", PermissionLevel::Read)];
+        let policy = DynamicToolPolicyInput::default();
+        let input = input_with_context(
+            text,
+            "Latest task plan: status=Cancelled; goal=Create a Word document",
+            &baseline,
+            &tools,
+            &policy,
+        );
+
+        assert!(!should_use_intent_compiler(&input));
+        let decision = decide_turn_context(&input);
+        assert_eq!(decision.decision, TurnContextDecision::Suppress);
+        assert!(decision
+            .reasons
+            .contains(&"current_turn_is_context_independent_direct_answer".to_owned()));
+    }
+
+    #[test]
+    fn intent_compiler_skips_prior_context_for_standalone_pronoun_question() {
+        let text = "is it okay to ask a quick question?";
+        let baseline = compile_task(text);
+        let tools = vec![tool("read_file", PermissionLevel::Read)];
+        let policy = DynamicToolPolicyInput::default();
+        let input = input_with_context(
+            text,
+            "Latest task plan: status=Cancelled; goal=Create a Word document",
+            &baseline,
+            &tools,
+            &policy,
+        );
+
+        assert!(!should_use_intent_compiler(&input));
+        assert_eq!(
+            decide_turn_context(&input).decision,
+            TurnContextDecision::Suppress
+        );
+    }
+
+    #[test]
+    fn intent_compiler_runs_when_current_turn_references_prior_context() {
+        let text = "continue the prior document task";
+        let baseline = compile_task(text);
+        let tools = vec![tool("read_file", PermissionLevel::Read)];
+        let policy = DynamicToolPolicyInput::default();
+        let input = input_with_context(
+            text,
+            "Latest task plan: status=Cancelled; goal=Create a Word document",
+            &baseline,
+            &tools,
+            &policy,
+        );
+
+        assert!(should_use_intent_compiler(&input));
+        assert!(should_include_turn_context(&input));
+    }
+
+    #[test]
+    fn intent_policy_preserves_context_independent_direct_answer() {
+        let text = "hello";
+        let baseline = compile_task(text);
+        let tools = vec![tool("write_file", PermissionLevel::Write)];
+        let policy = DynamicToolPolicyInput::default();
+        let intent = CompiledIntent {
+            primary_goal: IntentPrimaryGoal::Modify,
+            requested_artifact: Some("old plan".to_owned()),
+            capability_gap: false,
+            needs_web_research: false,
+            needs_skill_draft: false,
+            needs_tool_draft: false,
+            allow_dynamic_tool_requested: false,
+            confidence: 0.91,
+            evidence: vec!["prior plan exists".to_owned()],
+            next_action: IntentNextAction::ModifyWorkspace,
+        };
+
+        let decision = validate_compiled_intent(
+            input_with_context(
+                text,
+                "Latest task plan: status=Cancelled; goal=Create a Word document",
+                &baseline,
+                &tools,
+                &policy,
+            ),
+            &intent,
+        );
+
+        assert_eq!(decision.task.primary_goal, PrimaryGoal::Answer);
+        assert_eq!(
+            decision.task.next_action.kind,
+            NextActionKind::AnswerDirectly
+        );
+        assert!(decision.lowered);
+    }
+
+    #[test]
+    fn intent_policy_allows_context_dependent_turn_to_modify() {
+        let text = "continue the prior document task";
+        let baseline = compile_task(text);
+        let tools = vec![tool("write_file", PermissionLevel::Write)];
+        let policy = DynamicToolPolicyInput::default();
+        let intent = CompiledIntent {
+            primary_goal: IntentPrimaryGoal::Modify,
+            requested_artifact: Some("editable document".to_owned()),
+            capability_gap: false,
+            needs_web_research: false,
+            needs_skill_draft: false,
+            needs_tool_draft: false,
+            allow_dynamic_tool_requested: false,
+            confidence: 0.88,
+            evidence: vec!["current turn explicitly asks to continue".to_owned()],
+            next_action: IntentNextAction::ModifyWorkspace,
+        };
+
+        let decision = validate_compiled_intent(
+            input_with_context(
+                text,
+                "Latest task plan: status=Cancelled; goal=Create a Word document",
+                &baseline,
+                &tools,
+                &policy,
+            ),
+            &intent,
+        );
+
+        assert_eq!(decision.task.primary_goal, PrimaryGoal::Modify);
+        assert_eq!(
+            decision.task.next_action.kind,
+            NextActionKind::ModifyWorkspace
+        );
     }
 
     #[test]
