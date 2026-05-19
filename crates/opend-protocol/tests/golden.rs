@@ -113,18 +113,19 @@ fn serializes_run_activity_event() {
 
 #[test]
 fn serializes_engine_action_definition_with_v2_contract() {
-    let definition = EngineActionDefinition {
-        name: "read_file".to_owned(),
-        description: "Read a UTF-8 file".to_owned(),
-        input_schema: json!({
+    let definition = EngineActionDefinition::new(
+        "read_file",
+        "Read a UTF-8 file",
+        json!({
             "type": "object",
             "properties": {
                 "path": { "type": "string" }
             },
             "required": ["path"]
         }),
-        permission_level: PermissionLevel::Read,
-    };
+        PermissionLevel::Read,
+    )
+    .with_capability_tags(["project.read"]);
 
     assert_eq!(
         serde_json::to_value(definition).unwrap(),
@@ -141,9 +142,34 @@ fn serializes_engine_action_definition_with_v2_contract() {
             "output_schema": { "type": "object" },
             "permission_level": "read",
             "visibility": "user",
-            "side_effects": ["read"]
+            "side_effects": ["read"],
+            "capability_tags": ["project.read"],
+            "engine_id": null
         })
     );
+}
+
+#[test]
+fn deserializes_legacy_engine_action_definition_with_v2_defaults() {
+    let definition: EngineActionDefinition = serde_json::from_value(json!({
+        "name": "run_command",
+        "description": "Run a command",
+        "input_schema": { "type": "object" },
+        "permission_level": "execute"
+    }))
+    .unwrap();
+
+    assert_eq!(definition.output_schema, json!({ "type": "object" }));
+    assert_eq!(
+        definition.visibility,
+        opend_protocol::EngineActionVisibility::User
+    );
+    assert_eq!(
+        definition.side_effects,
+        vec![opend_protocol::EngineActionSideEffect::Execute]
+    );
+    assert!(definition.capability_tags.is_empty());
+    assert_eq!(definition.engine_id, None);
 }
 
 #[test]
@@ -340,11 +366,12 @@ fn serializes_task_plan_run_control_fields() {
         status: TaskPlanLifecycleStatus::AwaitingApproval,
         goal: "update README".to_owned(),
         summary: Some("Plan before workspace mutation.".to_owned()),
-        steps: vec![TaskPlanStep::new(
-            1,
-            "Inspect README",
-            TaskPlanStatus::Pending,
-        )],
+        steps: {
+            let mut step = TaskPlanStep::new(1, "Inspect README", TaskPlanStatus::Pending);
+            step.allowed_capability_tags = vec!["project.read".to_owned()];
+            step.forbidden_capability_tags = vec!["project.write".to_owned()];
+            vec![step]
+        },
         approval_required: true,
         parent_revision: Some(1),
         revision_reason: Some("user_clarification".to_owned()),
@@ -386,6 +413,8 @@ fn serializes_task_plan_run_control_fields() {
                     "status": "pending",
                     "kind": "other",
                     "risk": "unknown",
+                    "allowed_capability_tags": ["project.read"],
+                    "forbidden_capability_tags": ["project.write"],
                     "checkpoint_policy": "inherit"
                 }
             ],

@@ -1,0 +1,416 @@
+use crate::{CoreResult, EventBudgetConfig, SessionStore};
+use futures_util::{future::BoxFuture, FutureExt};
+use opend_protocol::{
+    ArtifactRef, CommandOutput, EngineArtifact, EngineEffect, EngineResult, FileChange, SessionId,
+};
+use serde_json::{Map, Value};
+use std::collections::{BTreeSet, HashMap};
+
+pub(crate) const TOOL_ARGUMENT_DELTA_LIMIT: usize = 16 * 1024;
+
+pub(crate) struct ToolArgumentDeltaBudget {
+    seen: HashMap<u64, usize>,
+    omitted: BTreeSet<u64>,
+    limit: usize,
+}
+
+impl ToolArgumentDeltaBudget {
+    pub(crate) fn new(limit: usize) -> Self {
+        Self {
+            seen: HashMap::new(),
+            omitted: BTreeSet::new(),
+            limit,
+        }
+    }
+
+    pub(crate) fn filter(&mut self, index: u64, delta: Option<String>) -> Option<String> {
+        let delta = delta?;
+        let seen = self.seen.entry(index).or_default();
+        if *seen >= self.limit {
+            if self.omitted.insert(index) {
+                return Some(format!(
+                    "... arguments_delta omitted after {} bytes ...",
+                    self.limit
+                ));
+            }
+            return None;
+        }
+
+        let remaining = self.limit - *seen;
+        if delta.len() <= remaining {
+            *seen += delta.len();
+            return Some(delta);
+        }
+
+        *seen = self.limit;
+        let mut preview = take_utf8_prefix(&delta, remaining);
+        if self.omitted.insert(index) {
+            preview.push_str(&format!(
+                "\n... arguments_delta omitted after {} bytes ...",
+                self.limit
+            ));
+        }
+        Some(preview)
+    }
+}
+
+impl Default for ToolArgumentDeltaBudget {
+    fn default() -> Self {
+        Self::new(TOOL_ARGUMENT_DELTA_LIMIT)
+    }
+}
+
+fn budget_json_value<'a>(
+    store: &'a dyn SessionStore,
+    session_id: &'a SessionId,
+    value: &'a mut Value,
+    origin: &'a str,
+    budget: &'a EventBudgetConfig,
+) -> BoxFuture<'a, CoreResult<()>> {
+    async move {
+        match value {
+            Value::Object(map) => {
+                let keys = map.keys().cloned().collect::<Vec<_>>();
+                for key in keys {
+                    let large_text = map
+                        .get(&key)
+                        .and_then(Value::as_str)
+                        .filter(|text| text.len() > budget.inline_string_threshold_bytes)
+                        .map(ToOwned::to_owned);
+                    if let Some(text) = large_text {
+                        let preview = truncate_chars(&text, budget.preview_bytes);
+                        if let Some(reference) = store_text_artifact(
+                            store,
+                            session_id,
+                            &text,
+                            "text/plain",
+                            origin,
+                            Some(preview.clone()),
+                        )
+                        .await?
+                        {
+                            map.remove(&key);
+                            map.insert(format!("{key}_ref"), artifact_ref_json(&reference));
+                            map.insert(format!("{key}_preview"), Value::String(preview));
+                        } else if let Some(entry) = map.get_mut(&key) {
+                            *entry = Value::String(preview);
+                        }
+                        continue;
+                    }
+                    let Some(entry) = map.get_mut(&key) else {
+                        continue;
+                    };
+                    budget_json_value(store, session_id, entry, origin, budget).await?;
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    budget_json_value(store, session_id, item, origin, budget).await?;
+                }
+            }
+            Value::String(text) if text.len() > budget.inline_string_threshold_bytes => {
+                let original = text.clone();
+                let preview = truncate_chars(&original, budget.preview_bytes);
+                if let Some(reference) = store_text_artifact(
+                    store,
+                    session_id,
+                    &original,
+                    "text/plain",
+                    origin,
+                    Some(preview.clone()),
+                )
+                .await?
+                {
+                    *value = artifact_ref_json(&reference);
+                } else {
+                    *text = preview;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+    .boxed()
+}
+
+pub(crate) async fn budget_engine_call_arguments(
+    store: &dyn SessionStore,
+    session_id: &SessionId,
+    arguments: &mut Value,
+    budget: &EventBudgetConfig,
+) -> CoreResult<()> {
+    budget_json_value(store, session_id, arguments, "tool_argument", budget).await
+}
+
+pub(crate) async fn budget_engine_result(
+    store: &dyn SessionStore,
+    session_id: &SessionId,
+    result: &mut EngineResult,
+    budget: &EventBudgetConfig,
+) -> CoreResult<()> {
+    if result.summary.len() > budget.inline_string_threshold_bytes {
+        let original = result.summary.clone();
+        let preview = truncate_chars(&original, budget.preview_bytes);
+        if let Some(reference) = store_text_artifact(
+            store,
+            session_id,
+            &original,
+            "text/plain",
+            "engine_result_summary",
+            Some(preview.clone()),
+        )
+        .await?
+        {
+            result.summary = preview;
+            insert_diagnostic_ref(&mut result.diagnostics, "summary_ref", reference);
+        } else {
+            result.summary = preview;
+        }
+    }
+
+    budget_json_value(
+        store,
+        session_id,
+        &mut result.data,
+        "engine_result_data",
+        budget,
+    )
+    .await?;
+
+    let mut additional_artifacts = Vec::new();
+    for artifact in &mut result.artifacts {
+        budget_engine_artifact(
+            store,
+            session_id,
+            artifact,
+            &mut additional_artifacts,
+            budget,
+        )
+        .await?;
+    }
+    result.artifacts.extend(additional_artifacts);
+
+    for effect in &mut result.effects {
+        if let EngineEffect::WriteFile { change } = effect {
+            budget_file_change(store, session_id, change, budget).await?;
+        }
+    }
+
+    Ok(())
+}
+
+async fn budget_engine_artifact(
+    store: &dyn SessionStore,
+    session_id: &SessionId,
+    artifact: &mut EngineArtifact,
+    additional_artifacts: &mut Vec<EngineArtifact>,
+    budget: &EventBudgetConfig,
+) -> CoreResult<()> {
+    match artifact {
+        EngineArtifact::ArtifactRef { .. } => {}
+        EngineArtifact::Text { text, .. } if text.len() > budget.inline_string_threshold_bytes => {
+            let original = text.clone();
+            let preview = truncate_chars(&original, budget.preview_bytes);
+            if let Some(reference) = store_text_artifact(
+                store,
+                session_id,
+                &original,
+                "text/plain",
+                "engine_text_artifact",
+                Some(preview.clone()),
+            )
+            .await?
+            {
+                *text = preview;
+                additional_artifacts.push(EngineArtifact::ArtifactRef { reference });
+            } else {
+                *text = preview;
+            }
+        }
+        EngineArtifact::Text { .. } => {}
+        EngineArtifact::Json { value, .. } => {
+            budget_json_value(store, session_id, value, "engine_json_artifact", budget).await?;
+        }
+        EngineArtifact::Command { output } => {
+            budget_command_output(store, session_id, output, budget).await?;
+        }
+        EngineArtifact::FileChange { change } => {
+            budget_file_change(store, session_id, change, budget).await?;
+        }
+        EngineArtifact::Diff {
+            diff,
+            diff_ref,
+            diff_truncated,
+            ..
+        } => {
+            budget_diff_string(store, session_id, diff, diff_ref, diff_truncated, budget).await?;
+        }
+        EngineArtifact::WebSource { .. } | EngineArtifact::Table { .. } => {}
+    }
+    Ok(())
+}
+
+async fn budget_command_output(
+    store: &dyn SessionStore,
+    session_id: &SessionId,
+    output: &mut CommandOutput,
+    budget: &EventBudgetConfig,
+) -> CoreResult<()> {
+    budget_string_with_ref(
+        store,
+        session_id,
+        &mut output.stdout,
+        &mut output.stdout_ref,
+        "text/plain",
+        "command_stdout",
+        budget,
+    )
+    .await?;
+    budget_string_with_ref(
+        store,
+        session_id,
+        &mut output.stderr,
+        &mut output.stderr_ref,
+        "text/plain",
+        "command_stderr",
+        budget,
+    )
+    .await?;
+    if output.stdout_ref.is_some() || output.stderr_ref.is_some() {
+        output.truncated = true;
+    }
+    Ok(())
+}
+
+async fn budget_file_change(
+    store: &dyn SessionStore,
+    session_id: &SessionId,
+    change: &mut FileChange,
+    budget: &EventBudgetConfig,
+) -> CoreResult<()> {
+    let Some(diff) = &mut change.diff else {
+        return Ok(());
+    };
+    budget_diff_string(
+        store,
+        session_id,
+        diff,
+        &mut change.diff_ref,
+        &mut change.diff_truncated,
+        budget,
+    )
+    .await
+}
+
+async fn budget_diff_string(
+    store: &dyn SessionStore,
+    session_id: &SessionId,
+    diff: &mut String,
+    diff_ref: &mut Option<ArtifactRef>,
+    diff_truncated: &mut bool,
+    budget: &EventBudgetConfig,
+) -> CoreResult<()> {
+    budget_string_with_ref(
+        store,
+        session_id,
+        diff,
+        diff_ref,
+        "text/x-diff",
+        "diff",
+        budget,
+    )
+    .await?;
+    if diff_ref.is_some() {
+        *diff_truncated = true;
+    }
+    Ok(())
+}
+
+async fn budget_string_with_ref(
+    store: &dyn SessionStore,
+    session_id: &SessionId,
+    value: &mut String,
+    reference_slot: &mut Option<ArtifactRef>,
+    mime_type: &str,
+    origin: &str,
+    budget: &EventBudgetConfig,
+) -> CoreResult<()> {
+    if value.len() <= budget.inline_string_threshold_bytes || reference_slot.is_some() {
+        return Ok(());
+    }
+    let original = value.clone();
+    let preview = truncate_chars(&original, budget.preview_bytes);
+    if let Some(reference) = store_text_artifact(
+        store,
+        session_id,
+        &original,
+        mime_type,
+        origin,
+        Some(preview.clone()),
+    )
+    .await?
+    {
+        *value = preview;
+        *reference_slot = Some(reference);
+    } else {
+        *value = preview;
+    }
+    Ok(())
+}
+
+async fn store_text_artifact(
+    store: &dyn SessionStore,
+    session_id: &SessionId,
+    text: &str,
+    mime_type: &str,
+    origin: &str,
+    preview: Option<String>,
+) -> CoreResult<Option<ArtifactRef>> {
+    store
+        .store_artifact(
+            session_id.clone(),
+            text.as_bytes().to_vec(),
+            mime_type.to_owned(),
+            preview,
+            Some(origin.to_owned()),
+            Some("trusted".to_owned()),
+        )
+        .await
+}
+
+fn artifact_ref_json(reference: &ArtifactRef) -> Value {
+    serde_json::to_value(reference).unwrap_or(Value::Null)
+}
+
+fn insert_diagnostic_ref(diagnostics: &mut Value, key: &str, reference: ArtifactRef) {
+    insert_diagnostic_value(diagnostics, key, artifact_ref_json(&reference));
+}
+
+pub(crate) fn insert_diagnostic_value(diagnostics: &mut Value, key: &str, value: Value) {
+    if !diagnostics.is_object() {
+        *diagnostics = Value::Object(Map::new());
+    }
+    if let Some(map) = diagnostics.as_object_mut() {
+        map.insert(key.to_owned(), value);
+    }
+}
+
+fn take_utf8_prefix(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_owned();
+    }
+    let mut end = max_bytes.min(text.len());
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_owned()
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_owned();
+    }
+    let mut output = text.chars().take(max_chars).collect::<String>();
+    output.push_str("\n... truncated ...");
+    output
+}

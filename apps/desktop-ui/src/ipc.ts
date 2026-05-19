@@ -72,12 +72,35 @@ export type SubmitTaskRunAction =
       note?: string;
     }
   | {
+      type: "reject_plan";
+      plan_id: string;
+      revision: number;
+      note?: string;
+    }
+  | {
+      type: "request_changes";
+      plan_id: string;
+      revision: number;
+      note?: string;
+    }
+  | {
       type: "submit_clarification";
       plan_id: string;
       revision: number;
       clarification_id: string;
       response?: string;
       responses?: PlanClarificationResponseItem[];
+    }
+  | {
+      type: "resume_plan";
+      plan_id: string;
+      revision: number;
+    }
+  | {
+      type: "cancel_run";
+      plan_id: string;
+      revision: number;
+      reason?: string;
     };
 
 export interface TaskRunActionResult {
@@ -270,12 +293,14 @@ export const api = {
     invokeTauri<TaskPlan | undefined>("get_task_plan", {
       sessionId,
     }),
+  // Compatibility IPC path. New plan/run controls should use submitTaskRunAction.
   approveTaskPlan: (sessionId?: string, planId?: string, revision?: number) =>
     invokeTauri<TaskPlan>("approve_task_plan", {
       sessionId,
       planId,
       revision,
     }),
+  // Compatibility IPC path. New plan review controls should use submitTaskRunAction.
   rejectTaskPlan: (
     sessionId: string | undefined,
     planId: string,
@@ -285,6 +310,7 @@ export const api = {
     invokeTauri<TaskPlan>("reject_task_plan", {
       input: { session_id: sessionId, plan_id: planId, revision, note },
     }),
+  // Compatibility IPC path. New clarification controls should use submitTaskRunAction.
   submitClarification: (
     sessionId: string | undefined,
     planId: string,
@@ -303,6 +329,7 @@ export const api = {
         responses,
       },
     }),
+  // Compatibility IPC path. New plan/run controls should use submitTaskRunAction.
   resumeTaskPlan: (sessionId: string | undefined, planId: string, revision: number) =>
     invokeTauri<void>("resume_task_plan", {
       input: { session_id: sessionId, plan_id: planId, revision },
@@ -315,6 +342,7 @@ export const api = {
     invokeTauri<TaskRunActionResult>("submit_task_run_action", {
       input: { session_id: sessionId, run_id: runId, action },
     }),
+  // Compatibility IPC path. New cancellation controls should use submitTaskRunAction.
   cancelTaskRun: (
     sessionId: string | undefined,
     runId: string,

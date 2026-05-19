@@ -46,6 +46,8 @@ pub(crate) struct CurrentPlanStepContext {
     pub target_refs: Vec<String>,
     pub allowed_tool_groups: Vec<String>,
     pub forbidden_tool_groups: Vec<String>,
+    pub allowed_capability_tags: Vec<String>,
+    pub forbidden_capability_tags: Vec<String>,
     pub expected_effects: Vec<String>,
     pub checkpoint_policy: TaskPlanCheckpointPolicy,
     pub done_when: Vec<String>,
@@ -141,6 +143,8 @@ impl RunController {
             target_refs: step.target_refs,
             allowed_tool_groups: step.allowed_tool_groups,
             forbidden_tool_groups: step.forbidden_tool_groups,
+            allowed_capability_tags: step.allowed_capability_tags,
+            forbidden_capability_tags: step.forbidden_capability_tags,
             expected_effects: step.expected_effects,
             checkpoint_policy: step.checkpoint_policy,
             done_when: step.done_when,
@@ -181,12 +185,32 @@ impl RunController {
         let Some(context) = context else {
             return tools.to_vec();
         };
-        if context.allowed_tool_groups.is_empty() && context.forbidden_tool_groups.is_empty() {
+        if context.allowed_tool_groups.is_empty()
+            && context.forbidden_tool_groups.is_empty()
+            && context.allowed_capability_tags.is_empty()
+            && context.forbidden_capability_tags.is_empty()
+        {
             return tools.to_vec();
         }
         tools
             .iter()
             .filter(|tool| {
+                let has_capability_tags = !tool.capability_tags.is_empty();
+                let capability_allowed = context.allowed_capability_tags.is_empty()
+                    || !has_capability_tags
+                    || tool.capability_tags.iter().any(|tag| {
+                        context
+                            .allowed_capability_tags
+                            .iter()
+                            .any(|allowed| allowed == tag)
+                    });
+                let capability_forbidden = has_capability_tags
+                    && tool.capability_tags.iter().any(|tag| {
+                        context
+                            .forbidden_capability_tags
+                            .iter()
+                            .any(|forbidden| forbidden == tag)
+                    });
                 let group = tool_group(tool);
                 let allowed = context.allowed_tool_groups.is_empty()
                     || context
@@ -197,7 +221,7 @@ impl RunController {
                     .forbidden_tool_groups
                     .iter()
                     .any(|forbidden| forbidden == group);
-                allowed && !forbidden
+                capability_allowed && allowed && !capability_forbidden && !forbidden
             })
             .cloned()
             .collect()
@@ -230,6 +254,12 @@ impl RunController {
         }
         if step.forbidden_tool_groups.is_empty() {
             step.forbidden_tool_groups = default_forbidden_tool_groups(step.kind);
+        }
+        if step.allowed_capability_tags.is_empty() {
+            step.allowed_capability_tags = default_allowed_capability_tags(step.kind);
+        }
+        if step.forbidden_capability_tags.is_empty() {
+            step.forbidden_capability_tags = default_forbidden_capability_tags(step.kind);
         }
         if step.expected_effects.is_empty() {
             step.expected_effects = default_expected_effects(step.kind, task);
@@ -364,10 +394,22 @@ impl RunController {
                 context.allowed_tool_groups.join(", ")
             ));
         }
+        if !context.allowed_capability_tags.is_empty() {
+            lines.push(format!(
+                "Allowed capability tags for this step: {}",
+                context.allowed_capability_tags.join(", ")
+            ));
+        }
         if !context.forbidden_tool_groups.is_empty() {
             lines.push(format!(
                 "Forbidden tool groups for this step: {}",
                 context.forbidden_tool_groups.join(", ")
+            ));
+        }
+        if !context.forbidden_capability_tags.is_empty() {
+            lines.push(format!(
+                "Forbidden capability tags for this step: {}",
+                context.forbidden_capability_tags.join(", ")
             ));
         }
         lines.push(format!(
@@ -668,6 +710,13 @@ fn verification_replan_step(id: u64, reason: &str) -> TaskPlanStep {
         "git".to_owned(),
     ];
     step.forbidden_tool_groups = vec!["file_write".to_owned(), "plugin".to_owned()];
+    step.allowed_capability_tags = vec![
+        "project.read".to_owned(),
+        "web.search".to_owned(),
+        "web.fetch".to_owned(),
+        "command.execute".to_owned(),
+    ];
+    step.forbidden_capability_tags = vec!["project.write".to_owned(), "plugin.call".to_owned()];
     step.expected_effects = vec!["verification_evidence_recorded".to_owned()];
     step.checkpoint_policy = TaskPlanCheckpointPolicy::Optional;
     step.done_when = vec![
@@ -784,6 +833,52 @@ fn default_forbidden_tool_groups(kind: TaskPlanStepKind) -> Vec<String> {
     }
 }
 
+fn default_allowed_capability_tags(kind: TaskPlanStepKind) -> Vec<String> {
+    match kind {
+        TaskPlanStepKind::Clarify | TaskPlanStepKind::Report => Vec::new(),
+        TaskPlanStepKind::Inspect | TaskPlanStepKind::Plan => {
+            vec![
+                "project.read".to_owned(),
+                "web.search".to_owned(),
+                "web.fetch".to_owned(),
+                "document.read".to_owned(),
+                "data.refine".to_owned(),
+            ]
+        }
+        TaskPlanStepKind::Modify => vec![
+            "project.read".to_owned(),
+            "web.search".to_owned(),
+            "web.fetch".to_owned(),
+            "document.read".to_owned(),
+            "data.refine".to_owned(),
+            "project.write.preview".to_owned(),
+            "project.write".to_owned(),
+        ],
+        TaskPlanStepKind::Command | TaskPlanStepKind::Verify => vec![
+            "project.read".to_owned(),
+            "web.search".to_owned(),
+            "web.fetch".to_owned(),
+            "document.read".to_owned(),
+            "data.refine".to_owned(),
+            "command.execute".to_owned(),
+        ],
+        TaskPlanStepKind::Other => Vec::new(),
+    }
+}
+
+fn default_forbidden_capability_tags(kind: TaskPlanStepKind) -> Vec<String> {
+    match kind {
+        TaskPlanStepKind::Clarify | TaskPlanStepKind::Report | TaskPlanStepKind::Inspect => {
+            vec![
+                "project.write".to_owned(),
+                "command.execute".to_owned(),
+                "plugin.call".to_owned(),
+            ]
+        }
+        _ => Vec::new(),
+    }
+}
+
 fn default_expected_effects(kind: TaskPlanStepKind, task: &TaskCompilation) -> Vec<String> {
     match kind {
         TaskPlanStepKind::Clarify => vec!["collect_missing_user_input".to_owned()],
@@ -826,6 +921,8 @@ fn default_done_when(kind: TaskPlanStepKind, task: &TaskCompilation) -> Vec<Stri
     }
 }
 
+// COMPAT(U1 Phase 2): keep legacy group inference for built-in and older
+// generated tools until every EngineActionDefinition carries capability tags.
 fn tool_group(tool: &EngineActionDefinition) -> &'static str {
     let name = tool.name.to_ascii_lowercase();
     if name.contains("git") {
@@ -844,5 +941,166 @@ fn tool_group(tool: &EngineActionDefinition) -> &'static str {
         PermissionLevel::Read => "file_read",
         PermissionLevel::Write => "file_write",
         PermissionLevel::Execute => "command",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn tool(
+        name: &str,
+        permission_level: PermissionLevel,
+        tags: &[&str],
+    ) -> EngineActionDefinition {
+        EngineActionDefinition::new(name, "", json!({"type": "object"}), permission_level)
+            .with_capability_tags(tags.iter().copied())
+    }
+
+    fn context() -> CurrentPlanStepContext {
+        CurrentPlanStepContext {
+            plan_id: PlanId::from("plan-1"),
+            plan_revision: 1,
+            plan_goal: "test".to_owned(),
+            step_id: "step-1".to_owned(),
+            title: "test".to_owned(),
+            kind: TaskPlanStepKind::Inspect,
+            risk: TaskPlanStepRisk::Low,
+            target_refs: Vec::new(),
+            allowed_tool_groups: Vec::new(),
+            forbidden_tool_groups: Vec::new(),
+            allowed_capability_tags: Vec::new(),
+            forbidden_capability_tags: Vec::new(),
+            expected_effects: Vec::new(),
+            checkpoint_policy: TaskPlanCheckpointPolicy::NotNeeded,
+            done_when: Vec::new(),
+        }
+    }
+
+    fn apply_default_constraints(context: &mut CurrentPlanStepContext) {
+        context.allowed_tool_groups = default_allowed_tool_groups(context.kind);
+        context.forbidden_tool_groups = default_forbidden_tool_groups(context.kind);
+        context.allowed_capability_tags = default_allowed_capability_tags(context.kind);
+        context.forbidden_capability_tags = default_forbidden_capability_tags(context.kind);
+    }
+
+    #[test]
+    fn filter_tools_for_step_prefers_capability_tags() {
+        let controller = RunController::default();
+        let mut context = context();
+        context.allowed_capability_tags = vec!["project.read".to_owned()];
+        context.forbidden_capability_tags = vec!["project.write".to_owned()];
+        let tools = vec![
+            tool("custom_read", PermissionLevel::Read, &["project.read"]),
+            tool("custom_write", PermissionLevel::Write, &["project.write"]),
+            tool(
+                "custom_command",
+                PermissionLevel::Execute,
+                &["command.execute"],
+            ),
+        ];
+
+        let filtered = controller.filter_tools_for_step(&tools, Some(&context));
+
+        assert_eq!(
+            filtered
+                .iter()
+                .map(|tool| tool.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["custom_read"]
+        );
+    }
+
+    #[test]
+    fn filter_tools_for_step_falls_back_to_group_for_untagged_tools() {
+        let controller = RunController::default();
+        let mut context = context();
+        context.allowed_tool_groups = vec!["file_read".to_owned()];
+        context.allowed_capability_tags = vec!["project.read".to_owned()];
+        let tools = vec![
+            EngineActionDefinition::new(
+                "legacy_read",
+                "",
+                json!({"type": "object"}),
+                PermissionLevel::Read,
+            ),
+            EngineActionDefinition::new(
+                "legacy_write",
+                "",
+                json!({"type": "object"}),
+                PermissionLevel::Write,
+            ),
+        ];
+
+        let filtered = controller.filter_tools_for_step(&tools, Some(&context));
+
+        assert_eq!(
+            filtered
+                .iter()
+                .map(|tool| tool.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["legacy_read"]
+        );
+    }
+
+    #[test]
+    fn inspect_defaults_allow_phase3_read_capabilities() {
+        let controller = RunController::default();
+        let mut context = context();
+        context.kind = TaskPlanStepKind::Inspect;
+        apply_default_constraints(&mut context);
+        let tools = vec![
+            tool("read_file", PermissionLevel::Read, &["project.read"]),
+            tool("read_document", PermissionLevel::Read, &["document.read"]),
+            tool("refine_data", PermissionLevel::Read, &["data.refine"]),
+            tool(
+                "preview_mutation",
+                PermissionLevel::Write,
+                &["project.write.preview"],
+            ),
+            tool("plugin_call", PermissionLevel::Execute, &["plugin.call"]),
+        ];
+
+        let filtered = controller.filter_tools_for_step(&tools, Some(&context));
+
+        assert_eq!(
+            filtered
+                .iter()
+                .map(|tool| tool.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["read_file", "read_document", "refine_data"]
+        );
+    }
+
+    #[test]
+    fn modify_defaults_allow_mutation_preview_capability() {
+        let controller = RunController::default();
+        let mut context = context();
+        context.kind = TaskPlanStepKind::Modify;
+        apply_default_constraints(&mut context);
+        let tools = vec![
+            tool(
+                "preview_mutation",
+                PermissionLevel::Write,
+                &["project.write.preview"],
+            ),
+            tool("apply_mutation", PermissionLevel::Write, &["project.write"]),
+            tool(
+                "run_command",
+                PermissionLevel::Execute,
+                &["command.execute"],
+            ),
+        ];
+
+        let filtered = controller.filter_tools_for_step(&tools, Some(&context));
+
+        assert_eq!(
+            filtered
+                .iter()
+                .map(|tool| tool.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["preview_mutation", "apply_mutation"]
+        );
     }
 }

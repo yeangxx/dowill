@@ -4,6 +4,8 @@ import { MessageActions } from "./MessageActions";
 import type { MessageAttachment, SessionMessage } from "../../types";
 import { Button } from "../ui";
 
+export { isConversationMessage } from "../../features/chat-runtime/store/message-selectors";
+
 export function AgentAvatar({ className }: { className: string }) {
   return (
     <span className={className} aria-hidden="true">
@@ -106,13 +108,6 @@ export function messageDomId(
   messageKey = `${message.role}:${message.timestamp}`,
 ) {
   return `msg-${safeDomId(messageKey)}`;
-}
-
-export function isConversationMessage(message: SessionMessage) {
-  if (message.role === "tool") return false;
-  if (message.role === "assistant" && !message.content.trim()) return false;
-  if (message.role === "assistant" && message.tool_calls > 0) return false;
-  return ["user", "assistant", "system"].includes(message.role);
 }
 
 function normalizeMessageText(text: string) {

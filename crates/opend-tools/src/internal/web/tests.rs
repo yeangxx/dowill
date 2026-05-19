@@ -455,6 +455,9 @@ async fn web_research_builds_compact_evidence_pack_from_provider_and_page() {
     assert_eq!(result.data["sources"].as_array().unwrap().len(), 1);
     assert!(result.data["facts"].as_array().unwrap().len() <= 3);
     assert!(result.data["sources"][0].get("raw_content").is_none());
+    assert_eq!(result.data["sources"][0]["trust"], "untrusted_web_source");
+    assert_eq!(result.data["sources"][0]["fetch_status"], "fetched");
+    assert!(result.data["sources"][0]["retrieved_at"].is_string());
     assert_eq!(
         result.data["telemetry"]["provider_attempts"][0]["provider_id"],
         "brave"
@@ -503,6 +506,14 @@ async fn project_registry_routes_web_research_through_data_engine() {
     assert_eq!(result.data["data_engine"]["applied"], true);
     assert_eq!(result.data["data_packet"]["input_kind"], "research_result");
     assert!(result.data["data_packet"]["evidence"]
+        .as_array()
+        .is_some_and(|items| !items.is_empty()));
+    assert!(result.data["data_packet"]["source_refs"]
+        .as_array()
+        .is_some_and(|items| items.iter().any(|item| item["uri"]
+            .as_str()
+            .is_some_and(|uri| uri.contains("/pricing")))));
+    assert!(result.data["data_packet"]["citations"]
         .as_array()
         .is_some_and(|items| !items.is_empty()));
 }
@@ -577,6 +588,15 @@ async fn web_search_delegates_to_web_research_engine() {
     assert_eq!(result.data["tool"], "web_search");
     assert_eq!(result.data["delegated_tool"], "web_research");
     assert_eq!(result.data["results"].as_array().unwrap().len(), 1);
+    assert_eq!(result.data["results"][0]["provider"], "searxng");
+    assert_eq!(
+        result.data["results"][0]["source_url"],
+        result.data["results"][0]["url"]
+    );
+    assert_eq!(result.data["results"][0]["trust"], "untrusted_web_source");
+    assert_eq!(result.data["results"][0]["fetch_status"], "fetched");
+    assert!(result.data["results"][0]["retrieved_at"].is_string());
+    assert!(result.data["results"][0]["evidence"].is_array());
     assert_eq!(
         result.data["research"]["telemetry"]["provider_attempts"][0]["provider_id"],
         "searxng"

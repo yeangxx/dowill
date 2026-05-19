@@ -7,7 +7,10 @@ use opend_app::{
     credential_source as shared_credential_source, desktop_error_envelope as to_error_envelope,
     parse_config_cli_value,
     plan_actions::{
-        approve_plan_action, cancel_task_run_action, submit_clarification_action_with_responses,
+        submit_task_run_action as submit_shared_task_run_action,
+        SubmitTaskRunAction as SharedSubmitTaskRunAction,
+        SubmittedTaskRunAction as SharedSubmittedTaskRunAction,
+        TaskRunAction as SharedTaskRunAction,
     },
     resolve_project_root_with_env, runtime_config as build_runtime_config,
     session_store as build_session_store, set_nested_value, CredentialScopeMode, PROJECT_ROOT_ENV,
@@ -42,9 +45,9 @@ use opend_protocol::{
     PermissionResolvedPayload, PermissionRisk, PermissionRule, PermissionRuleScope,
     PlanClarificationResponseItem, RequestId, RunActivityKind, RunActivityPayload,
     RunActivityStatus, RunActivityVisibility, RunId, RunMode, RuntimeEvent, RuntimeEventType,
-    SessionId, SessionQuery, TaskPlan, TaskPlanApprovalDecision, TaskPlanCheckpointPolicy,
-    TaskPlanClarification, TaskPlanLifecycleStatus, TaskPlanStatus, TaskPlanStepKind,
-    TaskPlanStepRisk, TaskRun, TaskRunStatus, TaskRunTerminalPayload, ToolCallId,
+    SessionId, SessionQuery, TaskPlan, TaskPlanCheckpointPolicy, TaskPlanClarification,
+    TaskPlanLifecycleStatus, TaskPlanStatus, TaskPlanStepKind, TaskPlanStepRisk, TaskRun,
+    TaskRunStatus, TaskRunTerminalPayload, ToolCallId,
 };
 use opend_session::{
     ArtifactRead, CheckpointTrigger, ConfiguredSessionStore, SessionEventDiagnostic,
@@ -632,6 +635,7 @@ pub struct CapabilitySummaryDto {
     pub id: String,
     pub name: String,
     pub capability_type: String,
+    pub source: String,
     pub status: String,
     pub trust_level: String,
     pub risk_level: String,
@@ -641,6 +645,8 @@ pub struct CapabilitySummaryDto {
     pub description: Option<String>,
     pub tags: Vec<String>,
     pub tools: Vec<String>,
+    pub permissions: Vec<String>,
+    pub side_effects: Vec<String>,
     pub active_candidate: bool,
     pub diagnostics: Vec<CapabilityDiagnosticDto>,
 }
@@ -708,7 +714,11 @@ pub struct RuntimeEngineDto {
 pub struct RuntimeToolDto {
     pub name: String,
     pub description: String,
+    pub output_schema: Value,
     pub permission_level: String,
+    pub visibility: String,
+    pub side_effects: Vec<String>,
+    pub capability_tags: Vec<String>,
     pub owner: String,
     pub owner_kind: String,
     pub owner_display_name: String,
@@ -1097,6 +1107,18 @@ pub enum TaskRunActionInput {
         #[serde(default)]
         note: Option<String>,
     },
+    RejectPlan {
+        plan_id: String,
+        revision: u64,
+        #[serde(default)]
+        note: Option<String>,
+    },
+    RequestChanges {
+        plan_id: String,
+        revision: u64,
+        #[serde(default)]
+        note: Option<String>,
+    },
     SubmitClarification {
         plan_id: String,
         revision: u64,
@@ -1105,6 +1127,16 @@ pub enum TaskRunActionInput {
         response: String,
         #[serde(default)]
         responses: Vec<PlanClarificationResponseItemInput>,
+    },
+    ResumePlan {
+        plan_id: String,
+        revision: u64,
+    },
+    CancelRun {
+        plan_id: String,
+        revision: u64,
+        #[serde(default)]
+        reason: Option<String>,
     },
 }
 
@@ -1120,6 +1152,77 @@ pub struct TaskRunActionResultDto {
 pub struct PlanClarificationResponseItemInput {
     pub item_id: String,
     pub response_text: String,
+}
+
+impl PlanClarificationResponseItemInput {
+    fn into_protocol(self) -> PlanClarificationResponseItem {
+        PlanClarificationResponseItem {
+            item_id: self.item_id.into(),
+            response_text: self.response_text,
+        }
+    }
+}
+
+impl TaskRunActionInput {
+    fn into_shared(self) -> SharedTaskRunAction {
+        match self {
+            TaskRunActionInput::ApprovePlan {
+                plan_id,
+                revision,
+                note,
+            } => SharedTaskRunAction::ApprovePlan {
+                plan_id,
+                revision,
+                note,
+            },
+            TaskRunActionInput::RejectPlan {
+                plan_id,
+                revision,
+                note,
+            } => SharedTaskRunAction::RejectPlan {
+                plan_id,
+                revision,
+                note,
+            },
+            TaskRunActionInput::RequestChanges {
+                plan_id,
+                revision,
+                note,
+            } => SharedTaskRunAction::RequestChanges {
+                plan_id,
+                revision,
+                note,
+            },
+            TaskRunActionInput::SubmitClarification {
+                plan_id,
+                revision,
+                clarification_id,
+                response,
+                responses,
+            } => SharedTaskRunAction::SubmitClarification {
+                plan_id,
+                revision,
+                clarification_id,
+                response,
+                responses: responses
+                    .into_iter()
+                    .map(PlanClarificationResponseItemInput::into_protocol)
+                    .collect(),
+            },
+            TaskRunActionInput::ResumePlan { plan_id, revision } => {
+                SharedTaskRunAction::ResumePlan { plan_id, revision }
+            }
+            TaskRunActionInput::CancelRun {
+                plan_id,
+                revision,
+                reason,
+            } => SharedTaskRunAction::CancelRun {
+                plan_id,
+                revision,
+                reason,
+            },
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -3678,86 +3781,100 @@ impl DesktopState {
         Ok(())
     }
 
-    async fn approve_task_plan(
+    async fn run_shared_task_run_action(
         &self,
         session_query: Option<&str>,
-        expected_plan_id: Option<&str>,
-        expected_revision: Option<u64>,
-    ) -> Result<TaskPlanDto> {
-        let expected_plan_id =
-            expected_plan_id.ok_or_else(|| anyhow::anyhow!("plan_id is required for approval"))?;
-        let expected_revision = expected_revision
-            .ok_or_else(|| anyhow::anyhow!("revision is required for approval"))?;
-        let (session_id, binding) = self.require_session_binding(session_query)?;
-        let session = binding.session_store.load(&session_id)?;
-        self.append_plan_action(
-            &binding,
-            &session_id,
-            approve_plan_action(
-                &session,
-                expected_plan_id,
-                expected_revision,
-                TaskPlanApprovalDecision::Approved,
-                None,
-            )?,
-        )
-        .await?;
-        let session = binding.session_store.load(&session_id)?;
-        let plan = session
-            .plan
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("approved task plan projection missing"))?;
-        Ok(task_plan_dto(&session_id, plan))
-    }
-
-    async fn approve_task_plan_and_resume(
-        &self,
-        session_query: Option<&str>,
-        expected_run_id: &str,
-        expected_plan_id: &str,
-        expected_revision: u64,
-        note: Option<String>,
+        run_id: String,
+        action: SharedTaskRunAction,
+        resume_intent: Option<RuntimeResumeIntent>,
+        cancel_run: bool,
     ) -> Result<TaskRunActionResultDto> {
         let (session_id, binding) = self.require_session_binding(session_query)?;
-        self.ensure_no_active_run(&session_id)?;
-        let session = binding.session_store.load(&session_id)?;
-        let plan = session
-            .plan
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("no task plan for session {}", session_id.as_str()))?;
-        let plan_run_id = plan
-            .run_id
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("task plan has no run_id"))?;
-        if plan_run_id.as_str() != expected_run_id {
-            anyhow::bail!(
-                "stale task run action: expected run {}, found {}",
-                expected_run_id,
-                plan_run_id.as_str()
-            );
+        if resume_intent.is_some() {
+            self.ensure_no_active_run(&session_id)?;
         }
-        let action = approve_plan_action(
-            &session,
-            expected_plan_id,
-            expected_revision,
-            TaskPlanApprovalDecision::Approved,
-            note,
-        )?;
-        let run_id = action.run_id.clone();
-        self.append_plan_action(&binding, &session_id, action)
-            .await?;
         let session = binding.session_store.load(&session_id)?;
-        let plan = session
-            .plan
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("approved task plan projection missing"))?;
-        if !plan.approved_by_user || plan.status != TaskPlanLifecycleStatus::Approved {
-            anyhow::bail!("task plan must be approved before execution");
+        let submitted =
+            submit_shared_task_run_action(&session, SharedSubmitTaskRunAction { run_id, action })?;
+        self.finish_shared_task_run_action(
+            binding,
+            session_id,
+            submitted,
+            resume_intent,
+            cancel_run,
+        )
+        .await
+    }
+
+    async fn finish_shared_task_run_action(
+        &self,
+        binding: SessionBinding,
+        session_id: SessionId,
+        submitted: SharedSubmittedTaskRunAction,
+        resume_intent: Option<RuntimeResumeIntent>,
+        cancel_run: bool,
+    ) -> Result<TaskRunActionResultDto> {
+        match submitted {
+            SharedSubmittedTaskRunAction::Append(action) => {
+                let run_id = action.run_id.clone();
+                if cancel_run {
+                    self.cancel_active_run_lane(&session_id);
+                    self.inner
+                        .permission_hub
+                        .deny_pending_for_session(&session_id, "task run cancelled");
+                }
+                self.append_plan_action(&binding, &session_id, action)
+                    .await?;
+                let session = binding.session_store.load(&session_id)?;
+                let plan = session
+                    .plan
+                    .as_ref()
+                    .map(|plan| task_plan_dto(&session_id, plan));
+                if let Some(intent) = resume_intent {
+                    let plan = session.plan.as_ref().ok_or_else(|| {
+                        anyhow::anyhow!("task plan projection missing after run action")
+                    })?;
+                    self.resume_runtime_after_action(&binding, &session_id, &run_id, intent, plan)
+                        .await?;
+                }
+                Ok(TaskRunActionResultDto {
+                    session_id: session_id.as_str().to_owned(),
+                    run_id: run_id.as_str().to_owned(),
+                    plan,
+                })
+            }
+            SharedSubmittedTaskRunAction::ResumePlan { run_id, .. } => {
+                let session = binding.session_store.load(&session_id)?;
+                let plan = session
+                    .plan
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("task plan projection missing before resume"))?;
+                let plan_dto = task_plan_dto(&session_id, plan);
+                let intent = resume_intent.unwrap_or(RuntimeResumeIntent::PlanGoal {
+                    failure_prefix: None,
+                });
+                self.resume_runtime_after_action(&binding, &session_id, &run_id, intent, plan)
+                    .await?;
+                Ok(TaskRunActionResultDto {
+                    session_id: session_id.as_str().to_owned(),
+                    run_id: run_id.as_str().to_owned(),
+                    plan: Some(plan_dto),
+                })
+            }
         }
-        let plan_dto = task_plan_dto(&session_id, plan);
+    }
+
+    async fn resume_runtime_after_action(
+        &self,
+        binding: &SessionBinding,
+        session_id: &SessionId,
+        run_id: &RunId,
+        intent: RuntimeResumeIntent,
+        plan: &TaskPlan,
+    ) -> Result<()> {
         let input = SendMessageInput {
             session_id: Some(session_id.as_str().to_owned()),
-            message: plan.goal.clone(),
+            message: intent.message(plan),
             attachments: Vec::new(),
         };
         if let Err(error) = self
@@ -3773,39 +3890,73 @@ impl DesktopState {
             if is_active_run_error(&error) {
                 return Err(error);
             }
-            let message = format!("failed to resume approved plan: {error}");
-            self.append_task_run_failed(&binding, &session_id, &run_id, message)
+            if let Some(prefix) = intent.failure_prefix() {
+                self.append_task_run_failed(
+                    binding,
+                    session_id,
+                    run_id,
+                    format!("{prefix}: {error}"),
+                )
                 .await?;
+            }
             return Err(error);
         }
-        Ok(TaskRunActionResultDto {
-            session_id: session_id.as_str().to_owned(),
-            run_id: run_id.as_str().to_owned(),
-            plan: Some(plan_dto),
-        })
+        Ok(())
+    }
+
+    async fn approve_task_plan(
+        &self,
+        session_query: Option<&str>,
+        expected_plan_id: Option<&str>,
+        expected_revision: Option<u64>,
+    ) -> Result<TaskPlanDto> {
+        let expected_plan_id =
+            expected_plan_id.ok_or_else(|| anyhow::anyhow!("plan_id is required for approval"))?;
+        let expected_revision = expected_revision
+            .ok_or_else(|| anyhow::anyhow!("revision is required for approval"))?;
+        let (session_id, binding) = self.require_session_binding(session_query)?;
+        let session = binding.session_store.load(&session_id)?;
+        let run_id = current_plan_run_id(&session, &session_id)?;
+        let submitted = submit_shared_task_run_action(
+            &session,
+            SharedSubmitTaskRunAction {
+                run_id,
+                action: SharedTaskRunAction::ApprovePlan {
+                    plan_id: expected_plan_id.to_owned(),
+                    revision: expected_revision,
+                    note: None,
+                },
+            },
+        )?;
+        let result = self
+            .finish_shared_task_run_action(binding, session_id, submitted, None, false)
+            .await?;
+        result
+            .plan
+            .ok_or_else(|| anyhow::anyhow!("approved task plan projection missing"))
     }
 
     async fn reject_task_plan(&self, input: RejectTaskPlanInput) -> Result<TaskPlanDto> {
         let (session_id, binding) = self.require_session_binding(input.session_id.as_deref())?;
         let session = binding.session_store.load(&session_id)?;
-        self.append_plan_action(
-            &binding,
-            &session_id,
-            approve_plan_action(
-                &session,
-                &input.plan_id,
-                input.revision,
-                TaskPlanApprovalDecision::Rejected,
-                input.note,
-            )?,
-        )
-        .await?;
-        let session = binding.session_store.load(&session_id)?;
-        let plan = session
+        let run_id = current_plan_run_id(&session, &session_id)?;
+        let submitted = submit_shared_task_run_action(
+            &session,
+            SharedSubmitTaskRunAction {
+                run_id,
+                action: SharedTaskRunAction::RejectPlan {
+                    plan_id: input.plan_id,
+                    revision: input.revision,
+                    note: input.note,
+                },
+            },
+        )?;
+        let result = self
+            .finish_shared_task_run_action(binding, session_id, submitted, None, false)
+            .await?;
+        result
             .plan
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("rejected task plan projection missing"))?;
-        Ok(task_plan_dto(&session_id, plan))
+            .ok_or_else(|| anyhow::anyhow!("rejected task plan projection missing"))
     }
 
     async fn submit_clarification(&self, input: SubmitPlanClarificationInput) -> Result<()> {
@@ -3820,16 +3971,9 @@ impl DesktopState {
         expected_run_id: Option<&str>,
     ) -> Result<TaskRunActionResultDto> {
         let message = input.response.trim().to_owned();
-        let responses = input
-            .responses
-            .into_iter()
-            .map(|item| PlanClarificationResponseItem {
-                item_id: item.item_id.into(),
-                response_text: item.response_text,
-            })
-            .collect::<Vec<_>>();
         let runtime_message = if message.is_empty() {
-            responses
+            input
+                .responses
                 .iter()
                 .map(|item| item.response_text.trim())
                 .filter(|item| !item.is_empty())
@@ -3842,101 +3986,85 @@ impl DesktopState {
         self.ensure_no_active_run(&session_id)?;
         let (_, binding) = self.require_session_binding(Some(session_id.as_str()))?;
         let session = binding.session_store.load(&session_id)?;
-        let action = submit_clarification_action_with_responses(
+        let run_id = expected_run_id
+            .map(ToOwned::to_owned)
+            .map(Ok)
+            .unwrap_or_else(|| current_plan_run_id(&session, &session_id))?;
+        let submitted = submit_shared_task_run_action(
             &session,
-            &input.plan_id,
-            input.revision,
-            &input.clarification_id,
-            message.clone(),
-            responses,
+            SharedSubmitTaskRunAction {
+                run_id,
+                action: SharedTaskRunAction::SubmitClarification {
+                    plan_id: input.plan_id,
+                    revision: input.revision,
+                    clarification_id: input.clarification_id,
+                    response: message,
+                    responses: input
+                        .responses
+                        .into_iter()
+                        .map(PlanClarificationResponseItemInput::into_protocol)
+                        .collect(),
+                },
+            },
         )?;
-        let run_id = action.run_id.clone();
-        if let Some(expected_run_id) = expected_run_id {
-            if run_id.as_str() != expected_run_id {
-                anyhow::bail!(
-                    "stale task run action: expected run {}, found {}",
-                    expected_run_id,
-                    run_id.as_str()
-                );
-            }
-        }
-        self.append_plan_action(&binding, &session_id, action)
-            .await?;
-        let session = binding.session_store.load(&session_id)?;
-        let plan = session
-            .plan
-            .as_ref()
-            .map(|plan| task_plan_dto(&session_id, plan));
-        let runtime_input = SendMessageInput {
-            session_id: Some(session_id.as_str().to_owned()),
-            message: runtime_message,
-            attachments: Vec::new(),
-        };
-        if let Err(error) = self
-            .start_runtime_run(
-                runtime_input,
-                session_id.clone(),
-                binding.clone(),
-                run_id.clone(),
-                false,
-            )
-            .await
-        {
-            if is_active_run_error(&error) {
-                return Err(error);
-            }
-            let message = format!("failed to resume clarified plan: {error}");
-            self.append_task_run_failed(&binding, &session_id, &run_id, message)
-                .await?;
-            return Err(error);
-        }
-        Ok(TaskRunActionResultDto {
-            session_id: session.id.as_str().to_owned(),
-            run_id: run_id.as_str().to_owned(),
-            plan,
-        })
+        self.finish_shared_task_run_action(
+            binding,
+            session_id,
+            submitted,
+            Some(RuntimeResumeIntent::Message {
+                message: runtime_message,
+                failure_prefix: Some("failed to resume clarified plan"),
+            }),
+            false,
+        )
+        .await
     }
 
     async fn submit_task_run_action(
         &self,
         input: SubmitTaskRunActionInput,
     ) -> Result<TaskRunActionResultDto> {
-        match input.action {
-            TaskRunActionInput::ApprovePlan {
-                plan_id,
-                revision,
-                note,
-            } => {
-                self.approve_task_plan_and_resume(
-                    input.session_id.as_deref(),
-                    &input.run_id,
-                    &plan_id,
-                    revision,
-                    note,
-                )
-                .await
-            }
+        let resume_intent = match &input.action {
+            TaskRunActionInput::ApprovePlan { .. } => Some(RuntimeResumeIntent::PlanGoal {
+                failure_prefix: Some("failed to resume approved plan"),
+            }),
             TaskRunActionInput::SubmitClarification {
-                plan_id,
-                revision,
-                clarification_id,
                 response,
                 responses,
+                ..
             } => {
-                self.submit_clarification_and_resume(
-                    SubmitPlanClarificationInput {
-                        session_id: input.session_id,
-                        plan_id,
-                        revision,
-                        clarification_id,
-                        responses,
-                        response,
-                    },
-                    Some(&input.run_id),
-                )
-                .await
+                let message = response.trim().to_owned();
+                let message = if message.is_empty() {
+                    responses
+                        .iter()
+                        .map(|item| item.response_text.trim())
+                        .filter(|item| !item.is_empty())
+                        .collect::<Vec<_>>()
+                        .join("\n\n")
+                } else {
+                    message
+                };
+                Some(RuntimeResumeIntent::Message {
+                    message,
+                    failure_prefix: Some("failed to resume clarified plan"),
+                })
             }
-        }
+            TaskRunActionInput::ResumePlan { .. } => Some(RuntimeResumeIntent::PlanGoal {
+                failure_prefix: None,
+            }),
+            TaskRunActionInput::RejectPlan { .. }
+            | TaskRunActionInput::RequestChanges { .. }
+            | TaskRunActionInput::CancelRun { .. } => None,
+        };
+        let cancel_run = matches!(&input.action, TaskRunActionInput::CancelRun { .. });
+        self.run_shared_task_run_action(
+            input.session_id.as_deref(),
+            input.run_id,
+            input.action.into_shared(),
+            resume_intent,
+            cancel_run,
+        )
+        .await
     }
 
     async fn resume_task_plan(&self, input: ResumeTaskPlanInput) -> Result<()> {
@@ -3969,37 +4097,46 @@ impl DesktopState {
             .run_id
             .clone()
             .ok_or_else(|| anyhow::anyhow!("task plan has no run_id"))?;
-        let input = SendMessageInput {
-            session_id: Some(session_id.as_str().to_owned()),
-            message: plan.goal.clone(),
-            attachments: Vec::new(),
-        };
-        self.start_runtime_run(input, session_id, binding, run_id, false)
-            .await
+        let submitted = submit_shared_task_run_action(
+            &session,
+            SharedSubmitTaskRunAction {
+                run_id: run_id.as_str().to_owned(),
+                action: SharedTaskRunAction::ResumePlan {
+                    plan_id: input.plan_id,
+                    revision: input.revision,
+                },
+            },
+        )?;
+        self.finish_shared_task_run_action(
+            binding,
+            session_id,
+            submitted,
+            Some(RuntimeResumeIntent::PlanGoal {
+                failure_prefix: None,
+            }),
+            false,
+        )
+        .await
+        .map(|_| ())
     }
 
     async fn cancel_task_run(&self, input: CancelTaskRunInput) -> Result<TaskPlanDto> {
-        let (session_id, binding) = self.require_session_binding(input.session_id.as_deref())?;
-        let session = binding.session_store.load(&session_id)?;
-        let action = cancel_task_run_action(
-            &session,
-            &input.run_id,
-            &input.plan_id,
-            input.revision,
-            input.reason,
-        )?;
-        self.cancel_active_run_lane(&session_id);
-        self.inner
-            .permission_hub
-            .deny_pending_for_session(&session_id, "task run cancelled");
-        self.append_plan_action(&binding, &session_id, action)
+        let result = self
+            .run_shared_task_run_action(
+                input.session_id.as_deref(),
+                input.run_id,
+                SharedTaskRunAction::CancelRun {
+                    plan_id: input.plan_id,
+                    revision: input.revision,
+                    reason: input.reason,
+                },
+                None,
+                true,
+            )
             .await?;
-        let session = binding.session_store.load(&session_id)?;
-        let plan = session
+        result
             .plan
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("cancelled task plan projection missing"))?;
-        Ok(task_plan_dto(&session_id, plan))
+            .ok_or_else(|| anyhow::anyhow!("cancelled task plan projection missing"))
     }
 
     fn save_last_error(&self, session_query: Option<&str>, error: &str) -> Result<()> {
@@ -5999,6 +6136,7 @@ fn capability_summary_dto(capability: &opend_core::LoadedCapability) -> Capabili
         id: capability.manifest.id.clone(),
         name: capability.manifest.name.clone(),
         capability_type: capability_type_name(capability.manifest.capability_type).to_owned(),
+        source: path_string(&capability.manifest_path),
         status: capability_status_name(capability.manifest.status).to_owned(),
         trust_level: capability_trust_level_name(capability.manifest.trust_level).to_owned(),
         risk_level: capability_risk_level_name(capability.manifest.risk_level).to_owned(),
@@ -6006,6 +6144,12 @@ fn capability_summary_dto(capability: &opend_core::LoadedCapability) -> Capabili
         description: capability.manifest.description.clone(),
         tags: capability.manifest.tags.clone(),
         tools: capability.manifest.permissions.tools.clone(),
+        permissions: capability.manifest.permissions.permissions.clone(),
+        side_effects: capability
+            .side_effects
+            .iter()
+            .map(|side_effect| engine_action_side_effect_name(*side_effect).to_owned())
+            .collect(),
         active_candidate: capability.active_candidate,
         diagnostics: capability
             .diagnostics
@@ -6078,7 +6222,16 @@ fn runtime_tool_dto(
     RuntimeToolDto {
         name: tool.definition.name.clone(),
         description: tool.definition.description.clone(),
+        output_schema: tool.definition.output_schema.clone(),
         permission_level: permission_level_name(&tool.definition.permission_level).to_owned(),
+        visibility: engine_action_visibility_name(tool.definition.visibility).to_owned(),
+        side_effects: tool
+            .definition
+            .side_effects
+            .iter()
+            .map(|side_effect| engine_action_side_effect_name(*side_effect).to_owned())
+            .collect(),
+        capability_tags: tool.definition.capability_tags.clone(),
         owner: owner.to_owned(),
         owner_kind: owner_descriptor
             .map(|descriptor| engine_kind_name(descriptor.kind).to_owned())
@@ -6158,6 +6311,27 @@ fn permission_level_name(level: &PermissionLevel) -> &'static str {
         PermissionLevel::Read => "read",
         PermissionLevel::Write => "write",
         PermissionLevel::Execute => "execute",
+    }
+}
+
+fn engine_action_visibility_name(
+    visibility: opend_protocol::EngineActionVisibility,
+) -> &'static str {
+    match visibility {
+        opend_protocol::EngineActionVisibility::User => "user",
+        opend_protocol::EngineActionVisibility::Summary => "summary",
+        opend_protocol::EngineActionVisibility::Debug => "debug",
+    }
+}
+
+fn engine_action_side_effect_name(
+    side_effect: opend_protocol::EngineActionSideEffect,
+) -> &'static str {
+    match side_effect {
+        opend_protocol::EngineActionSideEffect::Read => "read",
+        opend_protocol::EngineActionSideEffect::Write => "write",
+        opend_protocol::EngineActionSideEffect::Execute => "execute",
+        opend_protocol::EngineActionSideEffect::Network => "network",
     }
 }
 
@@ -6321,6 +6495,47 @@ fn is_active_run_error(error: &anyhow::Error) -> bool {
         .contains("session already has an active run")
 }
 
+fn current_plan_run_id(
+    session: &opend_protocol::Session,
+    session_id: &SessionId,
+) -> Result<String> {
+    let plan = session
+        .plan
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("no task plan for session {}", session_id.as_str()))?;
+    let run_id = plan
+        .run_id
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("task plan has no run_id"))?;
+    Ok(run_id.as_str().to_owned())
+}
+
+enum RuntimeResumeIntent {
+    PlanGoal {
+        failure_prefix: Option<&'static str>,
+    },
+    Message {
+        message: String,
+        failure_prefix: Option<&'static str>,
+    },
+}
+
+impl RuntimeResumeIntent {
+    fn message(&self, plan: &TaskPlan) -> String {
+        match self {
+            RuntimeResumeIntent::PlanGoal { .. } => plan.goal.clone(),
+            RuntimeResumeIntent::Message { message, .. } => message.clone(),
+        }
+    }
+
+    fn failure_prefix(&self) -> Option<&'static str> {
+        match self {
+            RuntimeResumeIntent::PlanGoal { failure_prefix }
+            | RuntimeResumeIntent::Message { failure_prefix, .. } => *failure_prefix,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6419,6 +6634,83 @@ mod tests {
         store.save_session(&session).unwrap();
     }
 
+    fn persist_plan_session(
+        store: &ConfiguredSessionStore,
+        session_id: &SessionId,
+        run_id: &RunId,
+        status: TaskPlanLifecycleStatus,
+    ) {
+        let now = Utc::now();
+        let run_status = match status {
+            TaskPlanLifecycleStatus::AwaitingApproval => TaskRunStatus::AwaitingPlanApproval,
+            TaskPlanLifecycleStatus::Approved => TaskRunStatus::ReadyToExecute,
+            TaskPlanLifecycleStatus::Running => TaskRunStatus::Executing,
+            TaskPlanLifecycleStatus::Done => TaskRunStatus::Completed,
+            TaskPlanLifecycleStatus::Cancelled => TaskRunStatus::Cancelled,
+            TaskPlanLifecycleStatus::Failed => TaskRunStatus::Failed,
+            TaskPlanLifecycleStatus::Blocked => TaskRunStatus::BlockedOnClarification,
+            TaskPlanLifecycleStatus::Rejected | TaskPlanLifecycleStatus::Superseded => {
+                TaskRunStatus::Rejected
+            }
+            TaskPlanLifecycleStatus::Draft => TaskRunStatus::Planning,
+        };
+        let mut session = store.load(session_id).unwrap();
+        session.active_run_id = Some(run_id.clone());
+        session.runs.push(TaskRun {
+            id: run_id.clone(),
+            session_id: session.id.clone(),
+            mode: RunMode::Plan,
+            status: run_status,
+            source: opend_protocol::TaskRunSource::Runtime,
+            active_plan_id: Some(opend_protocol::PlanId::from("plan-1")),
+            approvals: Vec::new(),
+            created_at: now,
+            updated_at: now,
+        });
+        session.plan = Some(TaskPlan {
+            id: opend_protocol::PlanId::from("plan-1"),
+            run_id: Some(run_id.clone()),
+            mode: RunMode::Plan,
+            status,
+            goal: "Ship diagnostics".to_owned(),
+            summary: None,
+            steps: vec![opend_protocol::TaskPlanStep::new(
+                1,
+                "Apply changes",
+                TaskPlanStatus::Pending,
+            )],
+            approval_required: matches!(status, TaskPlanLifecycleStatus::AwaitingApproval),
+            parent_revision: None,
+            revision_reason: None,
+            requires_reapproval: false,
+            replans: Vec::new(),
+            approved_at: matches!(status, TaskPlanLifecycleStatus::Approved).then_some(now),
+            approved_by_user: matches!(status, TaskPlanLifecycleStatus::Approved),
+            approvals: Vec::new(),
+            revision: 1,
+            clarification: None,
+            updated_at: now,
+        });
+        store.save_session(&session).unwrap();
+    }
+
+    fn bind_test_session(
+        state: &DesktopState,
+        session_id: &SessionId,
+        project_path: PathBuf,
+        config: AppConfig,
+        session_store: ConfiguredSessionStore,
+    ) {
+        state.inner.session_bindings.lock().unwrap().insert(
+            session_id.clone(),
+            SessionBinding {
+                project_path,
+                config,
+                session_store,
+            },
+        );
+    }
+
     #[test]
     fn safe_project_path_blocks_escape() {
         let dir = tempdir().unwrap();
@@ -6446,7 +6738,7 @@ mod tests {
         fs::create_dir_all(&cap).unwrap();
         fs::write(
             cap.join("capability.yaml"),
-            "id: cap-a\ntype: skill\nname: Cap A\nstatus: draft\npermissions:\n  tools:\n    - missing_tool\n",
+            "id: cap-a\ntype: skill\nname: Cap A\nstatus: draft\npermissions:\n  tools:\n    - missing_tool\n  permissions:\n    - project.read\n    - web.fetch\n",
         )
         .unwrap();
         let mut config = AppConfig::default();
@@ -6457,6 +6749,15 @@ mod tests {
 
         assert_eq!(dto.capabilities.len(), 1);
         assert_eq!(dto.capabilities[0].status, "draft");
+        assert!(dto.capabilities[0].source.ends_with("capability.yaml"));
+        assert_eq!(
+            dto.capabilities[0].permissions,
+            vec!["project.read".to_owned(), "web.fetch".to_owned()]
+        );
+        assert_eq!(
+            dto.capabilities[0].side_effects,
+            vec!["read".to_owned(), "network".to_owned()]
+        );
         assert_eq!(dto.evaluation.drafts, 1);
         assert_eq!(dto.evaluation.error_count, 1);
         assert!(dto
@@ -6810,6 +7111,183 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("session already has an active run"));
+    }
+
+    #[tokio::test]
+    async fn submit_task_run_action_reject_plan_uses_shared_dispatcher() {
+        let project = tempdir().unwrap();
+        let sessions = tempdir().unwrap();
+        let runtime = tempdir().unwrap();
+        let project_path = project.path().canonicalize().unwrap();
+        let mut config = AppConfig::default();
+        config.session.save_dir = sessions.path().display().to_string();
+        let store = ConfiguredSessionStore::json(&config.session.save_dir).unwrap();
+        let session = store
+            .create_session(CreateSession {
+                project_path: project_path.display().to_string(),
+                model_name: "gpt-test".to_owned(),
+            })
+            .await
+            .unwrap();
+        let run_id = RunId::from("run-1");
+        persist_plan_session(
+            &store,
+            &session.id,
+            &run_id,
+            TaskPlanLifecycleStatus::AwaitingApproval,
+        );
+        let state = test_state(
+            config.clone(),
+            project_path.clone(),
+            store.clone(),
+            Some(session.id.clone()),
+            runtime.path(),
+        );
+        bind_test_session(&state, &session.id, project_path, config, store.clone());
+
+        let result = state
+            .submit_task_run_action(SubmitTaskRunActionInput {
+                session_id: Some(session.id.as_str().to_owned()),
+                run_id: run_id.as_str().to_owned(),
+                action: TaskRunActionInput::RejectPlan {
+                    plan_id: "plan-1".to_owned(),
+                    revision: 1,
+                    note: Some("needs revision".to_owned()),
+                },
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(result.run_id, "run-1");
+        assert_eq!(
+            result.plan.as_ref().map(|plan| plan.status),
+            Some(TaskPlanLifecycleStatus::Rejected)
+        );
+        let events = store
+            .session_events(SessionEventQuery {
+                session_id: session.id,
+                tail: None,
+            })
+            .unwrap()
+            .events;
+        assert!(events
+            .iter()
+            .any(|event| matches!(event.payload, EventPayload::PlanRejected(_))));
+    }
+
+    #[tokio::test]
+    async fn submit_task_run_action_rejects_stale_run_identity() {
+        let project = tempdir().unwrap();
+        let sessions = tempdir().unwrap();
+        let runtime = tempdir().unwrap();
+        let project_path = project.path().canonicalize().unwrap();
+        let mut config = AppConfig::default();
+        config.session.save_dir = sessions.path().display().to_string();
+        let store = ConfiguredSessionStore::json(&config.session.save_dir).unwrap();
+        let session = store
+            .create_session(CreateSession {
+                project_path: project_path.display().to_string(),
+                model_name: "gpt-test".to_owned(),
+            })
+            .await
+            .unwrap();
+        persist_plan_session(
+            &store,
+            &session.id,
+            &RunId::from("run-1"),
+            TaskPlanLifecycleStatus::AwaitingApproval,
+        );
+        let state = test_state(
+            config.clone(),
+            project_path.clone(),
+            store.clone(),
+            Some(session.id.clone()),
+            runtime.path(),
+        );
+        bind_test_session(&state, &session.id, project_path, config, store);
+
+        let error = state
+            .submit_task_run_action(SubmitTaskRunActionInput {
+                session_id: Some(session.id.as_str().to_owned()),
+                run_id: "run-2".to_owned(),
+                action: TaskRunActionInput::RejectPlan {
+                    plan_id: "plan-1".to_owned(),
+                    revision: 1,
+                    note: None,
+                },
+            })
+            .await
+            .unwrap_err();
+
+        assert!(error.to_string().contains("expected run run-2"));
+    }
+
+    #[tokio::test]
+    async fn submit_task_run_action_cancel_clears_active_lane() {
+        let project = tempdir().unwrap();
+        let sessions = tempdir().unwrap();
+        let runtime = tempdir().unwrap();
+        let project_path = project.path().canonicalize().unwrap();
+        let mut config = AppConfig::default();
+        config.session.save_dir = sessions.path().display().to_string();
+        let store = ConfiguredSessionStore::json(&config.session.save_dir).unwrap();
+        let session = store
+            .create_session(CreateSession {
+                project_path: project_path.display().to_string(),
+                model_name: "gpt-test".to_owned(),
+            })
+            .await
+            .unwrap();
+        let run_id = RunId::from("run-1");
+        persist_plan_session(
+            &store,
+            &session.id,
+            &run_id,
+            TaskPlanLifecycleStatus::Approved,
+        );
+        let state = test_state(
+            config.clone(),
+            project_path.clone(),
+            store.clone(),
+            Some(session.id.clone()),
+            runtime.path(),
+        );
+        bind_test_session(&state, &session.id, project_path, config, store);
+        let cancel = CancellationToken::new();
+        state.inner.active_runs.lock().unwrap().insert(
+            session.id.clone(),
+            ActiveRunLane {
+                lane_id: 1,
+                run_id: run_id.clone(),
+                phase: AgentStatusPhase::Queued,
+                cancel: cancel.clone(),
+            },
+        );
+
+        let result = state
+            .submit_task_run_action(SubmitTaskRunActionInput {
+                session_id: Some(session.id.as_str().to_owned()),
+                run_id: run_id.as_str().to_owned(),
+                action: TaskRunActionInput::CancelRun {
+                    plan_id: "plan-1".to_owned(),
+                    revision: 1,
+                    reason: Some("stop".to_owned()),
+                },
+            })
+            .await
+            .unwrap();
+
+        assert!(cancel.is_cancelled());
+        assert!(!state
+            .inner
+            .active_runs
+            .lock()
+            .unwrap()
+            .contains_key(&session.id));
+        assert_eq!(
+            result.plan.as_ref().map(|plan| plan.status),
+            Some(TaskPlanLifecycleStatus::Cancelled)
+        );
     }
 
     #[tokio::test]

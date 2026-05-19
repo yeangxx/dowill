@@ -1,5 +1,83 @@
 //! Runtime boundary traits and the first Rust agent loop.
 
+use crate::runtime::code_task::{
+    advance_code_step_state_after_tool, code_stage_for_tool_call, code_step_activity_payload,
+    code_step_followup_message, code_step_restore_context_message, code_step_run_diagnostics,
+    code_step_timeout_activity_payload, code_step_tool_allowed, restored_code_run_state,
+    restored_code_task_goal_for_run, stage_contract_violation_result,
+};
+use crate::runtime::errors::{
+    cancelled_payload, error_payload, error_payload_with_envelope_message,
+    model_stream_interrupted_payload,
+};
+#[cfg(test)]
+use crate::runtime::event_budget::ToolArgumentDeltaBudget;
+use crate::runtime::event_budget::{
+    budget_engine_call_arguments, budget_engine_result, insert_diagnostic_value,
+    TOOL_ARGUMENT_DELTA_LIMIT,
+};
+use crate::runtime::events::{
+    agent_status_payload, assistant_message_completed_payload, checkpoint_activity_payload,
+    checkpoint_created_payload, done_payload, engine_call_delta_payload,
+    engine_call_finished_payload, engine_call_started_payload, redacted_event, redacted_message,
+    request_activity_payload, run_started_payload, session_message, task_run_created_payload,
+    task_run_status_changed_payload, task_run_terminal_payload, terminal_activity,
+    text_delta_payload, tool_activity_payload, trim_activity_detail, usage_updated_payload,
+    AgentStatusPayloadInput, CheckpointActivityPayloadInput, RunEventSequencer,
+    TaskRunCreatedPayloadInput,
+};
+use crate::runtime::finalization::{
+    extend_cold_path_answer, final_response_activity_payload, plan_verification_activity_payload,
+};
+use crate::runtime::intake::{
+    build_context_messages, continuation_task_goal_for_run, resolve_message_attachment_paths,
+    turn_intent_context_for_run, SUMMARY_MAX_MESSAGES, SYSTEM_PROMPT,
+};
+#[cfg(test)]
+use crate::runtime::model_loop::looks_like_progress_narration;
+use crate::runtime::model_loop::{
+    model_tool_calls_or_repair, model_turn_request, progress_narration_followup_message,
+    progress_status_summary, semantic_progress_marker, should_retry_progress_narration,
+    tool_call_progress_narration_summary, ModelLoopRetryState, ModelStreamEventAction,
+    ModelStreamRound, ModelToolCallResult, ModelTurnRequestConfig, ModelTurnRequestInput,
+    PROGRESS_NARRATION_RETRY_LIMIT,
+};
+use crate::runtime::orchestration_adapter::{
+    apply_worker_execution, blocked_worker_execution, deterministic_orchestration_answer,
+    find_node, orchestration_activity_payload, orchestration_diagnostics,
+    orchestration_evidence_kind, orchestration_has_cancelled, orchestration_worker_prompt,
+    worker_allowed_tool_definitions, worker_execution_from_parts,
+    OrchestrationActivityPayloadInput, WorkerExecution,
+};
+use crate::runtime::permissions::{
+    build_permission_request, permission_activity_payload,
+    permission_activity_payload_with_duration, permission_denied_orchestration_tool_message,
+    permission_denied_tool_message, permission_resolution_activity_status,
+    permission_resolved_payload, PermissionRequestInput,
+};
+#[cfg(test)]
+use crate::runtime::permissions::{classify_tool_call, classify_tool_call_with_patterns};
+#[cfg(test)]
+use crate::runtime::planning::contains_system_delivery_detail;
+use crate::runtime::planning::{
+    build_task_plan, clarification_for_plan_step, executable_plan_for_run,
+    parse_task_clarification_model_output, parse_task_plan_model_output,
+    plan_approval_requested_payload, plan_clarification_requested_payload,
+    plan_step_clarification_is_usable, plan_step_clarification_model_request,
+    plan_step_status_payload, plan_steps_for_lifecycle, task_clarification_from_model_output,
+    task_clarification_model_request, task_plan_is_current_for_run, task_plan_model_request,
+    task_plan_payload, PlanBuildOptions, PlanModelContext, TaskPlanModelOutput,
+};
+use crate::runtime::run_gate::{dynamic_factory_execution_allowed, plan_execution_exposed_tools};
+use crate::runtime::tool_dispatch::{
+    attach_tool_trace_metrics, code_step_checkpoint_reason_after_tool, engine_result_for_model,
+    hook_command_call, hook_result_summary_entry, hook_run_activity_payload, hook_run_summary,
+    merge_hook_metadata, permission_level_for_tool_call, pre_tool_hook_block_result,
+    requires_plan_step_checkpoint_before_tool, response_hook_call, tool_result_message_for_model,
+    validate_tool_call_for_dispatch, HookPhase, HookRunSummary, ResponseHookRequest,
+    ToolCallHistory, ToolCallValidation, ToolCallValidationInput, ToolExecutionRequest,
+    ToolHookRequest, IDENTICAL_CONSECUTIVE_THRESHOLD, IDENTICAL_TOOL_CALL_THRESHOLD,
+};
 use crate::{
     compile_task, completion_decision, deterministic_compiled_intent, evidence_record,
     final_guard_decision, final_guard_outcome_name, graph_error_code_name, guard_final_answer,
@@ -14,15 +92,10 @@ use crate::{
     IntentCompilationOutcome, IntentCompilerInput, NodeResultStatus, PrimaryGoal,
 };
 use async_trait::async_trait;
+#[cfg(test)]
 use chrono::Utc;
-use futures_util::{
-    future::{join_all, BoxFuture},
-    FutureExt, StreamExt,
-};
-use opend_context::{
-    ContextAssembler, ContextAssemblerOptions, ContextAssemblyRequest, ContextTrimStrategy,
-};
-use opend_credentials::{redact_json, redact_text};
+use futures_util::{future::join_all, StreamExt};
+use opend_context::ContextAssemblerOptions;
 use opend_model::{
     ModelCallContext, ModelCallPurpose, ModelCompletion, ModelError, ModelEvent, ModelGateway,
     ModelRequest, ToolChoice,
@@ -37,32 +110,28 @@ use opend_orchestration_engine::{
     TaskNodeKind, WorkerKind, WorkerResult, WorkerResultStatus, WorkerSpec,
 };
 use opend_protocol::{
-    path_risk_reason, Action, AgentStatusPayload, AgentStatusPhase, AgentStatusSource, ArtifactRef,
-    AssistantMessageCompletedPayload, CancelledPayload, CheckpointCreatedPayload, CommandOutput,
-    ContextCompactedPayload, CreateSession, DonePayload, EngineActionDefinition, EngineArtifact,
-    EngineCall, EngineCallDeltaPayload, EngineCallFinishedPayload, EngineCallStartedPayload,
-    EngineContext, EngineEffect, EngineResult, ErrorCode, ErrorEnvelope, ErrorPayload, EventId,
-    EventPayload, FileChange, InterruptedPayload, Message, MessageAttachment, MessageRole,
-    PermissionContext, PermissionDecision, PermissionDecisionRecord, PermissionLevel,
-    PermissionMode, PermissionRequest, PermissionResolvedPayload, PermissionRisk,
-    PermissionRuleScope, PlanApprovalRequestedPayload, PlanClarificationRequestedPayload,
-    PlanStepStatusPayload, RemoteEndpoint, RemoteEventTransportKind, RequestId, RunActivityKind,
-    RunActivityPayload, RunActivityStatus, RunActivityVisibility, RunDiagnostics, RunId, RunMode,
-    RunStartedPayload, RuntimeEvent, Session, SessionId, SessionMessage, SessionQuery,
-    SessionSummary, TaskPlan, TaskPlanCheckpointPolicy, TaskPlanClarification,
-    TaskPlanClarificationItem, TaskPlanClarificationKind, TaskPlanClarificationOption,
-    TaskPlanClarificationSubmitMode, TaskPlanLifecycleStatus, TaskPlanPayload, TaskPlanStatus,
-    TaskPlanStep, TaskPlanStepKind, TaskPlanStepRisk, TaskRun, TaskRunPayload, TaskRunSource,
-    TaskRunStatus, TaskRunStatusChangedPayload, TaskRunTerminalPayload, TextDeltaPayload,
-    ToolCallId, ToolProviderKind, UsageUpdatedPayload,
+    Action, AgentStatusPhase, AgentStatusSource, ArtifactRef, CreateSession,
+    EngineActionDefinition, EngineCall, EngineContext, EngineResult, ErrorCode, EventPayload,
+    Message, MessageAttachment, MessageRole, PermissionContext, PermissionDecision,
+    PermissionDecisionRecord, PermissionLevel, PermissionMode, PermissionRequest,
+    PermissionRuleScope, RemoteEndpoint, RemoteEventTransportKind, RunActivityPayload,
+    RunActivityStatus, RunActivityVisibility, RunDiagnostics, RunId, RunMode, RuntimeEvent,
+    Session, SessionId, SessionMessage, SessionQuery, SessionSummary, TaskPlan,
+    TaskPlanClarification, TaskPlanLifecycleStatus, TaskPlanStatus, TaskPlanStep, TaskPlanStepKind,
+    TaskRunSource, TaskRunStatus, ToolCallId, ToolProviderKind,
 };
-use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::time::Instant;
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 
 pub type CoreResult<T> = Result<T, CoreError>;
+
+fn elapsed_millis(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
 
 #[derive(Debug, Error)]
 pub enum CoreError {
@@ -336,111 +405,10 @@ impl Default for EventBudgetConfig {
     }
 }
 
-const SYSTEM_PROMPT: &str = concat!(
-    "You are OpenD, a local-first coding agent. Use the available tools to inspect and modify the workspace. ",
-    "Treat core runtime events, sessions, permissions, and checkpoints as the source of truth. ",
-    "Ask for permission before risky actions and continue from tool failures when useful. ",
-    "For execution tasks, keep using tools until the requested work is complete, explicitly blocked, or waiting on the user. ",
-    "Do not end a run by narrating the next step; call the relevant tool instead. ",
-    "When you are about to call tools for a meaningful step, include one concise public progress sentence in assistant content, describing what you have established and what you will do next. ",
-    "This progress sentence is for the user interface only; do not include hidden reasoning, chain-of-thought, secrets, raw tool output, or implementation-private event IDs. ",
-    "When a tool fails, carefully read the error message and adjust your approach before retrying. ",
-    "For commands that may require interactive input (e.g., npm create, npm init), always use non-interactive flags like --yes, -y, or provide a template. ",
-    "If a file or directory does not exist, create it before trying to use it. ",
-    "For large generated files or large replacement content, split the output across bounded append_file chunks instead of placing the entire artifact in one write_file argument. ",
-    "Avoid calling the same tool with identical arguments consecutively. ",
-    "If you have already run a verification command (e.g. a build or test) and it succeeded, do not run it again unless you changed something since the last run. ",
-    "Once verification passes and there is nothing left to do, finish with a plain-text summary instead of looping."
-);
-
 // Tool failure detection configuration
-const TOOL_FAILURE_HISTORY_SIZE: usize = 10;
-const IDENTICAL_TOOL_CALL_THRESHOLD: usize = 3;
-/// Stop after this many consecutive identical tool calls regardless of success/failure.
-/// Repeated successful calls with identical arguments mean the model is not making progress.
-const IDENTICAL_CONSECUTIVE_THRESHOLD: usize = 3;
 const SEMANTIC_NO_PROGRESS_THRESHOLD: usize = 4;
-const PROGRESS_NARRATION_RETRY_LIMIT: usize = 4;
-const TOOL_ARGUMENT_REPAIR_RETRY_LIMIT: usize = 1;
-const ENGINE_RESULT_OBSERVATION_LIMIT: usize = 6_000;
 const EVENT_INLINE_STRING_LIMIT: usize = 64 * 1024;
 const EVENT_PREVIEW_LIMIT: usize = 8 * 1024;
-const TOOL_ARGUMENT_DELTA_LIMIT: usize = 16 * 1024;
-
-/// Tracks tool call history to detect repetitive failed calls.
-#[derive(Clone, Debug)]
-struct ToolCallHistory {
-    entries: VecDeque<ToolCallEntry>,
-}
-
-#[derive(Clone, Debug)]
-struct ToolCallEntry {
-    tool_name: String,
-    arguments: Value,
-    success: bool,
-    #[allow(dead_code)] // stored for future query filtering by permission level
-    permission_level: PermissionLevel,
-}
-
-impl ToolCallHistory {
-    fn new() -> Self {
-        Self {
-            entries: VecDeque::with_capacity(TOOL_FAILURE_HISTORY_SIZE),
-        }
-    }
-
-    fn record(
-        &mut self,
-        tool_name: String,
-        arguments: Value,
-        success: bool,
-        permission_level: PermissionLevel,
-    ) {
-        if self.entries.len() >= TOOL_FAILURE_HISTORY_SIZE {
-            self.entries.pop_front();
-        }
-        self.entries.push_back(ToolCallEntry {
-            tool_name,
-            arguments,
-            success,
-            permission_level,
-        });
-    }
-
-    /// Count how many times the same tool with identical arguments has failed recently.
-    fn count_identical_failures(&self, tool_name: &str, arguments: &Value) -> usize {
-        self.entries
-            .iter()
-            .filter(|entry| {
-                entry.tool_name == tool_name && entry.arguments == *arguments && !entry.success
-            })
-            .count()
-    }
-
-    /// Count how many of the most-recent consecutive entries are this exact Write/Execute
-    /// tool+arguments. Read-only tools are exempt: re-reading the same path to verify
-    /// state after a mutation is legitimate, not a loop.
-    fn count_consecutive_identical_mutations(
-        &self,
-        tool_name: &str,
-        arguments: &Value,
-        permission_level: &PermissionLevel,
-    ) -> usize {
-        if *permission_level == PermissionLevel::Read {
-            return 0;
-        }
-        self.entries
-            .iter()
-            .rev()
-            .take_while(|entry| entry.tool_name == tool_name && entry.arguments == *arguments)
-            .count()
-    }
-}
-const PROGRESS_NARRATION_FOLLOWUP: &str = "The previous assistant message was progress narration only. Continue by calling the appropriate tool(s) now. Only finish with plain text when the task is complete, blocked, or needs user confirmation.";
-const SUMMARY_MAX_MESSAGES: usize = 40;
-const SUMMARY_CONTENT_LIMIT: usize = 400;
-const TEXT_STREAM_STATUS_CHARS: usize = 160;
-
 impl Default for RuntimeConfig {
     fn default() -> Self {
         Self {
@@ -579,23 +547,6 @@ struct OrchestrationRunInput<'a> {
     cancellation: CancellationToken,
 }
 
-#[derive(Clone)]
-struct RunEventSequencer {
-    sequence: Arc<tokio::sync::Mutex<u64>>,
-}
-
-impl RunEventSequencer {
-    fn new(sequence: u64) -> Self {
-        Self {
-            sequence: Arc::new(tokio::sync::Mutex::new(sequence)),
-        }
-    }
-
-    async fn sync_back(&self, sequence: &mut u64) {
-        *sequence = *self.sequence.lock().await;
-    }
-}
-
 struct WorkerRunContext<'a> {
     run_id: &'a RunId,
     session_id: &'a SessionId,
@@ -642,32 +593,6 @@ struct OrchestrationActivityRequest<'a> {
     diagnostics: RunDiagnostics,
 }
 
-#[derive(Clone, Debug)]
-struct WorkerExecution {
-    worker_result: WorkerResult,
-    node_result: NodeExecutionResult,
-    evidence: Vec<opend_orchestration_engine::OrchestrationEvidence>,
-    blockers: Vec<OrchestrationBlocker>,
-    patch_proposals: Vec<opend_orchestration_engine::PatchProposal>,
-    final_text: Option<String>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum HookPhase {
-    PreToolCall,
-    PostToolCall,
-    PreResponse,
-    PostResponse,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct HookRunSummary {
-    phase: HookPhase,
-    total: usize,
-    failed: usize,
-    summary: String,
-}
-
 struct RuntimeCheckpointRequest<'a> {
     run_id: &'a RunId,
     session_id: &'a SessionId,
@@ -676,36 +601,6 @@ struct RuntimeCheckpointRequest<'a> {
     trigger: &'a str,
     description: &'a str,
     state: Option<&'a crate::CodeRunState>,
-}
-
-struct ToolHookRequest<'a> {
-    run_id: &'a RunId,
-    session_id: &'a SessionId,
-    project_root: &'a str,
-    sequence: &'a mut u64,
-    phase: HookPhase,
-    call: &'a EngineCall,
-    result: Option<&'a EngineResult>,
-    cancellation: CancellationToken,
-}
-
-struct ToolExecutionRequest<'a> {
-    run_id: &'a RunId,
-    session_id: &'a SessionId,
-    project_root: &'a str,
-    sequence: &'a mut u64,
-    call: &'a EngineCall,
-    cancellation: CancellationToken,
-}
-
-struct ResponseHookRequest<'a> {
-    run_id: &'a RunId,
-    session_id: &'a SessionId,
-    project_root: &'a str,
-    sequence: &'a mut u64,
-    message: &'a Message,
-    finish_reason: Option<&'a str>,
-    cancellation: CancellationToken,
 }
 
 struct RunControlInput<'a> {
@@ -741,67 +636,6 @@ struct FinishBlockedControlRunInput<'a> {
     sequence: &'a mut u64,
     finish_reason: &'a str,
     activity_title: &'a str,
-}
-
-#[derive(Clone)]
-struct PlanBuildOptions {
-    mode: RunMode,
-    status: TaskPlanLifecycleStatus,
-    approval_required: bool,
-    run_id: Option<RunId>,
-    revision: u64,
-    clarification: Option<TaskPlanClarification>,
-    planning_context: Option<String>,
-}
-
-#[derive(Clone, Copy)]
-struct PlanModelContext<'a> {
-    run_id: &'a RunId,
-    session_id: &'a SessionId,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum PlanDeliverableKind {
-    Document,
-    Presentation,
-}
-
-struct DocumentPlanStepSpec {
-    title: String,
-    kind: TaskPlanStepKind,
-    risk: TaskPlanStepRisk,
-    expected_effects: Vec<String>,
-    done_when: Vec<String>,
-    checkpoint_policy: TaskPlanCheckpointPolicy,
-}
-
-#[derive(Clone, Debug)]
-struct TaskPlanModelOutput {
-    goal: Option<String>,
-    summary: String,
-    steps: Vec<TaskPlanModelStepOutput>,
-}
-
-#[derive(Clone, Debug)]
-struct TaskPlanModelStepOutput {
-    title: String,
-    kind: Option<TaskPlanStepKind>,
-    risk: Option<TaskPlanStepRisk>,
-    target_refs: Vec<String>,
-    allowed_tool_groups: Vec<String>,
-    forbidden_tool_groups: Vec<String>,
-    expected_effects: Vec<String>,
-    checkpoint_policy: Option<TaskPlanCheckpointPolicy>,
-    done_when: Vec<String>,
-}
-
-#[derive(Clone, Debug)]
-struct TaskClarificationModelOutput {
-    kind: TaskPlanClarificationKind,
-    submit_mode: TaskPlanClarificationSubmitMode,
-    question: String,
-    options: Vec<TaskPlanClarificationOption>,
-    items: Vec<TaskPlanClarificationItem>,
 }
 
 impl AgentRuntime {
@@ -975,51 +809,34 @@ impl AgentRuntime {
                 &run_id,
                 &request.session_id,
                 &mut sequence,
-                EventPayload::RunStarted(RunStartedPayload {
-                    input: Some(request.input.clone()),
-                    attachments: request.attachments.clone(),
-                }),
+                EventPayload::RunStarted(run_started_payload(
+                    Some(request.input.clone()),
+                    request.attachments.clone(),
+                )),
             )
             .await?;
         self.emit(
             &run_id,
             &request.session_id,
             &mut sequence,
-            EventPayload::TaskRunCreated(TaskRunPayload {
-                run: TaskRun {
-                    id: run_id.clone(),
-                    session_id: request.session_id.clone(),
-                    mode: self.config.run_mode,
-                    status: TaskRunStatus::Classifying,
-                    source: TaskRunSource::Runtime,
-                    active_plan_id: current_run_plan.map(|plan| plan.id.clone()),
-                    approvals: current_run_plan
-                        .map(|plan| plan.approvals.clone())
-                        .unwrap_or_default(),
-                    created_at: Utc::now(),
-                    updated_at: Utc::now(),
-                },
-            }),
+            EventPayload::TaskRunCreated(task_run_created_payload(TaskRunCreatedPayloadInput {
+                run_id: run_id.clone(),
+                session_id: request.session_id.clone(),
+                mode: self.config.run_mode,
+                status: TaskRunStatus::Classifying,
+                source: TaskRunSource::Runtime,
+                active_plan_id: current_run_plan.map(|plan| plan.id.clone()),
+                approvals: current_run_plan
+                    .map(|plan| plan.approvals.clone())
+                    .unwrap_or_default(),
+            })),
         )
         .await?;
         self.emit_run_activity(
             &run_id,
             &request.session_id,
             &mut sequence,
-            RunActivityPayload {
-                activity_id: run_activity_request_id(&run_id),
-                kind: RunActivityKind::Request,
-                status: RunActivityStatus::Running,
-                title: "Request submitted".to_owned(),
-                detail: Some("Runtime accepted the task".to_owned()),
-                target: None,
-                visibility: RunActivityVisibility::Summary,
-                evidence_event_ids: vec![run_started_event.id.clone()],
-                engine_call_id: None,
-                permission_request_id: None,
-                duration_ms: None,
-                diagnostics: None,
-            },
+            request_activity_payload(&run_id, vec![run_started_event.id.clone()]),
         )
         .await?;
         eprintln!(
@@ -1157,38 +974,32 @@ impl AgentRuntime {
                     &run_id,
                     &request.session_id,
                     &mut sequence,
-                    EventPayload::Done(DonePayload {
-                        message: Some(final_message.clone()),
-                        usage: None,
-                        finish_reason: Some("capability_gap".to_owned()),
-                    }),
+                    EventPayload::Done(done_payload(
+                        Some(final_message.clone()),
+                        None,
+                        Some("capability_gap".to_owned()),
+                    )),
                 )
                 .await?;
             self.emit_run_activity(
                 &run_id,
                 &request.session_id,
                 &mut sequence,
-                RunActivityPayload {
-                    activity_id: run_activity_final_id(&run_id),
-                    kind: RunActivityKind::FinalResponse,
-                    status: RunActivityStatus::Succeeded,
-                    title: "Capability gap handled".to_owned(),
-                    detail: Some("research_and_draft_cold_path".to_owned()),
-                    target: None,
-                    visibility: RunActivityVisibility::Summary,
-                    evidence_event_ids: vec![done_event.id.clone()],
-                    engine_call_id: None,
-                    permission_request_id: None,
-                    duration_ms: None,
-                    diagnostics: None,
-                },
+                final_response_activity_payload(
+                    &run_id,
+                    RunActivityStatus::Succeeded,
+                    "Capability gap handled",
+                    Some("research_and_draft_cold_path".to_owned()),
+                    vec![done_event.id.clone()],
+                    None,
+                ),
             )
             .await?;
             self.complete_task_plan_if_running(
                 &run_id,
                 &request.session_id,
                 &mut sequence,
-                crate::run_control::PlanVerificationEvidence {
+                crate::runtime::run_controller::PlanVerificationEvidence {
                     has_tool_evidence: true,
                     has_mutation_evidence: true,
                     final_response: Some(content.clone()),
@@ -1266,9 +1077,7 @@ impl AgentRuntime {
         }
 
         let mut tool_call_history = ToolCallHistory::new();
-        let mut progress_narration_retries = 0usize;
-        let mut tool_argument_repair_retries = 0usize;
-        let mut tool_argument_repair_pending = false;
+        let mut model_loop_retries = ModelLoopRetryState::default();
         // Counts only productive rounds - those that executed at least one tool call.
         // Narration retries and invalid-tool-only rounds are overhead; they do not
         // consume this budget so that the configured limit reflects real agent progress.
@@ -1296,9 +1105,9 @@ impl AgentRuntime {
                         &run_id,
                         &request.session_id,
                         &mut sequence,
-                        EventPayload::Cancelled(CancelledPayload {
-                            message: Some("cancelled before model request".to_owned()),
-                        }),
+                        EventPayload::Cancelled(cancelled_payload(
+                            "cancelled before model request",
+                        )),
                     )
                     .await?;
                 self.emit_run_activity(
@@ -1334,7 +1143,6 @@ impl AgentRuntime {
             let plan_step_context = self
                 .current_plan_step_context(&run_id, &request.session_id)
                 .await?;
-            let controller = crate::run_control::RunController::default();
             if let Some(outcome) = self
                 .block_current_plan_clarification_step_if_needed(
                     &run_id,
@@ -1347,29 +1155,22 @@ impl AgentRuntime {
             {
                 return Ok(outcome);
             }
-            let round_exposed_tools =
-                controller.filter_tools_for_step(&exposed_tools, plan_step_context.as_ref());
-            let round_messages =
-                messages_with_plan_step_context(&messages, plan_step_context.as_ref(), &controller);
-            let plan_step_requires_tool = plan_step_context.as_ref().is_some_and(|context| {
-                controller.step_requires_tool_execution(context) && !round_exposed_tools.is_empty()
-            });
-            let model_request = ModelRequest {
-                messages: round_messages,
-                tools: round_exposed_tools.clone(),
-                temperature: self.config.temperature,
-                max_tokens: self.config.max_tokens,
-                tool_choice: if progress_narration_retries > 0
-                    || tool_evidence_retries > 0
-                    || code_step_evidence_retries > 0
-                    || tool_argument_repair_pending
-                    || plan_step_requires_tool
-                {
-                    ToolChoice::Required
-                } else {
-                    ToolChoice::Auto
+            let prepared_model_turn = model_turn_request(
+                &model_loop_retries,
+                ModelTurnRequestInput {
+                    messages: &messages,
+                    exposed_tools: &exposed_tools,
+                    plan_step_context: plan_step_context.as_ref(),
+                    config: ModelTurnRequestConfig {
+                        temperature: self.config.temperature,
+                        max_tokens: self.config.max_tokens,
+                    },
+                    tool_evidence_retries,
+                    code_step_evidence_retries,
                 },
-            };
+            );
+            let round_exposed_tools = prepared_model_turn.exposed_tools;
+            let model_request = prepared_model_turn.request;
             let mut stream = match self
                 .model
                 .stream_model(
@@ -1431,106 +1232,85 @@ impl AgentRuntime {
                 }
             };
 
-            let mut completion = None;
-            let mut round_usage = None;
-            let mut round_text = String::new();
-            let mut text_since_status = 0usize;
-            let suppress_text_delta_for_plan_clarification = plan_step_context
-                .as_ref()
-                .is_some_and(|context| context.kind == TaskPlanStepKind::Clarify);
-            let mut tool_argument_delta_budget = ToolArgumentDeltaBudget::new(
+            let mut model_stream_round = ModelStreamRound::for_plan_step(
+                plan_step_context.as_ref(),
                 self.config.event_budget.argument_delta_threshold_bytes,
             );
             while let Some(event) = stream.next().await {
                 match event {
-                    Ok(ModelEvent::TextDelta(text)) => {
-                        if text.is_empty() {
+                    Ok(event) => {
+                        let Some(action) = model_stream_round.record_event(event) else {
                             continue;
-                        }
-                        round_text.push_str(&text);
-                        if suppress_text_delta_for_plan_clarification {
-                            continue;
-                        }
-                        text_since_status += text.chars().count();
-                        self.emit(
-                            &run_id,
-                            &request.session_id,
-                            &mut sequence,
-                            EventPayload::TextDelta(TextDeltaPayload { text }),
-                        )
-                        .await?;
-                        if text_since_status >= TEXT_STREAM_STATUS_CHARS {
-                            self.emit(
-                                &run_id,
-                                &request.session_id,
-                                &mut sequence,
-                                EventPayload::AgentStatus(AgentStatusPayload {
-                                    phase: AgentStatusPhase::Preparing,
-                                    summary: progress_status_summary(&round_text),
-                                    recoverable: false,
-                                    source: AgentStatusSource::Runtime,
-                                    stage: Some("model_streaming".to_owned()),
-                                    run_id: Some(run_id.clone()),
-                                    session_id: Some(request.session_id.clone()),
-                                    elapsed_ms: None,
-                                    details: None,
-                                }),
-                            )
-                            .await?;
-                            text_since_status = 0;
-                        }
-                    }
-                    Ok(ModelEvent::Usage(usage)) => {
-                        round_usage = Some(usage.clone());
-                        self.emit(
-                            &run_id,
-                            &request.session_id,
-                            &mut sequence,
-                            EventPayload::UsageUpdated(UsageUpdatedPayload { usage }),
-                        )
-                        .await?;
-                    }
-                    Ok(ModelEvent::Done(done)) => {
-                        completion = Some(done);
-                        break;
-                    }
-                    Ok(ModelEvent::ToolCallDelta(delta)) => {
-                        let arguments_delta =
-                            tool_argument_delta_budget.filter(delta.index, delta.arguments_delta);
-                        self.emit(
-                            &run_id,
-                            &request.session_id,
-                            &mut sequence,
-                            EventPayload::EngineCallDelta(EngineCallDeltaPayload {
-                                index: delta.index,
-                                id: delta.id,
-                                name_delta: delta.name_delta,
-                                arguments_delta,
-                            }),
-                        )
-                        .await?;
-                    }
-                    Ok(ModelEvent::ToolCallCompleted(tool_call)) => {
-                        let arguments = if tool_call.arguments.trim().is_empty() {
-                            json!({})
-                        } else {
-                            serde_json::from_str(&tool_call.arguments).unwrap_or_else(
-                                |_| json!({ "raw_arguments": tool_call.arguments.clone() }),
-                            )
                         };
-                        self.emit(
-                            &run_id,
-                            &request.session_id,
-                            &mut sequence,
-                            EventPayload::EngineCallStarted(EngineCallStartedPayload {
-                                engine_call: EngineCall {
-                                    id: tool_call.id,
-                                    name: tool_call.name,
-                                    arguments,
-                                },
-                            }),
-                        )
-                        .await?;
+                        match action {
+                            ModelStreamEventAction::TextDelta(text_delta) => {
+                                self.emit(
+                                    &run_id,
+                                    &request.session_id,
+                                    &mut sequence,
+                                    EventPayload::TextDelta(text_delta_payload(text_delta.text)),
+                                )
+                                .await?;
+                                if let Some(summary) = text_delta.status_summary {
+                                    self.emit(
+                                        &run_id,
+                                        &request.session_id,
+                                        &mut sequence,
+                                        EventPayload::AgentStatus(agent_status_payload(
+                                            AgentStatusPayloadInput {
+                                                phase: AgentStatusPhase::Preparing,
+                                                summary,
+                                                recoverable: false,
+                                                source: AgentStatusSource::Runtime,
+                                                stage: Some("model_streaming".to_owned()),
+                                                run_id: Some(&run_id),
+                                                session_id: Some(&request.session_id),
+                                                elapsed_ms: None,
+                                                details: None,
+                                            },
+                                        )),
+                                    )
+                                    .await?;
+                                }
+                            }
+                            ModelStreamEventAction::Usage(usage) => {
+                                self.emit(
+                                    &run_id,
+                                    &request.session_id,
+                                    &mut sequence,
+                                    EventPayload::UsageUpdated(usage_updated_payload(usage)),
+                                )
+                                .await?;
+                            }
+                            ModelStreamEventAction::Done => {
+                                break;
+                            }
+                            ModelStreamEventAction::ToolCallDelta(delta) => {
+                                self.emit(
+                                    &run_id,
+                                    &request.session_id,
+                                    &mut sequence,
+                                    EventPayload::EngineCallDelta(engine_call_delta_payload(
+                                        delta.index,
+                                        delta.id,
+                                        delta.name_delta,
+                                        delta.arguments_delta,
+                                    )),
+                                )
+                                .await?;
+                            }
+                            ModelStreamEventAction::ToolCallStarted(engine_call) => {
+                                self.emit(
+                                    &run_id,
+                                    &request.session_id,
+                                    &mut sequence,
+                                    EventPayload::EngineCallStarted(engine_call_started_payload(
+                                        engine_call,
+                                    )),
+                                )
+                                .await?;
+                            }
+                        }
                     }
                     Err(ModelError::Cancelled) => {
                         return self
@@ -1546,11 +1326,12 @@ impl AgentRuntime {
                         )
                         .await?;
                         if let Some(state) = code_step_state.as_mut() {
-                            state.last_model_partial = if round_text.trim().is_empty() {
-                                state.last_model_partial.clone()
-                            } else {
-                                Some(round_text.clone())
-                            };
+                            state.last_model_partial =
+                                if model_stream_round.text().trim().is_empty() {
+                                    state.last_model_partial.clone()
+                                } else {
+                                    Some(model_stream_round.text().to_owned())
+                                };
                             self.emit_code_step_timeout_activity(
                                 &run_id,
                                 &request.session_id,
@@ -1584,7 +1365,7 @@ impl AgentRuntime {
                 }
             }
 
-            let Some(completion) = completion else {
+            let Some(completion) = model_stream_round.take_completion() else {
                 return self
                     .interrupted(
                         &run_id,
@@ -1596,7 +1377,7 @@ impl AgentRuntime {
                     .await;
             };
 
-            let usage = completion.usage.clone().or(round_usage);
+            let usage = model_stream_round.usage_for_completion(&completion);
             if let Some(usage) = usage.clone() {
                 self.sessions
                     .add_usage(request.session_id.clone(), usage.clone())
@@ -1611,53 +1392,42 @@ impl AgentRuntime {
                         .await?;
                 }
             }
-            let tool_calls = match completion.tool_calls_as_calls() {
-                Ok(tool_calls) => tool_calls,
-                Err(error) => {
-                    let detail =
-                        model_completion_error_detail(&error, &completion, self.config.max_tokens);
-                    if tool_argument_error_is_recoverable(
-                        &error,
-                        &completion,
-                        self.config.max_tokens,
-                    ) && tool_argument_repair_retries < TOOL_ARGUMENT_REPAIR_RETRY_LIMIT
-                    {
-                        tool_argument_repair_retries += 1;
-                        tool_argument_repair_pending = true;
-                        self.emit(
-                            &run_id,
-                            &request.session_id,
-                            &mut sequence,
-                            EventPayload::AgentStatus(AgentStatusPayload {
-                                phase: AgentStatusPhase::RecoverableInterrupted,
-                                summary: "Model tool arguments were truncated; retrying with chunked file writes."
-                                    .to_owned(),
-                                recoverable: true,
-                                source: AgentStatusSource::Runtime,
-                                stage: Some("tool_argument_repair".to_owned()),
-                                run_id: Some(run_id.clone()),
-                                session_id: Some(request.session_id.clone()),
-                                elapsed_ms: None,
-                                details: Some(trim_activity_detail(&detail)),
-                            }),
-                        )
-                        .await?;
-                        messages.push(tool_argument_repair_followup_message(&detail));
-                        continue 'run;
-                    }
+            let tool_calls = match model_tool_calls_or_repair(
+                &mut model_loop_retries,
+                &completion,
+                self.config.max_tokens,
+            ) {
+                ModelToolCallResult::ToolCalls(tool_calls) => tool_calls,
+                ModelToolCallResult::RetryTruncatedArguments { detail, followup } => {
+                    self.emit(
+                        &run_id,
+                        &request.session_id,
+                        &mut sequence,
+                        EventPayload::AgentStatus(agent_status_payload(AgentStatusPayloadInput {
+                            phase: AgentStatusPhase::RecoverableInterrupted,
+                            summary: "Model tool arguments were truncated; retrying with chunked file writes."
+                                .to_owned(),
+                            recoverable: true,
+                            source: AgentStatusSource::Runtime,
+                            stage: Some("tool_argument_repair".to_owned()),
+                            run_id: Some(&run_id),
+                            session_id: Some(&request.session_id),
+                            elapsed_ms: None,
+                            details: Some(trim_activity_detail(&detail)),
+                        })),
+                    )
+                    .await?;
+                    messages.push(followup);
+                    continue 'run;
+                }
+                ModelToolCallResult::InvalidArguments { detail } => {
                     let message = CoreError::Model(detail.clone()).to_string();
                     let error_event = self
                         .emit(
                             &run_id,
                             &request.session_id,
                             &mut sequence,
-                            EventPayload::Error(ErrorPayload {
-                                error: message.clone(),
-                                envelope: Some(ErrorEnvelope::new(
-                                    ErrorCode::Model,
-                                    message.clone(),
-                                )),
-                            }),
+                            EventPayload::Error(error_payload(ErrorCode::Model, message.clone())),
                         )
                         .await?;
                     self.emit_run_activity(
@@ -1676,7 +1446,6 @@ impl AgentRuntime {
                     return Err(CoreError::Model(detail));
                 }
             };
-            tool_argument_repair_pending = false;
             // Build a lookup from ToolCallId to call_id for correlation
             let call_id_lookup: std::collections::HashMap<_, _> = completion
                 .message
@@ -1720,13 +1489,10 @@ impl AgentRuntime {
                                 &run_id,
                                 &request.session_id,
                                 &mut sequence,
-                                EventPayload::Error(ErrorPayload {
-                                    error: message.clone(),
-                                    envelope: Some(ErrorEnvelope::new(
-                                        ErrorCode::Runtime,
-                                        message.clone(),
-                                    )),
-                                }),
+                                EventPayload::Error(error_payload(
+                                    ErrorCode::Runtime,
+                                    message.clone(),
+                                )),
                             )
                             .await?;
                         self.emit_run_activity(
@@ -1787,13 +1553,10 @@ impl AgentRuntime {
                                     &run_id,
                                     &request.session_id,
                                     &mut sequence,
-                                    EventPayload::Error(ErrorPayload {
-                                        error: message.clone(),
-                                        envelope: Some(ErrorEnvelope::new(
-                                            ErrorCode::Runtime,
-                                            message.clone(),
-                                        )),
-                                    }),
+                                    EventPayload::Error(error_payload(
+                                        ErrorCode::Runtime,
+                                        message.clone(),
+                                    )),
                                 )
                                 .await?;
                             self.emit_run_activity(
@@ -1823,27 +1586,26 @@ impl AgentRuntime {
                         &run_id,
                         &request.session_id,
                         &mut sequence,
-                        EventPayload::AgentStatus(AgentStatusPayload {
+                        EventPayload::AgentStatus(agent_status_payload(AgentStatusPayloadInput {
                             phase: AgentStatusPhase::ProgressNarration,
                             summary: progress_status_summary(
                                 completion
                                     .message
                                     .content
                                     .as_deref()
-                                    .unwrap_or(round_text.as_str()),
+                                    .unwrap_or(model_stream_round.text()),
                             ),
                             recoverable: true,
                             source: AgentStatusSource::Runtime,
                             stage: Some("progress_narration".to_owned()),
-                            run_id: Some(run_id.clone()),
-                            session_id: Some(request.session_id.clone()),
+                            run_id: Some(&run_id),
+                            session_id: Some(&request.session_id),
                             elapsed_ms: None,
                             details: None,
-                        }),
+                        })),
                     )
                     .await?;
-                    if progress_narration_retries < PROGRESS_NARRATION_RETRY_LIMIT {
-                        progress_narration_retries += 1;
+                    if model_loop_retries.begin_progress_narration_retry() {
                         messages.push(progress_narration_followup_message());
                         continue 'run; // narration overhead - does not count against the productive budget
                     }
@@ -1856,13 +1618,7 @@ impl AgentRuntime {
                             &run_id,
                             &request.session_id,
                             &mut sequence,
-                            EventPayload::Error(ErrorPayload {
-                                error: message.clone(),
-                                envelope: Some(ErrorEnvelope::new(
-                                    ErrorCode::Runtime,
-                                    message.clone(),
-                                )),
-                            }),
+                            EventPayload::Error(error_payload(ErrorCode::Runtime, message.clone())),
                         )
                         .await?;
                     self.emit_run_activity(
@@ -1887,13 +1643,13 @@ impl AgentRuntime {
                         &mut sequence,
                         plan_step_context.as_ref(),
                         &final_message,
-                        &round_text,
+                        model_stream_round.text(),
                     )
                     .await?
                 {
                     return Ok(outcome);
                 }
-                if round_text.is_empty() {
+                if model_stream_round.text().is_empty() {
                     self.emit_buffered_text_delta(
                         &run_id,
                         &request.session_id,
@@ -1987,38 +1743,32 @@ impl AgentRuntime {
                         &run_id,
                         &request.session_id,
                         &mut sequence,
-                        EventPayload::Done(DonePayload {
-                            message: Some(final_message.clone()),
-                            usage: completion.usage.clone(),
-                            finish_reason: completion.finish_reason.clone(),
-                        }),
+                        EventPayload::Done(done_payload(
+                            Some(final_message.clone()),
+                            completion.usage.clone(),
+                            completion.finish_reason.clone(),
+                        )),
                     )
                     .await?;
                 self.emit_run_activity(
                     &run_id,
                     &request.session_id,
                     &mut sequence,
-                    RunActivityPayload {
-                        activity_id: run_activity_final_id(&run_id),
-                        kind: RunActivityKind::FinalResponse,
-                        status: RunActivityStatus::Succeeded,
-                        title: "Final response ready".to_owned(),
-                        detail: completion.finish_reason.clone(),
-                        target: None,
-                        visibility: RunActivityVisibility::Summary,
-                        evidence_event_ids: vec![done_event.id.clone()],
-                        engine_call_id: None,
-                        permission_request_id: None,
-                        duration_ms: None,
-                        diagnostics: None,
-                    },
+                    final_response_activity_payload(
+                        &run_id,
+                        RunActivityStatus::Succeeded,
+                        "Final response ready",
+                        completion.finish_reason.clone(),
+                        vec![done_event.id.clone()],
+                        None,
+                    ),
                 )
                 .await?;
                 self.complete_task_plan_if_running(
                     &run_id,
                     &request.session_id,
                     &mut sequence,
-                    crate::run_control::PlanVerificationEvidence {
+                    crate::runtime::run_controller::PlanVerificationEvidence {
                         has_tool_evidence: completion_evidence.successful_tool_calls > 0,
                         has_mutation_evidence: completion_evidence.has_modify_evidence(),
                         final_response: final_message.content.clone(),
@@ -2035,7 +1785,7 @@ impl AgentRuntime {
                     interrupted: false,
                 });
             }
-            progress_narration_retries = 0;
+            model_loop_retries.reset_progress_narration_retries();
             tool_evidence_retries = 0;
             code_step_evidence_retries = 0;
             if let Some(summary) = tool_call_progress_narration_summary(&completion) {
@@ -2043,17 +1793,17 @@ impl AgentRuntime {
                     &run_id,
                     &request.session_id,
                     &mut sequence,
-                    EventPayload::AgentStatus(AgentStatusPayload {
+                    EventPayload::AgentStatus(agent_status_payload(AgentStatusPayloadInput {
                         phase: AgentStatusPhase::ProgressNarration,
                         summary,
                         recoverable: true,
                         source: AgentStatusSource::Runtime,
                         stage: Some("progress_narration".to_owned()),
-                        run_id: Some(run_id.clone()),
-                        session_id: Some(request.session_id.clone()),
+                        run_id: Some(&run_id),
+                        session_id: Some(&request.session_id),
                         elapsed_ms: None,
                         details: None,
-                    }),
+                    })),
                 )
                 .await?;
             }
@@ -2071,259 +1821,106 @@ impl AgentRuntime {
             // --- Tool Call Validation Layer ---
             // Validate tool calls before execution. Invalid calls get an immediate
             // error result without entering the permission/execution pipeline.
-            let registered_tool_names: Vec<String> =
-                round_exposed_tools.iter().map(|t| t.name.clone()).collect();
             let mut validated_calls: Vec<EngineCall> = Vec::new();
 
             for call in tool_calls {
-                if call.name.is_empty() {
-                    let error_msg = format!(
-                        "tool call has an empty name - the model response was malformed. \
-                         Available tools: {}",
-                        registered_tool_names.join(", ")
-                    );
-                    let start_event = self
-                        .emit(
-                            &run_id,
-                            &request.session_id,
-                            &mut sequence,
-                            EventPayload::EngineCallStarted(EngineCallStartedPayload {
-                                engine_call: call.clone(),
-                            }),
-                        )
-                        .await?;
-                    self.emit_run_activity(
-                        &run_id,
-                        &request.session_id,
-                        &mut sequence,
-                        tool_activity_payload(
-                            &call,
-                            RunActivityStatus::Running,
-                            None,
-                            vec![start_event.id.clone()],
-                        ),
-                    )
-                    .await?;
-                    let result = EngineResult::fail(&error_msg);
-                    let result_event = self
-                        .emit(
-                            &run_id,
-                            &request.session_id,
-                            &mut sequence,
-                            EventPayload::EngineCallFinished(EngineCallFinishedPayload {
-                                engine_call_id: call.id.clone(),
-                                result: result.clone(),
-                            }),
-                        )
-                        .await?;
-                    self.emit_run_activity(
-                        &run_id,
-                        &request.session_id,
-                        &mut sequence,
-                        tool_activity_payload(
-                            &call,
-                            RunActivityStatus::Failed,
-                            Some(&result),
-                            vec![result_event.id.clone()],
-                        ),
-                    )
-                    .await?;
-                    tool_call_history.record(
-                        call.name.clone(),
-                        call.arguments.clone(),
-                        false,
-                        PermissionLevel::Read,
-                    );
-                    let tool_message = Message {
-                        role: MessageRole::Tool,
-                        content: Some(error_msg),
-                        reasoning_content: None,
-                        attachments: Vec::new(),
-                        tool_calls: Vec::new(),
-                        engine_call_id: Some(call.id.clone()),
-                    };
-                    messages.push(tool_message.clone());
-                    self.sessions
-                        .append_message(
-                            request.session_id.clone(),
-                            session_message(redacted_message(tool_message)),
-                        )
-                        .await?;
-                    continue;
-                }
-
-                if !registered_tool_names.contains(&call.name) {
-                    let error_msg = format!(
-                        "tool '{}' does not exist. Available tools: {}",
-                        call.name,
-                        registered_tool_names.join(", ")
-                    );
-                    let start_event = self
-                        .emit(
-                            &run_id,
-                            &request.session_id,
-                            &mut sequence,
-                            EventPayload::EngineCallStarted(EngineCallStartedPayload {
-                                engine_call: call.clone(),
-                            }),
-                        )
-                        .await?;
-                    self.emit_run_activity(
-                        &run_id,
-                        &request.session_id,
-                        &mut sequence,
-                        tool_activity_payload(
-                            &call,
-                            RunActivityStatus::Running,
-                            None,
-                            vec![start_event.id.clone()],
-                        ),
-                    )
-                    .await?;
-                    let result = EngineResult::fail(&error_msg);
-                    let result_event = self
-                        .emit(
-                            &run_id,
-                            &request.session_id,
-                            &mut sequence,
-                            EventPayload::EngineCallFinished(EngineCallFinishedPayload {
-                                engine_call_id: call.id.clone(),
-                                result: result.clone(),
-                            }),
-                        )
-                        .await?;
-                    self.emit_run_activity(
-                        &run_id,
-                        &request.session_id,
-                        &mut sequence,
-                        tool_activity_payload(
-                            &call,
-                            RunActivityStatus::Failed,
-                            Some(&result),
-                            vec![result_event.id.clone()],
-                        ),
-                    )
-                    .await?;
-                    tool_call_history.record(
-                        call.name.clone(),
-                        call.arguments.clone(),
-                        false,
-                        PermissionLevel::Read,
-                    );
-                    let tool_message = Message {
-                        role: MessageRole::Tool,
-                        content: Some(error_msg),
-                        reasoning_content: None,
-                        attachments: Vec::new(),
-                        tool_calls: Vec::new(),
-                        engine_call_id: Some(call.id.clone()),
-                    };
-                    messages.push(tool_message.clone());
-                    self.sessions
-                        .append_message(
-                            request.session_id.clone(),
-                            session_message(redacted_message(tool_message)),
-                        )
-                        .await?;
-                    if plan_step_context.is_some()
-                        && exposed_tools.iter().any(|tool| tool.name == call.name)
-                    {
-                        let message =
-                            format!("tool '{}' is not allowed for current plan step", call.name);
-                        self.fail_task_run_if_active(
-                            &run_id,
-                            &request.session_id,
-                            &mut sequence,
-                            message,
-                        )
-                        .await?;
-                        return Err(CoreError::ToolNotFound(call.name));
-                    }
-                    continue;
-                }
-
-                if is_dynamic_factory_tool_name(&call.name)
+                let dynamic_factory_disallowed = is_dynamic_factory_tool_name(&call.name)
                     && !dynamic_factory_execution_allowed(
                         &call.name,
                         &task_compilation,
                         &self.config.dynamic_tool_policy,
-                    )
-                {
-                    let error_msg = format!(
-                        "dynamic tool call '{}' is not eligible for the current task contract",
-                        call.name
                     );
-                    let start_event = self
-                        .emit(
-                            &run_id,
-                            &request.session_id,
-                            &mut sequence,
-                            EventPayload::EngineCallStarted(EngineCallStartedPayload {
-                                engine_call: call.clone(),
-                            }),
-                        )
-                        .await?;
-                    self.emit_run_activity(
-                        &run_id,
-                        &request.session_id,
-                        &mut sequence,
-                        tool_activity_payload(
-                            &call,
-                            RunActivityStatus::Running,
-                            None,
-                            vec![start_event.id.clone()],
-                        ),
-                    )
-                    .await?;
-                    let result = EngineResult::fail(&error_msg);
-                    let result_event = self
-                        .emit(
-                            &run_id,
-                            &request.session_id,
-                            &mut sequence,
-                            EventPayload::EngineCallFinished(EngineCallFinishedPayload {
-                                engine_call_id: call.id.clone(),
-                                result: result.clone(),
-                            }),
-                        )
-                        .await?;
-                    self.emit_run_activity(
-                        &run_id,
-                        &request.session_id,
-                        &mut sequence,
-                        tool_activity_payload(
-                            &call,
-                            RunActivityStatus::Failed,
-                            Some(&result),
-                            vec![result_event.id.clone()],
-                        ),
-                    )
-                    .await?;
-                    tool_call_history.record(
-                        call.name.clone(),
-                        call.arguments.clone(),
-                        false,
-                        PermissionLevel::Execute,
-                    );
-                    let tool_message = Message {
-                        role: MessageRole::Tool,
-                        content: Some(error_msg),
-                        reasoning_content: None,
-                        attachments: Vec::new(),
-                        tool_calls: Vec::new(),
-                        engine_call_id: Some(call.id.clone()),
-                    };
-                    messages.push(tool_message.clone());
-                    self.sessions
-                        .append_message(
-                            request.session_id.clone(),
-                            session_message(redacted_message(tool_message)),
-                        )
-                        .await?;
-                    continue;
-                }
 
-                validated_calls.push(call);
+                match validate_tool_call_for_dispatch(ToolCallValidationInput {
+                    call: &call,
+                    round_exposed_tools: &round_exposed_tools,
+                    all_exposed_tools: &exposed_tools,
+                    has_plan_step_context: plan_step_context.is_some(),
+                    dynamic_factory_disallowed,
+                }) {
+                    ToolCallValidation::Valid => validated_calls.push(call),
+                    ToolCallValidation::Invalid(failure) => {
+                        let error_msg = failure.message;
+                        let start_event = self
+                            .emit(
+                                &run_id,
+                                &request.session_id,
+                                &mut sequence,
+                                EventPayload::EngineCallStarted(engine_call_started_payload(
+                                    call.clone(),
+                                )),
+                            )
+                            .await?;
+                        self.emit_run_activity(
+                            &run_id,
+                            &request.session_id,
+                            &mut sequence,
+                            tool_activity_payload(
+                                &call,
+                                RunActivityStatus::Running,
+                                None,
+                                vec![start_event.id.clone()],
+                            ),
+                        )
+                        .await?;
+                        let result = EngineResult::fail(&error_msg);
+                        let result_event = self
+                            .emit(
+                                &run_id,
+                                &request.session_id,
+                                &mut sequence,
+                                EventPayload::EngineCallFinished(engine_call_finished_payload(
+                                    call.id.clone(),
+                                    result.clone(),
+                                )),
+                            )
+                            .await?;
+                        self.emit_run_activity(
+                            &run_id,
+                            &request.session_id,
+                            &mut sequence,
+                            tool_activity_payload(
+                                &call,
+                                RunActivityStatus::Failed,
+                                Some(&result),
+                                vec![result_event.id.clone()],
+                            ),
+                        )
+                        .await?;
+                        tool_call_history.record(
+                            call.name.clone(),
+                            call.arguments.clone(),
+                            false,
+                            failure.history_permission_level,
+                        );
+                        let tool_message = Message {
+                            role: MessageRole::Tool,
+                            content: Some(error_msg),
+                            reasoning_content: None,
+                            attachments: Vec::new(),
+                            tool_calls: Vec::new(),
+                            engine_call_id: Some(call.id.clone()),
+                        };
+                        messages.push(tool_message.clone());
+                        self.sessions
+                            .append_message(
+                                request.session_id.clone(),
+                                session_message(redacted_message(tool_message)),
+                            )
+                            .await?;
+                        if let Some(message) = failure.plan_step_failure_message {
+                            self.fail_task_run_if_active(
+                                &run_id,
+                                &request.session_id,
+                                &mut sequence,
+                                message,
+                            )
+                            .await?;
+                            return Err(CoreError::ToolNotFound(call.name));
+                        }
+                        continue;
+                    }
+                }
             }
 
             // If ALL tool calls were invalid, continue to next iteration
@@ -2340,9 +1937,7 @@ impl AgentRuntime {
                         &run_id,
                         &request.session_id,
                         &mut sequence,
-                        EventPayload::EngineCallStarted(EngineCallStartedPayload {
-                            engine_call: call.clone(),
-                        }),
+                        EventPayload::EngineCallStarted(engine_call_started_payload(call.clone())),
                     )
                     .await?;
                 self.emit_run_activity(
@@ -2361,11 +1956,13 @@ impl AgentRuntime {
                 let plan_step_context = self
                     .current_plan_step_context(&run_id, &request.session_id)
                     .await?;
-                let permission_request = self.permission_request(
-                    &call,
-                    &round_exposed_tools,
-                    plan_step_context.as_ref(),
-                );
+                let permission_request = build_permission_request(PermissionRequestInput {
+                    call: &call,
+                    tools: &round_exposed_tools,
+                    denied_command_patterns: &self.config.denied_command_patterns,
+                    permission_mode: self.config.permission_mode,
+                    plan_step_context: plan_step_context.as_ref(),
+                });
                 // Only surface the permission event to the UI when a human decision is
                 // actually required. Auto-resolved permissions (auto mode, plan mode,
                 // session-allowed, auto-allow list) resolve in nanoseconds; emitting
@@ -2392,6 +1989,7 @@ impl AgentRuntime {
                     )
                     .await?;
                 }
+                let permission_wait_started = Instant::now();
                 let resolution = self
                     .permissions
                     .check_action(
@@ -2399,6 +1997,7 @@ impl AgentRuntime {
                         permission_request.action.clone(),
                     )
                     .await;
+                let permission_wait_ms = elapsed_millis(permission_wait_started);
                 let decision = resolution.decision;
                 let record = permission_decision_record(
                     &permission_request,
@@ -2411,11 +2010,11 @@ impl AgentRuntime {
                         &run_id,
                         &request.session_id,
                         &mut sequence,
-                        EventPayload::PermissionResolved(PermissionResolvedPayload {
-                            request_id: permission_request.id.clone(),
+                        EventPayload::PermissionResolved(permission_resolved_payload(
+                            &permission_request,
                             decision,
-                            record: Some(record),
-                        }),
+                            record,
+                        )),
                     )
                     .await?;
                 if prompt_needed {
@@ -2423,14 +2022,11 @@ impl AgentRuntime {
                         &run_id,
                         &request.session_id,
                         &mut sequence,
-                        permission_activity_payload(
+                        permission_activity_payload_with_duration(
                             &permission_request,
-                            if decision == PermissionDecision::Deny {
-                                RunActivityStatus::Failed
-                            } else {
-                                RunActivityStatus::Succeeded
-                            },
+                            permission_resolution_activity_status(decision),
                             vec![permission_resolved_event.id.clone()],
+                            Some(permission_wait_ms),
                         ),
                     )
                     .await?;
@@ -2467,23 +2063,17 @@ impl AgentRuntime {
                         })
                         .await?;
                     }
-                    let reason_text = resolution.reason.as_deref().unwrap_or("no reason provided");
-                    let error_msg = format!(
-                        "permission denied for tool call {}: {}",
-                        call.name, reason_text
-                    );
+                    let error_msg =
+                        permission_denied_tool_message(&call.name, resolution.reason.as_deref());
                     let error_event = self
                         .emit(
                             &run_id,
                             &request.session_id,
                             &mut sequence,
-                            EventPayload::Error(ErrorPayload {
-                                error: error_msg.clone(),
-                                envelope: Some(ErrorEnvelope::new(
-                                    ErrorCode::PermissionDenied,
-                                    error_msg.clone(),
-                                )),
-                            }),
+                            EventPayload::Error(error_payload(
+                                ErrorCode::PermissionDenied,
+                                error_msg.clone(),
+                            )),
                         )
                         .await?;
                     self.emit_run_activity(
@@ -2509,15 +2099,13 @@ impl AgentRuntime {
                     return Err(CoreError::PermissionDenied(call.name));
                 }
 
-                let call_permission_level = round_exposed_tools
-                    .iter()
-                    .find(|t| t.name == call.name)
-                    .map(|t| t.permission_level.clone())
-                    .unwrap_or(PermissionLevel::Write);
+                let call_permission_level =
+                    permission_level_for_tool_call(&call, &round_exposed_tools);
                 if let Some(step) = plan_step_context.as_ref() {
-                    if step.checkpoint_policy == TaskPlanCheckpointPolicy::RequiredBefore
-                        && call_permission_level != PermissionLevel::Read
-                    {
+                    if requires_plan_step_checkpoint_before_tool(
+                        step.checkpoint_policy,
+                        &call_permission_level,
+                    ) {
                         self.create_runtime_checkpoint(RuntimeCheckpointRequest {
                             run_id: &run_id,
                             session_id: &request.session_id,
@@ -2592,10 +2180,10 @@ impl AgentRuntime {
                         &run_id,
                         &request.session_id,
                         &mut sequence,
-                        EventPayload::EngineCallFinished(EngineCallFinishedPayload {
-                            engine_call_id: call.id.clone(),
-                            result: result.clone(),
-                        }),
+                        EventPayload::EngineCallFinished(engine_call_finished_payload(
+                            call.id.clone(),
+                            result.clone(),
+                        )),
                     )
                     .await?;
                 self.emit_run_activity(
@@ -2621,36 +2209,21 @@ impl AgentRuntime {
                     let stage = code_stage_for_tool_call(&call);
                     if !stage_contract_blocked {
                         state.record_tool_result(stage, &call.name, tool_definition, &result);
-                        self.advance_code_step_state_after_tool(state, &call, &result)?;
+                        advance_code_step_state_after_tool(state, &call, &result)
+                            .map_err(CoreError::Runtime)?;
                     }
-                    let (label, trigger, description) = if !result.file_changes().is_empty() {
-                        (
-                            "mutation committed",
-                            "post_mutation",
-                            "after successful file mutation",
-                        )
-                    } else if stage_contract_blocked {
-                        (
-                            "stage contract violation",
-                            "stage_contract_violation",
-                            "tool call rejected before execution",
-                        )
-                    } else if matches!(stage, crate::CodeRunStage::Verify) {
-                        (
-                            "verify after",
-                            "verify_after",
-                            "after verification tool execution",
-                        )
-                    } else {
-                        ("code step progress", "auto", "after tool execution")
-                    };
+                    let checkpoint_reason = code_step_checkpoint_reason_after_tool(
+                        &result,
+                        stage_contract_blocked,
+                        matches!(stage, crate::CodeRunStage::Verify),
+                    );
                     self.create_runtime_checkpoint(RuntimeCheckpointRequest {
                         run_id: &run_id,
                         session_id: &request.session_id,
                         sequence: &mut sequence,
-                        label,
-                        trigger,
-                        description,
+                        label: checkpoint_reason.label,
+                        trigger: checkpoint_reason.trigger,
+                        description: checkpoint_reason.description,
                         state: Some(state),
                     })
                     .await?;
@@ -2695,10 +2268,7 @@ impl AgentRuntime {
                         &run_id,
                         &request.session_id,
                         &mut sequence,
-                        EventPayload::Error(ErrorPayload {
-                            error: message.clone(),
-                            envelope: Some(ErrorEnvelope::new(ErrorCode::Tool, message.clone())),
-                        }),
+                        EventPayload::Error(error_payload(ErrorCode::Tool, message.clone())),
                     )
                     .await?;
                     return Err(CoreError::ToolFailure(message));
@@ -2723,30 +2293,13 @@ impl AgentRuntime {
                         &run_id,
                         &request.session_id,
                         &mut sequence,
-                        EventPayload::Error(ErrorPayload {
-                            error: message.clone(),
-                            envelope: Some(ErrorEnvelope::new(ErrorCode::Runtime, message.clone())),
-                        }),
+                        EventPayload::Error(error_payload(ErrorCode::Runtime, message.clone())),
                     )
                     .await?;
                     return Err(CoreError::Runtime(message));
                 }
 
-                // For Responses API: use call_id for correlation (matches function_call_output.call_id)
-                // For Chat Completions API: call_id is None, so use id directly
-                let correlation_id = call_id_lookup
-                    .get(&call.id)
-                    .cloned()
-                    .flatten()
-                    .unwrap_or_else(|| call.id.as_str().to_owned());
-                let tool_message = Message {
-                    role: MessageRole::Tool,
-                    content: Some(engine_result_for_model(&result)),
-                    reasoning_content: None,
-                    attachments: Vec::new(),
-                    tool_calls: Vec::new(),
-                    engine_call_id: Some(ToolCallId::from(correlation_id.clone())),
-                };
+                let tool_message = tool_result_message_for_model(&call, &result, &call_id_lookup);
                 messages.push(tool_message.clone());
                 self.sessions
                     .append_message(
@@ -2772,10 +2325,7 @@ impl AgentRuntime {
                         &run_id,
                         &request.session_id,
                         &mut sequence,
-                        EventPayload::Error(ErrorPayload {
-                            error: message.clone(),
-                            envelope: Some(ErrorEnvelope::new(ErrorCode::Runtime, message.clone())),
-                        }),
+                        EventPayload::Error(error_payload(ErrorCode::Runtime, message.clone())),
                     )
                     .await?;
                 self.emit_run_activity(
@@ -2808,13 +2358,11 @@ impl AgentRuntime {
                 &run_id,
                 &request.session_id,
                 &mut sequence,
-                EventPayload::Error(ErrorPayload {
-                    error: error_message.clone(),
-                    envelope: Some(ErrorEnvelope::new(
-                        ErrorCode::Runtime,
-                        format!("max iterations exceeded: {}", self.config.max_iterations),
-                    )),
-                }),
+                EventPayload::Error(error_payload_with_envelope_message(
+                    ErrorCode::Runtime,
+                    error_message.clone(),
+                    format!("max iterations exceeded: {}", self.config.max_iterations),
+                )),
             )
             .await?;
         self.emit_run_activity(
@@ -2852,8 +2400,8 @@ impl AgentRuntime {
         &self,
         input: RunControlInput<'_>,
     ) -> CoreResult<Option<RunOutcome>> {
-        let controller = crate::run_control::RunController::default();
-        match controller.decide(crate::run_control::PlanningControlInput {
+        let controller = crate::runtime::run_controller::RunController::default();
+        match controller.decide(crate::runtime::run_controller::PlanningControlInput {
             run_mode: self.config.run_mode,
             run_id: input.run_id,
             session: input.session,
@@ -2861,8 +2409,8 @@ impl AgentRuntime {
             task: input.task,
             runtime_decision: input.runtime_decision,
         }) {
-            crate::run_control::PlanningControlAction::ContinueDirect => Ok(None),
-            crate::run_control::PlanningControlAction::ContinueApproved(plan) => {
+            crate::runtime::run_controller::PlanningControlAction::ContinueDirect => Ok(None),
+            crate::runtime::run_controller::PlanningControlAction::ContinueApproved(plan) => {
                 let (_running, payloads) =
                     controller.approved_execution_payloads(input.run_id, plan);
                 for payload in payloads {
@@ -2871,19 +2419,21 @@ impl AgentRuntime {
                 }
                 Ok(None)
             }
-            crate::run_control::PlanningControlAction::AskClarification(subject) => {
+            crate::runtime::run_controller::PlanningControlAction::AskClarification(subject) => {
                 match controller.replan_readiness(input.session, input.run_id, subject.revision) {
-                    crate::run_control::ReplanReadiness::BudgetExhausted { message } => {
+                    crate::runtime::run_controller::ReplanReadiness::BudgetExhausted {
+                        message,
+                    } => {
                         self.emit(
                             input.run_id,
                             input.session_id,
                             input.sequence,
-                            EventPayload::TaskRunStatusChanged(TaskRunStatusChangedPayload {
-                                run_id: input.run_id.clone(),
-                                previous_status: TaskRunStatus::Planning,
-                                status: TaskRunStatus::Blocked,
-                                reason: Some(message.clone()),
-                            }),
+                            EventPayload::TaskRunStatusChanged(task_run_status_changed_payload(
+                                input.run_id,
+                                TaskRunStatus::Planning,
+                                TaskRunStatus::Blocked,
+                                Some(message.clone()),
+                            )),
                         )
                         .await?;
                         return self
@@ -2897,8 +2447,8 @@ impl AgentRuntime {
                             .await
                             .map(Some);
                     }
-                    crate::run_control::ReplanReadiness::Allowed { .. }
-                    | crate::run_control::ReplanReadiness::NotReplan => {}
+                    crate::runtime::run_controller::ReplanReadiness::Allowed { .. }
+                    | crate::runtime::run_controller::ReplanReadiness::NotReplan => {}
                 }
                 let clarification = self
                     .generate_task_clarification_with_model(
@@ -2914,7 +2464,10 @@ impl AgentRuntime {
                     )
                     .await
                     .unwrap_or_else(|| {
-                        crate::run_control::build_clarification(&subject.request, &subject.task)
+                        crate::runtime::run_controller::build_clarification(
+                            &subject.request,
+                            &subject.task,
+                        )
                     });
                 let plan = build_task_plan(
                     &subject.request,
@@ -2944,19 +2497,19 @@ impl AgentRuntime {
                     input.run_id,
                     input.session_id,
                     input.sequence,
-                    EventPayload::TaskRunStatusChanged(TaskRunStatusChangedPayload {
-                        run_id: input.run_id.clone(),
-                        previous_status: TaskRunStatus::Planning,
-                        status: TaskRunStatus::BlockedOnClarification,
-                        reason: Some("clarification_required".to_owned()),
-                    }),
+                    EventPayload::TaskRunStatusChanged(task_run_status_changed_payload(
+                        input.run_id,
+                        TaskRunStatus::Planning,
+                        TaskRunStatus::BlockedOnClarification,
+                        Some("clarification_required".to_owned()),
+                    )),
                 )
                 .await?;
                 self.emit(
                     input.run_id,
                     input.session_id,
                     input.sequence,
-                    EventPayload::TaskPlanCreated(TaskPlanPayload { plan: plan.clone() }),
+                    EventPayload::TaskPlanCreated(task_plan_payload(plan.clone())),
                 )
                 .await?;
                 if let Some(clarification) = plan.clarification.clone() {
@@ -2965,12 +2518,12 @@ impl AgentRuntime {
                         input.session_id,
                         input.sequence,
                         EventPayload::PlanClarificationRequested(
-                            PlanClarificationRequestedPayload {
-                                run_id: input.run_id.clone(),
-                                plan_id: plan.id.clone(),
-                                plan_revision: plan.revision,
+                            plan_clarification_requested_payload(
+                                input.run_id,
+                                plan.id.clone(),
+                                plan.revision,
                                 clarification,
-                            },
+                            ),
                         ),
                     )
                     .await?;
@@ -2985,23 +2538,25 @@ impl AgentRuntime {
                 .await
                 .map(Some)
             }
-            crate::run_control::PlanningControlAction::AwaitApproval(subject) => {
+            crate::runtime::run_controller::PlanningControlAction::AwaitApproval(subject) => {
                 let replan_reason = match controller.replan_readiness(
                     input.session,
                     input.run_id,
                     subject.revision,
                 ) {
-                    crate::run_control::ReplanReadiness::BudgetExhausted { message } => {
+                    crate::runtime::run_controller::ReplanReadiness::BudgetExhausted {
+                        message,
+                    } => {
                         self.emit(
                             input.run_id,
                             input.session_id,
                             input.sequence,
-                            EventPayload::TaskRunStatusChanged(TaskRunStatusChangedPayload {
-                                run_id: input.run_id.clone(),
-                                previous_status: TaskRunStatus::Planning,
-                                status: TaskRunStatus::Blocked,
-                                reason: Some(message.clone()),
-                            }),
+                            EventPayload::TaskRunStatusChanged(task_run_status_changed_payload(
+                                input.run_id,
+                                TaskRunStatus::Planning,
+                                TaskRunStatus::Blocked,
+                                Some(message.clone()),
+                            )),
                         )
                         .await?;
                         return self
@@ -3015,8 +2570,10 @@ impl AgentRuntime {
                             .await
                             .map(Some);
                     }
-                    crate::run_control::ReplanReadiness::Allowed { reason } => Some(reason),
-                    crate::run_control::ReplanReadiness::NotReplan => None,
+                    crate::runtime::run_controller::ReplanReadiness::Allowed { reason } => {
+                        Some(reason)
+                    }
+                    crate::runtime::run_controller::ReplanReadiness::NotReplan => None,
                 };
                 let plan = self
                     .build_model_task_plan(
@@ -3055,30 +2612,29 @@ impl AgentRuntime {
                     input.run_id,
                     input.session_id,
                     input.sequence,
-                    EventPayload::TaskRunStatusChanged(TaskRunStatusChangedPayload {
-                        run_id: input.run_id.clone(),
-                        previous_status: TaskRunStatus::Planning,
-                        status: TaskRunStatus::AwaitingPlanApproval,
-                        reason: Some("plan_awaiting_approval".to_owned()),
-                    }),
+                    EventPayload::TaskRunStatusChanged(task_run_status_changed_payload(
+                        input.run_id,
+                        TaskRunStatus::Planning,
+                        TaskRunStatus::AwaitingPlanApproval,
+                        Some("plan_awaiting_approval".to_owned()),
+                    )),
                 )
                 .await?;
                 self.emit(
                     input.run_id,
                     input.session_id,
                     input.sequence,
-                    EventPayload::TaskPlanCreated(TaskPlanPayload { plan: plan.clone() }),
+                    EventPayload::TaskPlanCreated(task_plan_payload(plan.clone())),
                 )
                 .await?;
                 self.emit(
                     input.run_id,
                     input.session_id,
                     input.sequence,
-                    EventPayload::PlanApprovalRequested(PlanApprovalRequestedPayload {
-                        run_id: input.run_id.clone(),
-                        plan_id: plan.id.clone(),
-                        plan_revision: plan.revision,
-                    }),
+                    EventPayload::PlanApprovalRequested(plan_approval_requested_payload(
+                        input.run_id,
+                        &plan,
+                    )),
                 )
                 .await?;
                 self.finish_blocked_control_run(FinishBlockedControlRunInput {
@@ -3109,20 +2665,14 @@ impl AgentRuntime {
             run_id,
             session_id,
             sequence,
-            RunActivityPayload {
-                activity_id: run_activity_final_id(run_id),
-                kind: RunActivityKind::FinalResponse,
-                status: RunActivityStatus::Blocked,
-                title: activity_title.to_owned(),
-                detail: Some(finish_reason.to_owned()),
-                target: None,
-                visibility: RunActivityVisibility::Summary,
-                evidence_event_ids: Vec::new(),
-                engine_call_id: None,
-                permission_request_id: None,
-                duration_ms: None,
-                diagnostics: None,
-            },
+            final_response_activity_payload(
+                run_id,
+                RunActivityStatus::Blocked,
+                activity_title,
+                Some(finish_reason.to_owned()),
+                Vec::new(),
+                None,
+            ),
         )
         .await?;
         Ok(RunOutcome {
@@ -3174,12 +2724,14 @@ impl AgentRuntime {
                 step.target_refs = model_step.target_refs;
                 step.allowed_tool_groups = model_step.allowed_tool_groups;
                 step.forbidden_tool_groups = model_step.forbidden_tool_groups;
+                step.allowed_capability_tags = model_step.allowed_capability_tags;
+                step.forbidden_capability_tags = model_step.forbidden_capability_tags;
                 step.expected_effects = model_step.expected_effects;
                 if let Some(policy) = model_step.checkpoint_policy {
                     step.checkpoint_policy = policy;
                 }
                 step.done_when = model_step.done_when;
-                crate::run_control::RunController::default().enrich_step(
+                crate::runtime::run_controller::RunController::default().enrich_step(
                     step,
                     task,
                     runtime_decision,
@@ -3290,7 +2842,7 @@ impl AgentRuntime {
         &self,
         run_id: &RunId,
         session_id: &SessionId,
-        context: &crate::run_control::CurrentPlanStepContext,
+        context: &crate::runtime::run_controller::CurrentPlanStepContext,
         cancellation: CancellationToken,
     ) -> Option<TaskPlanClarification> {
         let request = plan_step_clarification_model_request(context);
@@ -3335,7 +2887,7 @@ impl AgentRuntime {
         run_id: &RunId,
         session_id: &SessionId,
         sequence: &mut u64,
-        context: Option<&crate::run_control::CurrentPlanStepContext>,
+        context: Option<&crate::runtime::run_controller::CurrentPlanStepContext>,
         message: &Message,
         streamed_text: &str,
     ) -> CoreResult<Option<RunOutcome>> {
@@ -3362,24 +2914,24 @@ impl AgentRuntime {
             run_id,
             session_id,
             sequence,
-            EventPayload::TaskRunStatusChanged(TaskRunStatusChangedPayload {
-                run_id: run_id.clone(),
-                previous_status: TaskRunStatus::Executing,
-                status: TaskRunStatus::BlockedOnClarification,
-                reason: Some("clarification_required".to_owned()),
-            }),
+            EventPayload::TaskRunStatusChanged(task_run_status_changed_payload(
+                run_id,
+                TaskRunStatus::Executing,
+                TaskRunStatus::BlockedOnClarification,
+                Some("clarification_required".to_owned()),
+            )),
         )
         .await?;
         self.emit(
             run_id,
             session_id,
             sequence,
-            EventPayload::PlanClarificationRequested(PlanClarificationRequestedPayload {
-                run_id: run_id.clone(),
-                plan_id: context.plan_id.clone(),
-                plan_revision: context.plan_revision,
+            EventPayload::PlanClarificationRequested(plan_clarification_requested_payload(
+                run_id,
+                context.plan_id.clone(),
+                context.plan_revision,
                 clarification,
-            }),
+            )),
         )
         .await?;
         self.finish_blocked_control_run(FinishBlockedControlRunInput {
@@ -3398,7 +2950,7 @@ impl AgentRuntime {
         run_id: &RunId,
         session_id: &SessionId,
         sequence: &mut u64,
-        context: Option<&crate::run_control::CurrentPlanStepContext>,
+        context: Option<&crate::runtime::run_controller::CurrentPlanStepContext>,
         cancellation: CancellationToken,
     ) -> CoreResult<Option<RunOutcome>> {
         let Some(context) = context else {
@@ -3415,24 +2967,24 @@ impl AgentRuntime {
             run_id,
             session_id,
             sequence,
-            EventPayload::TaskRunStatusChanged(TaskRunStatusChangedPayload {
-                run_id: run_id.clone(),
-                previous_status: TaskRunStatus::Executing,
-                status: TaskRunStatus::BlockedOnClarification,
-                reason: Some("clarification_required".to_owned()),
-            }),
+            EventPayload::TaskRunStatusChanged(task_run_status_changed_payload(
+                run_id,
+                TaskRunStatus::Executing,
+                TaskRunStatus::BlockedOnClarification,
+                Some("clarification_required".to_owned()),
+            )),
         )
         .await?;
         self.emit(
             run_id,
             session_id,
             sequence,
-            EventPayload::PlanClarificationRequested(PlanClarificationRequestedPayload {
-                run_id: run_id.clone(),
-                plan_id: context.plan_id.clone(),
-                plan_revision: context.plan_revision,
+            EventPayload::PlanClarificationRequested(plan_clarification_requested_payload(
+                run_id,
+                context.plan_id.clone(),
+                context.plan_revision,
                 clarification,
-            }),
+            )),
         )
         .await?;
         self.finish_blocked_control_run(FinishBlockedControlRunInput {
@@ -3451,7 +3003,7 @@ impl AgentRuntime {
         run_id: &RunId,
         session_id: &SessionId,
         sequence: &mut u64,
-        evidence: crate::run_control::PlanVerificationEvidence,
+        evidence: crate::runtime::run_controller::PlanVerificationEvidence,
     ) -> CoreResult<()> {
         let session = self.sessions.load_session(session_id.clone()).await?;
         let Some(active_plan) = session.plan.as_ref() else {
@@ -3470,12 +3022,12 @@ impl AgentRuntime {
             run_id,
             session_id,
             sequence,
-            EventPayload::TaskRunStatusChanged(TaskRunStatusChangedPayload {
-                run_id: run_id.clone(),
-                previous_status: TaskRunStatus::Executing,
-                status: TaskRunStatus::Verifying,
-                reason: Some("verification_started".to_owned()),
-            }),
+            EventPayload::TaskRunStatusChanged(task_run_status_changed_payload(
+                run_id,
+                TaskRunStatus::Executing,
+                TaskRunStatus::Verifying,
+                Some("verification_started".to_owned()),
+            )),
         )
         .await?;
         self.emit_run_activity(
@@ -3491,12 +3043,14 @@ impl AgentRuntime {
             ),
         )
         .await?;
-        let controller = crate::run_control::RunController::default();
+        let controller = crate::runtime::run_controller::RunController::default();
         let verification_evidence = match controller.verify_completion(&session, run_id, &evidence)
         {
-            crate::run_control::PlanVerificationDecision::NotActive => return Ok(()),
-            crate::run_control::PlanVerificationDecision::Verified { evidence } => evidence,
-            crate::run_control::PlanVerificationDecision::Failed { reason } => {
+            crate::runtime::run_controller::PlanVerificationDecision::NotActive => return Ok(()),
+            crate::runtime::run_controller::PlanVerificationDecision::Verified { evidence } => {
+                evidence
+            }
+            crate::runtime::run_controller::PlanVerificationDecision::Failed { reason } => {
                 self.emit_run_activity(
                     run_id,
                     session_id,
@@ -3511,24 +3065,24 @@ impl AgentRuntime {
                 )
                 .await?;
                 match controller.resolve_verification_failure(&session, run_id, reason) {
-                    crate::run_control::VerificationFailureResolution::Replan { payloads } => {
+                    crate::runtime::run_controller::VerificationFailureResolution::Replan { payloads } => {
                         for payload in payloads {
                             self.emit(run_id, session_id, sequence, payload).await?;
                         }
                     }
-                    crate::run_control::VerificationFailureResolution::BudgetExhausted {
+                    crate::runtime::run_controller::VerificationFailureResolution::BudgetExhausted {
                         message,
                     }
-                    | crate::run_control::VerificationFailureResolution::Fail { message } => {
+                    | crate::runtime::run_controller::VerificationFailureResolution::Fail { message } => {
                         self.emit(
                             run_id,
                             session_id,
                             sequence,
-                            EventPayload::TaskRunFailed(TaskRunTerminalPayload {
-                                run_id: run_id.clone(),
-                                status: TaskRunStatus::Failed,
-                                message: Some(message),
-                            }),
+                            EventPayload::TaskRunFailed(task_run_terminal_payload(
+                                run_id,
+                                TaskRunStatus::Failed,
+                                Some(message),
+                            )),
                         )
                         .await?;
                     }
@@ -3599,11 +3153,11 @@ impl AgentRuntime {
             run_id,
             session_id,
             sequence,
-            EventPayload::TaskRunCompleted(TaskRunTerminalPayload {
-                run_id: run_id.clone(),
-                status: TaskRunStatus::Completed,
-                message: Some("task run completed".to_owned()),
-            }),
+            EventPayload::TaskRunCompleted(task_run_terminal_payload(
+                run_id,
+                TaskRunStatus::Completed,
+                Some("task run completed".to_owned()),
+            )),
         )
         .await?;
         Ok(())
@@ -3613,9 +3167,10 @@ impl AgentRuntime {
         &self,
         run_id: &RunId,
         session_id: &SessionId,
-    ) -> CoreResult<Option<crate::run_control::CurrentPlanStepContext>> {
+    ) -> CoreResult<Option<crate::runtime::run_controller::CurrentPlanStepContext>> {
         let session = self.sessions.load_session(session_id.clone()).await?;
-        Ok(crate::run_control::RunController::default().current_step_context(&session, run_id))
+        Ok(crate::runtime::run_controller::RunController::default()
+            .current_step_context(&session, run_id))
     }
 
     async fn advance_plan_step_after_tool(
@@ -3652,7 +3207,7 @@ impl AgentRuntime {
         else {
             return Ok(());
         };
-        let controller = crate::run_control::RunController::default();
+        let controller = crate::runtime::run_controller::RunController::default();
         let transition =
             controller.step_transition_after_tool(&step, call, permission_level, result);
         if matches!(step.status, TaskPlanStatus::Pending) {
@@ -3669,7 +3224,9 @@ impl AgentRuntime {
             )
             .await?;
         }
-        if let crate::run_control::PlanStepTransition::Complete { evidence } = transition {
+        if let crate::runtime::run_controller::PlanStepTransition::Complete { evidence } =
+            transition
+        {
             self.emit(
                 run_id,
                 session_id,
@@ -3726,14 +3283,13 @@ impl AgentRuntime {
                         run_id,
                         session_id,
                         sequence,
-                        EventPayload::PlanStepFailed(PlanStepStatusPayload {
-                            run_id: run_id.clone(),
-                            plan_id: plan.id.clone(),
-                            plan_revision: plan.revision,
-                            step_id: step.step_id.clone(),
-                            status: TaskPlanStatus::Failed,
-                            evidence: vec!["task_run_failed".to_owned()],
-                        }),
+                        EventPayload::PlanStepFailed(plan_step_status_payload(
+                            run_id,
+                            plan,
+                            step,
+                            TaskPlanStatus::Failed,
+                            vec!["task_run_failed".to_owned()],
+                        )),
                     )
                     .await?;
                 }
@@ -3743,11 +3299,11 @@ impl AgentRuntime {
             run_id,
             session_id,
             sequence,
-            EventPayload::TaskRunFailed(TaskRunTerminalPayload {
-                run_id: run_id.clone(),
-                status: TaskRunStatus::Failed,
-                message: Some(message.into()),
-            }),
+            EventPayload::TaskRunFailed(task_run_terminal_payload(
+                run_id,
+                TaskRunStatus::Failed,
+                Some(message.into()),
+            )),
         )
         .await?;
         Ok(())
@@ -3789,11 +3345,11 @@ impl AgentRuntime {
                 run_id,
                 session_id,
                 sequence,
-                EventPayload::TaskRunCancelled(TaskRunTerminalPayload {
-                    run_id: run_id.clone(),
-                    status: TaskRunStatus::Cancelled,
-                    message: Some(message.into()),
-                }),
+                EventPayload::TaskRunCancelled(task_run_terminal_payload(
+                    run_id,
+                    TaskRunStatus::Cancelled,
+                    Some(message.into()),
+                )),
             )
             .await?;
         }
@@ -3934,9 +3490,7 @@ impl AgentRuntime {
                 run_id,
                 session_id,
                 sequence,
-                EventPayload::EngineCallStarted(EngineCallStartedPayload {
-                    engine_call: call.clone(),
-                }),
+                EventPayload::EngineCallStarted(engine_call_started_payload(call.clone())),
             )
             .await?;
         self.emit_run_activity(
@@ -3953,15 +3507,7 @@ impl AgentRuntime {
         .await?;
 
         let result = self
-            .tools
-            .execute_cancellable(
-                EngineContext {
-                    session_id: session_id.clone(),
-                    project_root: project_root.to_owned(),
-                },
-                call.clone(),
-                cancellation.clone(),
-            )
+            .execute_tool_call_timed(session_id, project_root, &call, cancellation.clone())
             .await;
         if cancellation.is_cancelled() && result.is_failure() {
             return Ok(Some(result));
@@ -3971,10 +3517,10 @@ impl AgentRuntime {
                 run_id,
                 session_id,
                 sequence,
-                EventPayload::EngineCallFinished(EngineCallFinishedPayload {
-                    engine_call_id: call.id.clone(),
-                    result: result.clone(),
-                }),
+                EventPayload::EngineCallFinished(engine_call_finished_payload(
+                    call.id.clone(),
+                    result.clone(),
+                )),
             )
             .await?;
         self.emit_run_activity(
@@ -4613,19 +4159,11 @@ impl AgentRuntime {
                             ctx.worker.id.clone(),
                         ));
                     }
-                    let correlation_id = call_id_lookup
-                        .get(&call.id)
-                        .cloned()
-                        .flatten()
-                        .unwrap_or_else(|| call.id.as_str().to_owned());
-                    messages.push(Message {
-                        role: MessageRole::Tool,
-                        content: Some(engine_result_for_model(&result)),
-                        reasoning_content: None,
-                        attachments: Vec::new(),
-                        tool_calls: Vec::new(),
-                        engine_call_id: Some(ToolCallId::from(correlation_id)),
-                    });
+                    messages.push(tool_result_message_for_model(
+                        &call,
+                        &result,
+                        &call_id_lookup,
+                    ));
                 }
 
                 if !blockers.is_empty() {
@@ -4871,19 +4409,17 @@ impl AgentRuntime {
         let cancellation = request.cancellation;
 
         let start_event = {
-            let mut sequence = sequencer.sequence.lock().await;
+            let mut sequence = sequencer.lock().await;
             self.emit(
                 run_id,
                 session_id,
                 &mut sequence,
-                EventPayload::EngineCallStarted(EngineCallStartedPayload {
-                    engine_call: call.clone(),
-                }),
+                EventPayload::EngineCallStarted(engine_call_started_payload(call.clone())),
             )
             .await?
         };
         {
-            let mut sequence = sequencer.sequence.lock().await;
+            let mut sequence = sequencer.lock().await;
             self.emit_run_activity(
                 run_id,
                 session_id,
@@ -4898,11 +4434,17 @@ impl AgentRuntime {
             .await?;
         }
 
-        let permission_request = self.permission_request(call, allowed_tools, None);
+        let permission_request = build_permission_request(PermissionRequestInput {
+            call,
+            tools: allowed_tools,
+            denied_command_patterns: &self.config.denied_command_patterns,
+            permission_mode: self.config.permission_mode,
+            plan_step_context: None,
+        });
         let prompt_needed = self.permissions.needs_user_prompt(&permission_request);
         if prompt_needed {
             let permission_event = {
-                let mut sequence = sequencer.sequence.lock().await;
+                let mut sequence = sequencer.lock().await;
                 self.emit(
                     run_id,
                     session_id,
@@ -4911,7 +4453,7 @@ impl AgentRuntime {
                 )
                 .await?
             };
-            let mut sequence = sequencer.sequence.lock().await;
+            let mut sequence = sequencer.lock().await;
             self.emit_run_activity(
                 run_id,
                 session_id,
@@ -4925,6 +4467,7 @@ impl AgentRuntime {
             .await?;
         }
 
+        let permission_wait_started = Instant::now();
         let resolution = self
             .permissions
             .check_action(
@@ -4932,67 +4475,59 @@ impl AgentRuntime {
                 permission_request.action.clone(),
             )
             .await;
+        let permission_wait_ms = elapsed_millis(permission_wait_started);
         let decision = resolution.decision;
         let record =
             permission_decision_record(&permission_request, &resolution, run_id, session_id);
         let permission_resolved_event = {
-            let mut sequence = sequencer.sequence.lock().await;
+            let mut sequence = sequencer.lock().await;
             self.emit(
                 run_id,
                 session_id,
                 &mut sequence,
-                EventPayload::PermissionResolved(PermissionResolvedPayload {
-                    request_id: permission_request.id.clone(),
+                EventPayload::PermissionResolved(permission_resolved_payload(
+                    &permission_request,
                     decision,
-                    record: Some(record),
-                }),
+                    record,
+                )),
             )
             .await?
         };
         if prompt_needed {
-            let mut sequence = sequencer.sequence.lock().await;
+            let mut sequence = sequencer.lock().await;
             self.emit_run_activity(
                 run_id,
                 session_id,
                 &mut sequence,
-                permission_activity_payload(
+                permission_activity_payload_with_duration(
                     &permission_request,
-                    if decision == PermissionDecision::Deny {
-                        RunActivityStatus::Failed
-                    } else {
-                        RunActivityStatus::Succeeded
-                    },
+                    permission_resolution_activity_status(decision),
                     vec![permission_resolved_event.id.clone()],
+                    Some(permission_wait_ms),
                 ),
             )
             .await?;
         }
 
         if decision == PermissionDecision::Deny {
-            let reason_text = resolution
-                .reason
-                .unwrap_or_else(|| "no reason provided".to_owned());
-            let message = format!(
-                "permission denied for orchestration tool {}: {reason_text}",
-                call.name
+            let message = permission_denied_orchestration_tool_message(
+                &call.name,
+                resolution.reason.as_deref(),
             );
             let error_event = {
-                let mut sequence = sequencer.sequence.lock().await;
+                let mut sequence = sequencer.lock().await;
                 self.emit(
                     run_id,
                     session_id,
                     &mut sequence,
-                    EventPayload::Error(ErrorPayload {
-                        error: message.clone(),
-                        envelope: Some(ErrorEnvelope::new(
-                            ErrorCode::PermissionDenied,
-                            message.clone(),
-                        )),
-                    }),
+                    EventPayload::Error(error_payload(
+                        ErrorCode::PermissionDenied,
+                        message.clone(),
+                    )),
                 )
                 .await?
             };
-            let mut sequence = sequencer.sequence.lock().await;
+            let mut sequence = sequencer.lock().await;
             self.emit_run_activity(
                 run_id,
                 session_id,
@@ -5022,7 +4557,7 @@ impl AgentRuntime {
         }
 
         let result = {
-            let mut sequence = sequencer.sequence.lock().await;
+            let mut sequence = sequencer.lock().await;
             self.execute_tool_call_with_hooks(ToolExecutionRequest {
                 run_id,
                 session_id,
@@ -5035,19 +4570,19 @@ impl AgentRuntime {
         };
 
         let result_event = {
-            let mut sequence = sequencer.sequence.lock().await;
+            let mut sequence = sequencer.lock().await;
             self.emit(
                 run_id,
                 session_id,
                 &mut sequence,
-                EventPayload::EngineCallFinished(EngineCallFinishedPayload {
-                    engine_call_id: call.id.clone(),
-                    result: result.clone(),
-                }),
+                EventPayload::EngineCallFinished(engine_call_finished_payload(
+                    call.id.clone(),
+                    result.clone(),
+                )),
             )
             .await?
         };
-        let mut sequence = sequencer.sequence.lock().await;
+        let mut sequence = sequencer.lock().await;
         self.emit_run_activity(
             run_id,
             session_id,
@@ -5084,12 +4619,12 @@ impl AgentRuntime {
                 .add_cost(session_id.clone(), estimate.cost_usd)
                 .await?;
         }
-        let mut sequence = sequencer.sequence.lock().await;
+        let mut sequence = sequencer.lock().await;
         self.emit(
             run_id,
             session_id,
             &mut sequence,
-            EventPayload::UsageUpdated(UsageUpdatedPayload { usage }),
+            EventPayload::UsageUpdated(usage_updated_payload(usage)),
         )
         .await?;
         Ok(())
@@ -5125,38 +4660,31 @@ impl AgentRuntime {
             return Ok(None);
         };
         let event = {
-            let mut sequence = sequencer.sequence.lock().await;
+            let mut sequence = sequencer.lock().await;
             self.emit(
                 run_id,
                 session_id,
                 &mut sequence,
-                EventPayload::CheckpointCreated(CheckpointCreatedPayload { checkpoint_id }),
+                EventPayload::CheckpointCreated(checkpoint_created_payload(checkpoint_id)),
             )
             .await?
         };
-        let mut sequence = sequencer.sequence.lock().await;
+        let mut sequence = sequencer.lock().await;
         self.emit_run_activity(
             run_id,
             session_id,
             &mut sequence,
-            RunActivityPayload {
-                activity_id: format!(
-                    "run:{}:orchestration-checkpoint:{}",
-                    run_id.as_str(),
-                    event.sequence
-                ),
-                kind: RunActivityKind::Checkpoint,
-                status: RunActivityStatus::Succeeded,
-                title: "Orchestration checkpoint saved".to_owned(),
-                detail: Some(description.to_owned()),
-                target: Some(label.to_owned()),
+            checkpoint_activity_payload(CheckpointActivityPayloadInput {
+                run_id,
+                sequence: event.sequence,
+                activity_segment: "orchestration-checkpoint",
+                title: "Orchestration checkpoint saved",
+                description,
+                label,
                 visibility: RunActivityVisibility::Debug,
                 evidence_event_ids: vec![event.id.clone()],
-                engine_call_id: None,
-                permission_request_id: None,
-                duration_ms: None,
                 diagnostics: Some(orchestration_diagnostics(state, &[trigger.to_owned()])),
-            },
+            }),
         )
         .await?;
         Ok(Some(event))
@@ -5170,25 +4698,20 @@ impl AgentRuntime {
         let session_id = request.session_id;
         let sequencer = request.sequencer;
 
-        let mut sequence = sequencer.sequence.lock().await;
+        let mut sequence = sequencer.lock().await;
         self.emit_run_activity(
             run_id,
             session_id,
             &mut sequence,
-            RunActivityPayload {
-                activity_id: format!("run:{}:{}", run_id.as_str(), request.activity_id),
-                kind: RunActivityKind::Thinking,
+            orchestration_activity_payload(OrchestrationActivityPayloadInput {
+                run_id,
+                activity_id: request.activity_id,
                 status: request.status,
-                title: request.title.to_owned(),
+                title: request.title,
                 detail: request.detail,
                 target: request.target,
-                visibility: RunActivityVisibility::Summary,
-                evidence_event_ids: Vec::new(),
-                engine_call_id: None,
-                permission_request_id: None,
-                duration_ms: None,
-                diagnostics: Some(request.diagnostics),
-            },
+                diagnostics: request.diagnostics,
+            }),
         )
         .await
     }
@@ -5249,38 +4772,32 @@ impl AgentRuntime {
                 input.run_id,
                 input.session_id,
                 input.sequence,
-                EventPayload::Done(DonePayload {
-                    message: Some(final_message.clone()),
-                    usage: None,
-                    finish_reason: Some(finish_reason.to_owned()),
-                }),
+                EventPayload::Done(done_payload(
+                    Some(final_message.clone()),
+                    None,
+                    Some(finish_reason.to_owned()),
+                )),
             )
             .await?;
         self.emit_run_activity(
             input.run_id,
             input.session_id,
             input.sequence,
-            RunActivityPayload {
-                activity_id: run_activity_final_id(input.run_id),
-                kind: RunActivityKind::FinalResponse,
-                status: if state.status == OrchestrationStatus::Completed {
+            final_response_activity_payload(
+                input.run_id,
+                if state.status == OrchestrationStatus::Completed {
                     RunActivityStatus::Succeeded
                 } else {
                     RunActivityStatus::Blocked
                 },
-                title: "Orchestrated response ready".to_owned(),
-                detail: Some(finish_reason.to_owned()),
-                target: None,
-                visibility: RunActivityVisibility::Summary,
-                evidence_event_ids: vec![done_event.id.clone()],
-                engine_call_id: None,
-                permission_request_id: None,
-                duration_ms: None,
-                diagnostics: Some(orchestration_diagnostics(
+                "Orchestrated response ready",
+                Some(finish_reason.to_owned()),
+                vec![done_event.id.clone()],
+                Some(orchestration_diagnostics(
                     &state,
                     &[finish_reason.to_owned()],
                 )),
-            },
+            ),
         )
         .await?;
         if state.status == OrchestrationStatus::Completed {
@@ -5288,7 +4805,7 @@ impl AgentRuntime {
                 input.run_id,
                 input.session_id,
                 input.sequence,
-                crate::run_control::PlanVerificationEvidence {
+                crate::runtime::run_controller::PlanVerificationEvidence {
                     has_tool_evidence: true,
                     has_mutation_evidence: true,
                     final_response: Some(content.clone()),
@@ -5683,47 +5200,6 @@ impl AgentRuntime {
         })
     }
 
-    fn permission_request(
-        &self,
-        call: &EngineCall,
-        tools: &[EngineActionDefinition],
-        plan_step_context: Option<&crate::run_control::CurrentPlanStepContext>,
-    ) -> PermissionRequest {
-        let classification =
-            classify_tool_call_with_patterns(call, tools, &self.config.denied_command_patterns);
-        let mut context = json!({
-            "tool_name": &call.name,
-            "summary": classification.summary,
-            "permission_key": classification.permission_key,
-            "arguments": &call.arguments,
-        });
-        if let Some(step) = plan_step_context {
-            context["task_run_step"] = json!({
-                "plan_id": step.plan_id.as_str(),
-                "plan_revision": step.plan_revision,
-                "step_id": &step.step_id,
-                "title": &step.title,
-                "kind": step.kind,
-                "risk": step.risk,
-                "target_refs": &step.target_refs,
-                "checkpoint_policy": step.checkpoint_policy,
-                "expected_effects": &step.expected_effects,
-                "done_when": &step.done_when,
-                "allowed_tool_groups": &step.allowed_tool_groups,
-                "forbidden_tool_groups": &step.forbidden_tool_groups,
-            });
-        }
-        PermissionRequest {
-            id: RequestId::new(),
-            action: classification.action,
-            mode: self.config.permission_mode,
-            risk: classification.risk,
-            dangerous: classification.risk == PermissionRisk::Dangerous,
-            reason: classification.reason,
-            context,
-        }
-    }
-
     async fn emit_completion(
         &self,
         run_id: &RunId,
@@ -5735,10 +5211,10 @@ impl AgentRuntime {
             run_id,
             session_id,
             sequence,
-            EventPayload::AssistantMessageCompleted(AssistantMessageCompletedPayload {
-                message: completion.message.clone(),
-                finish_reason: completion.finish_reason.clone(),
-            }),
+            EventPayload::AssistantMessageCompleted(assistant_message_completed_payload(
+                completion.message.clone(),
+                completion.finish_reason.clone(),
+            )),
         )
         .await?;
         Ok(())
@@ -5758,9 +5234,7 @@ impl AgentRuntime {
             run_id,
             session_id,
             sequence,
-            EventPayload::TextDelta(TextDeltaPayload {
-                text: text.to_owned(),
-            }),
+            EventPayload::TextDelta(text_delta_payload(text)),
         )
         .await?;
         Ok(())
@@ -5791,48 +5265,11 @@ impl AgentRuntime {
         state: &mut crate::CodeRunState,
         why_timeout: &str,
     ) -> CoreResult<RuntimeEvent> {
-        let checkpoint = state.checkpoint();
-        let detail = match crate::continuation_request(&checkpoint, why_timeout) {
-            Ok(request) => {
-                if state.remaining_budget.max_continuations_per_run > 0 {
-                    state.remaining_budget.max_continuations_per_run -= 1;
-                }
-                state.status = crate::CodeRunStatus::RecoverableInterrupted;
-                format!(
-                    "continuation_ready stage={} completed={} evidence={} file_changes={} tests={} reason={}",
-                    crate::code_stage_name(request.current_stage),
-                    request.completed_steps.len(),
-                    request.tool_evidence.len(),
-                    request.file_changes.len(),
-                    request.test_results.len(),
-                    request.why_timeout,
-                )
-            }
-            Err(blocker) => {
-                state.status = crate::CodeRunStatus::Blocked;
-                state.blockers.push(blocker.clone());
-                format!("continuation_blocked {}", blocker.message)
-            }
-        };
-        let diagnostics_reasons = vec![detail.clone()];
         self.emit_run_activity(
             run_id,
             session_id,
             sequence,
-            RunActivityPayload {
-                activity_id: code_step_activity_id(run_id),
-                kind: RunActivityKind::Checkpoint,
-                status: RunActivityStatus::Blocked,
-                title: "Code StepRunner checkpoint".to_owned(),
-                detail: Some(detail),
-                target: Some(crate::code_stage_name(state.current_stage).to_owned()),
-                visibility: RunActivityVisibility::Summary,
-                evidence_event_ids: Vec::new(),
-                engine_call_id: None,
-                permission_request_id: None,
-                duration_ms: None,
-                diagnostics: Some(code_step_run_diagnostics(state, &diagnostics_reasons)),
-            },
+            code_step_timeout_activity_payload(run_id, state, why_timeout),
         )
         .await
     }
@@ -5863,33 +5300,26 @@ impl AgentRuntime {
                 request.run_id,
                 request.session_id,
                 request.sequence,
-                EventPayload::CheckpointCreated(CheckpointCreatedPayload { checkpoint_id }),
+                EventPayload::CheckpointCreated(checkpoint_created_payload(checkpoint_id)),
             )
             .await?;
         self.emit_run_activity(
             request.run_id,
             request.session_id,
             request.sequence,
-            RunActivityPayload {
-                activity_id: format!(
-                    "run:{}:checkpoint:{}",
-                    request.run_id.as_str(),
-                    event.sequence
-                ),
-                kind: RunActivityKind::Checkpoint,
-                status: RunActivityStatus::Succeeded,
-                title: "Checkpoint saved".to_owned(),
-                detail: Some(request.description.to_owned()),
-                target: Some(request.label.to_owned()),
+            checkpoint_activity_payload(CheckpointActivityPayloadInput {
+                run_id: request.run_id,
+                sequence: event.sequence,
+                activity_segment: "checkpoint",
+                title: "Checkpoint saved",
+                description: request.description,
+                label: request.label,
                 visibility: RunActivityVisibility::Debug,
                 evidence_event_ids: vec![event.id.clone()],
-                engine_call_id: None,
-                permission_request_id: None,
-                duration_ms: None,
                 diagnostics: request
                     .state
                     .map(|state| code_step_run_diagnostics(state, &[request.trigger.to_owned()])),
-            },
+            }),
         )
         .await?;
         Ok(Some(event))
@@ -5912,23 +5342,18 @@ impl AgentRuntime {
             })
             .await?;
 
-        let result = if let Some(pre_hook) = pre_hook.filter(|summary| summary.failed > 0) {
-            EngineResult::fail(format!(
-                "pre_tool_call hook blocked tool '{}': {}",
-                request.call.name, pre_hook.summary
-            ))
-        } else {
-            self.tools
-                .execute_cancellable(
-                    EngineContext {
-                        session_id: request.session_id.clone(),
-                        project_root: request.project_root.to_owned(),
-                    },
-                    request.call.clone(),
+        let result =
+            if let Some(blocked) = pre_tool_hook_block_result(request.call, pre_hook.as_ref()) {
+                blocked
+            } else {
+                self.execute_tool_call_timed(
+                    request.session_id,
+                    request.project_root,
+                    request.call,
                     request.cancellation.clone(),
                 )
                 .await
-        };
+            };
 
         let post_hook = self
             .run_tool_hooks(ToolHookRequest {
@@ -5945,6 +5370,28 @@ impl AgentRuntime {
         Ok(merge_hook_metadata(result, post_hook))
     }
 
+    async fn execute_tool_call_timed(
+        &self,
+        session_id: &SessionId,
+        project_root: &str,
+        call: &EngineCall,
+        cancellation: CancellationToken,
+    ) -> EngineResult {
+        let started = Instant::now();
+        let result = self
+            .tools
+            .execute_cancellable(
+                EngineContext {
+                    session_id: session_id.clone(),
+                    project_root: project_root.to_owned(),
+                },
+                call.clone(),
+                cancellation,
+            )
+            .await;
+        attach_tool_trace_metrics(result, elapsed_millis(started))
+    }
+
     async fn run_pre_response_hooks(&self, mut request: ResponseHookRequest<'_>) -> CoreResult<()> {
         let summary = self
             .run_response_hooks(HookPhase::PreResponse, &mut request)
@@ -5959,10 +5406,7 @@ impl AgentRuntime {
                     request.run_id,
                     request.session_id,
                     request.sequence,
-                    EventPayload::Error(ErrorPayload {
-                        error: message.clone(),
-                        envelope: Some(ErrorEnvelope::new(ErrorCode::Runtime, message.clone())),
-                    }),
+                    EventPayload::Error(error_payload(ErrorCode::Runtime, message.clone())),
                 )
                 .await?;
             self.emit_run_activity(
@@ -6019,64 +5463,35 @@ impl AgentRuntime {
         let mut summaries = Vec::new();
         let mut failed = 0usize;
         for (index, hook) in hooks.iter().enumerate() {
-            let hook_call = EngineCall {
-                id: ToolCallId::new(),
-                name: "run_command".to_owned(),
-                arguments: json!({
-                    "command": hook,
-                    "shell": true,
-                    "timeout": 10,
-                    "cwd": ".",
-                    "env": tool_hook_env(&request),
-                }),
-            };
+            let hook_call = hook_command_call(hook, &request);
             let start_event = self
                 .emit(
                     request.run_id,
                     request.session_id,
                     request.sequence,
-                    EventPayload::EngineCallStarted(EngineCallStartedPayload {
-                        engine_call: hook_call.clone(),
-                    }),
+                    EventPayload::EngineCallStarted(engine_call_started_payload(hook_call.clone())),
                 )
                 .await?;
             self.emit_run_activity(
                 request.run_id,
                 request.session_id,
                 request.sequence,
-                RunActivityPayload {
-                    activity_id: format!(
-                        "hook:{phase}:{}:{index}",
-                        request.call.id.as_str(),
-                        phase = hook_phase_name(request.phase)
-                    ),
-                    kind: RunActivityKind::Command,
-                    status: RunActivityStatus::Running,
-                    title: hook_activity_title(request.phase, RunActivityStatus::Running)
-                        .to_owned(),
-                    detail: Some(format!(
-                        "{} hook for {}",
-                        hook_phase_name(request.phase),
-                        request.call.name
-                    )),
-                    target: Some(hook.clone()),
-                    visibility: RunActivityVisibility::Debug,
-                    evidence_event_ids: vec![start_event.id.clone()],
-                    engine_call_id: Some(hook_call.id.clone()),
-                    permission_request_id: None,
-                    duration_ms: None,
-                    diagnostics: None,
-                },
+                hook_run_activity_payload(
+                    &request,
+                    &hook_call,
+                    hook,
+                    index,
+                    RunActivityStatus::Running,
+                    vec![start_event.id.clone()],
+                    None,
+                ),
             )
             .await?;
             let hook_result = self
-                .tools
-                .execute_cancellable(
-                    EngineContext {
-                        session_id: request.session_id.clone(),
-                        project_root: request.project_root.to_owned(),
-                    },
-                    hook_call.clone(),
+                .execute_tool_call_timed(
+                    request.session_id,
+                    request.project_root,
+                    &hook_call,
                     request.cancellation.clone(),
                 )
                 .await;
@@ -6085,133 +5500,45 @@ impl AgentRuntime {
                     request.run_id,
                     request.session_id,
                     request.sequence,
-                    EventPayload::EngineCallFinished(EngineCallFinishedPayload {
-                        engine_call_id: hook_call.id.clone(),
-                        result: hook_result.clone(),
-                    }),
+                    EventPayload::EngineCallFinished(engine_call_finished_payload(
+                        hook_call.id.clone(),
+                        hook_result.clone(),
+                    )),
                 )
                 .await?;
             self.emit_run_activity(
                 request.run_id,
                 request.session_id,
                 request.sequence,
-                RunActivityPayload {
-                    activity_id: format!(
-                        "hook:{phase}:{}:{index}",
-                        request.call.id.as_str(),
-                        phase = hook_phase_name(request.phase)
-                    ),
-                    kind: RunActivityKind::Command,
-                    status: if hook_result.is_success() {
+                hook_run_activity_payload(
+                    &request,
+                    &hook_call,
+                    hook,
+                    index,
+                    if hook_result.is_success() {
                         RunActivityStatus::Succeeded
                     } else {
                         RunActivityStatus::Failed
                     },
-                    title: hook_activity_title(
-                        request.phase,
-                        if hook_result.is_success() {
-                            RunActivityStatus::Succeeded
-                        } else {
-                            RunActivityStatus::Failed
-                        },
-                    )
-                    .to_owned(),
-                    detail: Some(trim_activity_detail(
-                        hook_result
-                            .error_message()
-                            .unwrap_or_else(|| hook_result.output_text()),
-                    )),
-                    target: Some(hook.clone()),
-                    visibility: RunActivityVisibility::Debug,
-                    evidence_event_ids: vec![result_event.id.clone()],
-                    engine_call_id: Some(hook_call.id.clone()),
-                    permission_request_id: None,
-                    duration_ms: None,
-                    diagnostics: None,
-                },
+                    vec![result_event.id.clone()],
+                    Some(&hook_result),
+                ),
             )
             .await?;
             if hook_result.is_failure() {
                 failed += 1;
             }
-            summaries.push(format!(
-                "{}:{}",
-                hook,
-                if hook_result.is_success() {
-                    "ok"
-                } else {
-                    "failed"
-                }
-            ));
+            summaries.push(hook_result_summary_entry(hook, &hook_result));
         }
 
-        let summary = format!(
-            "{} hooks for {} completed: {}",
-            hook_phase_name(request.phase),
-            request.call.name,
-            summaries.join(", ")
-        );
-        let summary = if let Some(result) = request.result {
-            format!("{}; tool_success={}", summary, result.is_success())
-        } else {
-            summary
-        };
-        Ok(Some(HookRunSummary {
-            phase: request.phase,
-            total: hooks.len(),
+        Ok(Some(hook_run_summary(
+            request.phase,
+            request.call,
+            hooks.len(),
             failed,
-            summary,
-        }))
-    }
-
-    fn advance_code_step_state_after_tool(
-        &self,
-        state: &mut crate::CodeRunState,
-        call: &EngineCall,
-        result: &EngineResult,
-    ) -> CoreResult<()> {
-        let stage = code_stage_for_tool_call(call);
-        if !code_step_tool_allowed(state.current_stage, call) {
-            state.status = crate::CodeRunStatus::Blocked;
-            state.blockers.push(crate::CodeBlocker {
-                code: "stage_contract_violation".to_owned(),
-                message: format!(
-                    "tool '{}' is not allowed during {} stage",
-                    call.name,
-                    crate::code_stage_name(state.current_stage)
-                ),
-                source_stage: state.current_stage,
-            });
-            state
-                .complete_stage(crate::CodeRunStage::Blocked)
-                .map_err(CoreError::Runtime)?;
-            return Ok(());
-        }
-        if result.is_failure() {
-            if matches!(stage, crate::CodeRunStage::Verify) {
-                state.remaining_budget.max_verify_retries =
-                    state.remaining_budget.max_verify_retries.saturating_sub(1);
-                if state.remaining_budget.max_verify_retries == 0 {
-                    state.status = crate::CodeRunStatus::Blocked;
-                }
-            }
-            return Ok(());
-        }
-        if !result.file_changes().is_empty() {
-            state.remaining_budget.max_edit_rounds =
-                state.remaining_budget.max_edit_rounds.saturating_sub(1);
-        }
-        let next = if !result.file_changes().is_empty() {
-            crate::CodeRunStage::Verify
-        } else if result.command_output().is_some() {
-            crate::CodeRunStage::SummarizeOrContinue
-        } else {
-            crate::CodeRunStage::PlanNextStep
-        };
-        if crate::can_code_stage_transition(state.current_stage, next) {
-            state.complete_stage(next).map_err(CoreError::Runtime)?;
-        }
-        Ok(())
+            summaries,
+            request.result,
+        )))
     }
 
     async fn emit_recoverable_status_for_model_error(
@@ -6233,17 +5560,17 @@ impl AgentRuntime {
             run_id,
             session_id,
             sequence,
-            EventPayload::AgentStatus(AgentStatusPayload {
+            EventPayload::AgentStatus(agent_status_payload(AgentStatusPayloadInput {
                 phase: AgentStatusPhase::RecoverableInterrupted,
                 summary: summary.to_owned(),
                 recoverable: true,
                 source: AgentStatusSource::ModelTimeout,
                 stage: Some(stage.to_owned()),
-                run_id: Some(run_id.clone()),
-                session_id: Some(session_id.clone()),
+                run_id: Some(run_id),
+                session_id: Some(session_id),
                 elapsed_ms: None,
                 details: None,
-            }),
+            })),
         )
         .await?;
         Ok(())
@@ -6260,9 +5587,7 @@ impl AgentRuntime {
                 run_id,
                 session_id,
                 sequence,
-                EventPayload::Cancelled(CancelledPayload {
-                    message: Some("model request cancelled".to_owned()),
-                }),
+                EventPayload::Cancelled(cancelled_payload("model request cancelled")),
             )
             .await?;
         self.emit_run_activity(
@@ -6304,11 +5629,7 @@ impl AgentRuntime {
                 run_id,
                 session_id,
                 sequence,
-                EventPayload::Interrupted(InterruptedPayload {
-                    message: Some("model stream interrupted".to_owned()),
-                    error: Some(message.clone()),
-                    envelope: Some(ErrorEnvelope::new(ErrorCode::Model, message.clone())),
-                }),
+                EventPayload::Interrupted(model_stream_interrupted_payload(message.clone())),
             )
             .await?;
         self.emit_run_activity(
@@ -6420,4195 +5741,19 @@ impl AgentRuntime {
     }
 }
 
-struct ToolArgumentDeltaBudget {
-    seen: HashMap<u64, usize>,
-    omitted: BTreeSet<u64>,
-    limit: usize,
-}
-
-impl ToolArgumentDeltaBudget {
-    fn new(limit: usize) -> Self {
-        Self {
-            seen: HashMap::new(),
-            omitted: BTreeSet::new(),
-            limit,
-        }
-    }
-
-    fn filter(&mut self, index: u64, delta: Option<String>) -> Option<String> {
-        let delta = delta?;
-        let seen = self.seen.entry(index).or_default();
-        if *seen >= self.limit {
-            if self.omitted.insert(index) {
-                return Some(format!(
-                    "... arguments_delta omitted after {} bytes ...",
-                    self.limit
-                ));
-            }
-            return None;
-        }
-
-        let remaining = self.limit - *seen;
-        if delta.len() <= remaining {
-            *seen += delta.len();
-            return Some(delta);
-        }
-
-        *seen = self.limit;
-        let mut preview = take_utf8_prefix(&delta, remaining);
-        if self.omitted.insert(index) {
-            preview.push_str(&format!(
-                "\n... arguments_delta omitted after {} bytes ...",
-                self.limit
-            ));
-        }
-        Some(preview)
-    }
-}
-
-impl Default for ToolArgumentDeltaBudget {
-    fn default() -> Self {
-        Self::new(TOOL_ARGUMENT_DELTA_LIMIT)
-    }
-}
-
-fn budget_json_value<'a>(
-    store: &'a dyn SessionStore,
-    session_id: &'a SessionId,
-    value: &'a mut Value,
-    origin: &'a str,
-    budget: &'a EventBudgetConfig,
-) -> BoxFuture<'a, CoreResult<()>> {
-    async move {
-        match value {
-            Value::Object(map) => {
-                let keys = map.keys().cloned().collect::<Vec<_>>();
-                for key in keys {
-                    let large_text = map
-                        .get(&key)
-                        .and_then(Value::as_str)
-                        .filter(|text| text.len() > budget.inline_string_threshold_bytes)
-                        .map(ToOwned::to_owned);
-                    if let Some(text) = large_text {
-                        let preview = truncate_chars(&text, budget.preview_bytes);
-                        if let Some(reference) = store_text_artifact(
-                            store,
-                            session_id,
-                            &text,
-                            "text/plain",
-                            origin,
-                            Some(preview.clone()),
-                        )
-                        .await?
-                        {
-                            map.remove(&key);
-                            map.insert(format!("{key}_ref"), artifact_ref_json(&reference));
-                            map.insert(format!("{key}_preview"), Value::String(preview));
-                        } else if let Some(entry) = map.get_mut(&key) {
-                            *entry = Value::String(preview);
-                        }
-                        continue;
-                    }
-                    let Some(entry) = map.get_mut(&key) else {
-                        continue;
-                    };
-                    budget_json_value(store, session_id, entry, origin, budget).await?;
-                }
-            }
-            Value::Array(items) => {
-                for item in items {
-                    budget_json_value(store, session_id, item, origin, budget).await?;
-                }
-            }
-            Value::String(text) if text.len() > budget.inline_string_threshold_bytes => {
-                let original = text.clone();
-                let preview = truncate_chars(&original, budget.preview_bytes);
-                if let Some(reference) = store_text_artifact(
-                    store,
-                    session_id,
-                    &original,
-                    "text/plain",
-                    origin,
-                    Some(preview.clone()),
-                )
-                .await?
-                {
-                    *value = artifact_ref_json(&reference);
-                } else {
-                    *text = preview;
-                }
-            }
-            _ => {}
-        }
-        Ok(())
-    }
-    .boxed()
-}
-
-async fn budget_engine_call_arguments(
-    store: &dyn SessionStore,
-    session_id: &SessionId,
-    arguments: &mut Value,
-    budget: &EventBudgetConfig,
-) -> CoreResult<()> {
-    budget_json_value(store, session_id, arguments, "tool_argument", budget).await
-}
-
-async fn budget_engine_result(
-    store: &dyn SessionStore,
-    session_id: &SessionId,
-    result: &mut EngineResult,
-    budget: &EventBudgetConfig,
-) -> CoreResult<()> {
-    if result.summary.len() > budget.inline_string_threshold_bytes {
-        let original = result.summary.clone();
-        let preview = truncate_chars(&original, budget.preview_bytes);
-        if let Some(reference) = store_text_artifact(
-            store,
-            session_id,
-            &original,
-            "text/plain",
-            "engine_result_summary",
-            Some(preview.clone()),
-        )
-        .await?
-        {
-            result.summary = preview;
-            insert_diagnostic_ref(&mut result.diagnostics, "summary_ref", reference);
-        } else {
-            result.summary = preview;
-        }
-    }
-
-    budget_json_value(
-        store,
-        session_id,
-        &mut result.data,
-        "engine_result_data",
-        budget,
-    )
-    .await?;
-
-    let mut additional_artifacts = Vec::new();
-    for artifact in &mut result.artifacts {
-        budget_engine_artifact(
-            store,
-            session_id,
-            artifact,
-            &mut additional_artifacts,
-            budget,
-        )
-        .await?;
-    }
-    result.artifacts.extend(additional_artifacts);
-
-    for effect in &mut result.effects {
-        if let EngineEffect::WriteFile { change } = effect {
-            budget_file_change(store, session_id, change, budget).await?;
-        }
-    }
-
-    Ok(())
-}
-
-async fn budget_engine_artifact(
-    store: &dyn SessionStore,
-    session_id: &SessionId,
-    artifact: &mut EngineArtifact,
-    additional_artifacts: &mut Vec<EngineArtifact>,
-    budget: &EventBudgetConfig,
-) -> CoreResult<()> {
-    match artifact {
-        EngineArtifact::ArtifactRef { .. } => {}
-        EngineArtifact::Text { text, .. } if text.len() > budget.inline_string_threshold_bytes => {
-            let original = text.clone();
-            let preview = truncate_chars(&original, budget.preview_bytes);
-            if let Some(reference) = store_text_artifact(
-                store,
-                session_id,
-                &original,
-                "text/plain",
-                "engine_text_artifact",
-                Some(preview.clone()),
-            )
-            .await?
-            {
-                *text = preview;
-                additional_artifacts.push(EngineArtifact::ArtifactRef { reference });
-            } else {
-                *text = preview;
-            }
-        }
-        EngineArtifact::Text { .. } => {}
-        EngineArtifact::Json { value, .. } => {
-            budget_json_value(store, session_id, value, "engine_json_artifact", budget).await?;
-        }
-        EngineArtifact::Command { output } => {
-            budget_command_output(store, session_id, output, budget).await?;
-        }
-        EngineArtifact::FileChange { change } => {
-            budget_file_change(store, session_id, change, budget).await?;
-        }
-        EngineArtifact::Diff {
-            diff,
-            diff_ref,
-            diff_truncated,
-            ..
-        } => {
-            budget_diff_string(store, session_id, diff, diff_ref, diff_truncated, budget).await?;
-        }
-        EngineArtifact::WebSource { .. } | EngineArtifact::Table { .. } => {}
-    }
-    Ok(())
-}
-
-async fn budget_command_output(
-    store: &dyn SessionStore,
-    session_id: &SessionId,
-    output: &mut CommandOutput,
-    budget: &EventBudgetConfig,
-) -> CoreResult<()> {
-    budget_string_with_ref(
-        store,
-        session_id,
-        &mut output.stdout,
-        &mut output.stdout_ref,
-        "text/plain",
-        "command_stdout",
-        budget,
-    )
-    .await?;
-    budget_string_with_ref(
-        store,
-        session_id,
-        &mut output.stderr,
-        &mut output.stderr_ref,
-        "text/plain",
-        "command_stderr",
-        budget,
-    )
-    .await?;
-    if output.stdout_ref.is_some() || output.stderr_ref.is_some() {
-        output.truncated = true;
-    }
-    Ok(())
-}
-
-async fn budget_file_change(
-    store: &dyn SessionStore,
-    session_id: &SessionId,
-    change: &mut FileChange,
-    budget: &EventBudgetConfig,
-) -> CoreResult<()> {
-    let Some(diff) = &mut change.diff else {
-        return Ok(());
-    };
-    budget_diff_string(
-        store,
-        session_id,
-        diff,
-        &mut change.diff_ref,
-        &mut change.diff_truncated,
-        budget,
-    )
-    .await
-}
-
-async fn budget_diff_string(
-    store: &dyn SessionStore,
-    session_id: &SessionId,
-    diff: &mut String,
-    diff_ref: &mut Option<ArtifactRef>,
-    diff_truncated: &mut bool,
-    budget: &EventBudgetConfig,
-) -> CoreResult<()> {
-    budget_string_with_ref(
-        store,
-        session_id,
-        diff,
-        diff_ref,
-        "text/x-diff",
-        "diff",
-        budget,
-    )
-    .await?;
-    if diff_ref.is_some() {
-        *diff_truncated = true;
-    }
-    Ok(())
-}
-
-async fn budget_string_with_ref(
-    store: &dyn SessionStore,
-    session_id: &SessionId,
-    value: &mut String,
-    reference_slot: &mut Option<ArtifactRef>,
-    mime_type: &str,
-    origin: &str,
-    budget: &EventBudgetConfig,
-) -> CoreResult<()> {
-    if value.len() <= budget.inline_string_threshold_bytes || reference_slot.is_some() {
-        return Ok(());
-    }
-    let original = value.clone();
-    let preview = truncate_chars(&original, budget.preview_bytes);
-    if let Some(reference) = store_text_artifact(
-        store,
-        session_id,
-        &original,
-        mime_type,
-        origin,
-        Some(preview.clone()),
-    )
-    .await?
-    {
-        *value = preview;
-        *reference_slot = Some(reference);
-    } else {
-        *value = preview;
-    }
-    Ok(())
-}
-
-async fn store_text_artifact(
-    store: &dyn SessionStore,
-    session_id: &SessionId,
-    text: &str,
-    mime_type: &str,
-    origin: &str,
-    preview: Option<String>,
-) -> CoreResult<Option<ArtifactRef>> {
-    store
-        .store_artifact(
-            session_id.clone(),
-            text.as_bytes().to_vec(),
-            mime_type.to_owned(),
-            preview,
-            Some(origin.to_owned()),
-            Some("trusted".to_owned()),
-        )
-        .await
-}
-
-fn artifact_ref_json(reference: &ArtifactRef) -> Value {
-    serde_json::to_value(reference).unwrap_or(Value::Null)
-}
-
-fn insert_diagnostic_ref(diagnostics: &mut Value, key: &str, reference: ArtifactRef) {
-    insert_diagnostic_value(diagnostics, key, artifact_ref_json(&reference));
-}
-
-fn insert_diagnostic_value(diagnostics: &mut Value, key: &str, value: Value) {
-    if !diagnostics.is_object() {
-        *diagnostics = Value::Object(Map::new());
-    }
-    if let Some(map) = diagnostics.as_object_mut() {
-        map.insert(key.to_owned(), value);
-    }
-}
-
-fn take_utf8_prefix(text: &str, max_bytes: usize) -> String {
-    if text.len() <= max_bytes {
-        return text.to_owned();
-    }
-    let mut end = max_bytes.min(text.len());
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    text[..end].to_owned()
-}
-
-fn find_node<'a>(plan: &'a OrchestrationPlan, node_id: &str) -> Option<&'a TaskNode> {
-    plan.nodes.iter().find(|node| node.id == node_id)
-}
-
-fn apply_worker_execution(state: &mut OrchestrationState, execution: WorkerExecution) {
-    for evidence in execution.evidence {
-        state.add_evidence(evidence);
-    }
-    for proposal in execution.patch_proposals {
-        state.add_patch_proposal(proposal);
-    }
-    for blocker in execution.blockers {
-        state.add_blocker(blocker);
-    }
-    state.record_worker_result(execution.worker_result);
-    state.record_node_result(execution.node_result);
-}
-
-fn worker_allowed_tool_definitions(
-    worker: &WorkerSpec,
-    tools: &[EngineActionDefinition],
-) -> Vec<EngineActionDefinition> {
-    let allowed = worker
-        .allowed_tools
-        .iter()
-        .map(String::as_str)
-        .collect::<std::collections::BTreeSet<_>>();
-    tools
-        .iter()
-        .filter(|tool| allowed.contains(tool.name.as_str()))
-        .cloned()
-        .collect()
-}
-
-fn orchestration_worker_prompt(
-    worker: &WorkerSpec,
-    task: &crate::TaskCompilation,
-    plan: &OrchestrationPlan,
-    state: &OrchestrationState,
-) -> String {
-    let special = match worker.kind {
-        WorkerKind::PatchProposalWorker => {
-            "You may preview a mutation, but you must not directly apply or write it. Return a blocker if preview_mutation is unavailable."
-        }
-        WorkerKind::VerificationWorker => {
-            "Run only bounded verification that is relevant to the applied proposal. Respect command permissions and timeouts."
-        }
-        WorkerKind::SynthesisWorker => {
-            "Synthesize only from the provided worker results, patch proposals, evidence, and blockers. Do not invent hidden work."
-        }
-        WorkerKind::ContextWorker | WorkerKind::ResearchWorker | WorkerKind::CodeAnalysisWorker => {
-            "This is a read-only worker. Do not request write, shell mutation, install, or dynamic invoke tools."
-        }
-        WorkerKind::ValidationGate => "Validate evidence using rules only; do not call tools.",
-    };
-    format!(
-        "You are {} in a manager-controlled orchestration run.\n\
-         Goal: {}\n\
-         Task goal: {:?}; target: {:?}.\n\
-         Done when: {}\n\
-         Allowed tools: {}\n\
-         Forbidden tools: {}\n\
-         Plan id: {}; plan mode: {:?}.\n\
-         Current orchestration state: {}\n\
-         {}",
-        worker.title,
-        worker.goal,
-        task.primary_goal,
-        task.target.kind,
-        task.done_when.description,
-        worker.allowed_tools.join(", "),
-        worker.forbidden_tools.join(", "),
-        plan.plan_id,
-        plan.mode,
-        orchestration_state_summary(state),
-        special
-    )
-}
-
-fn orchestration_state_summary(state: &OrchestrationState) -> String {
-    serde_json::to_string(&json!({
-        "status": format!("{:?}", state.status),
-        "worker_results": state.worker_results.iter().map(|result| {
-            json!({
-                "worker_id": result.worker_id,
-                "kind": format!("{:?}", result.kind),
-                "status": format!("{:?}", result.status),
-                "summary": result.summary,
-            })
-        }).collect::<Vec<_>>(),
-        "patch_proposals": state.patch_proposals.iter().map(|proposal| {
-            json!({
-                "id": proposal.id,
-                "path": proposal.path,
-                "status": format!("{:?}", proposal.status),
-                "diff": proposal.diff,
-            })
-        }).collect::<Vec<_>>(),
-        "blockers": state.blockers.iter().map(|blocker| {
-            json!({
-                "code": format!("{:?}", blocker.code),
-                "message": blocker.message,
-                "source": blocker.source,
-            })
-        }).collect::<Vec<_>>(),
-    }))
-    .unwrap_or_else(|_| "{}".to_owned())
-}
-
-fn orchestration_evidence_kind(kind: WorkerKind) -> OrchestrationEvidenceKind {
-    match kind {
-        WorkerKind::ContextWorker => OrchestrationEvidenceKind::Context,
-        WorkerKind::ResearchWorker => OrchestrationEvidenceKind::Research,
-        WorkerKind::CodeAnalysisWorker => OrchestrationEvidenceKind::CodeAnalysis,
-        WorkerKind::PatchProposalWorker => OrchestrationEvidenceKind::PatchPreview,
-        WorkerKind::VerificationWorker | WorkerKind::ValidationGate => {
-            OrchestrationEvidenceKind::Verification
-        }
-        WorkerKind::SynthesisWorker => OrchestrationEvidenceKind::Synthesis,
-    }
-}
-
-fn orchestration_has_cancelled(state: &OrchestrationState) -> bool {
-    state
-        .blockers
-        .iter()
-        .any(|blocker| blocker.code == OrchestrationBlockerCode::Cancelled)
-}
-
-fn blocked_worker_execution(
-    node: &TaskNode,
-    worker: Option<&WorkerSpec>,
-    blocker: OrchestrationBlocker,
-) -> WorkerExecution {
-    let worker_id = worker
-        .map(|worker| worker.id.clone())
-        .unwrap_or_else(|| node.id.clone());
-    let kind = worker
-        .map(|worker| worker.kind)
-        .unwrap_or(WorkerKind::ValidationGate);
-    let status = if blocker.code == OrchestrationBlockerCode::Cancelled {
-        WorkerResultStatus::Cancelled
-    } else {
-        WorkerResultStatus::Blocked
-    };
-    WorkerExecution {
-        worker_result: WorkerResult {
-            worker_id,
-            kind,
-            status,
-            summary: blocker.message.clone(),
-            tool_results: Vec::new(),
-            evidence_refs: Vec::new(),
-            attempts: 1,
-        },
-        node_result: NodeExecutionResult {
-            node_id: node.id.clone(),
-            status: NodeExecutionStatus::Blocked,
-            output: json!({}),
-            evidence_refs: Vec::new(),
-            blocker: Some(blocker.clone()),
-        },
-        evidence: Vec::new(),
-        blockers: vec![blocker],
-        patch_proposals: Vec::new(),
-        final_text: None,
-    }
-}
-
-fn worker_execution_from_parts(
-    node: &TaskNode,
-    worker: &WorkerSpec,
-    mut worker_results: Vec<WorkerResult>,
-    evidence: Vec<opend_orchestration_engine::OrchestrationEvidence>,
-    blockers: Vec<OrchestrationBlocker>,
-    patch_proposals: Vec<opend_orchestration_engine::PatchProposal>,
-    final_text: Option<String>,
-) -> WorkerExecution {
-    let worker_result = worker_results.pop().unwrap_or_else(|| WorkerResult {
-        worker_id: worker.id.clone(),
-        kind: worker.kind,
-        status: if blockers.is_empty() {
-            WorkerResultStatus::Success
-        } else {
-            WorkerResultStatus::Blocked
-        },
-        summary: final_text.clone().unwrap_or_default(),
-        tool_results: Vec::new(),
-        evidence_refs: evidence.iter().map(|record| record.id.clone()).collect(),
-        attempts: 1,
-    });
-    let node_status = match worker_result.status {
-        WorkerResultStatus::Success => NodeExecutionStatus::Success,
-        WorkerResultStatus::Failed => NodeExecutionStatus::Failed,
-        WorkerResultStatus::Blocked => NodeExecutionStatus::Blocked,
-        WorkerResultStatus::Cancelled => NodeExecutionStatus::Blocked,
-    };
-    WorkerExecution {
-        worker_result,
-        node_result: NodeExecutionResult {
-            node_id: node.id.clone(),
-            status: node_status,
-            output: json!({
-                "worker_id": worker.id,
-                "kind": format!("{:?}", worker.kind),
-                "final_text": final_text,
-            }),
-            evidence_refs: evidence.iter().map(|record| record.id.clone()).collect(),
-            blocker: blockers.first().cloned(),
-        },
-        evidence,
-        blockers,
-        patch_proposals,
-        final_text,
-    }
-}
-
-fn deterministic_orchestration_answer(
-    task: &crate::TaskCompilation,
-    plan: &OrchestrationPlan,
-    state: &OrchestrationState,
-    synthesis_text: Option<&str>,
-) -> String {
-    if let Some(text) = synthesis_text.filter(|text| !text.trim().is_empty()) {
-        return guard_final_answer(text).answer;
-    }
-    if !state.blockers.is_empty() {
-        let blockers = state
-            .blockers
-            .iter()
-            .map(|blocker| format!("{:?}: {}", blocker.code, blocker.message))
-            .collect::<Vec<_>>()
-            .join("; ");
-        return format!(
-            "Blocked by orchestration guardrails. Plan {} could not complete: {}",
-            plan.plan_id, blockers
-        );
-    }
-    let worker_summaries = state
-        .worker_results
-        .iter()
-        .filter(|result| !result.summary.trim().is_empty())
-        .map(|result| format!("{}: {}", result.worker_id, result.summary))
-        .collect::<Vec<_>>()
-        .join("\n");
-    if worker_summaries.is_empty() {
-        format!(
-            "Orchestration finished for {:?}, but no worker summary was produced.",
-            task.primary_goal
-        )
-    } else {
-        worker_summaries
-    }
-}
-
-fn orchestration_diagnostics(state: &OrchestrationState, reasons: &[String]) -> RunDiagnostics {
-    RunDiagnostics {
-        stage: Some("orchestration".to_owned()),
-        status: Some(format!("{:?}", state.status)),
-        final_outcome: None,
-        recoverable: Some(matches!(
-            state.status,
-            OrchestrationStatus::Blocked | OrchestrationStatus::Cancelled
-        )),
-        completed_steps: Some(state.node_results.len() as u64),
-        evidence_count: Some(state.evidence.len() as u64),
-        file_change_count: Some(
-            state
-                .patch_proposals
-                .iter()
-                .filter(|proposal| proposal.status == PatchProposalStatus::Applied)
-                .count() as u64,
-        ),
-        test_result_count: Some(
-            state
-                .evidence
-                .iter()
-                .filter(|evidence| evidence.kind == OrchestrationEvidenceKind::Verification)
-                .count() as u64,
-        ),
-        blocker_count: Some(state.blockers.len() as u64),
-        continuations_left: None,
-        reasons: reasons.to_vec(),
-    }
-}
-
-fn run_activity_request_id(run_id: &RunId) -> String {
-    format!("run:{}:request", run_id.as_str())
-}
-
-fn run_activity_final_id(run_id: &RunId) -> String {
-    format!("run:{}:final", run_id.as_str())
-}
-
-fn run_activity_verification_id(run_id: &RunId) -> String {
-    format!("run:{}:verification", run_id.as_str())
-}
-
-fn code_step_activity_id(run_id: &RunId) -> String {
-    format!("run:{}:code_step_runner", run_id.as_str())
-}
-
-fn tool_activity_id(call: &EngineCall) -> String {
-    format!("tool:{}", call.id.as_str())
-}
-
-fn permission_activity_id(request: &PermissionRequest) -> String {
-    format!("permission:{}", request.id.as_str())
-}
-
-fn terminal_activity(
-    run_id: &RunId,
-    status: RunActivityStatus,
-    title: &str,
-    detail: &str,
-    evidence_event_ids: Vec<EventId>,
-) -> RunActivityPayload {
-    RunActivityPayload {
-        activity_id: format!("run:{}:terminal", run_id.as_str()),
-        kind: RunActivityKind::Error,
-        status,
-        title: title.to_owned(),
-        detail: Some(trim_activity_detail(detail)),
-        target: None,
-        visibility: RunActivityVisibility::Summary,
-        evidence_event_ids,
-        engine_call_id: None,
-        permission_request_id: None,
-        duration_ms: None,
-        diagnostics: None,
-    }
-}
-
-fn model_completion_error_detail(
-    error: &ModelError,
-    completion: &ModelCompletion,
-    configured_max_tokens: Option<u32>,
-) -> String {
-    let mut detail = match error {
-        ModelError::InvalidToolArguments { id, source }
-            if model_output_was_likely_truncated(source, completion, configured_max_tokens) =>
-        {
-            format!(
-                "model output hit max tokens before tool call {id} arguments completed; invalid JSON: {source}"
-            )
-        }
-        _ => error.to_string(),
-    };
-    if let Some(reason) = completion.finish_reason.as_deref() {
-        detail.push_str(&format!("; finish_reason={reason}"));
-    }
-    if let Some(usage) = completion.usage.as_ref() {
-        detail.push_str(&format!(
-            "; usage prompt_tokens={} completion_tokens={} total_tokens={}",
-            usage.prompt_tokens, usage.completion_tokens, usage.total_tokens
-        ));
-    }
-    detail
-}
-
-fn tool_argument_error_is_recoverable(
-    error: &ModelError,
-    completion: &ModelCompletion,
-    configured_max_tokens: Option<u32>,
-) -> bool {
-    matches!(
-        error,
-        ModelError::InvalidToolArguments { source, .. }
-            if model_output_was_likely_truncated(source, completion, configured_max_tokens)
-    )
-}
-
-fn tool_argument_repair_followup_message(detail: &str) -> Message {
-    Message {
-        role: MessageRole::System,
-        content: Some(format!(
-            "Continue the same user request. The previous tool call could not run because its JSON arguments were truncated by the model output limit: {detail}. Do not repeat one huge tool argument. For large generated files or large code/doc/script content, write incrementally: use append_file with reset=true for the first chunk, then append_file for later chunks, keeping each content chunk bounded. For existing source files, prefer small apply_patch/edit_file calls. Return a valid tool call now instead of a final narration."
-        )),
-        reasoning_content: None,
-        attachments: Vec::new(),
-        tool_calls: Vec::new(),
-        engine_call_id: None,
-    }
-}
-
-fn messages_with_plan_step_context(
-    messages: &[Message],
-    context: Option<&crate::run_control::CurrentPlanStepContext>,
-    controller: &crate::run_control::RunController,
-) -> Vec<Message> {
-    let mut round_messages = messages.to_vec();
-    if let Some(context) = context {
-        round_messages.push(Message {
-            role: MessageRole::System,
-            content: Some(controller.step_instruction(context)),
-            reasoning_content: None,
-            attachments: Vec::new(),
-            tool_calls: Vec::new(),
-            engine_call_id: None,
-        });
-    }
-    round_messages
-}
-
-fn clarification_for_plan_step(
-    context: &crate::run_control::CurrentPlanStepContext,
-    question_override: Option<&str>,
-) -> TaskPlanClarification {
-    let text = plan_step_context_text(context);
-    let cjk = contains_cjk(&text);
-    let question = question_override
-        .map(str::trim)
-        .filter(|question| !question.is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(|| context.title.clone())
-        .chars()
-        .take(500)
-        .collect::<String>();
-    TaskPlanClarification {
-        id: opend_protocol::ClarificationId::new(),
-        kind: TaskPlanClarificationKind::Clarification,
-        submit_mode: TaskPlanClarificationSubmitMode::AllRequired,
-        question: question.clone(),
-        options: Vec::new(),
-        allow_free_text: true,
-        items: generic_clarification_items(&question, cjk),
-    }
-}
-
-fn plan_step_context_text(context: &crate::run_control::CurrentPlanStepContext) -> String {
-    let mut parts = vec![context.plan_goal.clone(), context.title.clone()];
-    parts.push(context.target_refs.join("; "));
-    parts.push(context.expected_effects.join("; "));
-    parts.push(context.done_when.join("; "));
-    parts.join("\n")
-}
-
-fn generic_clarification_items(question: &str, cjk: bool) -> Vec<TaskPlanClarificationItem> {
-    let options = if cjk {
-        vec![
-            clarification_option(
-                "沿用计划默认值",
-                "请基于已批准计划和已有上下文，按最安全的执行假设处理这一项。",
-            ),
-            clarification_option("我来补充", "我会补充这个澄清项的具体执行要求。"),
-        ]
-    } else {
-        vec![
-            clarification_option(
-                "Use plan defaults",
-                "Use the approved plan and the safest available execution assumptions for this item.",
-            ),
-            clarification_option(
-                "I'll specify",
-                "I will provide the specific execution requirement for this item.",
-            ),
-        ]
-    };
-    vec![clarification_item("details", question, options)]
-}
-
-fn clarification_item(
-    id: &str,
-    question: impl Into<String>,
-    options: Vec<TaskPlanClarificationOption>,
-) -> TaskPlanClarificationItem {
-    TaskPlanClarificationItem {
-        id: opend_protocol::ClarificationItemId::from(id.to_owned()),
-        question: question.into(),
-        options,
-        allow_free_text: true,
-        required: true,
-        default_response: None,
-    }
-}
-
-fn clarification_option(
-    label: impl Into<String>,
-    response_text: impl Into<String>,
-) -> TaskPlanClarificationOption {
-    TaskPlanClarificationOption {
-        label: label.into(),
-        response_text: response_text.into(),
-    }
-}
-
-fn plan_step_clarification_is_usable(clarification: &TaskPlanClarification) -> bool {
-    !contains_system_delivery_detail(&clarification.question)
-        && (2..=4).contains(&clarification.items.len())
-        && clarification.items.iter().all(|item| {
-            !item.question.trim().is_empty()
-                && item.options.len() >= 2
-                && !contains_system_delivery_detail(&item.question)
-                && item.options.iter().all(|option| {
-                    !option.label.trim().is_empty()
-                        && !option.response_text.trim().is_empty()
-                        && !contains_system_delivery_detail(&option.label)
-                        && !contains_system_delivery_detail(&option.response_text)
-                })
-        })
-}
-
-fn contains_system_delivery_detail(value: &str) -> bool {
-    let lowered = value.to_ascii_lowercase();
-    [
-        "output path",
-        "delivery path",
-        "file path",
-        "save path",
-        "where to save",
-        "editable format",
-        "editable file format",
-        "file format",
-    ]
-    .iter()
-    .any(|needle| lowered.contains(needle))
-        || [
-            "输出路径",
-            "交付路径",
-            "保存路径",
-            "文件路径",
-            "存放位置",
-            "可编辑格式",
-            "编辑格式",
-            "文件格式",
-        ]
-        .iter()
-        .any(|needle| value.contains(needle))
-}
-
-fn model_output_was_likely_truncated(
-    source: &serde_json::Error,
-    completion: &ModelCompletion,
-    configured_max_tokens: Option<u32>,
-) -> bool {
-    if completion
-        .finish_reason
-        .as_deref()
-        .is_some_and(is_output_limit_finish_reason)
-    {
-        return true;
-    }
-    source.is_eof()
-        && configured_max_tokens.is_some_and(|max_tokens| {
-            completion
-                .usage
-                .as_ref()
-                .is_some_and(|usage| usage.completion_tokens >= u64::from(max_tokens))
-        })
-}
-
-fn is_output_limit_finish_reason(reason: &str) -> bool {
-    matches!(reason, "length" | "max_tokens" | "max_output_tokens")
-}
-
-fn plan_verification_activity_payload(
-    run_id: &RunId,
-    status: RunActivityStatus,
-    title: impl Into<String>,
-    detail: Option<String>,
-    target: Option<String>,
-) -> RunActivityPayload {
-    RunActivityPayload {
-        activity_id: run_activity_verification_id(run_id),
-        kind: RunActivityKind::Verification,
-        status,
-        title: title.into(),
-        detail,
-        target,
-        visibility: RunActivityVisibility::User,
-        evidence_event_ids: Vec::new(),
-        engine_call_id: None,
-        permission_request_id: None,
-        duration_ms: None,
-        diagnostics: Some(RunDiagnostics {
-            stage: Some("plan_verification".to_owned()),
-            status: Some(format!("{status:?}")),
-            final_outcome: None,
-            recoverable: Some(status == RunActivityStatus::Failed),
-            completed_steps: None,
-            evidence_count: None,
-            file_change_count: None,
-            test_result_count: None,
-            blocker_count: None,
-            continuations_left: None,
-            reasons: Vec::new(),
-        }),
-    }
-}
-
-fn code_step_activity_payload(
-    run_id: &RunId,
-    state: &crate::CodeRunState,
-    status: RunActivityStatus,
-    reasons: &[String],
-) -> RunActivityPayload {
-    let decision = crate::final_decision(state);
-    RunActivityPayload {
-        activity_id: code_step_activity_id(run_id),
-        kind: RunActivityKind::Checkpoint,
-        status,
-        title: "Code StepRunner".to_owned(),
-        detail: Some(trim_activity_detail(&format!(
-            "stage={} status={} completed={} evidence={} file_changes={} tests={} continuations_left={} final={:?} reasons={}",
-            crate::code_stage_name(state.current_stage),
-            crate::code_status_name(state.status),
-            state.completed_steps.len(),
-            state.tool_evidence.len(),
-            state.file_changes.len(),
-            state.test_results.len(),
-            state.remaining_budget.max_continuations_per_run,
-            decision.outcome,
-            reasons.join(",")
-        ))),
-        target: Some(crate::code_stage_name(state.current_stage).to_owned()),
-        visibility: RunActivityVisibility::Summary,
-        evidence_event_ids: Vec::new(),
-        engine_call_id: None,
-        permission_request_id: None,
-        duration_ms: None,
-        diagnostics: Some(code_step_run_diagnostics(state, reasons)),
-    }
-}
-
-fn code_step_run_diagnostics(state: &crate::CodeRunState, reasons: &[String]) -> RunDiagnostics {
-    let decision = crate::final_decision(state);
-    RunDiagnostics {
-        stage: Some(crate::code_stage_name(state.current_stage).to_owned()),
-        status: Some(crate::code_status_name(state.status).to_owned()),
-        final_outcome: Some(format!("{:?}", decision.outcome)),
-        recoverable: Some(matches!(
-            state.status,
-            crate::CodeRunStatus::Running | crate::CodeRunStatus::RecoverableInterrupted
-        )),
-        completed_steps: Some(state.completed_steps.len() as u64),
-        evidence_count: Some(state.tool_evidence.len() as u64),
-        file_change_count: Some(state.file_changes.len() as u64),
-        test_result_count: Some(state.test_results.len() as u64),
-        blocker_count: Some(state.blockers.len() as u64),
-        continuations_left: Some(state.remaining_budget.max_continuations_per_run as u64),
-        reasons: reasons.to_vec(),
-    }
-}
-
-fn tool_activity_payload(
-    call: &EngineCall,
-    status: RunActivityStatus,
-    result: Option<&EngineResult>,
-    evidence_event_ids: Vec<EventId>,
-) -> RunActivityPayload {
-    let kind = tool_activity_kind(call);
-    let target = tool_activity_target(call, result);
-    let title = tool_activity_title(kind, status);
-    let detail = tool_activity_detail(call, result, status);
-    RunActivityPayload {
-        activity_id: tool_activity_id(call),
-        kind,
-        status,
-        title,
-        detail,
-        target,
-        visibility: RunActivityVisibility::User,
-        evidence_event_ids,
-        engine_call_id: Some(call.id.clone()),
-        permission_request_id: None,
-        duration_ms: None,
-        diagnostics: None,
-    }
-}
-
-fn code_stage_for_tool_call(call: &EngineCall) -> crate::CodeRunStage {
-    let normalized = normalize_tool_name(&call.name);
-    let command = command_argument(&call.arguments);
-    if !command.is_empty() || normalized.contains("run") || normalized.contains("command") {
-        return crate::CodeRunStage::Verify;
-    }
-    if normalized.contains("write")
-        || normalized.contains("edit")
-        || normalized.contains("patch")
-        || normalized.contains("apply")
-        || normalized.contains("append")
-    {
-        return crate::CodeRunStage::Edit;
-    }
-    crate::CodeRunStage::Inspect
-}
-
-fn code_step_tool_allowed(stage: crate::CodeRunStage, call: &EngineCall) -> bool {
-    let tool_stage = code_stage_for_tool_call(call);
-    match stage {
-        crate::CodeRunStage::Inspect => matches!(tool_stage, crate::CodeRunStage::Inspect),
-        crate::CodeRunStage::PlanNextStep => matches!(
-            tool_stage,
-            crate::CodeRunStage::Inspect | crate::CodeRunStage::Edit | crate::CodeRunStage::Verify
-        ),
-        crate::CodeRunStage::Edit => matches!(
-            tool_stage,
-            crate::CodeRunStage::Edit | crate::CodeRunStage::Inspect
-        ),
-        crate::CodeRunStage::Verify => matches!(tool_stage, crate::CodeRunStage::Verify),
-        crate::CodeRunStage::SummarizeOrContinue => matches!(
-            tool_stage,
-            crate::CodeRunStage::Inspect | crate::CodeRunStage::Verify
-        ),
-        crate::CodeRunStage::Blocked
-        | crate::CodeRunStage::Completed
-        | crate::CodeRunStage::Failed => false,
-    }
-}
-
-fn stage_contract_violation_result(
-    state: &mut crate::CodeRunState,
-    call: &EngineCall,
-) -> EngineResult {
-    let source_stage = state.current_stage;
-    let message = format!(
-        "tool '{}' is not allowed during {} stage",
-        call.name,
-        crate::code_stage_name(source_stage)
-    );
-    state.status = crate::CodeRunStatus::Blocked;
-    state.blockers.push(crate::CodeBlocker {
-        code: "stage_contract_violation".to_owned(),
-        message: message.clone(),
-        source_stage,
-    });
-    if crate::can_code_stage_transition(source_stage, crate::CodeRunStage::Blocked) {
-        let _ = state.complete_stage(crate::CodeRunStage::Blocked);
-    } else {
-        state.current_stage = crate::CodeRunStage::Blocked;
-    }
-    EngineResult::fail(message)
-        .with_error_code("stage_contract_violation")
-        .with_data(json!({"error_kind": "stage_contract_violation"}))
-}
-
-fn hook_phase_name(phase: HookPhase) -> &'static str {
-    match phase {
-        HookPhase::PreToolCall => "pre_tool_call",
-        HookPhase::PostToolCall => "post_tool_call",
-        HookPhase::PreResponse => "pre_response",
-        HookPhase::PostResponse => "post_response",
-    }
-}
-
-fn response_hook_call(message: &Message, finish_reason: Option<&str>) -> EngineCall {
-    EngineCall {
-        id: ToolCallId::new(),
-        name: "assistant_response".to_owned(),
-        arguments: json!({
-            "content": message.content.as_deref().unwrap_or_default(),
-            "finish_reason": finish_reason,
-        }),
-    }
-}
-
-fn redacted_json_string<T: serde::Serialize>(value: &T) -> String {
-    let mut value = serde_json::to_value(value).unwrap_or(Value::Null);
-    redact_json(&mut value);
-    serde_json::to_string(&value).unwrap_or_default()
-}
-
-fn tool_hook_env(request: &ToolHookRequest<'_>) -> Value {
-    let mut env = serde_json::Map::new();
-    env.insert(
-        "OPEND_HOOK_PHASE".to_owned(),
-        json!(hook_phase_name(request.phase)),
-    );
-    env.insert(
-        "OPEND_HOOK_TOOL_NAME".to_owned(),
-        json!(request.call.name.as_str()),
-    );
-    env.insert(
-        "OPEND_HOOK_engine_call_id".to_owned(),
-        json!(request.call.id.as_str()),
-    );
-    env.insert(
-        "OPEND_HOOK_TOOL_CALL".to_owned(),
-        json!(redacted_json_string(request.call)),
-    );
-    if let Some(result) = request.result {
-        env.insert(
-            "OPEND_HOOK_TOOL_SUCCESS".to_owned(),
-            json!(result.is_success().to_string()),
-        );
-        env.insert(
-            "OPEND_HOOK_TOOL_RESULT".to_owned(),
-            json!(redacted_json_string(result)),
-        );
-    }
-    Value::Object(env)
-}
-
-fn hook_activity_title(phase: HookPhase, status: RunActivityStatus) -> &'static str {
-    match (phase, status) {
-        (HookPhase::PreToolCall, RunActivityStatus::Running) => "Pre-tool hook running",
-        (HookPhase::PreToolCall, RunActivityStatus::Succeeded) => "Pre-tool hook passed",
-        (HookPhase::PreToolCall, RunActivityStatus::Failed) => "Pre-tool hook failed",
-        (HookPhase::PostToolCall, RunActivityStatus::Running) => "Post-tool hook running",
-        (HookPhase::PostToolCall, RunActivityStatus::Succeeded) => "Post-tool hook passed",
-        (HookPhase::PostToolCall, RunActivityStatus::Failed) => "Post-tool hook failed",
-        (HookPhase::PreResponse, RunActivityStatus::Running) => "Pre-response hook running",
-        (HookPhase::PreResponse, RunActivityStatus::Succeeded) => "Pre-response hook passed",
-        (HookPhase::PreResponse, RunActivityStatus::Failed) => "Pre-response hook failed",
-        (HookPhase::PostResponse, RunActivityStatus::Running) => "Post-response hook running",
-        (HookPhase::PostResponse, RunActivityStatus::Succeeded) => "Post-response hook passed",
-        (HookPhase::PostResponse, RunActivityStatus::Failed) => "Post-response hook failed",
-        _ => "Tool hook",
-    }
-}
-
-fn merge_hook_metadata(mut result: EngineResult, hook: Option<HookRunSummary>) -> EngineResult {
-    let Some(hook) = hook else {
-        return result;
-    };
-    let hook_json = json!({
-        "phase": hook_phase_name(hook.phase),
-        "total": hook.total,
-        "failed": hook.failed,
-        "summary": hook.summary,
-    });
-    if let Some(metadata) = result.data.as_object_mut() {
-        metadata.insert("hook".to_owned(), hook_json);
-    } else {
-        result.data = json!({ "hook": hook_json });
-    }
-    if hook.failed > 0 && result.is_success() {
-        result.set_error_message(format!("post_tool_call hook failed: {}", hook.summary));
-    }
-    result
-}
-
-fn semantic_progress_marker(
-    evidence: &CompletionEvidence,
-    code_step_state: &Option<crate::CodeRunState>,
-) -> (usize, usize, usize, usize, usize, usize, usize, usize) {
-    let state = code_step_state.as_ref();
-    (
-        evidence.completed_tool_calls,
-        evidence.successful_tool_calls,
-        evidence.failed_tool_calls,
-        evidence.file_changes,
-        state
-            .map(|state| state.file_changes.len())
-            .unwrap_or_default(),
-        state
-            .map(|state| state.test_results.len())
-            .unwrap_or_default(),
-        state
-            .map(|state| state.tool_evidence.len())
-            .unwrap_or_default(),
-        state.map(|state| state.blockers.len()).unwrap_or_default(),
-    )
-}
-
-fn restored_code_run_state(
-    session: &Session,
-    run_id: &RunId,
-    user_goal: &str,
-) -> Option<crate::CodeRunState> {
-    let checkpoint_run_id = session.runtime_state.get("run_id")?.as_str()?;
-    if checkpoint_run_id != run_id.as_str() {
-        return None;
-    }
-    if !session
-        .active_run_id
-        .as_ref()
-        .is_some_and(|active_run_id| active_run_id.as_str() == checkpoint_run_id)
-    {
-        return None;
-    }
-    let value = session.runtime_state.get("code_run")?;
-    if value.is_null() {
-        return None;
-    }
-    let mut state = serde_json::from_value::<crate::CodeRunState>(value.clone()).ok()?;
-    if !matches!(
-        state.status,
-        crate::CodeRunStatus::Running | crate::CodeRunStatus::RecoverableInterrupted
-    ) {
-        return None;
-    }
-    if matches!(
-        state.current_stage,
-        crate::CodeRunStage::Blocked | crate::CodeRunStage::Completed | crate::CodeRunStage::Failed
-    ) {
-        return None;
-    }
-    state.run_id = run_id.as_str().to_owned();
-    if !user_goal.trim().is_empty() {
-        state.user_goal = user_goal.to_owned();
-    }
-    state.status = crate::CodeRunStatus::Running;
-    state.last_model_partial = Some(match state.last_model_partial {
-        Some(previous) => format!("restored_checkpoint; previous_partial={previous}"),
-        None => "restored_checkpoint".to_owned(),
-    });
-    Some(state)
-}
-
-fn restored_code_task_goal_for_run<'a>(session: &'a Session, run_id: &RunId) -> Option<&'a str> {
-    let checkpoint_run_id = session.runtime_state.get("run_id")?.as_str()?;
-    if checkpoint_run_id != run_id.as_str() {
-        return None;
-    }
-    if !session
-        .active_run_id
-        .as_ref()
-        .is_some_and(|active_run_id| active_run_id.as_str() == checkpoint_run_id)
-    {
-        return None;
-    }
-    session
-        .runtime_state
-        .get("code_run")?
-        .get("user_goal")?
-        .as_str()
-        .map(str::trim)
-        .filter(|goal| !goal.is_empty())
-}
-
-fn code_step_restore_context_message(state: &crate::CodeRunState) -> Message {
-    Message {
-        role: MessageRole::System,
-        content: Some(format!(
-            "A recoverable code-task checkpoint was restored. Continue from stage={} with file_changes={}, verification_results={}, blockers={}, continuations_left={}. Do not repeat already recorded file mutations unless a new change is required.",
-            crate::code_stage_name(state.current_stage),
-            state.file_changes.len(),
-            state.test_results.len(),
-            state.blockers.len(),
-            state.remaining_budget.max_continuations_per_run,
-        )),
-        reasoning_content: None,
-        attachments: Vec::new(),
-        tool_calls: Vec::new(),
-        engine_call_id: None,
-    }
-}
-
-fn permission_activity_payload(
-    request: &PermissionRequest,
-    status: RunActivityStatus,
-    evidence_event_ids: Vec<EventId>,
-) -> RunActivityPayload {
-    RunActivityPayload {
-        activity_id: permission_activity_id(request),
-        kind: RunActivityKind::Permission,
-        status,
-        title: match status {
-            RunActivityStatus::Blocked => "Waiting for approval",
-            RunActivityStatus::Failed => "Approval denied",
-            _ => "Approval granted",
-        }
-        .to_owned(),
-        detail: request
-            .reason
-            .clone()
-            .or_else(|| Some(action_summary(&request.action))),
-        target: Some(action_summary(&request.action)),
-        visibility: RunActivityVisibility::User,
-        evidence_event_ids,
-        engine_call_id: None,
-        permission_request_id: Some(request.id.clone()),
-        duration_ms: None,
-        diagnostics: None,
-    }
-}
-
-fn tool_activity_kind(call: &EngineCall) -> RunActivityKind {
-    let normalized = normalize_tool_name(&call.name);
-    let command = command_argument(&call.arguments);
-    if !command.is_empty() && is_verification_command(&command) {
-        return RunActivityKind::Verification;
-    }
-    if matches!(
-        normalized.as_str(),
-        "web_research"
-            | "web_provider_status"
-            | "web_search"
-            | "search_web"
-            | "search_internet"
-            | "brave_search"
-            | "search_query"
-            | "web_search_query"
-            | "browser_search"
-            | "openai_search"
-    ) {
-        return RunActivityKind::WebSearch;
-    }
-    if matches!(
-        normalized.as_str(),
-        "web_open_page"
-            | "web_source_open"
-            | "web_extract_links"
-            | "web_explore"
-            | "web_extract_api_spec"
-            | "fetch_url"
-            | "fetch_webpage"
-            | "read_url"
-            | "read_webpage"
-            | "get_url"
-            | "open_url"
-            | "open_page"
-            | "browser_open"
-    ) {
-        return RunActivityKind::WebRead;
-    }
-    if matches!(
-        normalized.as_str(),
-        "search_files"
-            | "grep_search"
-            | "file_search"
-            | "search_in_file"
-            | "search_file"
-            | "semantic_search"
-            | "ripgrep"
-            | "rg"
-    ) {
-        return RunActivityKind::CodeSearch;
-    }
-    if matches!(
-        normalized.as_str(),
-        "read_file"
-            | "read_files"
-            | "get_file"
-            | "view_file"
-            | "cat"
-            | "show_diff"
-            | "read_document"
-    ) {
-        return RunActivityKind::FileRead;
-    }
-    if matches!(
-        normalized.as_str(),
-        "list_dir"
-            | "list_directory"
-            | "list_files"
-            | "read_directory"
-            | "read_directory_tree"
-            | "find_files"
-            | "project_tree"
-            | "scan_project"
-            | "quick_scan_project_map"
-    ) {
-        return RunActivityKind::ProjectScan;
-    }
-    if matches!(
-        normalized.as_str(),
-        "write_file"
-            | "create_file"
-            | "save_file"
-            | "write_to_file"
-            | "overwrite_file"
-            | "append_file"
-            | "append_to_file"
-            | "str_replace_in_file"
-            | "str_replace"
-            | "replace_in_file"
-            | "patch_file"
-            | "edit_file"
-            | "apply_diff"
-            | "apply_patch"
-            | "insert_content"
-            | "multi_replace"
-            | "multi_replace_string_in_file"
-            | "apply_mutation"
-            | "preview_mutation"
-    ) {
-        return RunActivityKind::FileEdit;
-    }
-    if matches!(
-        normalized.as_str(),
-        "run_command"
-            | "run_terminal_command"
-            | "execute_command"
-            | "bash"
-            | "shell"
-            | "run_in_terminal"
-    ) {
-        return RunActivityKind::Command;
-    }
-    RunActivityKind::Thinking
-}
-
-fn normalize_tool_name(name: &str) -> String {
-    name.trim()
-        .to_ascii_lowercase()
-        .replace([' ', '.', '-'], "_")
-}
-
-fn is_verification_command(command: &str) -> bool {
-    let lowered = command.to_ascii_lowercase();
-    lowered.contains("cargo test")
-        || lowered.contains("cargo check")
-        || lowered.contains("npm run test")
-        || lowered.contains("npm run build")
-        || lowered.contains("pnpm test")
-        || lowered.contains("pnpm build")
-        || lowered.contains("yarn test")
-        || lowered.contains("yarn build")
-        || lowered.contains("tauri build")
-}
-
-fn tool_activity_target(call: &EngineCall, result: Option<&EngineResult>) -> Option<String> {
-    let kind = tool_activity_kind(call);
-    let target = match kind {
-        RunActivityKind::FileRead | RunActivityKind::ProjectScan => path_argument(&call.arguments)
-            .or_else(|| line_range_argument(&call.arguments))
-            .map(|path| append_line_range(path, &call.arguments)),
-        RunActivityKind::CodeSearch => search_target_argument(&call.arguments),
-        RunActivityKind::FileEdit => result
-            .and_then(|next| {
-                next.file_changes()
-                    .first()
-                    .map(|change| change.path.clone())
-            })
-            .or_else(|| path_argument(&call.arguments))
-            .or_else(|| search_target_argument(&call.arguments)),
-        RunActivityKind::Command | RunActivityKind::Verification => {
-            let command = command_argument(&call.arguments);
-            (!command.is_empty()).then_some(command)
-        }
-        RunActivityKind::WebSearch | RunActivityKind::WebRead => {
-            web_target_argument(&call.arguments)
-        }
-        _ => path_argument(&call.arguments)
-            .or_else(|| web_target_argument(&call.arguments))
-            .or_else(|| search_target_argument(&call.arguments)),
-    };
-    target
-        .filter(|text| !text.trim().is_empty())
-        .or_else(|| Some(call.name.clone()))
-        .map(|text| trim_activity_detail(&text))
-}
-
-fn tool_activity_detail(
-    call: &EngineCall,
-    result: Option<&EngineResult>,
-    status: RunActivityStatus,
-) -> Option<String> {
-    if status == RunActivityStatus::Running {
-        return tool_activity_target(call, None);
-    }
-    if let Some(result) = result {
-        if let Some(command) = result.command_output() {
-            return Some(trim_activity_detail(&command_activity_detail(
-                &call.arguments,
-                result,
-                command,
-            )));
-        }
-        if result.is_failure() {
-            if let Some(error) = result.error_message() {
-                return Some(trim_activity_detail(error));
-            }
-            if !result.output_text().is_empty() {
-                return Some("Tool failed; see execution details".to_owned());
-            }
-            return Some("Tool failed".to_owned());
-        }
-        let file_changes = result.file_changes();
-        if !file_changes.is_empty() {
-            let paths = file_changes
-                .iter()
-                .take(3)
-                .map(|change| change.path.as_str())
-                .collect::<Vec<_>>()
-                .join(", ");
-            return Some(trim_activity_detail(&format!(
-                "{} file(s) changed{}",
-                file_changes.len(),
-                if paths.is_empty() {
-                    String::new()
-                } else {
-                    format!(": {paths}")
-                }
-            )));
-        }
-    }
-    tool_activity_target(call, result)
-}
-
-fn command_activity_detail(
-    arguments: &Value,
-    result: &EngineResult,
-    command: &opend_protocol::CommandOutput,
-) -> String {
-    let mut parts = Vec::new();
-    if let Some(cwd) = arguments
-        .get("cwd")
-        .and_then(Value::as_str)
-        .or_else(|| result.data.get("cwd").and_then(Value::as_str))
-    {
-        parts.push(format!("cwd {cwd}"));
-    }
-    if let Some(code) = command.exit_code {
-        parts.push(format!("exit {code}"));
-    } else if command.timed_out {
-        parts.push("timed out".to_owned());
-    } else if result.is_success() {
-        parts.push("completed".to_owned());
-    } else {
-        parts.push("failed".to_owned());
-    }
-    if let Some(timeout) = result.data.get("timeout_secs").and_then(Value::as_u64) {
-        parts.push(format!("timeout {timeout}s"));
-    }
-    if let Some(error) = result
-        .error_message()
-        .filter(|error| !error.trim().is_empty())
-    {
-        parts.push(error.to_owned());
-    }
-    parts.join(", ")
-}
-
-fn tool_activity_title(kind: RunActivityKind, status: RunActivityStatus) -> String {
-    let running = status == RunActivityStatus::Running;
-    let failed = status == RunActivityStatus::Failed;
-    match kind {
-        RunActivityKind::ProjectScan => {
-            if running {
-                "Inspecting project"
-            } else {
-                "Inspected project"
-            }
-        }
-        RunActivityKind::FileRead => {
-            if running {
-                "Reading file"
-            } else {
-                "Read file"
-            }
-        }
-        RunActivityKind::CodeSearch => {
-            if running {
-                "Searching code"
-            } else {
-                "Searched code"
-            }
-        }
-        RunActivityKind::WebSearch => {
-            if running {
-                "Searching web"
-            } else {
-                "Searched web"
-            }
-        }
-        RunActivityKind::WebRead => {
-            if running {
-                "Reading web page"
-            } else {
-                "Read web page"
-            }
-        }
-        RunActivityKind::FileEdit => {
-            if running {
-                "Editing file"
-            } else if failed {
-                "File edit failed"
-            } else {
-                "Edited file"
-            }
-        }
-        RunActivityKind::Verification => {
-            if running {
-                "Verifying result"
-            } else if failed {
-                "Verification failed"
-            } else {
-                "Verification passed"
-            }
-        }
-        RunActivityKind::Command => {
-            if running {
-                "Running command"
-            } else if failed {
-                "Command failed"
-            } else {
-                "Command completed"
-            }
-        }
-        _ => {
-            if running {
-                "Working"
-            } else if failed {
-                "Step failed"
-            } else {
-                "Step completed"
-            }
-        }
-    }
-    .to_owned()
-}
-
-fn trim_activity_detail(detail: &str) -> String {
-    const MAX_CHARS: usize = 120;
-    if detail.chars().count() <= MAX_CHARS {
-        return detail.to_owned();
-    }
-    let mut output = detail.chars().take(MAX_CHARS).collect::<String>();
-    output.push_str("...");
-    output
-}
-
-fn redacted_message(mut message: Message) -> Message {
-    if let Some(content) = message.content {
-        message.content = Some(redact_text(&content));
-    }
-    if let Some(reasoning_content) = message.reasoning_content {
-        message.reasoning_content = Some(redact_text(&reasoning_content));
-    }
-    for call in &mut message.tool_calls {
-        call.arguments = redact_text(&call.arguments);
-    }
-    message
-}
-
-fn redacted_event(event: RuntimeEvent) -> RuntimeEvent {
-    let Ok(mut value) = serde_json::to_value(&event) else {
-        return event;
-    };
-    redact_json(&mut value);
-    serde_json::from_value(value).unwrap_or(event)
-}
-
 pub fn permission_decision_record(
     request: &PermissionRequest,
     resolution: &PermissionResolution,
     run_id: &RunId,
     session_id: &SessionId,
 ) -> PermissionDecisionRecord {
-    let mut redacted_request = serde_json::to_value(request).unwrap_or(Value::Null);
-    redact_json(&mut redacted_request);
-    PermissionDecisionRecord {
-        request_id: request.id.clone(),
-        session_id: Some(session_id.as_str().to_owned()),
-        run_id: Some(run_id.as_str().to_owned()),
-        decision: resolution.decision,
-        scope: resolution.scope,
-        matched_rule: resolution.matched_rule.clone(),
-        reason: resolution.reason.clone(),
-        timestamp: Utc::now(),
-        redacted_request,
-    }
-}
-
-fn session_message(message: Message) -> SessionMessage {
-    SessionMessage {
-        message,
-        timestamp: Utc::now(),
-        metadata: serde_json::Value::Null,
-    }
-}
-
-struct ContextBuildOutcome {
-    messages: Vec<Message>,
-    compacted: Option<ContextCompactedPayload>,
-}
-
-fn build_context_messages(
-    project_root: &str,
-    session: &Session,
-    options: &ContextAssemblerOptions,
-    current_context_run_id: Option<&RunId>,
-) -> ContextBuildOutcome {
-    let history_limit = history_window_size(options.trim_strategy);
-    let session_summary = if session.messages.len() > history_limit {
-        Some(compact_session_summary(session, history_limit))
-    } else {
-        None
-    };
-    let compact_summary = session_summary
-        .as_ref()
-        .map(|summary| summary.summary.clone());
-    let context = system_context(project_root, compact_summary.as_deref(), options);
-
-    let mut messages = Vec::new();
-    messages.push(Message {
-        role: MessageRole::System,
-        content: Some(context.prompt.clone()),
-        reasoning_content: None,
-        attachments: Vec::new(),
-        tool_calls: Vec::new(),
-        engine_call_id: None,
-    });
-    if let Some(plan) = session.plan.as_ref().filter(|plan| {
-        current_context_run_id.is_some_and(|run_id| task_plan_is_current_for_run(plan, run_id))
-    }) {
-        messages.push(Message {
-            role: MessageRole::System,
-            content: Some(task_plan_context(plan)),
-            reasoning_content: None,
-            attachments: Vec::new(),
-            tool_calls: Vec::new(),
-            engine_call_id: None,
-        });
-    }
-    if let Some(context) = code_task_runtime_context(session, current_context_run_id) {
-        messages.push(Message {
-            role: MessageRole::System,
-            content: Some(context),
-            reasoning_content: None,
-            attachments: Vec::new(),
-            tool_calls: Vec::new(),
-            engine_call_id: None,
-        });
-    }
-
-    let history = recent_context_history(session, history_limit);
-    messages.extend(history.clone());
-
-    let compacted = if context.budget.trimmed || session_summary.is_some() {
-        Some(ContextCompactedPayload {
-            strategy: match options.trim_strategy {
-                ContextTrimStrategy::SlidingWindow => "sliding_window".to_owned(),
-                ContextTrimStrategy::Summary => "summary".to_owned(),
-            },
-            message_count: session.messages.len() as u64,
-            retained_message_count: history.len() as u64,
-            available_tokens: context.budget.available_tokens,
-            estimated_tokens: context.budget.estimated_tokens,
-            budget_trimmed: context.budget.trimmed,
-            summary: compact_summary
-                .unwrap_or_else(|| "Context trimmed to fit the model budget.".to_owned()),
-        })
-    } else {
-        None
-    };
-
-    ContextBuildOutcome {
-        messages,
-        compacted,
-    }
-}
-
-fn turn_intent_context(session: &Session) -> Option<String> {
-    let mut lines = Vec::new();
-    if let Some(plan) = session.plan.as_ref() {
-        lines.push(format!(
-            "Latest task plan: status={:?}; goal={}; run_id={}",
-            plan.status,
-            truncate_chars(&plan.goal, 160),
-            plan.run_id
-                .as_ref()
-                .map(|run_id| run_id.as_str())
-                .unwrap_or("none"),
-        ));
-    }
-    if let Some(run_id) = session.active_run_id.as_ref() {
-        lines.push(format!("Session active_run_id: {}", run_id.as_str()));
-    }
-
-    let mut recent = session
-        .messages
-        .iter()
-        .rev()
-        .filter_map(|entry| match entry.message.role {
-            MessageRole::User | MessageRole::Assistant => entry
-                .message
-                .content
-                .as_deref()
-                .map(str::trim)
-                .filter(|content| !content.is_empty())
-                .map(|content| {
-                    format!("{:?}: {}", entry.message.role, truncate_chars(content, 180))
-                }),
-            MessageRole::Tool => None,
-            MessageRole::System => None,
-        })
-        .take(6)
-        .collect::<Vec<_>>();
-    recent.reverse();
-    if !recent.is_empty() {
-        lines.push(format!("Recent conversation:\n{}", recent.join("\n")));
-    }
-
-    (!lines.is_empty()).then(|| lines.join("\n"))
-}
-
-fn turn_intent_context_for_run(session: &Session, run_id: &RunId) -> Option<String> {
-    if session
-        .active_run_id
-        .as_ref()
-        .is_some_and(|active_run_id| active_run_id == run_id)
-    {
-        return None;
-    }
-    if session.plan.as_ref().is_some_and(|plan| {
-        plan.run_id
-            .as_ref()
-            .is_some_and(|plan_run_id| plan_run_id == run_id)
-            && task_plan_is_current(plan)
-    }) {
-        return None;
-    }
-    turn_intent_context(session)
-}
-
-fn continuation_task_goal_for_run(
-    session: &Session,
-    run_id: &RunId,
-    user_request: &str,
-) -> Option<String> {
-    if !is_bare_continue_request(user_request) {
-        return None;
-    }
-    if session
-        .active_run_id
-        .as_ref()
-        .is_some_and(|active_run_id| active_run_id == run_id)
-    {
-        return None;
-    }
-    let plan = session.plan.as_ref()?;
-    if plan
-        .run_id
-        .as_ref()
-        .is_some_and(|plan_run_id| plan_run_id == run_id)
-    {
-        return None;
-    }
-    if !matches!(
-        plan.status,
-        TaskPlanLifecycleStatus::Cancelled
-            | TaskPlanLifecycleStatus::Failed
-            | TaskPlanLifecycleStatus::Superseded
-    ) {
-        return None;
-    }
-    let goal = plan.goal.trim();
-    (!goal.is_empty()).then(|| goal.to_owned())
-}
-
-fn is_bare_continue_request(user_request: &str) -> bool {
-    let normalized = user_request
-        .trim()
-        .trim_matches(|ch: char| ch.is_whitespace() || matches!(ch, '.' | '。' | '!' | '！'))
-        .to_ascii_lowercase();
-    matches!(
-        normalized.as_str(),
-        "continue" | "resume" | "go on" | "keep going" | "carry on"
-    ) || matches!(user_request.trim(), "继续" | "接着" | "继续吧" | "接着来")
-}
-
-fn recent_context_history(session: &Session, max_messages: usize) -> Vec<Message> {
-    if session.messages.len() <= max_messages {
-        return valid_context_history(&session.messages);
-    }
-
-    let start = session.messages.len().saturating_sub(max_messages);
-    let mut slice = &session.messages[start..];
-
-    // Skip leading Tool messages whose Assistant tool_call was truncated away.
-    // These orphaned Tool results have no matching function_call and cause
-    // a 400 error from the model provider ("No tool call found for function
-    // call output with call_id ...").
-    while matches!(slice.first(), Some(entry) if entry.message.role == MessageRole::Tool) {
-        slice = &slice[1..];
-    }
-
-    // If the slice now starts with an Assistant message that has tool_calls,
-    // some of those tool_calls may be missing their Tool result messages
-    // (the results were truncated or skipped above). Remove any tool_call
-    // entries whose corresponding Tool result is absent from the slice.
-    //
-    // Without this cleanup the API request would contain a function_call
-    // item without a matching function_call_output, also a 400 error.
-    if let Some(entry) = slice.first() {
-        if entry.message.role == MessageRole::Assistant && !entry.message.tool_calls.is_empty() {
-            let rest = &slice[1..];
-            let mut filtered = entry.message.clone();
-            filtered.tool_calls.retain(|call| {
-                rest.iter().take(entry.message.tool_calls.len()).any(|e| {
-                    e.message.role == MessageRole::Tool
-                        && (e.message.engine_call_id.as_ref() == Some(&call.id)
-                            || call.call_id.as_ref().is_some_and(|cid| {
-                                e.message.engine_call_id.as_ref().map(|id| id.as_str())
-                                    == Some(cid.as_str())
-                            }))
-                })
-            });
-            // If all tool_calls lost their results, drop the empty assistant too.
-            if filtered.tool_calls.is_empty() && filtered.content.as_deref() == Some("") {
-                slice = &slice[1..];
-            } else {
-                // Rebuild with the filtered first message.
-                let mut rebuilt = Vec::with_capacity(slice.len());
-                rebuilt.push(SessionMessage {
-                    message: filtered,
-                    timestamp: entry.timestamp,
-                    metadata: entry.metadata.clone(),
-                });
-                rebuilt.extend(slice[1..].to_vec());
-                return valid_context_history(&rebuilt);
-            }
-        }
-    }
-
-    valid_context_history(slice)
-}
-
-fn valid_context_history(messages: &[SessionMessage]) -> Vec<Message> {
-    let mut history = Vec::new();
-    let mut index = 0;
-    while index < messages.len() {
-        let message = messages[index].message.clone();
-        if message.role == MessageRole::Assistant && !message.tool_calls.is_empty() {
-            let end = index + 1 + message.tool_calls.len();
-            let has_outputs = messages.get(index + 1..end).is_some_and(|items| {
-                message.tool_calls.iter().all(|call| {
-                    items.iter().any(|entry| {
-                        entry.message.role == MessageRole::Tool
-                            && (entry.message.engine_call_id.as_ref() == Some(&call.id)
-                                || call.call_id.as_ref().is_some_and(|cid| {
-                                    entry.message.engine_call_id.as_ref().map(|id| id.as_str())
-                                        == Some(cid.as_str())
-                                }))
-                    })
-                })
-            });
-            if has_outputs {
-                history.push(message);
-                history.extend(
-                    messages[index + 1..end]
-                        .iter()
-                        .map(|entry| entry.message.clone()),
-                );
-                index = end;
-                continue;
-            }
-            // Not all tool_calls have matching outputs.
-            // Skip the assistant message AND any following Tool results that
-            // belong to its tool_calls, so they don't appear as orphans.
-            let dropped_tool_calls = message.tool_calls;
-            index += 1;
-            while index < messages.len() && messages[index].message.role == MessageRole::Tool {
-                let belongs_to_dropped = dropped_tool_calls.iter().any(|call| {
-                    messages[index].message.engine_call_id.as_ref() == Some(&call.id)
-                        || call.call_id.as_ref().is_some_and(|cid| {
-                            messages[index]
-                                .message
-                                .engine_call_id
-                                .as_ref()
-                                .map(|id| id.as_str())
-                                == Some(cid.as_str())
-                        })
-                });
-                if belongs_to_dropped {
-                    index += 1;
-                } else {
-                    break;
-                }
-            }
-            continue;
-        }
-        history.push(message);
-        index += 1;
-    }
-    // Safety net: strip any Tool message whose engine_call_id does not
-    // match any Assistant tool_call in the history.  This catches edge
-    // cases such as Tool messages at the start of the history, or Tool
-    // messages that appear between non-tool-call messages.
-    let known_call_ids: std::collections::HashSet<String> = history
-        .iter()
-        .filter(|m| m.role == MessageRole::Assistant)
-        .flat_map(|m| m.tool_calls.iter())
-        .flat_map(|call| {
-            let mut ids = vec![call.id.as_str().to_owned()];
-            if let Some(cid) = &call.call_id {
-                ids.push(cid.clone());
-            }
-            ids
-        })
-        .collect();
-    history.retain(|m| {
-        if m.role != MessageRole::Tool {
-            return true;
-        }
-        m.engine_call_id
-            .as_ref()
-            .map(|id| known_call_ids.contains(id.as_str()))
-            .unwrap_or(false)
-    });
-    history
-}
-
-fn task_plan_context(plan: &opend_protocol::TaskPlan) -> String {
-    let mut lines = vec![format!(
-        "Current task plan for this session. Mode: {:?}. Status: {:?}. Goal: {}",
-        plan.mode, plan.status, plan.goal
-    )];
-    if plan.approval_required {
-        lines.push(
-            "Approval is required before executing write, command, or mutation steps.".to_owned(),
-        );
-    }
-    for step in &plan.steps {
-        lines.push(format!("{}. {:?}: {}", step.id, step.status, step.title));
-    }
-    lines.join("\n")
-}
-
-fn task_plan_is_current(plan: &opend_protocol::TaskPlan) -> bool {
-    !matches!(
-        plan.status,
-        TaskPlanLifecycleStatus::Done
-            | TaskPlanLifecycleStatus::Rejected
-            | TaskPlanLifecycleStatus::Cancelled
-            | TaskPlanLifecycleStatus::Superseded
-            | TaskPlanLifecycleStatus::Failed
-    )
-}
-
-fn task_plan_is_current_for_run(plan: &opend_protocol::TaskPlan, run_id: &RunId) -> bool {
-    task_plan_is_current(plan)
-        && plan
-            .run_id
-            .as_ref()
-            .is_some_and(|plan_run_id| plan_run_id == run_id)
-}
-
-fn executable_plan_for_run<'a>(
-    session: &'a Session,
-    run_id: &RunId,
-) -> Option<&'a opend_protocol::TaskPlan> {
-    let plan = session.plan.as_ref()?;
-    if !matches!(
-        plan.status,
-        TaskPlanLifecycleStatus::Approved | TaskPlanLifecycleStatus::Running
-    ) {
-        return None;
-    }
-    plan.run_id
-        .as_ref()
-        .is_some_and(|plan_run_id| plan_run_id == run_id)
-        .then_some(plan)
-}
-
-fn plan_execution_exposed_tools(tools: &[EngineActionDefinition]) -> Vec<EngineActionDefinition> {
-    tools
-        .iter()
-        .filter(|tool| !is_dynamic_factory_tool_name(&tool.name))
-        .cloned()
-        .collect()
-}
-
-fn build_task_plan(
-    user_request: &str,
-    task: &crate::TaskCompilation,
-    runtime_decision: &crate::RuntimeDecision,
-    options: PlanBuildOptions,
-) -> TaskPlan {
-    let steps = plan_steps_for_lifecycle(
-        task_plan_steps(user_request, task, runtime_decision),
-        options.status,
-        user_request,
-    );
-    TaskPlan {
-        id: opend_protocol::PlanId::new(),
-        run_id: options.run_id,
-        mode: options.mode,
-        status: options.status,
-        goal: user_request.trim().to_owned(),
-        summary: Some(task_plan_summary(user_request, task, runtime_decision)),
-        steps,
-        approval_required: options.approval_required,
-        parent_revision: if options.revision > 1 {
-            Some(options.revision - 1)
-        } else {
-            None
-        },
-        revision_reason: options
-            .planning_context
-            .as_ref()
-            .map(|_| "user_clarification".to_owned()),
-        requires_reapproval: options.approval_required,
-        replans: Vec::new(),
-        approved_at: None,
-        approved_by_user: false,
-        approvals: Vec::new(),
-        revision: options.revision,
-        clarification: options.clarification,
-        updated_at: Utc::now(),
-    }
-}
-
-fn plan_steps_for_lifecycle(
-    steps: Vec<TaskPlanStep>,
-    status: TaskPlanLifecycleStatus,
-    user_request: &str,
-) -> Vec<TaskPlanStep> {
-    if status != TaskPlanLifecycleStatus::AwaitingApproval {
-        return steps;
-    }
-    let had_steps = !steps.is_empty();
-    let mut executable_steps = steps
-        .into_iter()
-        .filter(|step| step.kind != TaskPlanStepKind::Clarify)
-        .collect::<Vec<_>>();
-    if executable_steps.is_empty() && had_steps {
-        executable_steps.push(non_blocking_assumption_step(user_request));
-    }
-    renumber_plan_steps(&mut executable_steps);
-    executable_steps
-}
-
-fn non_blocking_assumption_step(user_request: &str) -> TaskPlanStep {
-    let cjk = contains_cjk(user_request);
-    let mut step = TaskPlanStep::new(
-        1,
-        if cjk {
-            "梳理已知需求并记录执行假设"
-        } else {
-            "Resolve known requirements and execution assumptions"
-        },
-        TaskPlanStatus::Pending,
-    );
-    step.kind = TaskPlanStepKind::Inspect;
-    step.risk = TaskPlanStepRisk::Low;
-    step.expected_effects = vec![if cjk {
-        "已基于当前请求记录可执行假设".to_owned()
-    } else {
-        "execution assumptions are recorded from the current request".to_owned()
-    }];
-    step.done_when = vec![if cjk {
-        "可在不追加用户确认的情况下继续执行".to_owned()
-    } else {
-        "execution can continue without another user confirmation".to_owned()
-    }];
-    step.checkpoint_policy = TaskPlanCheckpointPolicy::NotNeeded;
-    step
-}
-
-fn renumber_plan_steps(steps: &mut [TaskPlanStep]) {
-    for (index, step) in steps.iter_mut().enumerate() {
-        let id = index as u64 + 1;
-        step.id = id;
-        step.step_id = format!("step-{id}");
-    }
-}
-
-fn task_plan_summary(
-    user_request: &str,
-    task: &crate::TaskCompilation,
-    _runtime_decision: &crate::RuntimeDecision,
-) -> String {
-    if task.primary_goal == PrimaryGoal::Modify
-        && task.target.kind == crate::TaskTargetKind::Document
-    {
-        return document_plan_summary(user_request, task);
-    }
-    let request = user_request.trim();
-    match task.primary_goal {
-        PrimaryGoal::Modify => {
-            format!("Plan the requested workspace change before execution: {request}.")
-        }
-        PrimaryGoal::Understand => {
-            format!("Inspect the relevant project context and report findings for: {request}.")
-        }
-        PrimaryGoal::Answer => {
-            format!("Prepare a direct answer from available context: {request}.")
-        }
-        PrimaryGoal::Extend => {
-            format!("Research the requested capability path and approval boundary: {request}.")
-        }
-    }
-}
-
-fn task_plan_steps(
-    user_request: &str,
-    task: &crate::TaskCompilation,
-    runtime_decision: &crate::RuntimeDecision,
-) -> Vec<TaskPlanStep> {
-    if task.primary_goal == PrimaryGoal::Modify
-        && task.target.kind == crate::TaskTargetKind::Document
-    {
-        return document_plan_steps(user_request, task, runtime_decision);
-    }
-    let mut titles = Vec::new();
-    if !task.missing_context.is_empty()
-        || task.next_action.kind == crate::NextActionKind::AskClarification
-    {
-        titles.push("Clarify missing target or acceptance criteria".to_owned());
-    } else {
-        titles.push("Collect the minimum required context".to_owned());
-    }
-    match task.primary_goal {
-        PrimaryGoal::Modify => titles.push("Apply the requested workspace change".to_owned()),
-        PrimaryGoal::Understand => {
-            titles.push("Inspect and diagnose the relevant context".to_owned())
-        }
-        PrimaryGoal::Answer => titles.push("Prepare the answer from available context".to_owned()),
-        PrimaryGoal::Extend => {
-            titles.push("Research the capability gap before dynamic creation".to_owned())
-        }
-    }
-    if runtime_decision.execution_graph.should_enter {
-        titles.push("Validate the multi-step capability path".to_owned());
-    } else if runtime_decision.code_step.should_enter || task.primary_goal == PrimaryGoal::Modify {
-        titles.push("Verify the result with focused checks where possible".to_owned());
-    } else {
-        titles.push("Summarize the result and any remaining blocker".to_owned());
-    }
-    titles
-        .into_iter()
-        .enumerate()
-        .map(|(index, title)| {
-            crate::run_control::RunController::default().enrich_step(
-                TaskPlanStep::new(index as u64 + 1, title, TaskPlanStatus::Pending),
-                task,
-                runtime_decision,
-            )
-        })
-        .collect()
-}
-
-fn document_plan_summary(user_request: &str, task: &crate::TaskCompilation) -> String {
-    let topic = document_topic_label(user_request);
-    let format_label = document_format_label(user_request, task);
-    if contains_cjk(user_request) {
-        format!("生成可编辑的 {format_label} 文档，围绕{topic}完成结构规划、正文撰写、格式检查和交付验证。")
-    } else {
-        format!(
-            "Create an editable {format_label} document for {topic}, covering structure, drafting, formatting, and delivery verification."
-        )
-    }
-}
-
-fn document_plan_steps(
-    user_request: &str,
-    task: &crate::TaskCompilation,
-    runtime_decision: &crate::RuntimeDecision,
-) -> Vec<TaskPlanStep> {
-    document_plan_step_specs(user_request, task)
-        .into_iter()
-        .enumerate()
-        .map(|(index, spec)| {
-            let mut step = TaskPlanStep::new(index as u64 + 1, spec.title, TaskPlanStatus::Pending);
-            step.kind = spec.kind;
-            step.risk = spec.risk;
-            step.target_refs = vec![task.target.description.clone()];
-            step.expected_effects = spec.expected_effects;
-            step.done_when = spec.done_when;
-            step.checkpoint_policy = spec.checkpoint_policy;
-            crate::run_control::RunController::default().enrich_step(step, task, runtime_decision)
-        })
-        .collect()
-}
-
-fn document_plan_step_specs(
-    user_request: &str,
-    task: &crate::TaskCompilation,
-) -> Vec<DocumentPlanStepSpec> {
-    let topic = document_topic_label(user_request);
-    let format_label = document_format_label(user_request, task);
-    let needs_clarification = !task.missing_context.is_empty()
-        || task.next_action.kind == crate::NextActionKind::AskClarification;
-    let cjk = contains_cjk(user_request);
-    if plan_deliverable_kind(user_request, task) == Some(PlanDeliverableKind::Presentation) && cjk {
-        return cjk_presentation_plan_step_specs(&topic, format_label, needs_clarification);
-    }
-    if plan_deliverable_kind(user_request, task) == Some(PlanDeliverableKind::Presentation) {
-        if contains_cjk(user_request) {
-            let first = if needs_clarification {
-                format!("补充{format_label}演示文稿的受众、页数和重点")
-            } else {
-                format!("确认{format_label}演示文稿的受众、页数和重点")
-            };
-            return vec![
-                document_step(
-                    first,
-                    TaskPlanStepKind::Clarify,
-                    TaskPlanStepRisk::Low,
-                    "记录可执行的演示内容偏好",
-                    "受众、页数和重点已明确",
-                    TaskPlanCheckpointPolicy::NotNeeded,
-                ),
-                document_step(
-                    format!("梳理{topic}的资料、参考口径和内容边界"),
-                    TaskPlanStepKind::Inspect,
-                    TaskPlanStepRisk::Low,
-                    "收集生成演示所需的上下文",
-                    "已获得足够资料来确定页面内容和结构",
-                    TaskPlanCheckpointPolicy::NotNeeded,
-                ),
-                document_step(
-                    format!("设计{topic}的页面结构、章节顺序和视觉重点"),
-                    TaskPlanStepKind::Plan,
-                    TaskPlanStepRisk::Medium,
-                    "形成可审计的页面大纲和视觉策略",
-                    "页面顺序、每页重点和版式方向已确定",
-                    TaskPlanCheckpointPolicy::Optional,
-                ),
-                document_step(
-                    format!("撰写可编辑的 {format_label} 页面文案和讲述逻辑"),
-                    TaskPlanStepKind::Modify,
-                    TaskPlanStepRisk::High,
-                    "生成演示文稿正文内容",
-                    "每页标题、要点和叙事逻辑已完成",
-                    TaskPlanCheckpointPolicy::RequiredBefore,
-                ),
-                document_step(
-                    format!("排版并生成可编辑的 {format_label} 文件"),
-                    TaskPlanStepKind::Modify,
-                    TaskPlanStepRisk::High,
-                    "创建或更新可交付文件",
-                    "文件已按目标格式生成并可编辑",
-                    TaskPlanCheckpointPolicy::RequiredBefore,
-                ),
-                document_step(
-                    "检查版式一致性、内容完整性和交付文件".to_owned(),
-                    TaskPlanStepKind::Verify,
-                    TaskPlanStepRisk::Medium,
-                    "记录交付验证证据",
-                    "已检查页面完整性、格式一致性和文件可编辑性",
-                    TaskPlanCheckpointPolicy::Optional,
-                ),
-            ];
-        }
-        let first = if needs_clarification {
-            format!("Clarify the {format_label} deck audience, slide count, and emphasis")
-        } else {
-            format!("Confirm the {format_label} deck audience, slide count, and emphasis")
-        };
-        return vec![
-            document_step(
-                first,
-                TaskPlanStepKind::Clarify,
-                TaskPlanStepRisk::Low,
-                "presentation content preferences recorded",
-                "audience, slide count, and emphasis are clear",
-                TaskPlanCheckpointPolicy::NotNeeded,
-            ),
-            document_step(
-                format!("Review source material and content boundaries for {topic}"),
-                TaskPlanStepKind::Inspect,
-                TaskPlanStepRisk::Low,
-                "presentation context collected",
-                "enough source context is available for slide structure",
-                TaskPlanCheckpointPolicy::NotNeeded,
-            ),
-            document_step(
-                format!(
-                    "Design the slide structure, section order, and visual emphasis for {topic}"
-                ),
-                TaskPlanStepKind::Plan,
-                TaskPlanStepRisk::Medium,
-                "auditable deck outline created",
-                "slide order, key point per slide, and visual direction are defined",
-                TaskPlanCheckpointPolicy::Optional,
-            ),
-            document_step(
-                format!("Draft the editable {format_label} slide copy and narrative"),
-                TaskPlanStepKind::Modify,
-                TaskPlanStepRisk::High,
-                "presentation content created",
-                "slide titles, bullets, and narrative flow are drafted",
-                TaskPlanCheckpointPolicy::RequiredBefore,
-            ),
-            document_step(
-                format!("Format and generate the editable {format_label} file"),
-                TaskPlanStepKind::Modify,
-                TaskPlanStepRisk::High,
-                "delivery file created or updated",
-                "the delivery file exists and can be edited",
-                TaskPlanCheckpointPolicy::RequiredBefore,
-            ),
-            document_step(
-                "Review layout consistency, completeness, and delivery file".to_owned(),
-                TaskPlanStepKind::Verify,
-                TaskPlanStepRisk::Medium,
-                "delivery verification recorded",
-                "layout, completeness, and file editability are checked",
-                TaskPlanCheckpointPolicy::Optional,
-            ),
-        ];
-    }
-
-    if cjk {
-        return cjk_document_plan_step_specs(&topic, format_label, needs_clarification);
-    }
-
-    if contains_cjk(user_request) {
-        let first = if needs_clarification {
-            format!("补充{format_label}文档的受众、范围和用途")
-        } else {
-            format!("确认{format_label}文档的受众、范围和用途")
-        };
-        return vec![
-            document_step(
-                first,
-                TaskPlanStepKind::Clarify,
-                TaskPlanStepRisk::Low,
-                "记录可执行的文档内容偏好",
-                "受众、范围和用途已明确",
-                TaskPlanCheckpointPolicy::NotNeeded,
-            ),
-            document_step(
-                format!("梳理{topic}的资料来源、章节边界和写作口径"),
-                TaskPlanStepKind::Inspect,
-                TaskPlanStepRisk::Low,
-                "收集文档正文所需上下文",
-                "已获得足够资料来确定章节和内容范围",
-                TaskPlanCheckpointPolicy::NotNeeded,
-            ),
-            document_step(
-                format!("设计{topic}的章节结构、重点内容和检查清单"),
-                TaskPlanStepKind::Plan,
-                TaskPlanStepRisk::Medium,
-                "形成文档大纲和验收清单",
-                "章节、关键要点和交付检查项已确定",
-                TaskPlanCheckpointPolicy::Optional,
-            ),
-            document_step(
-                format!("撰写可编辑的 {format_label} 正文内容"),
-                TaskPlanStepKind::Modify,
-                TaskPlanStepRisk::High,
-                "生成文档正文",
-                "正文覆盖计划章节和重点内容",
-                TaskPlanCheckpointPolicy::RequiredBefore,
-            ),
-            document_step(
-                format!("排版并生成可编辑的 {format_label} 文档"),
-                TaskPlanStepKind::Modify,
-                TaskPlanStepRisk::High,
-                "创建或更新可交付文档文件",
-                "文件已按目标格式生成并可编辑",
-                TaskPlanCheckpointPolicy::RequiredBefore,
-            ),
-            document_step(
-                "检查格式、内容完整性和交付文档".to_owned(),
-                TaskPlanStepKind::Verify,
-                TaskPlanStepRisk::Medium,
-                "记录交付验证证据",
-                "已检查格式、内容完整性和文件可编辑性",
-                TaskPlanCheckpointPolicy::Optional,
-            ),
-        ];
-    }
-
-    let first = if needs_clarification {
-        format!("Clarify the {format_label} document audience, scope, and purpose")
-    } else {
-        format!("Confirm the {format_label} document audience, scope, and purpose")
-    };
-    vec![
-        document_step(
-            first,
-            TaskPlanStepKind::Clarify,
-            TaskPlanStepRisk::Low,
-            "document content preferences recorded",
-            "audience, scope, and purpose are clear",
-            TaskPlanCheckpointPolicy::NotNeeded,
-        ),
-        document_step(
-            format!("Review source material, section boundaries, and writing criteria for {topic}"),
-            TaskPlanStepKind::Inspect,
-            TaskPlanStepRisk::Low,
-            "document context collected",
-            "enough source context is available for the outline and draft",
-            TaskPlanCheckpointPolicy::NotNeeded,
-        ),
-        document_step(
-            format!("Outline the sections, key points, and acceptance checklist for {topic}"),
-            TaskPlanStepKind::Plan,
-            TaskPlanStepRisk::Medium,
-            "document outline and checklist created",
-            "sections, key points, and delivery checks are defined",
-            TaskPlanCheckpointPolicy::Optional,
-        ),
-        document_step(
-            format!("Draft the editable {format_label} document content"),
-            TaskPlanStepKind::Modify,
-            TaskPlanStepRisk::High,
-            "document body created",
-            "the body covers the planned sections and key points",
-            TaskPlanCheckpointPolicy::RequiredBefore,
-        ),
-        document_step(
-            format!("Format and generate the editable {format_label} document"),
-            TaskPlanStepKind::Modify,
-            TaskPlanStepRisk::High,
-            "delivery document created or updated",
-            "the delivery document exists and can be edited",
-            TaskPlanCheckpointPolicy::RequiredBefore,
-        ),
-        document_step(
-            "Review formatting, completeness, and delivery document".to_owned(),
-            TaskPlanStepKind::Verify,
-            TaskPlanStepRisk::Medium,
-            "delivery verification recorded",
-            "formatting, completeness, and file editability are checked",
-            TaskPlanCheckpointPolicy::Optional,
-        ),
-    ]
-}
-
-fn cjk_presentation_plan_step_specs(
-    topic: &str,
-    format_label: &str,
-    needs_clarification: bool,
-) -> Vec<DocumentPlanStepSpec> {
-    let first = if needs_clarification {
-        format!("补充{format_label}演示文稿的受众、页数和重点")
-    } else {
-        format!("确认{format_label}演示文稿的受众、页数和重点")
-    };
-    vec![
-        document_step(
-            first,
-            TaskPlanStepKind::Clarify,
-            TaskPlanStepRisk::Low,
-            "记录可执行的演示内容偏好",
-            "受众、页数和重点已明确",
-            TaskPlanCheckpointPolicy::NotNeeded,
-        ),
-        document_step(
-            format!("梳理{topic}的资料来源、参考入口和内容边界"),
-            TaskPlanStepKind::Inspect,
-            TaskPlanStepRisk::Low,
-            "收集生成演示所需的上下文",
-            "已获得足够资料来确定页面内容和结构",
-            TaskPlanCheckpointPolicy::NotNeeded,
-        ),
-        document_step(
-            format!("设计{topic}的页面结构、章节顺序和视觉重点"),
-            TaskPlanStepKind::Plan,
-            TaskPlanStepRisk::Medium,
-            "形成可审计的页面大纲和视觉策略",
-            "页面顺序、每页重点和版式方向已确定",
-            TaskPlanCheckpointPolicy::Optional,
-        ),
-        document_step(
-            format!("撰写可编辑的 {format_label} 页面文案和讲述逻辑"),
-            TaskPlanStepKind::Modify,
-            TaskPlanStepRisk::High,
-            "生成演示正文内容",
-            "每页标题、要点和叙事逻辑已完成",
-            TaskPlanCheckpointPolicy::RequiredBefore,
-        ),
-        document_step(
-            format!("排版并生成可编辑的 {format_label} 文件"),
-            TaskPlanStepKind::Modify,
-            TaskPlanStepRisk::High,
-            "创建或更新可交付文件",
-            "交付文件已生成并可编辑",
-            TaskPlanCheckpointPolicy::RequiredBefore,
-        ),
-        document_step(
-            "检查版式一致性、内容完整性和交付文件".to_owned(),
-            TaskPlanStepKind::Verify,
-            TaskPlanStepRisk::Medium,
-            "记录交付验证证据",
-            "已检查页面完整性、格式一致性和文件可编辑性",
-            TaskPlanCheckpointPolicy::Optional,
-        ),
-    ]
-}
-
-fn cjk_document_plan_step_specs(
-    topic: &str,
-    format_label: &str,
-    needs_clarification: bool,
-) -> Vec<DocumentPlanStepSpec> {
-    let first = if needs_clarification {
-        format!("补充{format_label}文档的受众、范围和用途")
-    } else {
-        format!("确认{format_label}文档的受众、范围和用途")
-    };
-    vec![
-        document_step(
-            first,
-            TaskPlanStepKind::Clarify,
-            TaskPlanStepRisk::Low,
-            "记录可执行的文档内容偏好",
-            "受众、范围和用途已明确",
-            TaskPlanCheckpointPolicy::NotNeeded,
-        ),
-        document_step(
-            format!("梳理{topic}的资料来源、章节边界和写作口径"),
-            TaskPlanStepKind::Inspect,
-            TaskPlanStepRisk::Low,
-            "收集文档正文所需上下文",
-            "已获得足够资料来确定章节和内容范围",
-            TaskPlanCheckpointPolicy::NotNeeded,
-        ),
-        document_step(
-            format!("设计{topic}的章节结构、重点内容和检查清单"),
-            TaskPlanStepKind::Plan,
-            TaskPlanStepRisk::Medium,
-            "形成文档大纲和验收清单",
-            "章节、关键要点和交付检查项已确定",
-            TaskPlanCheckpointPolicy::Optional,
-        ),
-        document_step(
-            format!("撰写可编辑的 {format_label} 正文内容"),
-            TaskPlanStepKind::Modify,
-            TaskPlanStepRisk::High,
-            "生成文档正文",
-            "正文覆盖计划章节和重点内容",
-            TaskPlanCheckpointPolicy::RequiredBefore,
-        ),
-        document_step(
-            format!("排版并生成可编辑的 {format_label} 文档"),
-            TaskPlanStepKind::Modify,
-            TaskPlanStepRisk::High,
-            "创建或更新可交付文档文件",
-            "交付文档已生成并可编辑",
-            TaskPlanCheckpointPolicy::RequiredBefore,
-        ),
-        document_step(
-            "检查格式、内容完整性和交付文档".to_owned(),
-            TaskPlanStepKind::Verify,
-            TaskPlanStepRisk::Medium,
-            "记录交付验证证据",
-            "已检查格式、内容完整性和文件可编辑性",
-            TaskPlanCheckpointPolicy::Optional,
-        ),
-    ]
-}
-
-fn document_step(
-    title: String,
-    kind: TaskPlanStepKind,
-    risk: TaskPlanStepRisk,
-    expected_effect: &str,
-    done_when: &str,
-    checkpoint_policy: TaskPlanCheckpointPolicy,
-) -> DocumentPlanStepSpec {
-    DocumentPlanStepSpec {
-        title,
-        kind,
-        risk,
-        expected_effects: vec![expected_effect.to_owned()],
-        done_when: vec![done_when.to_owned()],
-        checkpoint_policy,
-    }
-}
-
-fn document_format_label(user_request: &str, task: &crate::TaskCompilation) -> &'static str {
-    let text = user_request.to_ascii_lowercase();
-    let target = task.target.description.to_ascii_lowercase();
-    if contains_any(
-        &text,
-        &[
-            "ppt",
-            "pptx",
-            "powerpoint",
-            "slide deck",
-            "slides",
-            "presentation",
-        ],
-    ) || target.contains("presentation")
-    {
-        "PowerPoint"
-    } else if contains_any(&text, &["word", "docx", ".docx"]) || target.contains("document") {
-        "Word"
-    } else {
-        "document"
-    }
-}
-
-fn document_topic_label(user_request: &str) -> String {
-    let request = user_request.trim();
-    let lowered = request.to_ascii_lowercase();
-    let markers = [
-        "主要内容是",
-        "内容是",
-        "主题是",
-        "关于",
-        "针对",
-        "about ",
-        "regarding ",
-        "for ",
-    ];
-    let mut topic = request;
-    for marker in markers {
-        let search = marker.to_ascii_lowercase();
-        if let Some(index) = lowered.find(&search) {
-            let start = index + marker.len();
-            topic = request[start..].trim();
-            break;
-        }
-    }
-    let topic = topic
-        .trim_matches(|ch: char| {
-            ch.is_whitespace() || matches!(ch, ':' | '：' | ',' | '，' | '.' | '。' | ';' | '；')
-        })
-        .strip_prefix("针对")
-        .unwrap_or(topic)
-        .trim();
-    if topic.is_empty() {
-        "the requested content".to_owned()
-    } else {
-        truncate_chars(topic, 90)
-    }
-}
-
-fn contains_cjk(value: &str) -> bool {
-    value.chars().any(|ch| {
-        let code = ch as u32;
-        (0x4E00..=0x9FFF).contains(&code)
-            || (0x3400..=0x4DBF).contains(&code)
-            || (0xF900..=0xFAFF).contains(&code)
-    })
-}
-
-fn plan_deliverable_kind(
-    user_request: &str,
-    task: &crate::TaskCompilation,
-) -> Option<PlanDeliverableKind> {
-    if task.primary_goal != PrimaryGoal::Modify
-        || task.target.kind != crate::TaskTargetKind::Document
-    {
-        return None;
-    }
-    let text = user_request.to_ascii_lowercase();
-    let target = task.target.description.to_ascii_lowercase();
-    if target.contains("presentation")
-        || contains_any(
-            &text,
-            &[
-                "ppt",
-                "pptx",
-                "powerpoint",
-                "slide deck",
-                "slides",
-                "presentation",
-                "slide",
-            ],
-        )
-    {
-        Some(PlanDeliverableKind::Presentation)
-    } else {
-        Some(PlanDeliverableKind::Document)
-    }
-}
-
-fn task_plan_model_request(
-    user_request: &str,
-    planning_context: Option<&str>,
-    task: &crate::TaskCompilation,
-    runtime_decision: &crate::RuntimeDecision,
-) -> ModelRequest {
-    let planning_context = planning_context
-        .map(str::trim)
-        .filter(|context| !context.is_empty())
-        .map(|context| {
-            format!("\nPending-plan conversation context for resolving references:\n{context}\n")
-        })
-        .unwrap_or_default();
-    let prompt = format!(
-        concat!(
-            "You are OpenD's planning assistant. Return exactly one JSON object and no markdown. ",
-            "Create a concrete execution plan for the user request before any work starts. ",
-            "Do not answer the request, do not claim work is complete, and do not call tools. ",
-            "The latest user message is the new request for this turn. ",
-            "If conversation context is provided, use it only to resolve references and changed requirements. ",
-            "Later user messages are authoritative when they refine or replace earlier details. ",
-            "Return a clean user-visible goal that restates the latest resolved intent, not the source log. ",
-            "The plan must show that you understood the requirement, current environment, deliverable, execution boundary, and verification path. ",
-            "Make the steps specific to the requested deliverable. ",
-            "Return 5 to 8 steps for non-trivial work, with each step carrying a concrete target, expected effect, allowed tool groups, and observable completion condition. ",
-            "Avoid generic steps such as collect context, prepare answer, or validate path unless they name the concrete target. ",
-            "Do not include user clarification, user confirmation, or preference-collection steps in an approval plan. ",
-            "If the request lacks critical information, ask clarification before planning; otherwise record safe assumptions in the summary and continue with executable inspect/plan/modify/verify steps. ",
-            "Write every user-visible value in the user's own wording and language style; preserve mixed-language terms exactly when they matter. ",
-            "For document tasks, include research/outline/drafting/review steps as appropriate. ",
-            "For code tasks, include inspect/change/verify steps as appropriate.\n",
-            "Latest user message: {user_request}\n",
-            "{planning_context}",
-            "Primary goal: {primary_goal:?}\n",
-            "Target: {target}\n",
-            "Next action: {next_action}\n",
-            "Runtime reasons: {reasons}\n",
-            "Schema: {{\"goal\":\"one clean revised user-visible goal\",",
-            "\"summary\":\"one concise sentence\",",
-            "\"steps\":[{{\"title\":\"short imperative step title\",",
-            "\"kind\":\"clarify|inspect|plan|modify|command|verify|report|other\",",
-            "\"risk\":\"low|medium|high|unknown\",",
-            "\"target_refs\":[\"optional concrete file/module/area\"],",
-            "\"allowed_tool_groups\":[\"file_read|search|file_write|command|git|plugin\"],",
-            "\"forbidden_tool_groups\":[\"optional groups\"],",
-            "\"expected_effects\":[\"auditable expected effect\"],",
-            "\"checkpoint_policy\":\"inherit|required_before|optional|not_needed\",",
-            "\"done_when\":[\"observable completion condition\"]}}]}}"
-        ),
-        user_request = user_request,
-        planning_context = planning_context,
-        primary_goal = task.primary_goal,
-        target = task.target.description,
-        next_action = task.next_action.description,
-        reasons = runtime_decision.reasons.join("; "),
-    );
-    ModelRequest {
-        messages: vec![Message {
-            role: MessageRole::User,
-            content: Some(prompt),
-            reasoning_content: None,
-            attachments: Vec::new(),
-            tool_calls: Vec::new(),
-            engine_call_id: None,
-        }],
-        tools: Vec::new(),
-        temperature: Some(0.2),
-        max_tokens: Some(2200),
-        tool_choice: ToolChoice::Auto,
-    }
-}
-
-fn task_clarification_model_request(
-    user_request: &str,
-    planning_context: Option<&str>,
-    task: &crate::TaskCompilation,
-    runtime_decision: &crate::RuntimeDecision,
-) -> ModelRequest {
-    let planning_context = planning_context
-        .map(str::trim)
-        .filter(|context| !context.is_empty())
-        .map(|context| {
-            format!("\nPending-plan conversation context for resolving references:\n{context}\n")
-        })
-        .unwrap_or_default();
-    let missing_context = task
-        .missing_context
-        .iter()
-        .map(|item| item.description.as_str())
-        .collect::<Vec<_>>()
-        .join("; ");
-    let prompt = format!(
-        concat!(
-            "You are OpenD's planning clarification assistant. Return exactly one JSON object and no markdown. ",
-            "Ask one narrow clarification question before planning. ",
-            "Do not answer the request, do not claim work is complete, and do not call tools. ",
-            "The latest user message is the new request for this turn. ",
-            "If conversation context is provided, use it only to resolve references and changed requirements. ",
-            "Write every user-visible value in the user's own wording and language style; preserve mixed-language terms exactly when they matter. ",
-            "Options must be short, mutually exclusive actions the user can click. ",
-            "Each response_text must be a complete message that can be sent back as the next user turn and cause a fresh plan. ",
-            "Latest user message: {user_request}\n",
-            "{planning_context}",
-            "Primary goal: {primary_goal:?}\n",
-            "Target: {target}\n",
-            "Next action: {next_action}\n",
-            "Missing context: {missing_context}\n",
-            "Runtime reasons: {reasons}\n",
-            "Schema: {{\"kind\":\"clarification|confirmation|choice|review\",",
-            "\"submit_mode\":\"all_required|any_one|optional\",",
-            "\"question\":\"one concise fallback question\",",
-            "\"options\":[{{\"label\":\"short label\",\"response_text\":\"full user response\"}}],",
-            "\"items\":[{{\"id\":\"stable-slug\",",
-            "\"question\":\"one concise question\",",
-            "\"options\":[{{\"label\":\"short label\",\"response_text\":\"full user response\"}}],",
-            "\"allow_free_text\":true,\"required\":true,\"default_response\":null}}],",
-            "\"allow_free_text\":true}}"
-        ),
-        user_request = user_request,
-        planning_context = planning_context,
-        primary_goal = task.primary_goal,
-        target = task.target.description,
-        next_action = task.next_action.description,
-        missing_context = missing_context,
-        reasons = runtime_decision.reasons.join("; "),
-    );
-    ModelRequest {
-        messages: vec![Message {
-            role: MessageRole::User,
-            content: Some(prompt),
-            reasoning_content: None,
-            attachments: Vec::new(),
-            tool_calls: Vec::new(),
-            engine_call_id: None,
-        }],
-        tools: Vec::new(),
-        temperature: Some(0.2),
-        max_tokens: Some(500),
-        tool_choice: ToolChoice::Auto,
-    }
-}
-
-fn plan_step_clarification_model_request(
-    context: &crate::run_control::CurrentPlanStepContext,
-) -> ModelRequest {
-    let targets = context.target_refs.join("; ");
-    let expected_effects = context.expected_effects.join("; ");
-    let done_when = context.done_when.join("; ");
-    let prompt = format!(
-        concat!(
-            "You are OpenD's approved-plan clarification assistant. Return exactly one JSON object and no markdown. ",
-            "The approved plan is paused on a Clarify step. Ask only for user intent or acceptance details that materially change execution. ",
-            "Prefer 2 to 4 separate items instead of one combined question. ",
-            "Every item must have one concise question, 2 or 3 mutually exclusive click options, allow_free_text=true, and required=true. ",
-            "Do not ask for output path, delivery path, save path, file path, editable file format, or where to save unless the user explicitly asked to choose those. ",
-            "The system will infer editable document formats and default delivery paths. ",
-            "Write every user-visible value in the user's own language style from the plan goal and step wording. ",
-            "Each response_text must be a complete answer that can be stored as the user's clarification. ",
-            "Plan goal: {plan_goal}\n",
-            "Current step: {step_title}\n",
-            "Step kind: {step_kind:?}\n",
-            "Targets: {targets}\n",
-            "Expected effects: {expected_effects}\n",
-            "Done when: {done_when}\n",
-            "Schema: {{\"kind\":\"clarification|confirmation|choice|review\",",
-            "\"submit_mode\":\"all_required|any_one|optional\",",
-            "\"question\":\"short fallback heading\",",
-            "\"options\":[{{\"label\":\"short label\",\"response_text\":\"full user response\"}}],",
-            "\"items\":[{{\"id\":\"stable-slug\",",
-            "\"question\":\"one concise question\",",
-            "\"options\":[{{\"label\":\"short label\",\"response_text\":\"full user response\"}}],",
-            "\"allow_free_text\":true,\"required\":true,\"default_response\":null}}],",
-            "\"allow_free_text\":true}}"
-        ),
-        plan_goal = context.plan_goal.as_str(),
-        step_title = context.title.as_str(),
-        step_kind = context.kind,
-        targets = targets,
-        expected_effects = expected_effects,
-        done_when = done_when,
-    );
-    ModelRequest {
-        messages: vec![Message {
-            role: MessageRole::User,
-            content: Some(prompt),
-            reasoning_content: None,
-            attachments: Vec::new(),
-            tool_calls: Vec::new(),
-            engine_call_id: None,
-        }],
-        tools: Vec::new(),
-        temperature: Some(0.2),
-        max_tokens: Some(900),
-        tool_choice: ToolChoice::Auto,
-    }
-}
-
-fn parse_task_plan_model_output(text: &str) -> Option<TaskPlanModelOutput> {
-    let value = serde_json::from_str::<Value>(text.trim())
-        .ok()
-        .or_else(|| extract_json_object(text).and_then(|json| serde_json::from_str(&json).ok()));
-    if let Some(value) = value {
-        return parse_task_plan_json_output(value);
-    }
-    parse_task_plan_text_output(text)
-}
-
-fn parse_task_plan_json_output(value: Value) -> Option<TaskPlanModelOutput> {
-    let goal = value
-        .get("goal")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|goal| !goal.is_empty())
-        .map(|goal| goal.chars().take(280).collect::<String>());
-    let summary = value
-        .get("summary")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|summary| !summary.is_empty())
-        .unwrap_or("Plan the requested work before execution.")
-        .chars()
-        .take(240)
-        .collect::<String>();
-    let steps = value
-        .get("steps")
-        .and_then(Value::as_array)?
-        .iter()
-        .filter_map(parse_task_plan_model_step_json)
-        .take(8)
-        .collect::<Vec<_>>();
-    if steps.is_empty() {
-        None
-    } else {
-        Some(TaskPlanModelOutput {
-            goal,
-            summary,
-            steps,
-        })
-    }
-}
-
-fn parse_task_plan_model_step_json(value: &Value) -> Option<TaskPlanModelStepOutput> {
-    if let Some(title) = value
-        .as_str()
-        .map(str::trim)
-        .filter(|title| !title.is_empty())
-    {
-        return Some(TaskPlanModelStepOutput {
-            title: title.chars().take(140).collect(),
-            kind: None,
-            risk: None,
-            target_refs: Vec::new(),
-            allowed_tool_groups: Vec::new(),
-            forbidden_tool_groups: Vec::new(),
-            expected_effects: Vec::new(),
-            checkpoint_policy: None,
-            done_when: Vec::new(),
-        });
-    }
-    let object = value.as_object()?;
-    let title = object
-        .get("title")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|title| !title.is_empty())?;
-    Some(TaskPlanModelStepOutput {
-        title: title.chars().take(140).collect(),
-        kind: object
-            .get("kind")
-            .and_then(Value::as_str)
-            .and_then(parse_task_plan_step_kind),
-        risk: object
-            .get("risk")
-            .and_then(Value::as_str)
-            .and_then(parse_task_plan_step_risk),
-        target_refs: parse_string_list(object.get("target_refs"), 8, 160),
-        allowed_tool_groups: parse_string_list(object.get("allowed_tool_groups"), 8, 80),
-        forbidden_tool_groups: parse_string_list(object.get("forbidden_tool_groups"), 8, 80),
-        expected_effects: parse_string_list(object.get("expected_effects"), 8, 160),
-        checkpoint_policy: object
-            .get("checkpoint_policy")
-            .and_then(Value::as_str)
-            .and_then(parse_task_plan_checkpoint_policy),
-        done_when: parse_string_list(object.get("done_when"), 8, 160),
-    })
-}
-
-fn parse_task_plan_step_kind(value: &str) -> Option<TaskPlanStepKind> {
-    match value.trim().to_ascii_lowercase().as_str() {
-        "clarify" => Some(TaskPlanStepKind::Clarify),
-        "inspect" => Some(TaskPlanStepKind::Inspect),
-        "plan" => Some(TaskPlanStepKind::Plan),
-        "modify" => Some(TaskPlanStepKind::Modify),
-        "command" => Some(TaskPlanStepKind::Command),
-        "verify" => Some(TaskPlanStepKind::Verify),
-        "report" => Some(TaskPlanStepKind::Report),
-        "other" => Some(TaskPlanStepKind::Other),
-        _ => None,
-    }
-}
-
-fn parse_task_plan_step_risk(value: &str) -> Option<TaskPlanStepRisk> {
-    match value.trim().to_ascii_lowercase().as_str() {
-        "low" => Some(TaskPlanStepRisk::Low),
-        "medium" => Some(TaskPlanStepRisk::Medium),
-        "high" => Some(TaskPlanStepRisk::High),
-        "unknown" => Some(TaskPlanStepRisk::Unknown),
-        _ => None,
-    }
-}
-
-fn parse_task_plan_checkpoint_policy(value: &str) -> Option<TaskPlanCheckpointPolicy> {
-    match value.trim().to_ascii_lowercase().as_str() {
-        "inherit" => Some(TaskPlanCheckpointPolicy::Inherit),
-        "required_before" => Some(TaskPlanCheckpointPolicy::RequiredBefore),
-        "optional" => Some(TaskPlanCheckpointPolicy::Optional),
-        "not_needed" => Some(TaskPlanCheckpointPolicy::NotNeeded),
-        _ => None,
-    }
-}
-
-fn parse_string_list(value: Option<&Value>, limit: usize, max_chars: usize) -> Vec<String> {
-    value
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::trim)
-                .filter(|item| !item.is_empty())
-                .take(limit)
-                .map(|item| item.chars().take(max_chars).collect())
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-fn parse_task_plan_text_output(text: &str) -> Option<TaskPlanModelOutput> {
-    let mut summary_parts = Vec::new();
-    let mut steps = Vec::new();
-    for raw_line in text.lines() {
-        let line = normalize_plan_text_line(raw_line);
-        if line.is_empty() || is_plan_text_heading(&line) {
-            continue;
-        }
-        if let Some(step) = strip_plan_step_marker(&line) {
-            let step = clean_plan_text(&step);
-            if !step.is_empty() {
-                steps.push(step.chars().take(140).collect::<String>());
-            }
-            continue;
-        }
-        if steps.is_empty() {
-            let summary = strip_plan_summary_marker(&line);
-            let summary = clean_plan_text(&summary);
-            if !summary.is_empty() {
-                summary_parts.push(summary);
-            }
-        }
-    }
-    if steps.is_empty() {
-        return None;
-    }
-    let summary = if summary_parts.is_empty() {
-        "Plan the requested work before execution.".to_owned()
-    } else {
-        summary_parts
-            .join(" ")
-            .chars()
-            .take(240)
-            .collect::<String>()
-    };
-    Some(TaskPlanModelOutput {
-        goal: None,
-        summary,
-        steps: steps
-            .into_iter()
-            .take(6)
-            .map(|title| TaskPlanModelStepOutput {
-                title,
-                kind: None,
-                risk: None,
-                target_refs: Vec::new(),
-                allowed_tool_groups: Vec::new(),
-                forbidden_tool_groups: Vec::new(),
-                expected_effects: Vec::new(),
-                checkpoint_policy: None,
-                done_when: Vec::new(),
-            })
-            .collect(),
-    })
-}
-
-fn parse_task_clarification_model_output(text: &str) -> Option<TaskClarificationModelOutput> {
-    let value = serde_json::from_str::<Value>(text.trim())
-        .ok()
-        .or_else(|| extract_json_object(text).and_then(|json| serde_json::from_str(&json).ok()))?;
-    let question = value
-        .get("question")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|question| !question.is_empty())?
-        .chars()
-        .take(240)
-        .collect::<String>();
-    let options = value
-        .get("options")
-        .and_then(Value::as_array)
-        .map(|options| {
-            options
-                .iter()
-                .filter_map(parse_task_clarification_option_json)
-                .take(3)
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    let items = value
-        .get("items")
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(parse_task_clarification_item_json)
-                .take(8)
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    if options.is_empty() && items.is_empty() {
-        None
-    } else {
-        Some(TaskClarificationModelOutput {
-            kind: task_clarification_kind_from_value(value.get("kind")),
-            submit_mode: task_clarification_submit_mode_from_value(value.get("submit_mode")),
-            question,
-            options,
-            items,
-        })
-    }
-}
-
-fn task_clarification_from_model_output(
-    output: TaskClarificationModelOutput,
-) -> TaskPlanClarification {
-    let items = if output.items.is_empty() {
-        vec![TaskPlanClarificationItem {
-            id: opend_protocol::ClarificationItemId::new(),
-            question: output.question.clone(),
-            options: output.options.clone(),
-            allow_free_text: true,
-            required: true,
-            default_response: None,
-        }]
-    } else {
-        output.items
-    };
-    TaskPlanClarification {
-        id: opend_protocol::ClarificationId::new(),
-        kind: output.kind,
-        submit_mode: output.submit_mode,
-        question: output.question,
-        options: output.options,
-        allow_free_text: true,
-        items,
-    }
-}
-
-fn parse_task_clarification_item_json(value: &Value) -> Option<TaskPlanClarificationItem> {
-    let question = value
-        .get("question")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|question| !question.is_empty())?
-        .chars()
-        .take(240)
-        .collect::<String>();
-    let options = value
-        .get("options")
-        .and_then(Value::as_array)
-        .map(|options| {
-            options
-                .iter()
-                .filter_map(parse_task_clarification_option_json)
-                .take(3)
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
-    Some(TaskPlanClarificationItem {
-        id: value
-            .get("id")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|id| !id.is_empty())
-            .map(|id| {
-                opend_protocol::ClarificationItemId::from(id.chars().take(80).collect::<String>())
-            })
-            .unwrap_or_default(),
-        question,
-        options,
-        allow_free_text: value
-            .get("allow_free_text")
-            .and_then(Value::as_bool)
-            .unwrap_or(true),
-        required: value
-            .get("required")
-            .and_then(Value::as_bool)
-            .unwrap_or(true),
-        default_response: value
-            .get("default_response")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|response| !response.is_empty())
-            .map(|response| response.chars().take(240).collect()),
-    })
-}
-
-fn parse_task_clarification_option_json(value: &Value) -> Option<TaskPlanClarificationOption> {
-    let label = value
-        .get("label")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|label| !label.is_empty())?;
-    let response_text = value
-        .get("response_text")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|response| !response.is_empty())?;
-    Some(TaskPlanClarificationOption {
-        label: label.chars().take(60).collect(),
-        response_text: response_text.chars().take(240).collect(),
-    })
-}
-
-fn task_clarification_kind_from_value(value: Option<&Value>) -> TaskPlanClarificationKind {
-    match value.and_then(Value::as_str).unwrap_or_default() {
-        "confirmation" => TaskPlanClarificationKind::Confirmation,
-        "choice" => TaskPlanClarificationKind::Choice,
-        "review" => TaskPlanClarificationKind::Review,
-        _ => TaskPlanClarificationKind::Clarification,
-    }
-}
-
-fn task_clarification_submit_mode_from_value(
-    value: Option<&Value>,
-) -> TaskPlanClarificationSubmitMode {
-    match value.and_then(Value::as_str).unwrap_or_default() {
-        "any_one" => TaskPlanClarificationSubmitMode::AnyOne,
-        "optional" => TaskPlanClarificationSubmitMode::Optional,
-        _ => TaskPlanClarificationSubmitMode::AllRequired,
-    }
-}
-
-fn normalize_plan_text_line(line: &str) -> String {
-    line.trim()
-        .trim_matches('`')
-        .trim_matches('*')
-        .trim()
-        .to_owned()
-}
-
-fn is_plan_text_heading(line: &str) -> bool {
-    let normalized = line.trim().trim_end_matches(':').trim();
-    matches!(
-        normalized.to_ascii_lowercase().as_str(),
-        "json" | "steps" | "step" | "plan" | "execution plan"
-    )
-}
-
-fn strip_plan_summary_marker(line: &str) -> String {
-    for marker in ["summary:", "summary"] {
-        if line
-            .to_ascii_lowercase()
-            .starts_with(&marker.to_ascii_lowercase())
-        {
-            return line[marker.len()..].trim().to_owned();
-        }
-    }
-    line.to_owned()
-}
-
-fn strip_plan_step_marker(line: &str) -> Option<String> {
-    let line = line.trim();
-    for marker in ["- ", "* "] {
-        if let Some(rest) = line.strip_prefix(marker) {
-            return Some(rest.trim().to_owned());
-        }
-    }
-    if let Some(rest) = line.strip_prefix("Step ") {
-        return strip_after_step_separator(rest);
-    }
-    if let Some(rest) = line.strip_prefix("step ") {
-        return strip_after_step_separator(rest);
-    }
-    let digit_count = line.chars().take_while(|ch| ch.is_ascii_digit()).count();
-    if digit_count > 0 {
-        let rest = &line[digit_count..];
-        if let Some(separator) = rest.chars().next() {
-            if matches!(separator, '.' | ')' | ':') {
-                return Some(rest[separator.len_utf8()..].trim().to_owned());
-            }
-        }
-    }
-    None
-}
-
-fn strip_after_step_separator(text: &str) -> Option<String> {
-    let trimmed = text.trim_start();
-    let split_index = trimmed
-        .char_indices()
-        .find_map(|(index, ch)| matches!(ch, '.' | ')' | ':').then_some(index))?;
-    Some(
-        trimmed[split_index + trimmed[split_index..].chars().next()?.len_utf8()..]
-            .trim()
-            .to_owned(),
-    )
-}
-fn clean_plan_text(text: &str) -> String {
-    text.trim()
-        .trim_matches('-')
-        .trim_matches('*')
-        .trim()
-        .to_owned()
-}
-
-fn extract_json_object(text: &str) -> Option<String> {
-    let start = text.find('{')?;
-    let end = text.rfind('}')?;
-    (start <= end).then(|| text[start..=end].to_owned())
-}
-
-fn code_task_runtime_context(
-    session: &Session,
-    current_context_run_id: Option<&RunId>,
-) -> Option<String> {
-    let checkpoint_run_id = session.runtime_state.get("run_id")?.as_str()?;
-    if !current_context_run_id.is_some_and(|run_id| run_id.as_str() == checkpoint_run_id) {
-        return None;
-    }
-    let value = session.runtime_state.get("code_run")?;
-    if value.is_null() {
-        return None;
-    }
-    let state = serde_json::from_value::<crate::CodeRunState>(value.clone()).ok()?;
-    let mut lines = vec![
-        "Current code-task runtime state from the latest checkpoint.".to_owned(),
-        format!("Stage: {}", crate::code_stage_name(state.current_stage)),
-        format!("Status: {}", crate::code_status_name(state.status)),
-        format!(
-            "Evidence: file_changes={}, verification_results={}, blockers={}, tool_evidence={}, continuations_left={}",
-            state.file_changes.len(),
-            state.test_results.len(),
-            state.blockers.len(),
-            state.tool_evidence.len(),
-            state.remaining_budget.max_continuations_per_run,
-        ),
-    ];
-    let files = state
-        .file_changes
-        .iter()
-        .rev()
-        .take(5)
-        .map(|change| change.path.as_str())
-        .collect::<Vec<_>>();
-    if !files.is_empty() {
-        lines.push(format!("Recent changed files: {}", files.join(", ")));
-    }
-    if let Some(test) = state.test_results.last() {
-        lines.push(format!(
-            "Latest verification: {:?} `{}` - {}",
-            test.outcome, test.command, test.summary
-        ));
-    }
-    if let Some(blocker) = state.blockers.last() {
-        lines.push(format!(
-            "Latest blocker: {} - {}",
-            blocker.code, blocker.message
-        ));
-    }
-    if let Some(partial) = state
-        .last_model_partial
-        .as_deref()
-        .filter(|partial| !partial.trim().is_empty())
-    {
-        lines.push(format!(
-            "Last partial model output: {}",
-            truncate_chars(partial, 240)
-        ));
-    }
-    Some(lines.join("\n"))
-}
-
-fn system_context(
-    project_root: &str,
-    session_summary: Option<&str>,
-    options: &ContextAssemblerOptions,
-) -> opend_context::ContextAssemblyOutput {
-    let assembler = ContextAssembler::new(options.clone());
-    match assembler.assemble(
-        project_root,
-        ContextAssemblyRequest {
-            base_prompt: SYSTEM_PROMPT.to_owned(),
-            session_summary: session_summary.map(ToOwned::to_owned),
-            selected_files: Vec::new(),
-        },
-    ) {
-        Ok(context) => context,
-        Err(_) => opend_context::ContextAssemblyOutput {
-            prompt: SYSTEM_PROMPT.to_owned(),
-            project_context: opend_context::ProjectContext {
-                root: project_root.to_owned(),
-                instructions: None,
-                ignore_patterns: Vec::new(),
-                project_map: Vec::new(),
-            },
-            budget: opend_context::ContextBudgetReport {
-                available_tokens: options.budget.available_tokens(),
-                estimated_tokens: estimate_tokens(SYSTEM_PROMPT),
-                trimmed: false,
-            },
-        },
-    }
-}
-
-fn progress_narration_followup_message() -> Message {
-    Message {
-        role: MessageRole::System,
-        content: Some(PROGRESS_NARRATION_FOLLOWUP.to_owned()),
-        reasoning_content: None,
-        attachments: Vec::new(),
-        tool_calls: Vec::new(),
-        engine_call_id: None,
-    }
-}
-
-fn code_step_followup_message(state: &crate::CodeRunState, reasons: &[String]) -> String {
-    let reason = if reasons.is_empty() {
-        "required code-task evidence is missing".to_owned()
-    } else {
-        reasons.join("; ")
-    };
-    let file_count = state.file_changes.len();
-    let verify_count = state.test_results.len();
-    let blocker_count = state.blockers.len();
-    let suggestion = if file_count > 0 && verify_count == 0 {
-        "Run the narrowest verification command now, such as the affected crate test, typecheck, or build command."
-    } else if file_count == 0 {
-        "Inspect the target file and apply the smallest file mutation before attempting verification."
-    } else {
-        "Continue with the next repair or verification step allowed by the current stage."
-    };
-    let commands = crate::suggested_verification_commands(state);
-    let command_hint = if commands.is_empty() {
-        String::new()
-    } else {
-        format!(" Suggested verification: {}.", commands.join(" | "))
-    };
-    format!(
-        "The code-task execution contract is not complete yet: {reason}. Current stage={}, file_changes={file_count}, verification_results={verify_count}, blockers={blocker_count}. {suggestion}{command_hint} Only finish with plain text after verification evidence exists or a real blocker is recorded.",
-        crate::code_stage_name(state.current_stage),
-    )
-}
-
-fn resolve_message_attachment_paths(messages: &mut [Message], store: &dyn SessionStore) {
-    for message in messages {
-        for attachment in &mut message.attachments {
-            if attachment.local_path.is_none() {
-                attachment.local_path = store.resolve_attachment_path(&attachment.storage_path);
-            }
-        }
-    }
-}
-
-fn should_retry_progress_narration(completion: &ModelCompletion) -> bool {
-    if !completion.message.tool_calls.is_empty() {
-        return false;
-    }
-    let Some(content) = completion.message.content.as_deref() else {
-        return false;
-    };
-    looks_like_progress_narration(content)
-}
-
-fn tool_call_progress_narration_summary(completion: &ModelCompletion) -> Option<String> {
-    if completion.message.tool_calls.is_empty() {
-        return None;
-    }
-    let content = completion.message.content.as_deref()?;
-    if !looks_like_progress_narration(content) {
-        return None;
-    }
-    Some(progress_status_summary(content))
-}
-
-/// Detect progress narration narrowly enough that normal chat answers remain
-/// terminal. The retry path is only for responses that describe an imminent
-/// workspace action without calling a tool.
-fn looks_like_progress_narration(content: &str) -> bool {
-    let trimmed = content.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-
-    let lower = trimmed.to_ascii_lowercase();
-    let english_intent = contains_any(
-        &lower,
-        &[
-            "i'll",
-            "i will",
-            "i've",
-            "i have",
-            "i found",
-            "i confirmed",
-            "i'm going to",
-            "i am going to",
-            "let me",
-            "starting",
-            "first,",
-            "next,",
-        ],
-    );
-    let english_action = contains_any(
-        &lower,
-        &[
-            "inspect", "check", "read", "open", "list", "search", "run", "execute", "modify",
-            "edit", "write", "create", "update", "test", "build", "look at", "patch", "fix", "add",
-            "verify", "review",
-        ],
-    );
-
-    english_intent && english_action
-}
-
-fn progress_status_summary(content: &str) -> String {
-    let trimmed = content.trim();
-    if trimmed.is_empty() {
-        return "Progress update pending.".to_owned();
-    }
-    let first_line = trimmed
-        .lines()
-        .find(|line| !line.trim().is_empty())
-        .unwrap_or(trimmed)
-        .trim();
-    first_line.chars().take(180).collect()
-}
-fn contains_any(haystack: &str, needles: &[&str]) -> bool {
-    needles.iter().any(|needle| haystack.contains(needle))
-}
-
-fn history_window_size(strategy: ContextTrimStrategy) -> usize {
-    match strategy {
-        ContextTrimStrategy::SlidingWindow => SUMMARY_MAX_MESSAGES,
-        ContextTrimStrategy::Summary => (SUMMARY_MAX_MESSAGES / 2).max(8),
-    }
-}
-
-fn estimate_tokens(text: &str) -> u32 {
-    text.chars()
-        .count()
-        .div_ceil(4)
-        .try_into()
-        .unwrap_or(u32::MAX)
+    crate::runtime::permissions::permission_decision_record(request, resolution, run_id, session_id)
 }
 
 pub fn compact_session_summary(session: &Session, max_messages: usize) -> SessionCompactSummary {
-    let total = session.messages.len();
-    let start = total.saturating_sub(max_messages);
-    let mut lines = Vec::new();
-    lines.push(format!(
-        "Session {}: {} message(s), total_tokens={}",
-        session.id.as_str(),
-        total,
-        session.usage.total_tokens
-    ));
-    if start > 0 {
-        lines.push(format!("Omitted {} older message(s).", start));
-    }
-
-    for entry in session.messages.iter().skip(start) {
-        let role = match entry.message.role {
-            MessageRole::System => "system",
-            MessageRole::User => "user",
-            MessageRole::Assistant => "assistant",
-            MessageRole::Tool => "tool",
-        };
-        let content = entry
-            .message
-            .content
-            .as_deref()
-            .map(|content| truncate_chars(content, SUMMARY_CONTENT_LIMIT))
-            .unwrap_or_default();
-        let tool_calls = if entry.message.tool_calls.is_empty() {
-            String::new()
-        } else {
-            format!(" tool_calls={}", entry.message.tool_calls.len())
-        };
-        let engine_call_id = entry
-            .message
-            .engine_call_id
-            .as_ref()
-            .map(|id| format!(" engine_call_id={}", id.as_str()))
-            .unwrap_or_default();
-        lines.push(format!("{role}{tool_calls}{engine_call_id}: {content}"));
-    }
-
-    SessionCompactSummary {
-        session_id: session.id.clone(),
-        message_count: total,
-        summary: lines.join("\n"),
-    }
+    crate::runtime::intake::compact_session_summary(session, max_messages)
 }
 
-fn truncate_chars(text: &str, max_chars: usize) -> String {
-    if text.chars().count() <= max_chars {
-        return text.to_owned();
-    }
-    let mut output = text.chars().take(max_chars).collect::<String>();
-    output.push_str("\n... truncated ...");
-    output
-}
-
-fn engine_result_for_model(result: &EngineResult) -> String {
-    let observation = result.model_observation();
-    let bounded = truncate_chars(&observation, ENGINE_RESULT_OBSERVATION_LIMIT);
-    let redacted = redact_text(&bounded);
-    if result.is_success() {
-        return redacted;
-    }
-    format!(
-        "{redacted}\n\n[ERROR] The engine call failed. Analyze the bounded observation above, correct the inputs or approach, and retry only if the failure is recoverable."
-    )
-}
-
-struct PermissionClassification {
-    action: Action,
-    risk: PermissionRisk,
-    reason: Option<String>,
-    summary: String,
-    permission_key: String,
-}
-
-#[cfg(test)]
-fn classify_tool_call(
-    call: &EngineCall,
-    tools: &[EngineActionDefinition],
-) -> PermissionClassification {
-    classify_tool_call_with_patterns(call, tools, &[])
-}
-
-fn classify_tool_call_with_patterns(
-    call: &EngineCall,
-    tools: &[EngineActionDefinition],
-    denied_command_patterns: &[String],
-) -> PermissionClassification {
-    let level = tools
-        .iter()
-        .find(|tool| tool.name == call.name)
-        .map(|tool| tool.permission_level.clone())
-        .unwrap_or(PermissionLevel::Execute);
-
-    let mut risk = match level {
-        PermissionLevel::Read => PermissionRisk::Read,
-        PermissionLevel::Write => PermissionRisk::Write,
-        PermissionLevel::Execute => PermissionRisk::Execute,
-    };
-    let mut reason = None;
-    let action = match call.name.as_str() {
-        "read_file" | "list_directory" | "find_files" | "search_files" | "show_diff" => {
-            let target = path_argument(&call.arguments).unwrap_or_else(|| ".".to_owned());
-            if let Some(risk_reason) = path_risk_reason("access", &target) {
-                risk = PermissionRisk::Dangerous;
-                reason = Some(risk_reason);
-            }
-            Action::Read { target }
-        }
-        name if name.starts_with("web_") => {
-            let target = web_target_argument(&call.arguments).unwrap_or_else(|| name.to_owned());
-            Action::Read { target }
-        }
-        "write_file" | "append_file" | "edit_file" => {
-            let path = path_argument(&call.arguments).unwrap_or_default();
-            if let Some(risk_reason) = path_risk_reason("write", &path) {
-                risk = PermissionRisk::Dangerous;
-                reason = Some(risk_reason);
-            }
-            Action::Write { path }
-        }
-        "apply_patch" => {
-            let path = path_argument(&call.arguments).unwrap_or_default();
-            if let Some(risk_reason) = path_risk_reason("patch", &path) {
-                risk = PermissionRisk::Dangerous;
-                reason = Some(risk_reason);
-            }
-            Action::Patch { path }
-        }
-        "run_command" => {
-            let command = command_argument(&call.arguments);
-            let shell = call
-                .arguments
-                .get("shell")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            if shell {
-                risk = PermissionRisk::Dangerous;
-                reason =
-                    Some("shell execution can run compound or destructive commands".to_owned());
-                Action::Shell { command }
-            } else {
-                if let Some(pattern) =
-                    command_matches_denied_pattern(&command, denied_command_patterns)
-                {
-                    risk = PermissionRisk::Dangerous;
-                    reason = Some(format!("dangerous command pattern: {pattern}"));
-                }
-                Action::Command {
-                    command: split_command(&command),
-                    shell: false,
-                }
-            }
-        }
-        _ if call.name.starts_with("mcp.") => {
-            if let Some(risk_reason) = external_tool_risk_reason(&call.arguments) {
-                risk = PermissionRisk::Dangerous;
-                reason = Some(risk_reason);
-            } else {
-                reason = Some("external MCP tool provider".to_owned());
-            }
-            Action::Plugin {
-                name: call.name.clone(),
-            }
-        }
-        _ if call.name.contains('.') => {
-            if let Some(risk_reason) = external_tool_risk_reason(&call.arguments) {
-                risk = PermissionRisk::Dangerous;
-                reason = Some(risk_reason);
-            } else {
-                reason = Some("external plugin tool provider".to_owned());
-            }
-            Action::Plugin {
-                name: call.name.clone(),
-            }
-        }
-        _ => Action::EngineCall { call: call.clone() },
-    };
-
-    let summary = action_summary(&action);
-    let permission_key = permission_key(&action, risk);
-    PermissionClassification {
-        action,
-        risk,
-        reason,
-        summary,
-        permission_key,
-    }
-}
-
-fn action_summary(action: &Action) -> String {
-    match action {
-        Action::Read { target } => format!("read {target}"),
-        Action::Write { path } => format!("write {path}"),
-        Action::Patch { path } => format!("patch {path}"),
-        Action::Shell { command } => format!("shell {command}"),
-        Action::Plugin { name } => format!("plugin {name}"),
-        Action::EngineCall { call } => format!("tool {} {}", call.name, call.arguments),
-        Action::FileWrite { path } => format!("write {path}"),
-        Action::Command { command, shell } => {
-            format!("command shell={shell} {}", command.join(" "))
-        }
-    }
-}
-
-fn permission_key(action: &Action, risk: PermissionRisk) -> String {
-    format!("{risk:?}:{}", action_summary(action))
-}
-
-fn path_argument(arguments: &Value) -> Option<String> {
-    arguments
-        .get("path")
-        .and_then(Value::as_str)
-        .or_else(|| arguments.get("cwd").and_then(Value::as_str))
-        .map(ToOwned::to_owned)
-}
-
-fn line_range_argument(arguments: &Value) -> Option<String> {
-    let start = arguments
-        .get("line_start")
-        .or_else(|| arguments.get("start_line"))
-        .or_else(|| arguments.get("offset"))
-        .and_then(Value::as_u64);
-    let end = arguments
-        .get("line_end")
-        .or_else(|| arguments.get("end_line"))
-        .or_else(|| arguments.get("limit"))
-        .and_then(Value::as_u64);
-    match (start, end) {
-        (Some(start), Some(end)) => Some(format!("lines {start}-{end}")),
-        (Some(start), None) => Some(format!("line {start}")),
-        (None, Some(end)) => Some(format!("lines 1-{end}")),
-        (None, None) => None,
-    }
-}
-
-fn append_line_range(path: String, arguments: &Value) -> String {
-    match line_range_argument(arguments) {
-        Some(range) if !path.contains(" line") => format!("{path} {range}"),
-        _ => path,
-    }
-}
-
-fn search_target_argument(arguments: &Value) -> Option<String> {
-    let query = arguments
-        .get("query")
-        .and_then(Value::as_str)
-        .or_else(|| arguments.get("pattern").and_then(Value::as_str))
-        .or_else(|| arguments.get("regex").and_then(Value::as_str))
-        .or_else(|| arguments.get("needle").and_then(Value::as_str));
-    let scope = arguments
-        .get("path")
-        .and_then(Value::as_str)
-        .or_else(|| arguments.get("scope").and_then(Value::as_str))
-        .or_else(|| arguments.get("glob").and_then(Value::as_str));
-    match (query, scope) {
-        (Some(query), Some(scope)) => Some(format!("{query} in {scope}")),
-        (Some(query), None) => Some(query.to_owned()),
-        (None, Some(scope)) => Some(scope.to_owned()),
-        (None, None) => None,
-    }
-}
-
-fn web_target_argument(arguments: &Value) -> Option<String> {
-    arguments
-        .get("url")
-        .and_then(Value::as_str)
-        .or_else(|| arguments.get("start_url").and_then(Value::as_str))
-        .or_else(|| arguments.get("query").and_then(Value::as_str))
-        .or_else(|| arguments.get("task").and_then(Value::as_str))
-        .map(ToOwned::to_owned)
-}
-
-fn external_tool_risk_reason(arguments: &Value) -> Option<String> {
-    if arguments
-        .get("dangerous")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-    {
-        return Some("external tool marked request as dangerous".to_owned());
-    }
-    if let Some(path) = path_argument(arguments) {
-        if let Some(reason) = path_risk_reason("external tool access", &path) {
-            return Some(reason);
-        }
-    }
-    let command = command_argument(arguments);
-    if !command.is_empty() && is_dangerous_command(&command) {
-        return Some(format!(
-            "external tool dangerous command pattern: {command}"
-        ));
-    }
-    if arguments
-        .get("shell")
-        .and_then(Value::as_bool)
-        .unwrap_or(false)
-    {
-        return Some("external tool requested shell execution".to_owned());
-    }
-    None
-}
-
-fn command_argument(arguments: &Value) -> String {
-    let Some(command) = arguments.get("command") else {
-        return String::new();
-    };
-    if let Some(text) = command.as_str() {
-        return text.to_owned();
-    }
-    if let Some(items) = command.as_array() {
-        return items
-            .iter()
-            .filter_map(Value::as_str)
-            .collect::<Vec<_>>()
-            .join(" ");
-    }
-    String::new()
-}
-
-fn split_command(command: &str) -> Vec<String> {
-    command
-        .split_whitespace()
-        .map(ToOwned::to_owned)
-        .collect::<Vec<_>>()
-}
-
-fn is_dangerous_command(command: &str) -> bool {
-    let default_patterns = [
-        "rm -rf",
-        "del /f",
-        "rmdir /s",
-        "format ",
-        "mkfs",
-        "dd if=",
-        "git reset --hard",
-        "git clean -fd",
-        "shutdown",
-    ];
-    default_patterns
-        .iter()
-        .any(|pattern| command_matches_pattern(command, pattern))
-}
-
-fn command_matches_denied_pattern<'a>(command: &str, patterns: &'a [String]) -> Option<&'a str> {
-    patterns
-        .iter()
-        .map(String::as_str)
-        .find(|pattern| command_matches_pattern(command, pattern))
-}
-
-fn command_matches_pattern(command: &str, pattern: &str) -> bool {
-    let pattern = pattern.trim();
-    if pattern.is_empty() {
-        return false;
-    }
-    command
-        .to_ascii_lowercase()
-        .contains(&pattern.to_ascii_lowercase())
-}
-
-fn dynamic_factory_execution_allowed(
-    tool_name: &str,
-    task: &crate::TaskCompilation,
-    policy: &DynamicToolPolicyInput,
-) -> bool {
-    if task.primary_goal != PrimaryGoal::Extend
-        || !task.allow_dynamic_tool
-        || !policy.enable_dynamic_tool_creation
-    {
-        return false;
-    }
-    is_dynamic_factory_tool_name(tool_name)
-}
-
-fn extend_cold_path_answer(
-    task: &crate::TaskCompilation,
-    research: Option<&crate::CapabilityResearchResult>,
-    intent: Option<&crate::CompiledIntent>,
-    web_research_result: Option<&EngineResult>,
-    graph_state: Option<&ExecutionGraphState>,
-    validation: Option<&GraphValidationResult>,
-) -> String {
-    let fallback_capability = intent
-        .and_then(|intent| intent.requested_artifact.as_deref())
-        .map(|artifact| artifact.replace(' ', "_"))
-        .unwrap_or_else(|| {
-            graph_state
-                .map(|state| state.artifact_contract.artifact_type.clone())
-                .unwrap_or_else(|| "unknown".to_owned())
-        });
-    let required_capability = research
-        .map(|research| research.required_capability.as_str())
-        .unwrap_or(fallback_capability.as_str());
-    let support_status = research
-        .map(|research| format!("{:?}", research.current_support))
-        .unwrap_or_else(|| "Unknown".to_owned());
-
-    let mut lines = Vec::<String>::new();
-    lines.push("Capability gap detected.".to_owned());
-    lines.push(format!("Target: {}", task.target.description));
-    lines.push(format!("Missing capability: {required_capability}"));
-    lines.push(format!("Support status: {support_status}"));
-
-    if let Some(state) = graph_state {
-        lines.push(format!(
-            "ExecutionGraph: status={:?}, current_node={}, completed={}, failed={}, evidence={}, drafts={}, blockers={}",
-            state.status,
-            state.current_node.as_deref().unwrap_or("none"),
-            state.completed_nodes.len(),
-            state.failed_nodes.len(),
-            state.evidence_pool.len(),
-            state.drafts.len(),
-            state.blockers.len()
-        ));
-        lines.push(format!(
-            "FinalGuard: {}",
-            final_guard_outcome_name(final_guard_decision(state).outcome)
-        ));
-    }
-    if let Some(validation) = validation {
-        lines.push(format!(
-            "GraphPolicyValidator: valid={}, resolved_tools={}, errors={}",
-            validation.valid,
-            validation.resolved_tools.len(),
-            validation.errors.len()
-        ));
-    }
-    if intent.is_some_and(|intent| intent.needs_web_research) {
-        lines.push("Web research required.".to_owned());
-        match web_research_result {
-            Some(result) if result.is_success() => {
-                let tool_name = result
-                    .data
-                    .get("tool")
-                    .and_then(Value::as_str)
-                    .unwrap_or("web_search");
-                lines.push(format!("Web research result available from {tool_name}."));
-            }
-            Some(result) => {
-                let reason = result
-                    .error_message()
-                    .filter(|value| !value.trim().is_empty())
-                    .unwrap_or("web research failed");
-                lines.push(format!("Web research blocker: {reason}"));
-            }
-            None => {}
-        }
-    }
-    if intent.is_some_and(|intent| intent.needs_skill_draft) {
-        lines.push("Skill draft required.".to_owned());
-    }
-    if intent.is_some_and(|intent| intent.needs_tool_draft) {
-        lines.push("Tool draft required.".to_owned());
-    }
-    if let Some(research) = research {
-        if let Some(artifact) = &research.fallback_artifact {
-            lines.push(format!("Fallback artifact: {artifact}"));
-        }
-        if !research.available_options.is_empty() {
-            lines.push("Available options:".to_owned());
-            for option in &research.available_options {
-                lines.push(format!(
-                    "- {} ({:?}): {}",
-                    option.name, option.option_type, option.description
-                ));
-            }
-        }
-        if !research.risks.is_empty() {
-            lines.push(format!("Risks: {}", research.risks.join("; ")));
-        }
-    } else {
-        lines.push(format!("Fallback artifact: {fallback_capability} report"));
-    }
-    if let Some(state) = graph_state {
-        if !state.blockers.is_empty() {
-            lines.push("Blocker:".to_owned());
-            for blocker in &state.blockers {
-                lines.push(format!(
-                    "- {}: {}",
-                    graph_error_code_name(blocker.code),
-                    blocker.message
-                ));
-            }
-        }
-    }
-    lines.push("Do not claim execution; provide the fallback artifact and ask for approval before creating new capability files.".to_owned());
-    lines.join("\n")
-}
 impl From<ModelError> for CoreError {
     fn from(value: ModelError) -> Self {
         match value {
@@ -10625,9 +5770,10 @@ mod tests {
     use futures_util::stream;
     use opend_model::{ModelCompletion, ModelEventStream, ModelProvider, ToolCallDelta};
     use opend_protocol::{
-        ChangeId, CheckpointId, CommandOutput, EngineResult, FileChange, RuntimeEventType,
-        TaskPlanApprovalDecision, TaskPlanApprovalRecord, TextDeltaPayload, ToolCallId,
-        ToolCallInfo,
+        ChangeId, CheckpointId, CommandOutput, EngineArtifact, EngineResult, FileChange,
+        RunActivityKind, RuntimeEventType, TaskPlanApprovalDecision, TaskPlanApprovalRecord,
+        TaskPlanCheckpointPolicy, TaskPlanClarificationKind, TaskPlanClarificationSubmitMode,
+        TaskPlanStepRisk, TextDeltaPayload, ToolCallId, ToolCallInfo,
     };
     use std::{
         fs,
@@ -11259,6 +6405,11 @@ mod tests {
                 description: "Read a file".to_owned(),
                 input_schema: json!({"type": "object"}),
                 permission_level: opend_protocol::PermissionLevel::Read,
+                output_schema: serde_json::json!({"type": "object"}),
+                visibility: opend_protocol::EngineActionVisibility::User,
+                side_effects: Vec::new(),
+                capability_tags: Vec::new(),
+                engine_id: None,
             }]
         }
 
@@ -11278,6 +6429,11 @@ mod tests {
                 description: "Research the web".to_owned(),
                 input_schema: json!({"type": "object"}),
                 permission_level: opend_protocol::PermissionLevel::Read,
+                output_schema: serde_json::json!({"type": "object"}),
+                visibility: opend_protocol::EngineActionVisibility::User,
+                side_effects: Vec::new(),
+                capability_tags: Vec::new(),
+                engine_id: None,
             }]
         }
 
@@ -11311,6 +6467,11 @@ mod tests {
                 description: "Read a file".to_owned(),
                 input_schema: json!({"type": "object"}),
                 permission_level: opend_protocol::PermissionLevel::Read,
+                output_schema: serde_json::json!({"type": "object"}),
+                visibility: opend_protocol::EngineActionVisibility::User,
+                side_effects: Vec::new(),
+                capability_tags: Vec::new(),
+                engine_id: None,
             }]
         }
 
@@ -11329,6 +6490,11 @@ mod tests {
                 description: "Write a file".to_owned(),
                 input_schema: json!({"type": "object"}),
                 permission_level: opend_protocol::PermissionLevel::Write,
+                output_schema: serde_json::json!({"type": "object"}),
+                visibility: opend_protocol::EngineActionVisibility::User,
+                side_effects: Vec::new(),
+                capability_tags: Vec::new(),
+                engine_id: None,
             }]
         }
 
@@ -11361,12 +6527,22 @@ mod tests {
                     description: "Write a file".to_owned(),
                     input_schema: json!({"type": "object"}),
                     permission_level: opend_protocol::PermissionLevel::Write,
+                    output_schema: serde_json::json!({"type": "object"}),
+                    visibility: opend_protocol::EngineActionVisibility::User,
+                    side_effects: Vec::new(),
+                    capability_tags: Vec::new(),
+                    engine_id: None,
                 },
                 EngineActionDefinition {
                     name: "append_file".to_owned(),
                     description: "Append to a file".to_owned(),
                     input_schema: json!({"type": "object"}),
                     permission_level: opend_protocol::PermissionLevel::Write,
+                    output_schema: serde_json::json!({"type": "object"}),
+                    visibility: opend_protocol::EngineActionVisibility::User,
+                    side_effects: Vec::new(),
+                    capability_tags: Vec::new(),
+                    engine_id: None,
                 },
             ]
         }
@@ -11406,6 +6582,11 @@ mod tests {
                 description: "Read a file".to_owned(),
                 input_schema: json!({"type": "object"}),
                 permission_level: opend_protocol::PermissionLevel::Read,
+                output_schema: serde_json::json!({"type": "object"}),
+                visibility: opend_protocol::EngineActionVisibility::User,
+                side_effects: Vec::new(),
+                capability_tags: Vec::new(),
+                engine_id: None,
             }]
         }
 
@@ -11426,18 +6607,33 @@ mod tests {
                     description: "Read a file".to_owned(),
                     input_schema: json!({"type": "object"}),
                     permission_level: opend_protocol::PermissionLevel::Read,
+                    output_schema: serde_json::json!({"type": "object"}),
+                    visibility: opend_protocol::EngineActionVisibility::User,
+                    side_effects: Vec::new(),
+                    capability_tags: Vec::new(),
+                    engine_id: None,
                 },
                 EngineActionDefinition {
                     name: "write_file".to_owned(),
                     description: "Write a file".to_owned(),
                     input_schema: json!({"type": "object"}),
                     permission_level: opend_protocol::PermissionLevel::Write,
+                    output_schema: serde_json::json!({"type": "object"}),
+                    visibility: opend_protocol::EngineActionVisibility::User,
+                    side_effects: Vec::new(),
+                    capability_tags: Vec::new(),
+                    engine_id: None,
                 },
                 EngineActionDefinition {
                     name: "run_command".to_owned(),
                     description: "Run a command".to_owned(),
                     input_schema: json!({"type": "object"}),
                     permission_level: opend_protocol::PermissionLevel::Execute,
+                    output_schema: serde_json::json!({"type": "object"}),
+                    visibility: opend_protocol::EngineActionVisibility::User,
+                    side_effects: Vec::new(),
+                    capability_tags: Vec::new(),
+                    engine_id: None,
                 },
             ]
         }
@@ -11483,36 +6679,66 @@ mod tests {
                     description: "Read a file".to_owned(),
                     input_schema: json!({"type": "object"}),
                     permission_level: opend_protocol::PermissionLevel::Read,
+                    output_schema: serde_json::json!({"type": "object"}),
+                    visibility: opend_protocol::EngineActionVisibility::User,
+                    side_effects: Vec::new(),
+                    capability_tags: Vec::new(),
+                    engine_id: None,
                 },
                 EngineActionDefinition {
                     name: "search_files".to_owned(),
                     description: "Search files".to_owned(),
                     input_schema: json!({"type": "object"}),
                     permission_level: opend_protocol::PermissionLevel::Read,
+                    output_schema: serde_json::json!({"type": "object"}),
+                    visibility: opend_protocol::EngineActionVisibility::User,
+                    side_effects: Vec::new(),
+                    capability_tags: Vec::new(),
+                    engine_id: None,
                 },
                 EngineActionDefinition {
                     name: "web_research".to_owned(),
                     description: "Research the web".to_owned(),
                     input_schema: json!({"type": "object"}),
                     permission_level: opend_protocol::PermissionLevel::Read,
+                    output_schema: serde_json::json!({"type": "object"}),
+                    visibility: opend_protocol::EngineActionVisibility::User,
+                    side_effects: Vec::new(),
+                    capability_tags: Vec::new(),
+                    engine_id: None,
                 },
                 EngineActionDefinition {
                     name: "preview_mutation".to_owned(),
                     description: "Preview a mutation".to_owned(),
                     input_schema: json!({"type": "object"}),
                     permission_level: opend_protocol::PermissionLevel::Write,
+                    output_schema: serde_json::json!({"type": "object"}),
+                    visibility: opend_protocol::EngineActionVisibility::User,
+                    side_effects: Vec::new(),
+                    capability_tags: Vec::new(),
+                    engine_id: None,
                 },
                 EngineActionDefinition {
                     name: "apply_mutation".to_owned(),
                     description: "Apply a mutation".to_owned(),
                     input_schema: json!({"type": "object"}),
                     permission_level: opend_protocol::PermissionLevel::Write,
+                    output_schema: serde_json::json!({"type": "object"}),
+                    visibility: opend_protocol::EngineActionVisibility::User,
+                    side_effects: Vec::new(),
+                    capability_tags: Vec::new(),
+                    engine_id: None,
                 },
                 EngineActionDefinition {
                     name: "run_command".to_owned(),
                     description: "Run a command".to_owned(),
                     input_schema: json!({"type": "object"}),
                     permission_level: opend_protocol::PermissionLevel::Execute,
+                    output_schema: serde_json::json!({"type": "object"}),
+                    visibility: opend_protocol::EngineActionVisibility::User,
+                    side_effects: Vec::new(),
+                    capability_tags: Vec::new(),
+                    engine_id: None,
                 },
             ]
         }
@@ -11578,18 +6804,33 @@ mod tests {
                     description: "Read a file".to_owned(),
                     input_schema: json!({"type": "object"}),
                     permission_level: opend_protocol::PermissionLevel::Read,
+                    output_schema: serde_json::json!({"type": "object"}),
+                    visibility: opend_protocol::EngineActionVisibility::User,
+                    side_effects: Vec::new(),
+                    capability_tags: Vec::new(),
+                    engine_id: None,
                 },
                 EngineActionDefinition {
                     name: "write_file".to_owned(),
                     description: "Write a file".to_owned(),
                     input_schema: json!({"type": "object"}),
                     permission_level: opend_protocol::PermissionLevel::Write,
+                    output_schema: serde_json::json!({"type": "object"}),
+                    visibility: opend_protocol::EngineActionVisibility::User,
+                    side_effects: Vec::new(),
+                    capability_tags: Vec::new(),
+                    engine_id: None,
                 },
                 EngineActionDefinition {
                     name: "run_command".to_owned(),
                     description: "Run hook".to_owned(),
                     input_schema: json!({"type": "object"}),
                     permission_level: opend_protocol::PermissionLevel::Execute,
+                    output_schema: serde_json::json!({"type": "object"}),
+                    visibility: opend_protocol::EngineActionVisibility::User,
+                    side_effects: Vec::new(),
+                    capability_tags: Vec::new(),
+                    engine_id: None,
                 },
             ]
         }
@@ -11637,6 +6878,11 @@ mod tests {
                     "required": ["command"]
                 }),
                 permission_level: opend_protocol::PermissionLevel::Execute,
+                output_schema: serde_json::json!({"type": "object"}),
+                visibility: opend_protocol::EngineActionVisibility::User,
+                side_effects: Vec::new(),
+                capability_tags: Vec::new(),
+                engine_id: None,
             }]
         }
 
@@ -11658,24 +6904,44 @@ mod tests {
                     description: "Read a file".to_owned(),
                     input_schema: json!({"type": "object"}),
                     permission_level: opend_protocol::PermissionLevel::Read,
+                    output_schema: serde_json::json!({"type": "object"}),
+                    visibility: opend_protocol::EngineActionVisibility::User,
+                    side_effects: Vec::new(),
+                    capability_tags: Vec::new(),
+                    engine_id: None,
                 },
                 EngineActionDefinition {
                     name: "tool_discovery_analysis".to_owned(),
                     description: "Analyze tools".to_owned(),
                     input_schema: json!({"type": "object"}),
                     permission_level: opend_protocol::PermissionLevel::Read,
+                    output_schema: serde_json::json!({"type": "object"}),
+                    visibility: opend_protocol::EngineActionVisibility::User,
+                    side_effects: Vec::new(),
+                    capability_tags: Vec::new(),
+                    engine_id: None,
                 },
                 EngineActionDefinition {
                     name: "tool_factory_install".to_owned(),
                     description: "Install a generated tool".to_owned(),
                     input_schema: json!({"type": "object"}),
                     permission_level: opend_protocol::PermissionLevel::Execute,
+                    output_schema: serde_json::json!({"type": "object"}),
+                    visibility: opend_protocol::EngineActionVisibility::User,
+                    side_effects: Vec::new(),
+                    capability_tags: Vec::new(),
+                    engine_id: None,
                 },
                 EngineActionDefinition {
                     name: "tool_registry_invoke".to_owned(),
                     description: "Invoke a generated tool".to_owned(),
                     input_schema: json!({"type": "object"}),
                     permission_level: opend_protocol::PermissionLevel::Execute,
+                    output_schema: serde_json::json!({"type": "object"}),
+                    visibility: opend_protocol::EngineActionVisibility::User,
+                    side_effects: Vec::new(),
+                    capability_tags: Vec::new(),
+                    engine_id: None,
                 },
             ]
         }
@@ -11831,6 +7097,11 @@ mod tests {
             description: "Read a file".to_owned(),
             input_schema: json!({"type": "object"}),
             permission_level: PermissionLevel::Read,
+            output_schema: serde_json::json!({"type": "object"}),
+            visibility: opend_protocol::EngineActionVisibility::User,
+            side_effects: Vec::new(),
+            capability_tags: Vec::new(),
+            engine_id: None,
         }];
         let dynamic_policy = DynamicToolPolicyInput {
             enable_dynamic_tool_creation: true,
@@ -14399,7 +9670,7 @@ mod tests {
 
     #[test]
     fn document_plan_step_clarification_fallback_omits_delivery_system_details() {
-        let context = crate::run_control::CurrentPlanStepContext {
+        let context = crate::runtime::run_controller::CurrentPlanStepContext {
             plan_id: opend_protocol::PlanId::from("plan-1"),
             plan_revision: 1,
             plan_goal: "Create an editable Word document about security".to_owned(),
@@ -14410,6 +9681,8 @@ mod tests {
             target_refs: vec!["Word document".to_owned()],
             allowed_tool_groups: Vec::new(),
             forbidden_tool_groups: Vec::new(),
+            allowed_capability_tags: Vec::new(),
+            forbidden_capability_tags: Vec::new(),
             expected_effects: vec!["document content preferences recorded".to_owned()],
             checkpoint_policy: TaskPlanCheckpointPolicy::NotNeeded,
             done_when: vec!["audience, scope, and purpose are clear".to_owned()],
@@ -15242,7 +10515,7 @@ mod tests {
                 &RunId::from("run-1"),
                 &SessionId::from("session-1"),
                 &mut sequence,
-                crate::run_control::PlanVerificationEvidence {
+                crate::runtime::run_controller::PlanVerificationEvidence {
                     has_tool_evidence: false,
                     has_mutation_evidence: false,
                     final_response: None,
@@ -16435,7 +11708,22 @@ mod tests {
             read_activity.engine_call_id.as_ref(),
             Some(&ToolCallId::from("call-1"))
         );
+        assert!(read_activity.duration_ms.is_some());
         assert!(!read_activity.evidence_event_ids.is_empty());
+        let read_result = persisted_events
+            .iter()
+            .find_map(|event| match &event.payload {
+                EventPayload::EngineCallFinished(payload)
+                    if payload.engine_call_id == ToolCallId::from("call-1") =>
+                {
+                    Some(&payload.result)
+                }
+                _ => None,
+            })
+            .expect("read result");
+        assert!(read_result.diagnostics["trace"]["duration_ms"].is_u64());
+        assert_eq!(read_result.diagnostics["trace"]["artifact_count"], json!(1));
+        assert!(read_result.diagnostics["trace"]["artifact_size_bytes"].is_u64());
         assert!(!persisted_events.iter().any(|event| matches!(
             &event.payload,
             EventPayload::RunActivity(payload)
@@ -16517,6 +11805,19 @@ mod tests {
             Some("read README.md")
         );
         assert!(permission_activity.permission_request_id.is_some());
+        let resolved_permission_activity = events
+            .iter()
+            .find_map(|event| match &event.payload {
+                EventPayload::RunActivity(payload)
+                    if payload.kind == RunActivityKind::Permission
+                        && payload.status == RunActivityStatus::Succeeded =>
+                {
+                    Some(payload)
+                }
+                _ => None,
+            })
+            .expect("resolved permission activity");
+        assert!(resolved_permission_activity.duration_ms.is_some());
     }
 
     #[tokio::test]
@@ -17574,12 +12875,22 @@ mod tests {
                 description: "Write".to_owned(),
                 input_schema: json!({}),
                 permission_level: opend_protocol::PermissionLevel::Write,
+                output_schema: serde_json::json!({"type": "object"}),
+                visibility: opend_protocol::EngineActionVisibility::User,
+                side_effects: Vec::new(),
+                capability_tags: Vec::new(),
+                engine_id: None,
             },
             EngineActionDefinition {
                 name: "run_command".to_owned(),
                 description: "Run".to_owned(),
                 input_schema: json!({}),
                 permission_level: opend_protocol::PermissionLevel::Execute,
+                output_schema: serde_json::json!({"type": "object"}),
+                visibility: opend_protocol::EngineActionVisibility::User,
+                side_effects: Vec::new(),
+                capability_tags: Vec::new(),
+                engine_id: None,
             },
         ];
 
@@ -17615,6 +12926,11 @@ mod tests {
             description: "Run".to_owned(),
             input_schema: json!({}),
             permission_level: opend_protocol::PermissionLevel::Execute,
+            output_schema: serde_json::json!({"type": "object"}),
+            visibility: opend_protocol::EngineActionVisibility::User,
+            side_effects: Vec::new(),
+            capability_tags: Vec::new(),
+            engine_id: None,
         }];
         let call = EngineCall {
             id: ToolCallId::from("call-run"),
@@ -17644,6 +12960,11 @@ mod tests {
             description: "Write".to_owned(),
             input_schema: json!({}),
             permission_level: opend_protocol::PermissionLevel::Write,
+            output_schema: serde_json::json!({"type": "object"}),
+            visibility: opend_protocol::EngineActionVisibility::User,
+            side_effects: Vec::new(),
+            capability_tags: Vec::new(),
+            engine_id: None,
         }];
 
         let secret = classify_tool_call(
@@ -17694,6 +13015,11 @@ mod tests {
             description: "MCP read".to_owned(),
             input_schema: json!({}),
             permission_level: opend_protocol::PermissionLevel::Execute,
+            output_schema: serde_json::json!({"type": "object"}),
+            visibility: opend_protocol::EngineActionVisibility::User,
+            side_effects: Vec::new(),
+            capability_tags: Vec::new(),
+            engine_id: None,
         }];
 
         let mcp = classify_tool_call(
@@ -17717,6 +13043,11 @@ mod tests {
             description: "Explore web".to_owned(),
             input_schema: json!({}),
             permission_level: opend_protocol::PermissionLevel::Read,
+            output_schema: serde_json::json!({"type": "object"}),
+            visibility: opend_protocol::EngineActionVisibility::User,
+            side_effects: Vec::new(),
+            capability_tags: Vec::new(),
+            engine_id: None,
         }];
 
         let classification = classify_tool_call(
@@ -17746,6 +13077,11 @@ mod tests {
             description: "Plugin shell".to_owned(),
             input_schema: json!({}),
             permission_level: opend_protocol::PermissionLevel::Execute,
+            output_schema: serde_json::json!({"type": "object"}),
+            visibility: opend_protocol::EngineActionVisibility::User,
+            side_effects: Vec::new(),
+            capability_tags: Vec::new(),
+            engine_id: None,
         }];
 
         let classification = classify_tool_call(

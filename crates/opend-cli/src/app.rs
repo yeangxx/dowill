@@ -5,15 +5,17 @@ use opend_app::{
     cli_error_envelope, cost_ledger, credential_source as shared_credential_source,
     parse_config_cli_value,
     plan_actions::{
-        approve_plan_action, cancel_task_run_action, submit_clarification_action,
-        validate_plan_identity,
+        submit_task_run_action as submit_shared_task_run_action,
+        SubmitTaskRunAction as SharedSubmitTaskRunAction,
+        SubmittedTaskRunAction as SharedSubmittedTaskRunAction,
+        TaskRunAction as SharedTaskRunAction,
     },
     runtime_config as build_runtime_config, session_store as build_session_store, set_nested_value,
     CredentialScopeMode,
 };
 use opend_config::{
-    diagnose_model_config, evaluate_permission_rules, explain_error_text, AppConfig, ConfigLoader,
-    ErrorDiagnostic, ModelDiagnosticReport,
+    diagnose_model_config, error_taxonomy_for_category, evaluate_permission_rules,
+    explain_error_text, AppConfig, ConfigLoader, ErrorDiagnostic, ModelDiagnosticReport,
 };
 use opend_core::{
     compact_session_summary, promotion_allowed, validate_capability_report, AgentRuntime,
@@ -30,7 +32,7 @@ use opend_protocol::{
     AuthorizationLevel, CheckpointId, ContextCompactedPayload, CreateSession, ErrorCode,
     ErrorEnvelope, EventPayload, MessageAttachment, PermissionMode, PermissionRequest,
     PermissionRisk, PermissionRule, PermissionRuleScope, RunId, RuntimeEvent, Session, SessionId,
-    SessionQuery, TaskPlan, TaskPlanApprovalDecision, TaskPlanLifecycleStatus,
+    SessionQuery, TaskPlan,
 };
 use opend_session::{
     CheckpointTrigger, ConfiguredSessionStore, ImportBundleOptions, SessionBundle,
@@ -1717,14 +1719,19 @@ async fn handle_plan_command(
             revision,
         } => {
             let session = resolve_existing_session(&store, project_path, session.as_deref())?;
-            approve_plan_action(
+            let run_id = current_plan_run_id(&session)?;
+            append_shared_task_run_action(
+                &store,
                 &session,
-                &plan_id,
-                revision,
-                TaskPlanApprovalDecision::Approved,
-                None,
-            )?
-            .append(&store, &session.id)
+                SharedSubmitTaskRunAction {
+                    run_id,
+                    action: SharedTaskRunAction::ApprovePlan {
+                        plan_id,
+                        revision,
+                        note: None,
+                    },
+                },
+            )
             .await?;
             let session = store.load(&session.id)?;
             let plan = session.plan.as_ref().context("approved plan missing")?;
@@ -1737,14 +1744,19 @@ async fn handle_plan_command(
             note,
         } => {
             let session = resolve_existing_session(&store, project_path, session.as_deref())?;
-            approve_plan_action(
+            let run_id = current_plan_run_id(&session)?;
+            append_shared_task_run_action(
+                &store,
                 &session,
-                &plan_id,
-                revision,
-                TaskPlanApprovalDecision::Rejected,
-                note,
-            )?
-            .append(&store, &session.id)
+                SharedSubmitTaskRunAction {
+                    run_id,
+                    action: SharedTaskRunAction::RejectPlan {
+                        plan_id,
+                        revision,
+                        note,
+                    },
+                },
+            )
             .await?;
             let session = store.load(&session.id)?;
             let plan = session.plan.as_ref().context("rejected plan missing")?;
@@ -1758,15 +1770,22 @@ async fn handle_plan_command(
             response,
         } => {
             let session = resolve_existing_session(&store, project_path, session.as_deref())?;
-            let action = submit_clarification_action(
+            let run_id = current_plan_run_id(&session)?;
+            let run_id = append_shared_task_run_action(
+                &store,
                 &session,
-                &plan_id,
-                revision,
-                &clarification_id,
-                response.clone(),
-            )?;
-            let run_id = action.run_id.clone();
-            action.append(&store, &session.id).await?;
+                SharedSubmitTaskRunAction {
+                    run_id,
+                    action: SharedTaskRunAction::SubmitClarification {
+                        plan_id,
+                        revision,
+                        clarification_id,
+                        response: response.clone(),
+                        responses: Vec::new(),
+                    },
+                },
+            )
+            .await?;
             let session_store = Arc::new(store.clone());
             let tools = Arc::new(build_engine_manager(project_path, config).await?);
             let model = build_model_gateway(project_path, config).await?;
@@ -1809,14 +1828,15 @@ async fn handle_plan_command(
             let Some(plan) = session.plan.as_ref() else {
                 anyhow::bail!("no task plan for session {}", session.id.as_str());
             };
-            validate_plan_identity(plan, &plan_id, revision, "resume")?;
-            if !plan.approved_by_user || plan.status != TaskPlanLifecycleStatus::Approved {
-                anyhow::bail!("task plan must be approved before execution");
-            }
-            let run_id = plan
-                .run_id
-                .clone()
-                .ok_or_else(|| anyhow::anyhow!("task plan has no run_id"))?;
+            let run_id = current_plan_run_id(&session)?;
+            let run_id = resume_shared_task_run_action(
+                &session,
+                SharedSubmitTaskRunAction {
+                    run_id,
+                    action: SharedTaskRunAction::ResumePlan { plan_id, revision },
+                },
+            )?;
+            let plan_goal = plan.goal.clone();
             let session_store = Arc::new(store.clone());
             let tools = Arc::new(build_engine_manager(project_path, config).await?);
             let model = build_model_gateway(project_path, config).await?;
@@ -1838,7 +1858,7 @@ async fn handle_plan_command(
                     RunAgentRequest {
                         session_id: session.id.clone(),
                         project_root: project_path.display().to_string(),
-                        input: plan.goal.clone(),
+                        input: plan_goal,
                         attachments: Vec::new(),
                         run_id: Some(run_id),
                         sequence_start: None,
@@ -1864,15 +1884,66 @@ async fn handle_plan_command(
             reason,
         } => {
             let session = resolve_existing_session(&store, project_path, session.as_deref())?;
-            cancel_task_run_action(&session, &run_id, &plan_id, revision, reason)?
-                .append(&store, &session.id)
-                .await?;
+            append_shared_task_run_action(
+                &store,
+                &session,
+                SharedSubmitTaskRunAction {
+                    run_id,
+                    action: SharedTaskRunAction::CancelRun {
+                        plan_id,
+                        revision,
+                        reason,
+                    },
+                },
+            )
+            .await?;
             let session = store.load(&session.id)?;
             let plan = session.plan.as_ref().context("cancelled plan missing")?;
             print_task_plan(&session.id, plan, json_output)?;
         }
     }
     Ok(())
+}
+
+fn current_plan_run_id(session: &Session) -> Result<String> {
+    let plan = session
+        .plan
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("no task plan for session {}", session.id.as_str()))?;
+    let run_id = plan
+        .run_id
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("task plan has no run_id"))?;
+    Ok(run_id.as_str().to_owned())
+}
+
+async fn append_shared_task_run_action(
+    store: &ConfiguredSessionStore,
+    session: &Session,
+    input: SharedSubmitTaskRunAction,
+) -> Result<RunId> {
+    match submit_shared_task_run_action(session, input)? {
+        SharedSubmittedTaskRunAction::Append(action) => {
+            let run_id = action.run_id.clone();
+            action.append(store, &session.id).await?;
+            Ok(run_id)
+        }
+        SharedSubmittedTaskRunAction::ResumePlan { .. } => {
+            anyhow::bail!("task run action did not produce appendable events")
+        }
+    }
+}
+
+fn resume_shared_task_run_action(
+    session: &Session,
+    input: SharedSubmitTaskRunAction,
+) -> Result<RunId> {
+    match submit_shared_task_run_action(session, input)? {
+        SharedSubmittedTaskRunAction::ResumePlan { run_id, .. } => Ok(run_id),
+        SharedSubmittedTaskRunAction::Append(_) => {
+            anyhow::bail!("task run action did not produce a resume request")
+        }
+    }
 }
 
 fn print_task_plan(session_id: &SessionId, plan: &TaskPlan, json_output: bool) -> Result<()> {
@@ -2214,6 +2285,10 @@ fn capability_trust_level_name(trust_level: CapabilityTrustLevel) -> &'static st
 
 fn print_error_diagnostic(diagnostic: &ErrorDiagnostic) {
     println!("category={}", diagnostic.category);
+    println!(
+        "taxonomy={}",
+        error_taxonomy_for_category(&diagnostic.category)
+    );
     println!("summary={}", diagnostic.summary);
     println!("likely_cause={}", diagnostic.likely_cause);
     println!("recommended_fix={}", diagnostic.recommended_fix);

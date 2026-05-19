@@ -6,7 +6,7 @@ use opend_protocol::{
     PermissionMode, PermissionRequest, PermissionRisk, PermissionRule, PermissionRuleAction,
     PermissionRuleEffect, PermissionRuleScope, RunMode,
 };
-use serde::{Deserialize, Serialize};
+use serde::{ser::SerializeStruct, Deserialize, Serialize, Serializer};
 use serde_json::{Map, Value};
 use std::{
     collections::BTreeMap,
@@ -852,7 +852,7 @@ pub struct ModelDiagnosticReport {
     pub calibration: Option<ModelCalibrationPatch>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct ErrorDiagnostic {
     pub category: String,
     pub summary: String,
@@ -862,6 +862,44 @@ pub struct ErrorDiagnostic {
     pub config_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub global_config_path: Option<String>,
+}
+
+impl Serialize for ErrorDiagnostic {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let field_count = 5
+            + usize::from(self.config_path.is_some())
+            + usize::from(self.global_config_path.is_some());
+        let mut state = serializer.serialize_struct("ErrorDiagnostic", field_count)?;
+        state.serialize_field("category", &self.category)?;
+        state.serialize_field("taxonomy", error_taxonomy_for_category(&self.category))?;
+        state.serialize_field("summary", &self.summary)?;
+        state.serialize_field("likely_cause", &self.likely_cause)?;
+        state.serialize_field("recommended_fix", &self.recommended_fix)?;
+        if let Some(config_path) = &self.config_path {
+            state.serialize_field("config_path", config_path)?;
+        }
+        if let Some(global_config_path) = &self.global_config_path {
+            state.serialize_field("global_config_path", global_config_path)?;
+        }
+        state.end()
+    }
+}
+
+pub fn error_taxonomy_for_category(category: &str) -> &'static str {
+    match category {
+        "auth" | "authz" | "model" | "model_not_found" | "provider" | "upstream_auth" => "model",
+        "tool" | "tool_schema" | "repeated_tool_failure" | "malformed_response" => "tool",
+        "permission" => "permission",
+        "active_run" | "session" => "session",
+        "config" => "config",
+        "model_protocol" | "tool_call_protocol" | "protocol" => "protocol",
+        "timeout" | "max_iterations" => "timeout",
+        "cancellation" => "cancellation",
+        _ => "unknown",
+    }
 }
 
 pub fn provider_summaries(config: &AppConfig) -> Vec<ProviderSummary> {
@@ -1211,6 +1249,22 @@ pub fn explain_error_text(
             config_path,
             global_config_path,
         }
+    } else if lower.contains("cancelled")
+        || lower.contains("canceled")
+        || lower.contains("cancellation")
+    {
+        ErrorDiagnostic {
+            category: "cancellation".to_owned(),
+            summary: "The operation was cancelled before it finished.".to_owned(),
+            likely_cause:
+                "The user, runtime, or host process cancelled an in-flight model request, tool call, or agent run."
+                    .to_owned(),
+            recommended_fix:
+                "If this was intentional, no action is needed. Otherwise retry and inspect the latest session logs for the cancellation source."
+                    .to_owned(),
+            config_path,
+            global_config_path,
+        }
     } else if lower.contains("timed out") || lower.contains("timeout") {
         ErrorDiagnostic {
             category: "timeout".to_owned(),
@@ -1220,6 +1274,41 @@ pub fn explain_error_text(
                     .to_owned(),
             recommended_fix:
                 "Retry the run, then inspect the latest session logs for the slow step if it repeats."
+                    .to_owned(),
+            config_path,
+            global_config_path,
+        }
+    } else if lower.contains("session not found")
+        || lower.contains("no session found")
+        || lower.contains("failed to load session")
+        || lower.contains("session store")
+    {
+        ErrorDiagnostic {
+            category: "session".to_owned(),
+            summary: "The session state could not be loaded or resolved.".to_owned(),
+            likely_cause:
+                "The requested session id does not exist, the session store is unavailable, or the session bundle is invalid."
+                    .to_owned(),
+            recommended_fix:
+                "Run `opend sessions` to choose a valid session, or inspect the configured session save directory."
+                    .to_owned(),
+            config_path,
+            global_config_path,
+        }
+    } else if lower.contains("unknown config key")
+        || lower.contains("failed to read config")
+        || lower.contains("failed to parse config")
+        || lower.contains("failed to decode config")
+        || lower.contains("config path")
+    {
+        ErrorDiagnostic {
+            category: "config".to_owned(),
+            summary: "Configuration could not be read or applied.".to_owned(),
+            likely_cause:
+                "A config file is missing, malformed, or contains an unsupported key for this build."
+                    .to_owned(),
+            recommended_fix:
+                "Run `opend doctor` and fix the reported config path, key, or YAML syntax."
                     .to_owned(),
             config_path,
             global_config_path,
@@ -1336,6 +1425,39 @@ pub fn explain_error_text(
                     .to_owned(),
             recommended_fix:
                 "Retry the run with the latest build; if it repeats, start a fresh session or inspect the session timeline for a missing tool result."
+                    .to_owned(),
+            config_path,
+            global_config_path: global_config_path.clone(),
+        }
+    } else if lower.contains("model error")
+        || lower.contains("model request")
+        || lower.contains("model stream")
+        || lower.contains("model provider")
+    {
+        ErrorDiagnostic {
+            category: "model".to_owned(),
+            summary: "A model call failed.".to_owned(),
+            likely_cause:
+                "The provider request failed, the stream ended unexpectedly, or the active model returned an unusable response."
+                    .to_owned(),
+            recommended_fix:
+                "Run `opend model doctor`; if provider settings are valid, retry with a fresh session or a compatible model."
+                    .to_owned(),
+            config_path,
+            global_config_path: global_config_path.clone(),
+        }
+    } else if lower.contains("invalid protocol")
+        || lower.contains("protocol error")
+        || lower.contains("protocol json")
+    {
+        ErrorDiagnostic {
+            category: "protocol".to_owned(),
+            summary: "A protocol payload was invalid or incompatible.".to_owned(),
+            likely_cause:
+                "A runtime event, model replay item, or tool payload did not match the expected protocol contract."
+                    .to_owned(),
+            recommended_fix:
+                "Retry with the latest build. If it repeats, export the session and inspect the event log around the failing protocol payload."
                     .to_owned(),
             config_path,
             global_config_path: global_config_path.clone(),
@@ -2595,6 +2717,11 @@ model:
                 description: "Bad".to_owned(),
                 input_schema: serde_json::json!({"type": "object"}),
                 permission_level: opend_protocol::PermissionLevel::Read,
+                output_schema: serde_json::json!({"type": "object"}),
+                visibility: opend_protocol::EngineActionVisibility::User,
+                side_effects: Vec::new(),
+                capability_tags: Vec::new(),
+                engine_id: None,
             }],
         );
 
@@ -2770,6 +2897,61 @@ model:
         assert_eq!(diagnostic.category, "timeout");
         assert!(diagnostic.summary.contains("timed out"));
         assert!(diagnostic.recommended_fix.contains("logs"));
+    }
+
+    #[test]
+    fn explain_error_detects_cancellation() {
+        let diagnostic = explain_error_text(
+            "model request was cancelled by the runtime",
+            Some("config.yaml".to_owned()),
+            Some("/home/.opend/config.yaml".to_owned()),
+        );
+
+        assert_eq!(diagnostic.category, "cancellation");
+        assert!(diagnostic.summary.contains("cancelled"));
+        assert!(diagnostic.recommended_fix.contains("retry"));
+    }
+
+    #[test]
+    fn explain_error_maps_phase9_taxonomy_categories() {
+        let cases = [
+            ("model stream ended without a completion", "model", "model"),
+            ("tool execution failed with bad arguments", "tool", "tool"),
+            ("permission denied for command", "permission", "permission"),
+            ("session not found: session-1", "session", "session"),
+            ("unknown config key: model.missing", "config", "config"),
+            ("invalid protocol json payload", "protocol", "protocol"),
+            (
+                "agent run timed out after 300 seconds",
+                "timeout",
+                "timeout",
+            ),
+            (
+                "model request was cancelled by the runtime",
+                "cancellation",
+                "cancellation",
+            ),
+        ];
+
+        for (text, expected_category, expected_taxonomy) in cases {
+            let diagnostic = explain_error_text(text, None, None);
+            assert_eq!(
+                diagnostic.category, expected_category,
+                "unexpected category for {text}"
+            );
+
+            let serialized = serde_json::to_value(&diagnostic).unwrap();
+            assert_eq!(
+                serialized["category"].as_str(),
+                Some(expected_category),
+                "category should remain serialized for {text}"
+            );
+            assert_eq!(
+                serialized["taxonomy"].as_str(),
+                Some(expected_taxonomy),
+                "unexpected taxonomy for {text}"
+            );
+        }
     }
 
     #[test]

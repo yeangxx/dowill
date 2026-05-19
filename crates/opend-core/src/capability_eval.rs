@@ -63,6 +63,11 @@ mod tests {
             description: String::new(),
             input_schema: json!({"type": "object"}),
             permission_level: PermissionLevel::Read,
+            output_schema: serde_json::json!({"type": "object"}),
+            visibility: opend_protocol::EngineActionVisibility::User,
+            side_effects: Vec::new(),
+            capability_tags: Vec::new(),
+            engine_id: None,
         }
     }
 

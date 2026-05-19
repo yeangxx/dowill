@@ -18,13 +18,17 @@ import { Button, IconButton, TabButton, Tabs, Textarea } from "../ui";
 import { AgentAvatar, ChatMessage } from "./ChatMessage";
 import { MessageBookmarks } from "./MessageBookmarks";
 import { StreamingText } from "./StreamingText";
-import { RunTraceInline } from "../../features/chat-runtime";
-import { api as defaultApi } from "../../ipc";
-import { planCardCanSubmitClarification } from "../../planCardState";
 import {
+  RunTraceInline,
+  bindPlanCardsToUserMessages,
+  selectRunSummaryViewState,
+  selectRunTraceMessageViewState,
+  selectRunPlanViewState,
   streamingTextLooksLikeFinalAnswer,
   streamingTextLooksLikeRunProgress,
-} from "../../streamingText";
+} from "../../features/chat-runtime";
+import { api as defaultApi } from "../../ipc";
+import { planCardCanSubmitClarification } from "../../planCardState";
 import type {
   RuntimeRunDiagnostics,
   RunTraceViewEntry,
@@ -47,7 +51,6 @@ import type {
 } from "../../types";
 
 const PLAN_PROGRESS_COLLAPSED_KEY = "opend.planProgress.collapsed";
-const pendingRunId = "__pending__";
 
 function readPlanProgressCollapsed() {
   if (typeof window === "undefined") return false;
@@ -148,10 +151,11 @@ export function OverviewView({
   ) => void;
 }) {
   const steps = plan?.steps ?? [];
-  const overviewDetail = runOverviewDetail(runView, plan);
-  const summaryTitle = runSummaryTitle(runView, plan);
-  const summaryEyebrow = runSummaryEyebrow(runView);
-  const summaryStatusLabel = runSummaryStatusLabel(runView);
+  const runSummary = selectRunSummaryViewState(runView, plan);
+  const overviewDetail = runSummary.detail;
+  const summaryTitle = runSummary.title;
+  const summaryEyebrow = runSummary.eyebrow;
+  const summaryStatusLabel = runSummary.statusLabel;
   const recentActivity = (userActivityView.operations.length > 0
     ? userActivityView.operations
     : userActivityView.milestones)
@@ -164,52 +168,26 @@ export function OverviewView({
   const hasMessageBookmarks = messages.length > 0;
   const canSubmit =
     composerValue.trim().length > 0 || pendingAttachments.length > 0;
-  const liveRunHasReviewableProgress =
-    runTraceView.steps.length > 0 ||
-    runTraceView.permissions.length > 0 ||
-    Boolean(runTraceView.finalStep) ||
-    runTraceView.summary.status === "failed" ||
-    runTraceView.summary.status === "cancelled" ||
-    runTraceView.summary.status === "blocked";
-  const shouldRetainLiveRunCard =
-    runTraceView.retained && liveRunHasReviewableProgress;
-  const showLiveRunCard =
-    (runTraceView.active ||
-      shouldRetainLiveRunCard ||
-      runTraceView.summary.status === "failed" ||
-      runTraceView.summary.status === "cancelled" ||
-      runInProgress) &&
-    (
-      runTraceView.retained ||
-      runTraceView.steps.length > 0 ||
-      runTraceView.permissions.length > 0 ||
-      runInProgress
-    );
-  const traceBindings = bindRunTracesToAssistantMessages(messages, runTraceViews);
-  const currentRunTraceBound = traceBindingsContainsRun(
-    traceBindings,
-    runTraceView.runId,
-  );
-  const currentRunTraceEntry = runTraceViews.find(
-    (trace) => trace.runId === runTraceView.runId,
-  );
-  const showStandaloneRunningProgress =
-    showLiveRunCard &&
-    !currentRunTraceBound &&
-    canRenderRunTraceAsStandalone(
-      messages,
-      currentRunTraceEntry,
-      runTraceView,
-      runInProgress,
-    );
   const progressStreamingText = runTraceView.active && streamingTextLooksLikeRunProgress(streamingText)
     ? streamingText
     : "";
   const answerStreamingText = streamingTextLooksLikeFinalAnswer(streamingText)
     ? streamingText
     : "";
+  const runTraceMessageViewState = useMemo(
+    () =>
+      selectRunTraceMessageViewState({
+        messages,
+        runTraceView,
+        runTraceViews,
+        runInProgress,
+        hasAnswerStreamingText: Boolean(answerStreamingText),
+      }),
+    [answerStreamingText, messages, runInProgress, runTraceView, runTraceViews],
+  );
+  const traceBindings = runTraceMessageViewState.traceBindings;
   const showSeparateStreamingAnswer =
-    Boolean(answerStreamingText) && !showLiveRunCard;
+    runTraceMessageViewState.showSeparateStreamingAnswer;
   const showRunSummary = true;
   const messageKeys = useMemo(() => stableMessageKeys(messages), [messages]);
   const headerInspectorTab = normalizeHeaderTab(activeInspectorTab);
@@ -241,7 +219,8 @@ export function OverviewView({
     () => bindPlanCardsToUserMessages(messages, planCards, runTraceViews),
     [messages, planCards, runTraceViews],
   );
-  const showStandaloneProgressCard = showStandaloneRunningProgress;
+  const showStandaloneProgressCard =
+    runTraceMessageViewState.showStandaloneRunningProgress;
 
   function handleKeyDown(event: React.KeyboardEvent<HTMLTextAreaElement>) {
     if (event.key === "Enter" && !event.shiftKey) {
@@ -700,67 +679,6 @@ function formatBytes(bytes: number) {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-}
-
-function runOverviewDetail(runView: AgentRunView, plan?: TaskPlan) {
-  if (plan?.goal) return plan.goal;
-  switch (runView.status) {
-    case "failed":
-      return t("agentNeedsAttention");
-    case "cancelled":
-      return t("agentStopped");
-    case "complete":
-      return t("agentComplete");
-    default:
-      return t("noMessages");
-  }
-}
-
-function runSummaryTitle(
-  runView: AgentRunView,
-  plan: TaskPlan | undefined,
-) {
-  if (runView.status === "complete") return runView.title || t("agentComplete");
-  if (runView.status === "failed") return runView.title || t("agentNeedsAttention");
-  if (runView.status === "cancelled") return runView.title || t("agentStopped");
-  if (plan?.goal) return plan.goal;
-  return runView.title || t("agentWorking");
-}
-
-function runSummaryEyebrow(runView: AgentRunView) {
-  switch (runView.status) {
-    case "complete":
-      return t("agentComplete");
-    case "failed":
-      return t("agentNeedsAttention");
-    case "cancelled":
-      return t("agentStopped");
-    case "blocked":
-      return t("activityWaitingPermission");
-    case "planning":
-    case "running":
-      return t("agentWorking");
-    default:
-      return t("agentReady");
-  }
-}
-
-function runSummaryStatusLabel(runView: AgentRunView) {
-  switch (runView.status) {
-    case "complete":
-      return t("done");
-    case "failed":
-      return t("failed");
-    case "cancelled":
-      return t("agentStopped");
-    case "blocked":
-      return t("blocked");
-    case "planning":
-    case "running":
-      return t("running");
-    default:
-      return t("idle");
-  }
 }
 
 function ErrorDiagnosticView({ diagnostic }: { diagnostic: ErrorDiagnostic }) {
@@ -1560,157 +1478,6 @@ function PlanProgressPanel({
   );
 }
 
-function selectRunPlanViewState(
-  planCards: PlanCardView[],
-  runStatus: AgentRunView["status"],
-  runInProgress: boolean,
-  currentRunId?: string,
-): {
-  runStatus: AgentRunView["status"];
-  planStatus?: PlanCardView["status"];
-  currentStepId?: string;
-  terminalReason?: string;
-  progressPanelVisible: boolean;
-  progressPlanCard?: PlanCardView;
-  actionablePlanCard?: PlanCardView;
-} {
-  const actionablePlanCard = selectActionablePlanCard(planCards);
-  const progressPlanCard = selectProgressPlanCard(
-    planCards,
-    currentRunId,
-    runInProgress,
-  );
-  const terminalReason = runIsTerminal(runStatus) ? runStatus : undefined;
-  return {
-    runStatus,
-    planStatus: progressPlanCard?.status,
-    currentStepId: progressPlanCard?.steps.find((step) => step.status === "running")?.step_id,
-    terminalReason,
-    progressPanelVisible:
-      Boolean(progressPlanCard) &&
-      planCardCanShowFloatingProgress(progressPlanCard, runStatus, runInProgress),
-    progressPlanCard,
-    actionablePlanCard,
-  };
-}
-
-function selectActionablePlanCard(planCards: PlanCardView[]): PlanCardView | undefined {
-  if (planCards.length === 0) return undefined;
-  return [...planCards].reverse().find(
-    (card) =>
-      card.actionable &&
-      (card.status === "awaiting_approval" || Boolean(card.clarification)),
-  );
-}
-
-function selectProgressPlanCard(
-  planCards: PlanCardView[],
-  currentRunId?: string,
-  runInProgress = false,
-): PlanCardView | undefined {
-  const candidates = [...planCards]
-    .reverse()
-    .filter((card) => planStatusKeepsProgressVisible(card.status));
-  if (currentRunId) {
-    if (currentRunId === pendingRunId) {
-      return runInProgress ? undefined : candidates[0];
-    }
-    const currentRunPlan = candidates.find((card) => card.runId === currentRunId);
-    if (runInProgress) return currentRunPlan;
-    return currentRunPlan ?? candidates[0];
-  }
-  if (runInProgress) return undefined;
-  return candidates[0];
-}
-
-function planStatusKeepsProgressVisible(status: PlanCardView["status"] | undefined) {
-  return (
-    status === "awaiting_approval" ||
-    status === "blocked" ||
-    status === "approved" ||
-    status === "running"
-  );
-}
-
-function planCardCanShowFloatingProgress(
-  planCard: PlanCardView | undefined,
-  runStatus: AgentRunView["status"],
-  runInProgress: boolean,
-) {
-  if (!planCard) return false;
-  if (planCard.status !== "running") return true;
-  return (
-    runInProgress ||
-    runStatus === "running" ||
-    runStatus === "planning" ||
-    runStatus === "blocked"
-  );
-}
-
-function runIsTerminal(status: AgentRunView["status"]) {
-  return status === "complete" || status === "failed" || status === "cancelled";
-}
-
-function bindPlanCardsToUserMessages(
-  messages: SessionMessage[],
-  planCards: PlanCardView[],
-  traces: RunTraceViewEntry[],
-): Map<number, PlanCardView[]> {
-  const bindings = new Map<number, PlanCardView[]>();
-  const tracesByRunId = new Map(traces.map((trace) => [trace.runId, trace]));
-  for (const planCard of planCards) {
-    const index = findUserMessageIndexForPlanCard(
-      messages,
-      planCard,
-      planCard.runId ? tracesByRunId.get(planCard.runId) : undefined,
-    );
-    if (index < 0) continue;
-    const cards = bindings.get(index) ?? [];
-    cards.push(planCard);
-    bindings.set(index, cards);
-  }
-  return bindings;
-}
-
-function findUserMessageIndexForPlanCard(
-  messages: SessionMessage[],
-  planCard: PlanCardView,
-  trace: RunTraceViewEntry | undefined,
-): number {
-  const normalizedInput = normalizeTraceInput(trace?.input ?? "");
-  const anchorTime = parseTime(
-    planCard.runStartedAt ??
-      trace?.startedAt ??
-      planCard.createdAt ??
-      planCard.updatedAt,
-  );
-  let bestIndex = -1;
-  let bestDistance = Number.POSITIVE_INFINITY;
-  for (let index = 0; index < messages.length; index += 1) {
-    const message = messages[index];
-    if (message.role !== "user") continue;
-    if (normalizedInput && normalizeTraceInput(message.content) !== normalizedInput) {
-      continue;
-    }
-    const messageTime = parseTime(message.timestamp);
-    if (anchorTime !== undefined && messageTime !== undefined) {
-      if (messageTime > anchorTime + 30_000) continue;
-      const distance = Math.abs(anchorTime - messageTime);
-      if (distance < bestDistance) {
-        bestDistance = distance;
-        bestIndex = index;
-      }
-      continue;
-    }
-    bestIndex = index;
-  }
-  if (bestIndex >= 0) return bestIndex;
-  for (let index = messages.length - 1; index >= 0; index -= 1) {
-    if (messages[index].role === "user") return index;
-  }
-  return -1;
-}
-
 function RunStreamingAnswer({ text }: { text: string }) {
   if (!text) return null;
   return (
@@ -1718,252 +1485,6 @@ function RunStreamingAnswer({ text }: { text: string }) {
       <StreamingText text={text} />
     </div>
   );
-}
-
-function bindRunTracesToAssistantMessages(
-  messages: SessionMessage[],
-  traces: RunTraceViewEntry[],
-): Map<number, RunTraceViewEntry> {
-  const bindings = new Map<number, RunTraceViewEntry>();
-  const usedAssistantIndexes = new Set<number>();
-  const orderedTraces = [...traces].sort(compareRunTraceEntries);
-
-  for (const trace of orderedTraces) {
-    const directIndex = findAssistantMessageIndexForTrace(
-      messages,
-      trace,
-      usedAssistantIndexes,
-    );
-    if (directIndex >= 0) {
-      bindings.set(directIndex, trace);
-      usedAssistantIndexes.add(directIndex);
-      continue;
-    }
-
-    const assistantIndex = findAssistantMessageIndexAfterUser(
-      messages,
-      trace,
-      usedAssistantIndexes,
-    );
-    if (assistantIndex >= 0) {
-      bindings.set(assistantIndex, trace);
-      usedAssistantIndexes.add(assistantIndex);
-    }
-  }
-
-  return bindings;
-}
-
-function traceBindingsContainsRun(
-  bindings: Map<number, RunTraceViewEntry>,
-  runId: string,
-): boolean {
-  for (const trace of bindings.values()) {
-    if (trace.runId === runId) {
-      return true;
-    }
-  }
-  return false;
-}
-
-function canRenderRunTraceAsStandalone(
-  messages: SessionMessage[],
-  traceEntry: RunTraceViewEntry | undefined,
-  trace: RunTraceView,
-  runInProgress: boolean,
-): boolean {
-  if (trace.active || runInProgress) {
-    return true;
-  }
-  if (messages.length === 0) {
-    return trace.retained;
-  }
-
-  const latestUserIndex = findLatestUserMessageIndex(messages);
-  if (latestUserIndex < 0 || hasAssistantMessageAfter(messages, latestUserIndex)) {
-    return false;
-  }
-  if (!traceEntry) {
-    return false;
-  }
-  return traceEntryMatchesUserTurn(traceEntry, messages[latestUserIndex]);
-}
-
-function traceEntryMatchesUserTurn(
-  trace: RunTraceViewEntry,
-  userMessage: SessionMessage,
-): boolean {
-  const normalizedInput = normalizeTraceInput(trace.input);
-  if (normalizedInput) {
-    return normalizeTraceInput(userMessage.content) === normalizedInput;
-  }
-
-  const userTime = parseTime(userMessage.timestamp);
-  const traceStart = parseTime(trace.startedAt ?? trace.lastEventAt);
-  if (userTime === undefined || traceStart === undefined) {
-    return false;
-  }
-  return traceStart >= userTime - 30_000;
-}
-
-function findLatestUserMessageIndex(messages: SessionMessage[]): number {
-  for (let index = messages.length - 1; index >= 0; index -= 1) {
-    if (messages[index].role === "user") {
-      return index;
-    }
-  }
-  return -1;
-}
-
-function hasAssistantMessageAfter(
-  messages: SessionMessage[],
-  userIndex: number,
-): boolean {
-  for (let index = userIndex + 1; index < messages.length; index += 1) {
-    if (messages[index].role === "assistant") {
-      return true;
-    }
-  }
-  return false;
-}
-
-function findAssistantMessageIndexAfterUser(
-  messages: SessionMessage[],
-  trace: RunTraceViewEntry,
-  usedAssistantIndexes: Set<number>,
-): number {
-  const normalizedInput = normalizeTraceInput(trace.input);
-  let fallbackAssistantIndex = -1;
-  for (let index = 0; index < messages.length; index += 1) {
-    const message = messages[index];
-    if (message.role !== "user") {
-      continue;
-    }
-    const inputMatches =
-      normalizedInput &&
-      normalizeTraceInput(message.content) === normalizedInput;
-    const nextUserIndex = findNextUserMessageIndex(messages, index + 1);
-    const assistantIndex = findAssistantMessageIndex(
-      messages,
-      index + 1,
-      nextUserIndex,
-      usedAssistantIndexes,
-    );
-    if (assistantIndex < 0) {
-      continue;
-    }
-    if (!assistantMessageCanOwnTrace(messages[assistantIndex], trace)) {
-      continue;
-    }
-    if (inputMatches) {
-      return assistantIndex;
-    }
-    if (fallbackAssistantIndex < 0) {
-      fallbackAssistantIndex = assistantIndex;
-    }
-  }
-  return normalizedInput ? -1 : fallbackAssistantIndex;
-}
-
-function findNextUserMessageIndex(
-  messages: SessionMessage[],
-  start: number,
-): number {
-  for (let index = start; index < messages.length; index += 1) {
-    if (messages[index].role === "user") {
-      return index;
-    }
-  }
-  return messages.length;
-}
-
-function findAssistantMessageIndex(
-  messages: SessionMessage[],
-  start: number,
-  end: number,
-  usedAssistantIndexes: Set<number>,
-): number {
-  for (let index = end - 1; index >= start; index -= 1) {
-    if (messages[index].role === "assistant" && !usedAssistantIndexes.has(index)) {
-      return index;
-    }
-  }
-  return -1;
-}
-
-function findAssistantMessageIndexForTrace(
-  messages: SessionMessage[],
-  trace: RunTraceViewEntry,
-  usedAssistantIndexes: Set<number>,
-): number {
-  const finalText = normalizeTraceInput(trace.finalText);
-  if (finalText) {
-    for (let index = 0; index < messages.length; index += 1) {
-      const message = messages[index];
-      if (
-        message.role === "assistant" &&
-        !usedAssistantIndexes.has(index) &&
-        normalizeTraceInput(message.content) === finalText
-      ) {
-        return index;
-      }
-    }
-  }
-
-  const terminalTime = parseTime(trace.terminalAt ?? trace.lastEventAt);
-  if (terminalTime === undefined) {
-    return -1;
-  }
-  let bestIndex = -1;
-  let bestDistance = Number.POSITIVE_INFINITY;
-  for (let index = 0; index < messages.length; index += 1) {
-    const message = messages[index];
-    if (message.role !== "assistant" || usedAssistantIndexes.has(index)) {
-      continue;
-    }
-    const messageTime = parseTime(message.timestamp);
-    if (messageTime === undefined) {
-      continue;
-    }
-    const distance = Math.abs(messageTime - terminalTime);
-    if (distance < bestDistance) {
-      bestDistance = distance;
-      bestIndex = index;
-    }
-  }
-  return bestDistance <= 30_000 ? bestIndex : -1;
-}
-
-function assistantMessageCanOwnTrace(
-  assistantMessage: SessionMessage,
-  trace: RunTraceViewEntry,
-): boolean {
-  const traceStart = parseTime(trace.startedAt);
-  const assistantTime = parseTime(assistantMessage.timestamp);
-  if (traceStart === undefined || assistantTime === undefined) {
-    return true;
-  }
-  return traceStart <= assistantTime + 30_000;
-}
-
-function compareRunTraceEntries(
-  left: RunTraceViewEntry,
-  right: RunTraceViewEntry,
-): number {
-  const leftTime = parseTime(left.startedAt ?? left.lastEventAt);
-  const rightTime = parseTime(right.startedAt ?? right.lastEventAt);
-  if (leftTime !== undefined && rightTime !== undefined && leftTime !== rightTime) {
-    return leftTime - rightTime;
-  }
-  if (leftTime !== undefined && rightTime === undefined) return -1;
-  if (leftTime === undefined && rightTime !== undefined) return 1;
-  return left.firstSequence - right.firstSequence;
-}
-
-function parseTime(value: string | undefined): number | undefined {
-  if (!value) return undefined;
-  const parsed = Date.parse(value);
-  return Number.isFinite(parsed) ? parsed : undefined;
 }
 
 function normalizeTraceInput(value: string): string {

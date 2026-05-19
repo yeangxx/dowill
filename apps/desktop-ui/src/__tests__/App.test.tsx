@@ -110,12 +110,15 @@ function capabilityLibrarySnapshot(): CapabilityLibrary {
         id: "cap-a",
         name: "Cap A",
         capability_type: "skill",
+        source: "F:/workspace/home/doWill/.opend/capabilities/cap-a/capability.yaml",
         status: "draft",
         trust_level: "untrusted",
         risk_level: "low",
         description: "Reads a project-specific format.",
         tags: [],
         tools: ["read_file"],
+        permissions: ["project.read"],
+        side_effects: ["read"],
         active_candidate: true,
         diagnostics: [],
       },
@@ -180,7 +183,11 @@ function runtimeSurfaceSnapshot(): RuntimeSurface {
       {
         name: "read_file",
         description: "Read a UTF-8 file, optionally by line range.",
+        output_schema: { type: "object" },
         permission_level: "read",
+        visibility: "user",
+        side_effects: ["read"],
+        capability_tags: ["project.read"],
         owner: "file",
         owner_kind: "file",
         owner_display_name: "File Engine",
@@ -188,7 +195,11 @@ function runtimeSurfaceSnapshot(): RuntimeSurface {
       {
         name: "run_command",
         description: "Run a command in the project.",
+        output_schema: { type: "object" },
         permission_level: "execute",
+        visibility: "user",
+        side_effects: ["execute"],
+        capability_tags: ["command.execute"],
         owner: "command",
         owner_kind: "command",
         owner_display_name: "Command Engine",
@@ -6498,6 +6509,7 @@ describe("App", () => {
         ],
       },
     });
+    const confirmSpy = vi.spyOn(window, "confirm").mockReturnValue(false);
     const api = createApi({
       listCapabilities,
       validateCapabilities,
@@ -6516,12 +6528,29 @@ describe("App", () => {
     );
 
     expect((await within(dialog).findAllByText("Cap A")).length).toBeGreaterThan(0);
+    expect(await within(dialog).findByText(/capability\.yaml/)).toBeInTheDocument();
+    expect(await within(dialog).findByText("project.read")).toBeInTheDocument();
+    expect((await within(dialog).findAllByText("read")).length).toBeGreaterThan(0);
     fireEvent.click(
       within(dialog).getByRole("button", {
         name: /Validate capabilities|验证能力/,
       }),
     );
     await waitFor(() => expect(validateCapabilities).toHaveBeenCalledWith("session-1"));
+    fireEvent.click(
+      within(dialog).getByRole("button", {
+        name: /Promote to verified|晋级为已验证/,
+      }),
+    );
+    expect(confirmSpy).toHaveBeenCalledWith(
+      expect.stringMatching(
+        /Promote this capability to verified|确认将此能力晋级为已验证/,
+      ),
+    );
+    expect(promoteCapability).not.toHaveBeenCalled();
+
+    confirmSpy.mockClear();
+    confirmSpy.mockReturnValue(true);
     fireEvent.click(
       within(dialog).getByRole("button", {
         name: /Promote to verified|晋级为已验证/,
@@ -6536,6 +6565,12 @@ describe("App", () => {
         "session-1",
       ),
     );
+    expect(confirmSpy).toHaveBeenCalledWith(
+      expect.stringMatching(
+        /Promote this capability to verified|确认将此能力晋级为已验证/,
+      ),
+    );
+    confirmSpy.mockRestore();
   });
 
   it("shows dynamic tool settings save errors in the settings dialog", async () => {

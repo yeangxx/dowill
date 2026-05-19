@@ -1,6 +1,6 @@
 //! Observe-only capability manifest loading and validation.
 
-use opend_protocol::EngineActionDefinition;
+use opend_protocol::{EngineActionDefinition, EngineActionSideEffect, PermissionLevel};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -141,6 +141,7 @@ pub struct CapabilityDiagnostic {
 pub struct LoadedCapability {
     pub manifest: CapabilityManifest,
     pub manifest_path: PathBuf,
+    pub side_effects: Vec<EngineActionSideEffect>,
     pub active_candidate: bool,
     pub diagnostics: Vec<CapabilityDiagnostic>,
 }
@@ -215,10 +216,15 @@ pub fn load_capabilities(
         .iter()
         .map(|tool| tool.name.as_str())
         .collect::<BTreeSet<_>>();
+    let tools_by_name = tools
+        .iter()
+        .map(|tool| (tool.name.as_str(), tool))
+        .collect::<BTreeMap<_, _>>();
     for manifest_path in manifest_paths {
         match load_manifest(&manifest_path) {
             Ok(manifest) => {
                 let diagnostics = validate_manifest(&manifest_path, &manifest, &tool_names);
+                let side_effects = capability_side_effects(&manifest, &tools_by_name);
                 let active_candidate = diagnostics
                     .iter()
                     .all(|diag| diag.severity != CapabilityDiagnosticSeverity::Error)
@@ -229,6 +235,7 @@ pub fn load_capabilities(
                 report.capabilities.push(LoadedCapability {
                     manifest,
                     manifest_path,
+                    side_effects,
                     active_candidate,
                     diagnostics,
                 });
@@ -303,6 +310,69 @@ impl FileCapabilityRegistry {
             .capabilities
             .iter()
             .find(|capability| capability.manifest.id == id)
+    }
+}
+
+fn capability_side_effects(
+    manifest: &CapabilityManifest,
+    tools_by_name: &BTreeMap<&str, &EngineActionDefinition>,
+) -> Vec<EngineActionSideEffect> {
+    let mut side_effects = Vec::new();
+    for tool_name in &manifest.permissions.tools {
+        if let Some(tool) = tools_by_name.get(tool_name.as_str()) {
+            if tool.side_effects.is_empty() {
+                push_side_effect(
+                    &mut side_effects,
+                    default_side_effect_for_permission(&tool.permission_level),
+                );
+            } else {
+                for side_effect in &tool.side_effects {
+                    push_side_effect(&mut side_effects, *side_effect);
+                }
+            }
+        }
+    }
+    for permission in &manifest.permissions.permissions {
+        let permission = permission.to_ascii_lowercase();
+        if permission.contains("read") {
+            push_side_effect(&mut side_effects, EngineActionSideEffect::Read);
+        }
+        if permission.contains("write") {
+            push_side_effect(&mut side_effects, EngineActionSideEffect::Write);
+        }
+        if permission.contains("execute")
+            || permission.contains("command")
+            || permission.contains("shell")
+        {
+            push_side_effect(&mut side_effects, EngineActionSideEffect::Execute);
+        }
+        if permission.contains("network")
+            || permission.contains("web")
+            || permission.contains("http")
+            || permission.contains("fetch")
+        {
+            push_side_effect(&mut side_effects, EngineActionSideEffect::Network);
+        }
+    }
+    side_effects
+}
+
+fn default_side_effect_for_permission(
+    permission_level: &PermissionLevel,
+) -> EngineActionSideEffect {
+    match permission_level {
+        PermissionLevel::Read => EngineActionSideEffect::Read,
+        PermissionLevel::Write => EngineActionSideEffect::Write,
+        PermissionLevel::Execute => EngineActionSideEffect::Execute,
+    }
+}
+
+fn push_side_effect(
+    side_effects: &mut Vec<EngineActionSideEffect>,
+    side_effect: EngineActionSideEffect,
+) {
+    if !side_effects.contains(&side_effect) {
+        side_effects.push(side_effect);
     }
 }
 
@@ -441,6 +511,11 @@ mod tests {
             description: String::new(),
             input_schema: json!({"type": "object"}),
             permission_level: PermissionLevel::Read,
+            output_schema: serde_json::json!({"type": "object"}),
+            visibility: opend_protocol::EngineActionVisibility::User,
+            side_effects: Vec::new(),
+            capability_tags: Vec::new(),
+            engine_id: None,
         }
     }
 
@@ -483,6 +558,10 @@ mod tests {
 
         assert_eq!(report.capabilities.len(), 1);
         assert_eq!(report.capabilities[0].manifest.id, "skill-a");
+        assert_eq!(
+            report.capabilities[0].side_effects,
+            vec![EngineActionSideEffect::Read]
+        );
         assert!(report.capabilities[0].active_candidate);
     }
 

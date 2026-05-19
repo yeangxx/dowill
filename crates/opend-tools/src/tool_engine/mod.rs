@@ -5,8 +5,8 @@ use crate::{
 use opend_file_engine::read_document_tool_schema;
 use opend_file_engine::ArtifactRuntimeConfig;
 use opend_protocol::{
-    EngineActionDefinition, EngineContext, EngineResult, GeneratedToolKind, GeneratedToolRiskLevel,
-    PermissionLevel, ToolProposal,
+    EngineActionDefinition, EngineActionSideEffect, EngineContext, EngineResult, GeneratedToolKind,
+    GeneratedToolRiskLevel, PermissionLevel, ToolProposal,
 };
 use serde_json::{json, Value};
 use sha2::Digest;
@@ -966,11 +966,130 @@ fn tool_definition(
     permission_level: PermissionLevel,
     input_schema: Value,
 ) -> EngineActionDefinition {
-    EngineActionDefinition {
-        name: name.to_owned(),
-        description: description.to_owned(),
+    EngineActionDefinition::new(
+        name.to_owned(),
+        description.to_owned(),
         input_schema,
-        permission_level,
+        permission_level.clone(),
+    )
+    .with_side_effects(tool_side_effects(name, &permission_level))
+    .with_capability_tags(tool_capability_tags(name, &permission_level))
+}
+
+fn tool_side_effects(
+    name: &str,
+    permission_level: &PermissionLevel,
+) -> Vec<EngineActionSideEffect> {
+    match name {
+        "read_file"
+        | "list_directory"
+        | "find_files"
+        | "search_files"
+        | "show_diff"
+        | "preview_mutation"
+        | "read_document"
+        | "web_provider_status"
+        | "search_provider_status"
+        | "tool_discovery_analysis"
+        | "tool_registry_list" => {
+            vec![EngineActionSideEffect::Read]
+        }
+        "apply_mutation"
+        | "write_file"
+        | "append_file"
+        | "artifact_append"
+        | "write_file_from_ref"
+        | "register_file_artifact"
+        | "edit_file"
+        | "apply_patch" => {
+            vec![EngineActionSideEffect::Write]
+        }
+        "web_research"
+        | "web_source_open"
+        | "search_research"
+        | "search_open_source"
+        | "search_extract_structured"
+        | "search_crawl_site"
+        | "web_search"
+        | "web_open_page"
+        | "web_extract_links"
+        | "web_explore"
+        | "web_extract_api_spec" => {
+            vec![
+                EngineActionSideEffect::Read,
+                EngineActionSideEffect::Network,
+            ]
+        }
+        "run_command" => vec![
+            EngineActionSideEffect::Read,
+            EngineActionSideEffect::Write,
+            EngineActionSideEffect::Execute,
+        ],
+        "tool_factory_install" => {
+            vec![
+                EngineActionSideEffect::Write,
+                EngineActionSideEffect::Execute,
+            ]
+        }
+        "tool_registry_invoke" => vec![EngineActionSideEffect::Execute],
+        _ => default_tool_side_effects(permission_level),
+    }
+}
+
+fn default_tool_side_effects(permission_level: &PermissionLevel) -> Vec<EngineActionSideEffect> {
+    match permission_level {
+        PermissionLevel::Read => vec![EngineActionSideEffect::Read],
+        PermissionLevel::Write => vec![EngineActionSideEffect::Write],
+        PermissionLevel::Execute => vec![EngineActionSideEffect::Execute],
+    }
+}
+
+fn tool_capability_tags(name: &str, permission_level: &PermissionLevel) -> Vec<&'static str> {
+    match name {
+        "read_file" | "list_directory" | "find_files" | "search_files" | "show_diff" => {
+            vec!["project.read"]
+        }
+        "preview_mutation" => vec!["project.write.preview"],
+        "apply_mutation"
+        | "write_file"
+        | "append_file"
+        | "artifact_append"
+        | "write_file_from_ref"
+        | "register_file_artifact"
+        | "edit_file"
+        | "apply_patch" => {
+            vec!["project.write"]
+        }
+        "web_research"
+        | "search_research"
+        | "search_crawl_site"
+        | "web_search"
+        | "web_explore"
+        | "web_provider_status"
+        | "search_provider_status" => {
+            vec!["web.search"]
+        }
+        "web_source_open"
+        | "search_open_source"
+        | "web_open_page"
+        | "web_extract_links"
+        | "web_extract_api_spec" => vec!["web.fetch"],
+        "search_extract_structured" => vec!["web.fetch", "data.refine"],
+        "read_document" => vec!["document.read"],
+        "run_command" => vec!["command.execute"],
+        "tool_discovery_analysis"
+        | "tool_factory_install"
+        | "tool_registry_list"
+        | "tool_registry_invoke" => vec!["plugin.call"],
+        _ => default_tool_capability_tags(permission_level),
+    }
+}
+
+fn default_tool_capability_tags(permission_level: &PermissionLevel) -> Vec<&'static str> {
+    match permission_level {
+        PermissionLevel::Read => vec!["project.read"],
+        PermissionLevel::Write => vec!["project.write"],
+        PermissionLevel::Execute => vec!["command.execute"],
     }
 }
 
@@ -1040,6 +1159,130 @@ mod tests {
                 "tool_registry_invoke"
             ]
         );
+    }
+
+    fn find_definition<'a>(
+        definitions: &'a [EngineActionDefinition],
+        name: &str,
+    ) -> &'a EngineActionDefinition {
+        definitions
+            .iter()
+            .find(|definition| definition.name == name)
+            .unwrap_or_else(|| panic!("{name} definition exists"))
+    }
+
+    #[test]
+    fn static_tool_definitions_include_phase3_metadata() {
+        let definitions = static_tool_definitions();
+        for definition in &definitions {
+            assert!(
+                !definition.side_effects.is_empty(),
+                "{} must declare side effects",
+                definition.name
+            );
+            assert!(
+                !definition.capability_tags.is_empty(),
+                "{} must declare capability tags",
+                definition.name
+            );
+            assert!(
+                definition.engine_id.is_none(),
+                "{} owner is populated by the engine registry",
+                definition.name
+            );
+        }
+
+        let read_file = find_definition(&definitions, "read_file");
+        assert_eq!(read_file.side_effects, vec![EngineActionSideEffect::Read]);
+        assert_eq!(read_file.capability_tags, vec!["project.read".to_owned()]);
+
+        let preview_mutation = find_definition(&definitions, "preview_mutation");
+        assert_eq!(
+            preview_mutation.side_effects,
+            vec![EngineActionSideEffect::Read]
+        );
+        assert_eq!(
+            preview_mutation.capability_tags,
+            vec!["project.write.preview".to_owned()]
+        );
+
+        let write_file = find_definition(&definitions, "write_file");
+        assert_eq!(write_file.side_effects, vec![EngineActionSideEffect::Write]);
+        assert_eq!(write_file.capability_tags, vec!["project.write".to_owned()]);
+
+        let web_search = find_definition(&definitions, "web_search");
+        assert_eq!(
+            web_search.side_effects,
+            vec![
+                EngineActionSideEffect::Read,
+                EngineActionSideEffect::Network
+            ]
+        );
+        assert_eq!(web_search.capability_tags, vec!["web.search".to_owned()]);
+
+        let search_extract = find_definition(&definitions, "search_extract_structured");
+        assert_eq!(
+            search_extract.capability_tags,
+            vec!["web.fetch".to_owned(), "data.refine".to_owned()]
+        );
+
+        let read_document = find_definition(&definitions, "read_document");
+        assert_eq!(
+            read_document.capability_tags,
+            vec!["document.read".to_owned()]
+        );
+
+        let run_command = find_definition(&definitions, "run_command");
+        assert_eq!(
+            run_command.side_effects,
+            vec![
+                EngineActionSideEffect::Read,
+                EngineActionSideEffect::Write,
+                EngineActionSideEffect::Execute
+            ]
+        );
+        assert_eq!(
+            run_command.capability_tags,
+            vec!["command.execute".to_owned()]
+        );
+    }
+
+    #[test]
+    fn dynamic_factory_definitions_include_phase3_metadata() {
+        let definitions = dynamic_factory_tool_definitions();
+        for definition in &definitions {
+            assert!(
+                !definition.side_effects.is_empty(),
+                "{} must declare side effects",
+                definition.name
+            );
+            assert_eq!(
+                definition.capability_tags,
+                vec!["plugin.call".to_owned()],
+                "{} must route through plugin/tool capability",
+                definition.name
+            );
+            assert!(
+                definition.engine_id.is_none(),
+                "{} owner is populated by the engine registry",
+                definition.name
+            );
+        }
+
+        let discovery = find_definition(&definitions, "tool_discovery_analysis");
+        assert_eq!(discovery.side_effects, vec![EngineActionSideEffect::Read]);
+
+        let install = find_definition(&definitions, "tool_factory_install");
+        assert_eq!(
+            install.side_effects,
+            vec![
+                EngineActionSideEffect::Write,
+                EngineActionSideEffect::Execute
+            ]
+        );
+
+        let invoke = find_definition(&definitions, "tool_registry_invoke");
+        assert_eq!(invoke.side_effects, vec![EngineActionSideEffect::Execute]);
     }
 
     #[test]

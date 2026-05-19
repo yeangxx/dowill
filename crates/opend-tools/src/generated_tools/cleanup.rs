@@ -107,3 +107,69 @@ fn remove_dir_if_empty(path: &Path) -> std::io::Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Duration as ChronoDuration;
+    use opend_protocol::{
+        GeneratedToolInstallStatus, GeneratedToolMetadata, GeneratedToolStatus,
+        GeneratedToolValidationStatus,
+    };
+    use std::path::PathBuf;
+    use tempfile::tempdir;
+
+    fn metadata(generated_at: chrono::DateTime<Utc>) -> GeneratedToolMetadata {
+        GeneratedToolMetadata {
+            created_by: "test".to_owned(),
+            created_from_task: "temporary helper".to_owned(),
+            generated_at,
+            session_id: Some("session-a".to_owned()),
+            status: GeneratedToolStatus::Draft,
+            validation_status: GeneratedToolValidationStatus::Pending,
+            install_status: GeneratedToolInstallStatus::Pending,
+            based_on_candidate: None,
+            discovery_report_ref: None,
+        }
+    }
+
+    fn write_temporary_tool(
+        root: &Path,
+        session_id: &str,
+        tool_name: &str,
+        generated_at: chrono::DateTime<Utc>,
+    ) -> PathBuf {
+        let tool_dir = root.join("temporary").join(session_id).join(tool_name);
+        fs::create_dir_all(&tool_dir).unwrap();
+        crate::write_metadata(&tool_dir, &metadata(generated_at)).unwrap();
+        tool_dir
+    }
+
+    #[test]
+    fn cleanup_expired_temporary_tools_removes_only_expired_tools() {
+        let project = tempdir().unwrap();
+        let generated = tempdir().unwrap();
+        let validator =
+            GeneratedToolsPathValidator::new(project.path(), generated.path(), true).unwrap();
+        let old_tool = write_temporary_tool(
+            generated.path(),
+            "session-a",
+            "old-tool",
+            Utc::now() - ChronoDuration::hours(25),
+        );
+        let fresh_tool = write_temporary_tool(
+            generated.path(),
+            "session-a",
+            "fresh-tool",
+            Utc::now() - ChronoDuration::hours(1),
+        );
+
+        let report = cleanup_expired_temporary_tools(&validator, 24).unwrap();
+
+        assert_eq!(report.scanned_count, 2);
+        assert_eq!(report.deleted_count, 1);
+        assert_eq!(report.skipped_count, 1);
+        assert!(!old_tool.exists());
+        assert!(fresh_tool.exists());
+    }
+}

@@ -8,6 +8,8 @@ import {
   engineResultOutput,
 } from "../../../runtimeEventV2";
 import type { RuntimeProjectionState } from "../domain/run-state";
+import { terminalRunActivityStatus } from "../domain/runtime-event";
+import { isRunTerminalEvent } from "./run-event-selectors";
 
 export interface TimelineRow {
   id: string;
@@ -28,6 +30,12 @@ export interface TimelineRow {
   emphasis: "primary" | "secondary" | "tertiary";
   event: RuntimeEvent;
 }
+
+type TimelineTerminalStatus =
+  | "succeeded"
+  | "blocked"
+  | "failed"
+  | "cancelled";
 
 export function selectTimelineRows(state: RuntimeProjectionState): TimelineRow[] {
   const rows: TimelineRow[] = [];
@@ -87,6 +95,9 @@ function createTimelineRow(event: RuntimeEvent, index: number): TimelineRow {
 }
 
 function kindForEvent(event: RuntimeEvent): RunTimelineKind {
+  if (isRunTerminalEvent(event)) {
+    return "runtime";
+  }
   switch (event.type) {
     case "engine_call_started":
     case "engine_call_finished":
@@ -107,6 +118,10 @@ function kindForEvent(event: RuntimeEvent): RunTimelineKind {
 }
 
 function titleForEvent(event: RuntimeEvent): string {
+  const terminalTitle = terminalTitleForEvent(event);
+  if (terminalTitle) {
+    return terminalTitle;
+  }
   switch (event.type) {
     case "run_started":
       return "Run started";
@@ -144,6 +159,10 @@ function titleForEvent(event: RuntimeEvent): string {
 }
 
 function detailForEvent(event: RuntimeEvent): string {
+  const terminalDetail = terminalDetailForEvent(event);
+  if (terminalDetail !== undefined) {
+    return terminalDetail;
+  }
   switch (event.type) {
     case "run_started":
       return "Runtime accepted the request and queued the new run.";
@@ -190,6 +209,10 @@ function detailForEvent(event: RuntimeEvent): string {
 }
 
 function badgeForEvent(event: RuntimeEvent): string {
+  const terminalBadge = terminalBadgeForEvent(event);
+  if (terminalBadge) {
+    return terminalBadge;
+  }
   switch (event.type) {
     case "run_started":
       return "Queued";
@@ -227,6 +250,9 @@ function badgeForEvent(event: RuntimeEvent): string {
 }
 
 function groupLabelForEvent(event: RuntimeEvent): string {
+  if (isRunTerminalEvent(event)) {
+    return "Run";
+  }
   switch (event.type) {
     case "run_started":
     case "agent_status":
@@ -254,6 +280,10 @@ function groupLabelForEvent(event: RuntimeEvent): string {
 }
 
 function stageLabelForEvent(event: RuntimeEvent): string {
+  const terminalStage = terminalStageLabelForEvent(event);
+  if (terminalStage) {
+    return terminalStage;
+  }
   switch (event.type) {
     case "run_started":
       return "Queued";
@@ -289,6 +319,10 @@ function stageLabelForEvent(event: RuntimeEvent): string {
 }
 
 function metaForEvent(event: RuntimeEvent): string | undefined {
+  const terminalMeta = terminalMetaForEvent(event);
+  if (terminalMeta) {
+    return terminalMeta;
+  }
   switch (event.type) {
     case "engine_call_started":
     case "engine_call_finished": {
@@ -317,6 +351,10 @@ function metaForEvent(event: RuntimeEvent): string | undefined {
 function statusForEvent(
   event: RuntimeEvent,
 ): "running" | "done" | "blocked" | "failed" {
+  const terminalStatus = timelineTerminalStatus(event);
+  if (terminalStatus) {
+    return statusFromTerminalStatus(terminalStatus);
+  }
   switch (event.type) {
     case "permission_request":
       return "blocked";
@@ -340,6 +378,10 @@ function statusForEvent(
 function accentForEvent(
   event: RuntimeEvent,
 ): "neutral" | "info" | "success" | "warning" | "danger" {
+  const terminalStatus = timelineTerminalStatus(event);
+  if (terminalStatus) {
+    return accentFromTerminalStatus(terminalStatus);
+  }
   switch (event.type) {
     case "permission_request":
       return "warning";
@@ -365,6 +407,9 @@ function accentForEvent(
 function emphasisForEvent(
   event: RuntimeEvent,
 ): "primary" | "secondary" | "tertiary" {
+  if (isRunTerminalEvent(event)) {
+    return "primary";
+  }
   switch (event.type) {
     case "run_started":
     case "agent_status":
@@ -565,7 +610,7 @@ function mergeRunSpineRow(
     return true;
   }
 
-  if (isTerminalRunEvent(event)) {
+  if (isRunTerminalEvent(event)) {
     previous.type = event.type;
     previous.title = titleForEvent(event);
     previous.badge = badgeForEvent(event);
@@ -646,17 +691,124 @@ function isRunSpineEvent(event: RuntimeEvent): boolean {
   return (
     event.type === "run_started" ||
     event.type === "agent_status" ||
-    isTerminalRunEvent(event)
+    isRunTerminalEvent(event)
   );
 }
 
-function isTerminalRunEvent(event: RuntimeEvent): boolean {
-  return (
-    event.type === "done" ||
-    event.type === "cancelled" ||
+function timelineTerminalStatus(event: RuntimeEvent): TimelineTerminalStatus | undefined {
+  const activityStatus = terminalRunActivityStatus(event);
+  if (activityStatus) {
+    return activityStatus;
+  }
+  if (event.type === "done" || event.type === "task_run_completed") {
+    return "succeeded";
+  }
+  if (event.type === "cancelled" || event.type === "task_run_cancelled") {
+    return "cancelled";
+  }
+  if (
     event.type === "interrupted" ||
-    event.type === "error"
-  );
+    event.type === "error" ||
+    event.type === "task_run_failed"
+  ) {
+    return "failed";
+  }
+  return undefined;
+}
+
+function terminalTitleForEvent(event: RuntimeEvent): string | undefined {
+  const status = timelineTerminalStatus(event);
+  if (!status) return undefined;
+  if (event.type === "run_activity") {
+    return firstNonEmptyString(
+      event.payload.title,
+      event.payload.summary,
+      titleFromTerminalStatus(status),
+    );
+  }
+  if (event.type === "interrupted") return "Run interrupted";
+  return titleFromTerminalStatus(status);
+}
+
+function terminalDetailForEvent(event: RuntimeEvent): string | undefined {
+  const status = timelineTerminalStatus(event);
+  if (!status) return undefined;
+  const fallback = detailFromTerminalStatus(status);
+  if (event.type === "run_activity") {
+    return firstNonEmptyString(
+      event.payload.detail,
+      event.payload.summary,
+      event.payload.error,
+      messageText(event),
+      event.payload.title,
+      fallback,
+    ) ?? fallback;
+  }
+  return summarizeTerminalMessage(event, fallback);
+}
+
+function terminalBadgeForEvent(event: RuntimeEvent): string | undefined {
+  const status = timelineTerminalStatus(event);
+  return status ? badgeFromTerminalStatus(status) : undefined;
+}
+
+function terminalStageLabelForEvent(event: RuntimeEvent): string | undefined {
+  const status = timelineTerminalStatus(event);
+  return status ? stageFromTerminalStatus(status) : undefined;
+}
+
+function terminalMetaForEvent(event: RuntimeEvent): string | undefined {
+  const status = timelineTerminalStatus(event);
+  return status ? metaFromTerminalStatus(status) : undefined;
+}
+
+function titleFromTerminalStatus(status: TimelineTerminalStatus): string {
+  if (status === "succeeded") return "Run completed";
+  if (status === "cancelled") return "Run cancelled";
+  if (status === "blocked") return "Run blocked";
+  return "Run failed";
+}
+
+function detailFromTerminalStatus(status: TimelineTerminalStatus): string {
+  if (status === "succeeded") return "Run finished successfully.";
+  if (status === "cancelled") return "Run was cancelled before completion.";
+  if (status === "blocked") return "Run is blocked.";
+  return "Runtime failed.";
+}
+
+function badgeFromTerminalStatus(status: TimelineTerminalStatus): string {
+  if (status === "succeeded") return "Completed";
+  if (status === "cancelled") return "Cancelled";
+  if (status === "blocked") return "Blocked";
+  return "Needs attention";
+}
+
+function stageFromTerminalStatus(status: TimelineTerminalStatus): string {
+  if (status === "succeeded") return "Completed";
+  if (status === "cancelled") return "Cancelled";
+  if (status === "blocked") return "Blocked";
+  return "Failed";
+}
+
+function metaFromTerminalStatus(status: TimelineTerminalStatus): string {
+  if (status === "succeeded") return "Success";
+  if (status === "cancelled") return "Stopped by user";
+  if (status === "blocked") return "Blocked";
+  return "Needs attention";
+}
+
+function statusFromTerminalStatus(
+  status: TimelineTerminalStatus,
+): TimelineRow["status"] {
+  if (status === "succeeded") return "done";
+  if (status === "blocked") return "blocked";
+  return "failed";
+}
+
+function accentFromTerminalStatus(status: TimelineTerminalStatus): TimelineRow["accent"] {
+  if (status === "succeeded") return "success";
+  if (status === "blocked") return "warning";
+  return "danger";
 }
 
 function compactSystemMeta(
@@ -677,11 +829,17 @@ function humanizeStageLabel(value: string): string {
 
 function summarizeTerminalMessage(event: RuntimeEvent, fallback: string): string {
   return firstNonEmptyString(
-    (event.payload.message as { content?: string } | undefined)?.content,
+    messageText(event),
     event.payload.summary,
     event.payload.error,
     fallback,
   ) ?? fallback;
+}
+
+function messageText(event: RuntimeEvent): string | undefined {
+  const message = event.payload.message;
+  if (typeof message === "string") return message;
+  return (message as { content?: string } | undefined)?.content;
 }
 
 function summarizeTimelineDetail(

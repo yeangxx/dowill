@@ -80,6 +80,34 @@ describe("ipc api", () => {
     });
   });
 
+  it("submits cancel task run actions through the unified IPC command", async () => {
+    invoke.mockResolvedValueOnce({
+      session_id: "session-1",
+      run_id: "run-2",
+    });
+    const { api } = await import("../ipc");
+
+    await api.submitTaskRunAction("session-1", "run-2", {
+      type: "cancel_run",
+      plan_id: "plan-2",
+      revision: 1,
+      reason: "stop",
+    });
+
+    expect(invoke).toHaveBeenCalledWith("submit_task_run_action", {
+      input: {
+        session_id: "session-1",
+        run_id: "run-2",
+        action: {
+          type: "cancel_run",
+          plan_id: "plan-2",
+          revision: 1,
+          reason: "stop",
+        },
+      },
+    });
+  });
+
   it("uses Tauri direct command argument names for plan reads and stop", async () => {
     invoke.mockResolvedValueOnce(undefined).mockResolvedValueOnce(undefined);
     const { api } = await import("../ipc");

@@ -4377,8 +4377,9 @@ mod tests {
     use opend_protocol::{
         EngineCall, EngineCallDeltaPayload, EngineCallFinishedPayload, EngineCallStartedPayload,
         EngineResult, EventPayload, PlanApprovedPayload, PlanStepStatusPayload,
-        ReplanRequestedPayload, RunId, RuntimeEvent, TaskPlanApprovalRecord, TaskPlanPayload,
-        TaskPlanStep, TaskRunTerminalPayload, TextDeltaPayload, ToolCallId,
+        ReplanRequestedPayload, RunActivityKind, RunActivityPayload, RunActivityStatus,
+        RunActivityVisibility, RunDiagnostics, RunId, RuntimeEvent, TaskPlanApprovalRecord,
+        TaskPlanPayload, TaskPlanStep, TaskRunTerminalPayload, TextDeltaPayload, ToolCallId,
     };
     use serde_json::json;
     use tempfile::tempdir;
@@ -4811,6 +4812,123 @@ mod tests {
             .unwrap();
         assert_eq!(imported_history.session.messages.len(), 1);
         assert_eq!(imported_history.events.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn worker_runtime_state_activity_and_artifact_handoff_bundle_round_trip() {
+        let source = tempdir().unwrap();
+        let target = tempdir().unwrap();
+        let store = LocalSessionStore::new(source.path()).unwrap();
+        let session = store
+            .create_session(CreateSession {
+                project_path: "project-a".to_owned(),
+                model_name: "gpt-test".to_owned(),
+            })
+            .await
+            .unwrap();
+        let worker_artifact = store
+            .write_artifact(
+                &session.id,
+                b"worker evidence",
+                "text/plain",
+                Some("worker evidence".to_owned()),
+                Some("worker:context".to_owned()),
+                Some("trusted_local_file".to_owned()),
+            )
+            .unwrap();
+
+        let mut session_doc = store.load(&session.id).unwrap();
+        session_doc.runtime_state = json!({
+            "run_id": "run-parent",
+            "orchestration": {
+                "parent_run_id": "run-parent",
+                "worker_runs": [{
+                    "parent_run_id": "run-parent",
+                    "worker_run_id": "worker-context",
+                    "worker_role": "context_worker",
+                    "allowed_capability_tags": ["project.read", "document.read"],
+                    "artifact_handoff": [worker_artifact],
+                    "status": "completed"
+                }],
+                "graph_step_status": [{
+                    "node_id": "context_node",
+                    "worker_run_id": "worker-context",
+                    "status": "success"
+                }]
+            }
+        });
+        store.save_session(&session_doc).unwrap();
+
+        store
+            .append_event(RuntimeEvent::new(
+                RunId::from("run-parent"),
+                session.id.clone(),
+                1,
+                EventPayload::RunActivity(RunActivityPayload {
+                    activity_id: "worker:context".to_owned(),
+                    kind: RunActivityKind::Thinking,
+                    status: RunActivityStatus::Succeeded,
+                    title: "Context Worker completed".to_owned(),
+                    detail: Some("worker evidence handed off".to_owned()),
+                    target: Some("context_worker".to_owned()),
+                    visibility: RunActivityVisibility::Summary,
+                    evidence_event_ids: Vec::new(),
+                    engine_call_id: None,
+                    permission_request_id: None,
+                    duration_ms: Some(12),
+                    diagnostics: Some(RunDiagnostics {
+                        stage: Some("orchestration".to_owned()),
+                        status: Some("worker_completed".to_owned()),
+                        evidence_count: Some(1),
+                        reasons: vec!["artifact_handoff".to_owned()],
+                        ..RunDiagnostics::default()
+                    }),
+                }),
+            ))
+            .await
+            .unwrap();
+
+        let bundle = store.export_bundle(&session.id).unwrap();
+        assert_eq!(
+            bundle.session.runtime_state["orchestration"]["worker_runs"][0]["worker_role"],
+            "context_worker"
+        );
+        assert_eq!(bundle.artifacts.len(), 1);
+        assert_eq!(bundle.events.len(), 1);
+
+        let imported_store = LocalSessionStore::new(target.path()).unwrap();
+        imported_store
+            .import_bundle(bundle, ImportBundleOptions::default())
+            .unwrap();
+        let imported_history = imported_store
+            .session_history(SessionHistoryQuery {
+                session_id: session.id.clone(),
+                event_tail: None,
+            })
+            .unwrap();
+        assert_eq!(
+            imported_history.session.runtime_state["orchestration"]["worker_runs"][0]
+                ["worker_run_id"],
+            "worker-context"
+        );
+        assert!(matches!(
+            &imported_history.events[0].payload,
+            EventPayload::RunActivity(payload)
+                if payload.activity_id == "worker:context"
+                    && payload.diagnostics.as_ref().and_then(|diagnostics| diagnostics.stage.as_deref())
+                        == Some("orchestration")
+        ));
+        let artifact_uri = imported_history.session.runtime_state["orchestration"]["worker_runs"]
+            [0]["artifact_handoff"][0]["uri"]
+            .as_str()
+            .unwrap();
+        let read = imported_store
+            .read_artifact(&session.id, artifact_uri, 0, 100)
+            .unwrap();
+        assert_eq!(
+            read.bytes_base64,
+            BASE64_STANDARD.encode(b"worker evidence")
+        );
     }
 
     #[tokio::test]

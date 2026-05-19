@@ -26,9 +26,9 @@ pub use engine::{
     BraveSearchProvider, CatalogSearchProvider, DuckDuckGoHtmlProvider, EvidenceLocator,
     EvidenceRecord, ExaSearchProvider, FirecrawlSearchProvider, ProviderCapabilities,
     ProviderSearchRequest, ProviderSearchResult, ResearchLimits, ResearchSourceRecord,
-    SearchOrchestrator, SearchProvider, SearchQuerySpec, SearxngSearchProvider,
-    TavilySearchProvider, WebErrorKind, WebFailure, WebResearchRequest, WebResearchResult,
-    WebSearchEngine, WebSearchTelemetry,
+    SearchOrchestrator, SearchProvider, SearchQuerySpec, SearxngSearchProvider, SourceFetchStatus,
+    SourceTrust, TavilySearchProvider, WebErrorKind, WebFailure, WebResearchRequest,
+    WebResearchResult, WebSearchEngine, WebSearchTelemetry,
 };
 pub use local::LocalDiscoveryProvider;
 pub use parse::{parse_page, truncate, WebLink, WebPage};

@@ -50,24 +50,62 @@ pub struct EngineActionDefinition {
     pub name: String,
     pub description: String,
     pub input_schema: Value,
+    pub output_schema: Value,
     pub permission_level: PermissionLevel,
+    pub visibility: EngineActionVisibility,
+    pub side_effects: Vec<EngineActionSideEffect>,
+    pub capability_tags: Vec<String>,
+    pub engine_id: Option<String>,
 }
 
 impl EngineActionDefinition {
-    pub fn output_schema(&self) -> Value {
-        json!({"type": "object"})
-    }
-
-    pub fn visibility(&self) -> EngineActionVisibility {
-        EngineActionVisibility::User
-    }
-
-    pub fn side_effects(&self) -> Vec<EngineActionSideEffect> {
-        match self.permission_level {
-            PermissionLevel::Read => vec![EngineActionSideEffect::Read],
-            PermissionLevel::Write => vec![EngineActionSideEffect::Write],
-            PermissionLevel::Execute => vec![EngineActionSideEffect::Execute],
+    pub fn new(
+        name: impl Into<String>,
+        description: impl Into<String>,
+        input_schema: Value,
+        permission_level: PermissionLevel,
+    ) -> Self {
+        let side_effects = default_side_effects(&permission_level);
+        Self {
+            name: name.into(),
+            description: description.into(),
+            input_schema,
+            output_schema: default_object_schema(),
+            permission_level,
+            visibility: EngineActionVisibility::User,
+            side_effects,
+            capability_tags: Vec::new(),
+            engine_id: None,
         }
+    }
+
+    pub fn with_output_schema(mut self, output_schema: Value) -> Self {
+        self.output_schema = output_schema;
+        self
+    }
+
+    pub fn with_visibility(mut self, visibility: EngineActionVisibility) -> Self {
+        self.visibility = visibility;
+        self
+    }
+
+    pub fn with_side_effects(mut self, side_effects: Vec<EngineActionSideEffect>) -> Self {
+        self.side_effects = side_effects;
+        self
+    }
+
+    pub fn with_capability_tags<I, S>(mut self, capability_tags: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.capability_tags = capability_tags.into_iter().map(Into::into).collect();
+        self
+    }
+
+    pub fn with_engine_id(mut self, engine_id: impl Into<String>) -> Self {
+        self.engine_id = Some(engine_id.into());
+        self
     }
 }
 
@@ -76,16 +114,21 @@ impl Serialize for EngineActionDefinition {
     where
         S: Serializer,
     {
-        let output_schema = self.output_schema();
-        let side_effects = self.side_effects();
-        let mut state = serializer.serialize_struct("EngineActionDefinition", 7)?;
+        let side_effects = if self.side_effects.is_empty() {
+            default_side_effects(&self.permission_level)
+        } else {
+            self.side_effects.clone()
+        };
+        let mut state = serializer.serialize_struct("EngineActionDefinition", 10)?;
         state.serialize_field("name", &self.name)?;
         state.serialize_field("description", &self.description)?;
         state.serialize_field("input_schema", &self.input_schema)?;
-        state.serialize_field("output_schema", &output_schema)?;
+        state.serialize_field("output_schema", &self.output_schema)?;
         state.serialize_field("permission_level", &self.permission_level)?;
-        state.serialize_field("visibility", &self.visibility())?;
+        state.serialize_field("visibility", &self.visibility)?;
         state.serialize_field("side_effects", &side_effects)?;
+        state.serialize_field("capability_tags", &self.capability_tags)?;
+        state.serialize_field("engine_id", &self.engine_id)?;
         state.end()
     }
 }
@@ -101,21 +144,48 @@ impl<'de> Deserialize<'de> for EngineActionDefinition {
             description: String,
             #[serde(alias = "input_schema", default = "default_object_schema")]
             input_schema: Value,
+            #[serde(default = "default_object_schema")]
+            output_schema: Value,
             permission_level: PermissionLevel,
+            #[serde(default)]
+            visibility: EngineActionVisibility,
+            #[serde(default)]
+            side_effects: Option<Vec<EngineActionSideEffect>>,
+            #[serde(default)]
+            capability_tags: Vec<String>,
+            #[serde(default)]
+            engine_id: Option<String>,
         }
 
         let wire = Wire::deserialize(deserializer)?;
+        let side_effects = wire
+            .side_effects
+            .filter(|side_effects| !side_effects.is_empty())
+            .unwrap_or_else(|| default_side_effects(&wire.permission_level));
         Ok(Self {
             name: wire.name,
             description: wire.description,
             input_schema: wire.input_schema,
+            output_schema: wire.output_schema,
             permission_level: wire.permission_level,
+            visibility: wire.visibility,
+            side_effects,
+            capability_tags: wire.capability_tags,
+            engine_id: wire.engine_id,
         })
     }
 }
 
 fn default_object_schema() -> Value {
     json!({"type": "object"})
+}
+
+fn default_side_effects(permission_level: &PermissionLevel) -> Vec<EngineActionSideEffect> {
+    match permission_level {
+        PermissionLevel::Read => vec![EngineActionSideEffect::Read],
+        PermissionLevel::Write => vec![EngineActionSideEffect::Write],
+        PermissionLevel::Execute => vec![EngineActionSideEffect::Execute],
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -200,6 +270,8 @@ pub enum GeneratedToolStatus {
     Draft,
     Validated,
     Installed,
+    Disabled,
+    Expired,
     Failed,
     Quarantined,
 }

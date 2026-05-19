@@ -182,6 +182,7 @@
 .runtime-engine-title,
 .runtime-tool-main,
 .runtime-tool-meta,
+.runtime-tool-capabilities,
 .runtime-engine-meta,
 .runtime-engine-capabilities {
     display: flex;
@@ -217,6 +218,7 @@
 }
 
 .runtime-tool-meta,
+.runtime-tool-capabilities,
 .runtime-engine-meta,
 .runtime-engine-capabilities {
     flex-wrap: wrap;

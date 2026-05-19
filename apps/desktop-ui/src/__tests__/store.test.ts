@@ -911,6 +911,44 @@ describe("workbench state", () => {
     );
   });
 
+  it("does not restore plan-scoped permission prompts from snapshots", () => {
+    const request: RuntimeEvent = {
+      type: "permission_request",
+      session_id: "session-1",
+      payload: {
+        id: "perm-plan",
+        mode: "plan",
+        action: "write",
+        risk: "write",
+      },
+    };
+
+    const state = workbenchReducer(createInitialState("light"), {
+      type: "bootstrap",
+      app: {
+        app_name: "OpenD",
+        app_version: "0.1.0",
+        app_identifier: "com.opend",
+        project_path: "/tmp/project",
+        permission_mode: "ask",
+        authorization_level: "auto",
+        model: "test",
+        logs_dir: "/tmp/logs",
+        crash_dir: "/tmp/crash",
+      } as any,
+      snapshot: {
+        session_id: "session-1",
+        messages: [],
+        checkpoints: [],
+        events: [request],
+      },
+      sessions: [],
+      files: [],
+    });
+
+    expect(state.sessionWorkspaces["session-1"]?.pendingPermission).toBeUndefined();
+  });
+
   it("does not let app refresh override the user-selected session", () => {
     const app = {
       app_name: "OpenD",

@@ -58,10 +58,18 @@ pub async fn execute_web_search(config: &WebRuntimeConfig, arguments: &Value) ->
             json!({
                 "title": source.title.clone(),
                 "url": source.url.clone(),
+                "source_url": source.url.clone(),
                 "snippet": source.evidence.first().map(|item| item.text.clone()).unwrap_or_default(),
                 "rank": index + 1,
                 "source_id": source.source_id.clone(),
-                "provider_ids": source.provider_ids.clone()
+                "provider": source.provider_ids.first().cloned(),
+                "provider_ids": source.provider_ids.clone(),
+                "trust": source.trust,
+                "fetch_status": source.fetch_status,
+                "fetched_at": source.fetched_at.clone(),
+                "retrieved_at": source.retrieved_at.clone(),
+                "score": source.score,
+                "evidence": source.evidence.clone()
             })
         })
         .collect::<Vec<_>>();

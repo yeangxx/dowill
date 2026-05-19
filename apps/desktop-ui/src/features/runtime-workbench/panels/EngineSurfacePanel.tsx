@@ -129,9 +129,24 @@ function RuntimeToolRow({
           <ShieldCheck size={12} aria-hidden="true" />
           {tool.permission_level}
         </Badge>
+        <Badge tone="neutral">{tool.visibility}</Badge>
         <Badge tone="neutral">{tool.owner_kind}</Badge>
         {active ? <Badge tone="accent">{t("running")}</Badge> : null}
       </div>
+      {tool.capability_tags.length > 0 || tool.side_effects.length > 0 ? (
+        <div className="runtime-tool-capabilities">
+          {tool.capability_tags.map((tag) => (
+            <Badge key={`capability:${tag}`} tone="neutral">
+              {tag}
+            </Badge>
+          ))}
+          {tool.side_effects.map((effect) => (
+            <Badge key={`effect:${effect}`} tone="neutral">
+              {effect}
+            </Badge>
+          ))}
+        </div>
+      ) : null}
       {tool.description ? (
         <p className="runtime-tool-description">{tool.description}</p>
       ) : null}

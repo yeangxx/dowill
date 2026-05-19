@@ -494,6 +494,11 @@ fn provider_tool_replay_probe_request() -> ModelRequest {
             "additionalProperties": false
         }),
         permission_level: PermissionLevel::Read,
+        output_schema: serde_json::json!({"type": "object"}),
+        visibility: opend_protocol::EngineActionVisibility::User,
+        side_effects: Vec::new(),
+        capability_tags: Vec::new(),
+        engine_id: None,
     }];
     request.temperature = Some(0.0);
     request.max_tokens = Some(64);
@@ -4090,6 +4095,11 @@ mod tests {
                 description: "Read a file".to_owned(),
                 input_schema: json!({"type": "object"}),
                 permission_level: PermissionLevel::Read,
+                output_schema: serde_json::json!({"type": "object"}),
+                visibility: opend_protocol::EngineActionVisibility::User,
+                side_effects: Vec::new(),
+                capability_tags: Vec::new(),
+                engine_id: None,
             }],
             temperature: Some(0.0),
             max_tokens: Some(128),
@@ -4477,6 +4487,11 @@ mod tests {
                 description: "Read a file".to_owned(),
                 input_schema: json!({"type": "object"}),
                 permission_level: PermissionLevel::Read,
+                output_schema: serde_json::json!({"type": "object"}),
+                visibility: opend_protocol::EngineActionVisibility::User,
+                side_effects: Vec::new(),
+                capability_tags: Vec::new(),
+                engine_id: None,
             }],
             temperature: Some(0.0),
             max_tokens: Some(128),
@@ -4520,6 +4535,11 @@ mod tests {
                     "required": ["path"]
                 }),
                 permission_level: PermissionLevel::Read,
+                output_schema: serde_json::json!({"type": "object"}),
+                visibility: opend_protocol::EngineActionVisibility::User,
+                side_effects: Vec::new(),
+                capability_tags: Vec::new(),
+                engine_id: None,
             }],
             temperature: Some(0.0),
             max_tokens: Some(128),
@@ -4559,6 +4579,11 @@ mod tests {
                 "required": ["path", "patch"]
             }),
             permission_level: PermissionLevel::Write,
+            output_schema: serde_json::json!({"type": "object"}),
+            visibility: opend_protocol::EngineActionVisibility::User,
+            side_effects: Vec::new(),
+            capability_tags: Vec::new(),
+            engine_id: None,
         };
 
         let value = openai_tool(&tool);
@@ -4593,6 +4618,11 @@ mod tests {
                 "required": ["path"]
             }),
             permission_level: PermissionLevel::Read,
+            output_schema: serde_json::json!({"type": "object"}),
+            visibility: opend_protocol::EngineActionVisibility::User,
+            side_effects: Vec::new(),
+            capability_tags: Vec::new(),
+            engine_id: None,
         };
 
         let value = openai_tool(&tool);
@@ -4618,6 +4648,11 @@ mod tests {
                 "required": ["path", "patch"]
             }),
             permission_level: PermissionLevel::Write,
+            output_schema: serde_json::json!({"type": "object"}),
+            visibility: opend_protocol::EngineActionVisibility::User,
+            side_effects: Vec::new(),
+            capability_tags: Vec::new(),
+            engine_id: None,
         };
 
         let value = openai_tool_with_mode(&tool, ToolSchemaMode::Compatible);
@@ -4719,6 +4754,11 @@ mod tests {
                 "required": ["path"]
             }),
             permission_level: PermissionLevel::Read,
+            output_schema: serde_json::json!({"type": "object"}),
+            visibility: opend_protocol::EngineActionVisibility::User,
+            side_effects: Vec::new(),
+            capability_tags: Vec::new(),
+            engine_id: None,
         }];
 
         let body = provider.build_request_body(&request, true);
@@ -4990,6 +5030,11 @@ mod tests {
                     "required": ["path"]
                 }),
                 permission_level: PermissionLevel::Read,
+                output_schema: serde_json::json!({"type": "object"}),
+                visibility: opend_protocol::EngineActionVisibility::User,
+                side_effects: Vec::new(),
+                capability_tags: Vec::new(),
+                engine_id: None,
             }],
             temperature: None,
             max_tokens: None,
@@ -5241,6 +5286,11 @@ mod tests {
                 description: "Read".to_owned(),
                 input_schema: json!({"type": "object"}),
                 permission_level: PermissionLevel::Read,
+                output_schema: serde_json::json!({"type": "object"}),
+                visibility: opend_protocol::EngineActionVisibility::User,
+                side_effects: Vec::new(),
+                capability_tags: Vec::new(),
+                engine_id: None,
             }],
             temperature: None,
             max_tokens: None,

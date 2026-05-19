@@ -1,0 +1,43 @@
+# U1 Release Checklist
+
+Use this checklist before tagging or handing off a U1 release candidate. Record
+the command output, OS, date, commit, and any known baseline failures.
+
+## Required Baseline
+
+```powershell
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo check -p opend-desktop
+npm run test --prefix apps/desktop-ui
+npm run build --prefix apps/desktop-ui
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\smoke-cli.ps1
+```
+
+On Unix runners, run:
+
+```bash
+bash scripts/smoke-cli.sh
+```
+
+## Evidence To Record
+
+- Protocol compatibility: `cargo test -p opend-protocol`.
+- Runtime control: focused `opend-core` runtime tests plus workspace tests.
+- CLI/Desktop parity: plan action tests, desktop check, and CLI smoke.
+- Desktop event stream: focused desktop runtime/file tests that assert
+  `checkpoint_created`, `engine_call_finished`, and file-change artifact events.
+- Frontend projection: runtime projection tests and desktop UI build.
+- Capability safety: generated tool, plugin, MCP, and capability tests.
+- Error taxonomy: `opend errors explain` smoke output for timeout and cancellation.
+- Eval dataset: `cargo test -p opend-core u1_eval_dataset`.
+
+## Release Gates
+
+- No secret appears in logs, snapshots, artifacts, UI fixtures, or test output.
+- Any failed baseline command is classified as pre-existing or release-blocking.
+- Public protocol or config changes have compatibility tests.
+- File mutation paths remain hash-aware, diff-aware, and checkpoint-aware.
+- Command execution remains permission-aware, cancellable, timeout-bound, and cwd-bound.
+- Dynamic tools, plugins, and MCP tools remain disabled unless explicitly validated and allowed.

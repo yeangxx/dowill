@@ -19,8 +19,8 @@ use opend_file_engine::{
     FileEngineError,
 };
 use opend_protocol::{
-    path_escapes_project_root, CommandOutput, EngineActionDefinition, EngineCall, EngineContext,
-    EngineEffect, EngineResult, McpAdapterConfig, McpServerConfig, MutationApplyRequest,
+    path_escapes_project_root, CommandOutput, EngineActionDefinition, EngineActionSideEffect,
+    EngineCall, EngineContext, EngineEffect, EngineResult, McpServerConfig, MutationApplyRequest,
     PermissionLevel, PluginEntrypoint, PluginManifest,
 };
 use serde_json::{json, Value};
@@ -125,7 +125,53 @@ struct LoadedPluginTool {
 #[derive(Clone, Debug)]
 struct LoadedMcpServer {
     config: McpServerConfig,
+    boundary: McpServerBoundary,
     tools: BTreeMap<String, EngineActionDefinition>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum McpServerTrust {
+    Trusted,
+    #[default]
+    Untrusted,
+}
+
+impl McpServerTrust {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Trusted => "trusted_mcp_server",
+            Self::Untrusted => "untrusted_mcp_server",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+struct McpResourceAccess {
+    pub uri_prefix: String,
+    pub permission_level: PermissionLevel,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct McpServerBoundary {
+    trust: McpServerTrust,
+    resource_access: Vec<McpResourceAccess>,
+}
+
+#[derive(Clone, Debug, serde::Deserialize)]
+struct ProjectMcpAdapterConfig {
+    #[serde(default)]
+    servers: Vec<ProjectMcpServerConfig>,
+}
+
+#[derive(Clone, Debug, serde::Deserialize)]
+struct ProjectMcpServerConfig {
+    #[serde(flatten)]
+    config: McpServerConfig,
+    #[serde(default)]
+    trust: McpServerTrust,
+    #[serde(default)]
+    resource_access: Vec<McpResourceAccess>,
 }
 
 impl ProjectToolRegistry {
@@ -757,14 +803,18 @@ impl WorkEngine for DocumentWorkEngine {
         self.definitions.clone()
     }
 
-    async fn execute(&self, _ctx: EngineContext, call: EngineCall) -> EngineResult {
+    async fn execute(&self, ctx: EngineContext, call: EngineCall) -> EngineResult {
         if call.name != "read_document" {
             return fail_with_kind("tool_not_found", format!("Tool not found: {}", call.name));
         }
         classify_tool_result(
             self.built_in
                 .document_tool
-                .execute(&call.arguments, self.built_in.file_engine.project_root())
+                .execute_for_session(
+                    &call.arguments,
+                    self.built_in.file_engine.project_root(),
+                    &ctx.session_id,
+                )
                 .await,
         )
     }
@@ -912,7 +962,14 @@ impl WorkEngine for PluginMcpWorkEngine {
             let Some(server) = self.mcp_servers.get(server_name) else {
                 return EngineResult::fail(format!("MCP server not loaded: {server_name}"));
             };
-            return call_mcp_tool(&server.config, tool_name, call.arguments, &self.root).await;
+            return call_mcp_tool(
+                &server.config,
+                &server.boundary,
+                tool_name,
+                call.arguments,
+                &self.root,
+            )
+            .await;
         }
         EngineResult::fail(format!("Tool not found: {}", call.name))
     }
@@ -935,6 +992,14 @@ fn engine_descriptor(
         permission_profile,
         side_effects,
         health: EngineHealth::Healthy,
+    }
+}
+
+fn external_tool_side_effects(permission_level: &PermissionLevel) -> Vec<EngineActionSideEffect> {
+    match permission_level {
+        PermissionLevel::Read => vec![EngineActionSideEffect::Read],
+        PermissionLevel::Write => vec![EngineActionSideEffect::Write],
+        PermissionLevel::Execute => vec![EngineActionSideEffect::Execute],
     }
 }
 
@@ -981,7 +1046,11 @@ impl BuiltInToolRegistry {
             .map(|definition| (definition.name.clone(), definition))
             .collect();
 
-        let document_tool = DocumentTool::new(config.document.clone());
+        let mut document_config = config.document.clone();
+        if document_config.session_root.is_none() {
+            document_config.session_root = config.session_root.clone();
+        }
+        let document_tool = DocumentTool::with_artifacts(document_config, config.artifacts.clone());
 
         Ok(Self {
             file_engine,
@@ -1045,7 +1114,11 @@ impl BuiltInToolRegistry {
             "run_command" => self.run_command(&arguments, cancellation).await,
             "read_document" => {
                 self.document_tool
-                    .execute(&arguments, self.file_engine.project_root())
+                    .execute_for_session(
+                        &arguments,
+                        self.file_engine.project_root(),
+                        &opend_protocol::SessionId::from("project-tool-registry"),
+                    )
                     .await
             }
             "web_research" => web::execute_web_research(&self.config.web, &arguments).await,
@@ -1476,20 +1549,24 @@ fn load_plugin_manifests(root: &Path) -> ToolsResult<BTreeMap<String, LoadedPlug
             } else {
                 format!("{}.{}", manifest.id, tool.name)
             };
+            let permission_level = tool.permission_level.clone();
+            let input_schema = if tool.input_schema.is_null() {
+                json!({"type": "object"})
+            } else {
+                tool.input_schema
+            };
             tools.insert(
                 name.clone(),
                 LoadedPluginTool {
                     plugin_id: manifest.id.clone(),
-                    definition: EngineActionDefinition {
+                    definition: EngineActionDefinition::new(
                         name,
-                        description: tool.description,
-                        input_schema: if tool.input_schema.is_null() {
-                            json!({"type": "object"})
-                        } else {
-                            tool.input_schema
-                        },
-                        permission_level: tool.permission_level,
-                    },
+                        tool.description,
+                        input_schema,
+                        permission_level.clone(),
+                    )
+                    .with_side_effects(external_tool_side_effects(&permission_level))
+                    .with_capability_tags(["plugin.call"]),
                 },
             );
         }
@@ -1540,20 +1617,32 @@ async fn load_mcp_servers(root: &Path) -> ToolsResult<BTreeMap<String, LoadedMcp
         return Ok(servers);
     }
     let text = fs::read_to_string(&path)?;
-    let config = serde_json::from_str::<McpAdapterConfig>(&text).map_err(|source| {
+    let config = serde_json::from_str::<ProjectMcpAdapterConfig>(&text).map_err(|source| {
         ToolsError::McpConfig {
             path: path.display().to_string(),
             message: source.to_string(),
         }
     })?;
-    for server in config.servers {
+    for server_config in config.servers {
+        let server = server_config.config;
+        let boundary = McpServerBoundary {
+            trust: server_config.trust,
+            resource_access: server_config.resource_access,
+        };
         if server.name.trim().is_empty() || server.command.trim().is_empty() {
             return Err(ToolsError::McpConfig {
                 path: path.display().to_string(),
                 message: "mcp server name and command are required".to_owned(),
             });
         }
-        match list_mcp_tools(&server, root).await {
+        validate_mcp_boundary(&path, &server, &boundary)?;
+        if servers.contains_key(&server.name) {
+            return Err(ToolsError::McpConfig {
+                path: path.display().to_string(),
+                message: format!("duplicate mcp server name: {}", server.name),
+            });
+        }
+        match list_mcp_tools(&server, &boundary, root).await {
             Ok(tools) => {
                 append_mcp_log(
                     root,
@@ -1564,6 +1653,7 @@ async fn load_mcp_servers(root: &Path) -> ToolsResult<BTreeMap<String, LoadedMcp
                     server.name.clone(),
                     LoadedMcpServer {
                         config: server,
+                        boundary,
                         tools,
                     },
                 );
@@ -1579,6 +1669,7 @@ async fn load_mcp_servers(root: &Path) -> ToolsResult<BTreeMap<String, LoadedMcp
 
 async fn list_mcp_tools(
     server: &McpServerConfig,
+    boundary: &McpServerBoundary,
     root: &Path,
 ) -> ToolsResult<BTreeMap<String, EngineActionDefinition>> {
     let result = run_mcp_request(server, root, "tools/list", json!({})).await?;
@@ -1587,32 +1678,127 @@ async fn list_mcp_tools(
         return Ok(definitions);
     };
     for item in items {
-        let Some(raw_name) = item.get("name").and_then(Value::as_str) else {
+        let Some(definition) = mcp_tool_definition(&server.name, boundary, item) else {
             continue;
         };
-        let name = format!("mcp.{}.{}", server.name, raw_name);
-        definitions.insert(
-            name.clone(),
-            EngineActionDefinition {
-                name,
-                description: item
-                    .get("description")
-                    .and_then(Value::as_str)
-                    .unwrap_or("MCP tool")
-                    .to_owned(),
-                input_schema: item
-                    .get("inputSchema")
-                    .cloned()
-                    .unwrap_or_else(|| json!({"type": "object"})),
-                permission_level: PermissionLevel::Execute,
-            },
-        );
+        definitions.insert(definition.name.clone(), definition);
     }
     Ok(definitions)
 }
 
+fn validate_mcp_boundary(
+    path: &Path,
+    server: &McpServerConfig,
+    boundary: &McpServerBoundary,
+) -> ToolsResult<()> {
+    for access in &boundary.resource_access {
+        if access.uri_prefix.trim().is_empty() || access.uri_prefix.contains('\0') {
+            return Err(ToolsError::McpConfig {
+                path: path.display().to_string(),
+                message: format!(
+                    "mcp server {} has invalid resource_access uri_prefix",
+                    server.name
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn mcp_tool_definition(
+    server_name: &str,
+    boundary: &McpServerBoundary,
+    item: &Value,
+) -> Option<EngineActionDefinition> {
+    let raw_name = item.get("name").and_then(Value::as_str)?;
+    let permission_level = mcp_tool_permission_level(boundary, item);
+    Some(
+        EngineActionDefinition::new(
+            format!("mcp.{server_name}.{raw_name}"),
+            item.get("description")
+                .and_then(Value::as_str)
+                .unwrap_or("MCP tool")
+                .to_owned(),
+            item.get("inputSchema")
+                .cloned()
+                .unwrap_or_else(|| json!({"type": "object"})),
+            permission_level.clone(),
+        )
+        .with_side_effects(mcp_tool_side_effects(boundary, item, &permission_level))
+        .with_capability_tags(["plugin.call"]),
+    )
+}
+
+fn mcp_tool_permission_level(boundary: &McpServerBoundary, item: &Value) -> PermissionLevel {
+    let read_only = mcp_annotation(item, "readOnlyHint");
+    let destructive = mcp_annotation(item, "destructiveHint");
+    let open_world = mcp_annotation(item, "openWorldHint");
+    let mapped_read_access = boundary.resource_access.iter().any(|access| {
+        matches!(
+            access.permission_level,
+            PermissionLevel::Read | PermissionLevel::Write
+        )
+    });
+    if read_only
+        && !destructive
+        && !open_world
+        && (boundary.trust == McpServerTrust::Trusted || mapped_read_access)
+    {
+        PermissionLevel::Read
+    } else if destructive && !open_world {
+        PermissionLevel::Write
+    } else {
+        PermissionLevel::Execute
+    }
+}
+
+fn mcp_tool_side_effects(
+    boundary: &McpServerBoundary,
+    item: &Value,
+    permission_level: &PermissionLevel,
+) -> Vec<EngineActionSideEffect> {
+    let mut side_effects = external_tool_side_effects(permission_level);
+    if mcp_annotation(item, "readOnlyHint") {
+        push_engine_action_side_effect(&mut side_effects, EngineActionSideEffect::Read);
+    }
+    if mcp_annotation(item, "destructiveHint") {
+        push_engine_action_side_effect(&mut side_effects, EngineActionSideEffect::Write);
+    }
+    if mcp_annotation(item, "openWorldHint") {
+        push_engine_action_side_effect(&mut side_effects, EngineActionSideEffect::Network);
+    }
+    for access in &boundary.resource_access {
+        push_engine_action_side_effect(
+            &mut side_effects,
+            match access.permission_level {
+                PermissionLevel::Read => EngineActionSideEffect::Read,
+                PermissionLevel::Write => EngineActionSideEffect::Write,
+                PermissionLevel::Execute => EngineActionSideEffect::Execute,
+            },
+        );
+    }
+    side_effects
+}
+
+fn mcp_annotation(item: &Value, name: &str) -> bool {
+    item.get("annotations")
+        .and_then(|annotations| annotations.get(name))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+fn push_engine_action_side_effect(
+    side_effects: &mut Vec<EngineActionSideEffect>,
+    side_effect: EngineActionSideEffect,
+) {
+    if !side_effects.contains(&side_effect) {
+        side_effects.push(side_effect);
+    }
+}
+
 async fn call_mcp_tool(
     server: &McpServerConfig,
+    boundary: &McpServerBoundary,
     tool_name: &str,
     arguments: Value,
     root: &Path,
@@ -1624,7 +1810,9 @@ async fn call_mcp_tool(
             EngineResult::ok(mcp_result_text(&result)).with_data(json!({
                 "provider": "mcp",
                 "server": server.name,
-                "tool": tool_name
+                "tool": tool_name,
+                "trust": boundary.trust.as_str(),
+                "resource_access": &boundary.resource_access
             }))
         }
         Err(error) => {
@@ -1957,12 +2145,15 @@ fn document_source(metadata: &Value) -> DataSource {
         .and_then(|value| value.get("kind"))
         .and_then(Value::as_str)
         .unwrap_or("path");
+    let trust = source
+        .and_then(|value| value.get("trust"))
+        .and_then(Value::as_str);
     let id = source
         .and_then(|value| value.get("hash"))
         .and_then(Value::as_str)
         .map(|hash| format!("document:{hash}"))
         .unwrap_or_else(|| format!("document:{uri}"));
-    let mut source = if kind == "url" {
+    let mut source = if trust == Some("untrusted_web_source") || kind == "url" {
         DataSource::untrusted(id, uri, "document")
     } else {
         DataSource::trusted(id, uri, "document")
@@ -2446,8 +2637,8 @@ mod tests {
                 entrypoint: "index.js".to_owned(),
                 input_schema: json!({"type": "object"}),
                 output_schema: json!({"type": "object"}),
-                permissions: Vec::new(),
-                runtime: "node".to_owned(),
+                permissions: vec!["read".to_owned()],
+                runtime: "node-json-rpc".to_owned(),
                 created_at: now,
                 updated_at: now,
                 tool_kind: GeneratedToolKind::Persistent,
@@ -2630,10 +2821,11 @@ console.log(JSON.stringify({{ jsonrpc: "2.0", id: request.id, result: {{ output:
     #[tokio::test]
     async fn read_document_metadata_includes_data_packet_without_replacing_output() {
         let project = tempdir().unwrap();
+        let sessions = tempdir().unwrap();
         fs::write(project.path().join("doc.md"), "# Title\n\nBody text\n").unwrap();
-        let registry = ProjectToolRegistry::new(ToolRuntimeConfig::new(project.path()))
-            .await
-            .unwrap();
+        let mut config = ToolRuntimeConfig::new(project.path());
+        config.session_root = Some(sessions.path().to_path_buf());
+        let registry = ProjectToolRegistry::new(config).await.unwrap();
 
         let result = registry
             .execute_named("read_document", json!({"path": "doc.md"}))
@@ -2641,9 +2833,30 @@ console.log(JSON.stringify({{ jsonrpc: "2.0", id: request.id, result: {{ output:
 
         assert!(result.is_success(), "{result:?}");
         assert!(result.output_text().contains("# Title"));
+        assert_eq!(result.data["source"]["trust"], "trusted_local_file");
+        assert_eq!(
+            result.data["content_ref"]["origin"],
+            serde_json::Value::String("document.read".to_owned())
+        );
+        assert_eq!(
+            result.data["content_ref"]["trust"],
+            serde_json::Value::String("trusted_local_file".to_owned())
+        );
+        let content_ref_uri = result.data["content_ref"]["uri"].as_str().unwrap();
+        assert!(result.artifacts.iter().any(|artifact| {
+            matches!(
+                artifact,
+                opend_protocol::EngineArtifact::ArtifactRef { reference }
+                    if reference.uri == content_ref_uri
+            )
+        }));
         assert_eq!(result.data["data_engine"]["applied"], true);
         assert_eq!(result.data["data_engine"]["replace_output"], false);
         assert_eq!(result.data["data_packet"]["input_kind"], "plain_text");
+        assert_eq!(
+            result.data["data_packet"]["source_refs"][0]["trust"],
+            "trusted"
+        );
     }
 
     #[cfg(windows)]
@@ -2771,6 +2984,11 @@ console.log(JSON.stringify({{ jsonrpc: "2.0", id: request.id, result: {{ output:
         let dir = tempdir().unwrap();
 
         append_plugin_log(dir.path(), "api_key=sk-secret123456789");
+        append_mcp_log(
+            dir.path(),
+            "local/files",
+            "stderr: api_key=sk-secret987654321",
+        );
 
         let text = fs::read_to_string(
             dir.path()
@@ -2782,6 +3000,17 @@ console.log(JSON.stringify({{ jsonrpc: "2.0", id: request.id, result: {{ output:
         .unwrap();
         assert!(text.contains("[REDACTED]"));
         assert!(!text.contains("sk-secret123456789"));
+
+        let mcp_text = fs::read_to_string(
+            dir.path()
+                .join(".opend")
+                .join("logs")
+                .join("mcp")
+                .join("local_files.log"),
+        )
+        .unwrap();
+        assert!(mcp_text.contains("[REDACTED]"));
+        assert!(!mcp_text.contains("sk-secret987654321"));
     }
 
     #[tokio::test]
@@ -3327,7 +3556,15 @@ console.log(JSON.stringify({{ jsonrpc: "2.0", id: request.id, result: {{ output:
             .unwrap();
         let tools = registry.list_tools();
 
-        assert!(tools.iter().any(|tool| tool.name == "example.plugin.echo"));
+        let plugin_tool = tools
+            .iter()
+            .find(|tool| tool.name == "example.plugin.echo")
+            .expect("plugin tool is registered");
+        assert_eq!(plugin_tool.permission_level, PermissionLevel::Read);
+        assert_eq!(plugin_tool.side_effects, vec![EngineActionSideEffect::Read]);
+        assert_eq!(plugin_tool.capability_tags, vec!["plugin.call".to_owned()]);
+        assert_eq!(plugin_tool.engine_id.as_deref(), Some("plugin_mcp"));
+
         let result = registry
             .execute_named("example.plugin.echo", json!({"text": "hello"}))
             .await;
@@ -3488,6 +3725,123 @@ console.log(JSON.stringify({{ jsonrpc: "2.0", id: request.id, result: {{ output:
             Some(("filesystem", "read_file"))
         );
         assert_eq!(parse_mcp_tool_name("read_file"), None);
+    }
+
+    #[test]
+    fn mcp_tool_definition_includes_phase3_metadata() {
+        let definition = mcp_tool_definition(
+            "filesystem",
+            &McpServerBoundary::default(),
+            &json!({
+                "name": "read_file",
+                "description": "Read file",
+                "inputSchema": {"type": "object", "properties": {"path": {"type": "string"}}}
+            }),
+        )
+        .expect("mcp tool definition");
+
+        assert_eq!(definition.name, "mcp.filesystem.read_file");
+        assert_eq!(definition.permission_level, PermissionLevel::Execute);
+        assert_eq!(
+            definition.side_effects,
+            vec![EngineActionSideEffect::Execute]
+        );
+        assert_eq!(definition.capability_tags, vec!["plugin.call".to_owned()]);
+        assert!(definition.engine_id.is_none());
+        assert_eq!(definition.input_schema["type"], "object");
+    }
+
+    #[test]
+    fn mcp_tool_definition_keeps_untrusted_read_only_tool_execute() {
+        let definition = mcp_tool_definition(
+            "filesystem",
+            &McpServerBoundary::default(),
+            &json!({
+                "name": "read_file",
+                "description": "Read file",
+                "inputSchema": {"type": "object", "properties": {"path": {"type": "string"}}},
+                "annotations": {"readOnlyHint": true, "openWorldHint": false}
+            }),
+        )
+        .expect("mcp tool definition");
+
+        assert_eq!(definition.permission_level, PermissionLevel::Execute);
+        assert_eq!(
+            definition.side_effects,
+            vec![
+                EngineActionSideEffect::Execute,
+                EngineActionSideEffect::Read
+            ]
+        );
+    }
+
+    #[test]
+    fn mcp_tool_definition_maps_trusted_read_only_annotation_to_read_permission() {
+        let definition = mcp_tool_definition(
+            "filesystem",
+            &McpServerBoundary {
+                trust: McpServerTrust::Trusted,
+                resource_access: Vec::new(),
+            },
+            &json!({
+                "name": "read_file",
+                "description": "Read file",
+                "inputSchema": {"type": "object", "properties": {"path": {"type": "string"}}},
+                "annotations": {"readOnlyHint": true, "openWorldHint": false}
+            }),
+        )
+        .expect("mcp tool definition");
+
+        assert_eq!(definition.permission_level, PermissionLevel::Read);
+        assert_eq!(definition.side_effects, vec![EngineActionSideEffect::Read]);
+        assert_eq!(definition.capability_tags, vec!["plugin.call".to_owned()]);
+    }
+
+    #[test]
+    fn mcp_tool_definition_uses_resource_access_mapping_for_read_permission() {
+        let definition = mcp_tool_definition(
+            "filesystem",
+            &McpServerBoundary {
+                trust: McpServerTrust::Untrusted,
+                resource_access: vec![McpResourceAccess {
+                    uri_prefix: "file://workspace/".to_owned(),
+                    permission_level: PermissionLevel::Read,
+                }],
+            },
+            &json!({
+                "name": "read_file",
+                "description": "Read file",
+                "inputSchema": {"type": "object", "properties": {"path": {"type": "string"}}},
+                "annotations": {"readOnlyHint": true}
+            }),
+        )
+        .expect("mcp tool definition");
+
+        assert_eq!(definition.permission_level, PermissionLevel::Read);
+        assert_eq!(definition.side_effects, vec![EngineActionSideEffect::Read]);
+    }
+
+    #[test]
+    fn mcp_boundary_rejects_empty_resource_prefix() {
+        let dir = tempdir().unwrap();
+        let config_path = dir.path().join(".opend").join("mcp.json");
+        let server = McpServerConfig {
+            name: "filesystem".to_owned(),
+            command: "mcp-server-filesystem".to_owned(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+        };
+        let boundary = McpServerBoundary {
+            trust: McpServerTrust::Trusted,
+            resource_access: vec![McpResourceAccess {
+                uri_prefix: " ".to_owned(),
+                permission_level: PermissionLevel::Read,
+            }],
+        };
+
+        let error = validate_mcp_boundary(&config_path, &server, &boundary).unwrap_err();
+
+        assert!(error.to_string().contains("invalid resource_access"));
     }
 
     #[tokio::test]

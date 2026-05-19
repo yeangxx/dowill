@@ -393,6 +393,7 @@ export interface CapabilitySummary {
   id: string;
   name: string;
   capability_type: string;
+  source?: string;
   status: CapabilityStatus;
   trust_level: string;
   risk_level: string;
@@ -400,6 +401,8 @@ export interface CapabilitySummary {
   description?: string;
   tags: string[];
   tools: string[];
+  permissions?: string[];
+  side_effects?: string[];
   active_candidate: boolean;
   diagnostics: CapabilityDiagnostic[];
 }
@@ -478,7 +481,11 @@ export interface RuntimeEngine {
 export interface RuntimeTool {
   name: string;
   description: string;
+  output_schema: unknown;
   permission_level: ToolPermissionLevel;
+  visibility: "user" | "summary" | "debug";
+  side_effects: string[];
+  capability_tags: string[];
   owner: string;
   owner_kind: string;
   owner_display_name: string;
@@ -767,6 +774,8 @@ export interface TaskPlanStep {
   target_refs?: string[];
   allowed_tool_groups?: string[];
   forbidden_tool_groups?: string[];
+  allowed_capability_tags?: string[];
+  forbidden_capability_tags?: string[];
   expected_effects?: string[];
   checkpoint_policy?: "inherit" | "required_before" | "optional" | "not_needed";
   done_when?: string[];

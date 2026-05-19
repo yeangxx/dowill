@@ -2,7 +2,8 @@
 
 use async_trait::async_trait;
 use opend_protocol::{
-    EngineActionDefinition, EngineCall, EngineContext, EngineResult, PermissionLevel,
+    EngineActionDefinition, EngineActionSideEffect, EngineCall, EngineContext, EngineResult,
+    PermissionLevel,
 };
 use serde_json::Value;
 use std::{collections::BTreeMap, fmt, sync::Arc};
@@ -118,9 +119,9 @@ impl EngineRegistry {
         internal_actions: Vec<String>,
     ) -> Vec<ToolConflict> {
         let owner = descriptor.id.clone();
-        self.engines.insert(owner.clone(), descriptor);
+        self.engines.insert(owner.clone(), descriptor.clone());
         let mut conflicts = Vec::new();
-        for definition in tools {
+        for mut definition in tools {
             if let Some(existing) = self.tools.get(&definition.name) {
                 let conflict = ToolConflict {
                     tool_name: definition.name,
@@ -130,6 +131,16 @@ impl EngineRegistry {
                 conflicts.push(conflict.clone());
                 self.conflicts.push(conflict);
                 continue;
+            }
+            if definition.engine_id.is_none() {
+                definition.engine_id = Some(owner.as_str().to_owned());
+            }
+            if definition.side_effects.is_empty() {
+                definition.side_effects = default_side_effects(&definition.permission_level);
+            }
+            if definition.capability_tags.is_empty() {
+                definition.capability_tags =
+                    default_capability_tags(&definition.permission_level, descriptor.kind);
             }
             self.tools.insert(
                 definition.name.clone(),
@@ -185,6 +196,34 @@ impl EngineRegistry {
     pub fn descriptors(&self) -> Vec<EngineDescriptor> {
         self.engines.values().cloned().collect()
     }
+}
+
+fn default_side_effects(permission_level: &PermissionLevel) -> Vec<EngineActionSideEffect> {
+    match permission_level {
+        PermissionLevel::Read => vec![EngineActionSideEffect::Read],
+        PermissionLevel::Write => vec![EngineActionSideEffect::Write],
+        PermissionLevel::Execute => vec![EngineActionSideEffect::Execute],
+    }
+}
+
+fn default_capability_tags(
+    permission_level: &PermissionLevel,
+    engine_kind: EngineKind,
+) -> Vec<String> {
+    let tag = match (engine_kind, permission_level) {
+        (EngineKind::File | EngineKind::Code, PermissionLevel::Read) => "project.read",
+        (EngineKind::File | EngineKind::Code, PermissionLevel::Write) => "project.write",
+        (EngineKind::Command, PermissionLevel::Execute) => "command.execute",
+        (EngineKind::Search, PermissionLevel::Read) => "web.search",
+        (EngineKind::Data, PermissionLevel::Read) => "data.refine",
+        (EngineKind::Document, PermissionLevel::Read) => "document.read",
+        (EngineKind::Document, PermissionLevel::Write) => "document.generate",
+        (EngineKind::PluginMcp | EngineKind::Tool, _) => "plugin.call",
+        (_, PermissionLevel::Read) => "project.read",
+        (_, PermissionLevel::Write) => "project.write",
+        (_, PermissionLevel::Execute) => "command.execute",
+    };
+    vec![tag.to_owned()]
 }
 
 #[async_trait]
@@ -435,12 +474,12 @@ mod tests {
         }
 
         fn tool_definitions(&self) -> Vec<EngineActionDefinition> {
-            vec![EngineActionDefinition {
-                name: self.tool_name.clone(),
-                description: "test tool".to_owned(),
-                input_schema: json!({"type": "object"}),
-                permission_level: PermissionLevel::Read,
-            }]
+            vec![EngineActionDefinition::new(
+                self.tool_name.clone(),
+                "test tool",
+                json!({"type": "object"}),
+                PermissionLevel::Read,
+            )]
         }
 
         async fn execute(&self, _ctx: EngineContext, _call: EngineCall) -> EngineResult {
@@ -512,6 +551,18 @@ mod tests {
         assert_eq!(descriptors[0].id, EngineId::from("one"));
         assert_eq!(registered_tools.len(), 1);
         assert_eq!(registered_tools[0].definition.name, "echo");
+        assert_eq!(
+            registered_tools[0].definition.engine_id.as_deref(),
+            Some("one")
+        );
+        assert_eq!(
+            registered_tools[0].definition.capability_tags,
+            vec!["plugin.call".to_owned()]
+        );
+        assert_eq!(
+            registered_tools[0].definition.side_effects,
+            vec![opend_protocol::EngineActionSideEffect::Read]
+        );
         assert_eq!(registered_tools[0].owner, EngineId::from("one"));
     }
 

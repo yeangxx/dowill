@@ -48,6 +48,11 @@ action:
 - `visibility`: `user`, `summary`, or `debug`.
 - `side_effects`: declared effects such as `read`, `write`, `execute`, and
   `network`.
+- `capability_tags`: typed capability labels such as `project.read`,
+  `project.write`, `command.execute`, `web.search`, `document.read`,
+  `data.refine`, and `plugin.call`.
+- `engine_id`: optional owner metadata populated by the registry when the
+  action is registered.
 
 The registry owns name conflict detection, owner routing, and internal action
 routing. Engines should keep Rust-internal logic typed; JSON is the boundary
@@ -134,6 +139,13 @@ only through the session-scoped `read_artifact` IPC command with `offset` and
 `limit`; it must not bypass engine/session authority to read workspace files
 directly.
 
+Document ingestion and generation use separate contracts. `document.read`
+returns extracted text/markdown as bounded tool output and, when a session
+artifact store is configured, a `content_ref` artifact for the full extracted
+markdown. Any generated-tool action that advertises `document.generate` must
+return a structured object with required `format` and `artifact_ref`; the
+`artifact_ref` must include `uri`, `mime_type`, `size_bytes`, and `sha256`.
+
 ## Runtime Events
 
 Runtime/session logs use only v2 engine events:
@@ -165,6 +177,12 @@ action may run. Changing run mode must not bypass permission checks.
 `status`, `summary`, step states, and approval metadata so Desktop, CLI, and
 future background modes can resume the same workflow without inferring approval
 from natural-language text alone.
+
+Plan steps may include legacy `allowed_tool_groups` / `forbidden_tool_groups`
+for compatibility and typed `allowed_capability_tags` /
+`forbidden_capability_tags` for durable capability routing. Runtime filtering
+prefers action metadata tags when present and falls back to the legacy group
+classification only for older plans or tools without tags.
 
 ## Engine Responsibilities
 

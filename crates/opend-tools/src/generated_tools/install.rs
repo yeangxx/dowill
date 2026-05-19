@@ -147,7 +147,7 @@ impl<'a> ToolFactory<'a> {
             &manifest.version,
             manifest.session_id.as_deref(),
         )?;
-        let metadata = GeneratedToolMetadata {
+        let mut metadata = GeneratedToolMetadata {
             created_by: "opend-agent".to_owned(),
             created_from_task: request.task_description.clone(),
             generated_at: now,
@@ -164,6 +164,16 @@ impl<'a> ToolFactory<'a> {
         write_entrypoint(&tool_dir, &manifest.entrypoint, &request.source_code)?;
         let validation = self.registry.register(&tool_dir)?;
         let registered = validation.passed && self.registry.get(&manifest.name).is_some();
+        if registered {
+            metadata.status = GeneratedToolStatus::Installed;
+            metadata.validation_status = GeneratedToolValidationStatus::Passed;
+            metadata.install_status = GeneratedToolInstallStatus::Registered;
+        } else {
+            metadata.status = GeneratedToolStatus::Failed;
+            metadata.validation_status = GeneratedToolValidationStatus::Failed;
+            metadata.install_status = GeneratedToolInstallStatus::Failed;
+        }
+        write_metadata(&tool_dir, &metadata)?;
         let manifest = read_manifest(&tool_dir).ok();
         Ok(ToolFactoryInstallResult {
             reuse,

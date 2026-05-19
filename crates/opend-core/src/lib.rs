@@ -9,7 +9,7 @@ mod intent_compiler;
 mod internal;
 mod orchestrator;
 mod planning_control;
-mod run_control;
+mod runtime;
 mod synthesizer;
 
 pub use capability_audit::*;

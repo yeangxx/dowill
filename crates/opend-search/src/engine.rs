@@ -198,6 +198,24 @@ pub struct ResearchLimits {
     pub include_raw_content: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceTrust {
+    TrustedLocalFile,
+    #[default]
+    UntrustedWebSource,
+    UserAttachment,
+    GeneratedArtifact,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceFetchStatus {
+    #[default]
+    CandidateOnly,
+    Fetched,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ResearchSourceRecord {
     pub source_id: String,
@@ -206,7 +224,13 @@ pub struct ResearchSourceRecord {
     pub title: Option<String>,
     pub provider_ids: Vec<String>,
     pub source_type: String,
+    #[serde(default)]
+    pub trust: SourceTrust,
+    #[serde(default)]
+    pub fetch_status: SourceFetchStatus,
     pub fetched_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retrieved_at: Option<String>,
     pub published_at: Option<String>,
     pub score: f64,
     pub signals: Vec<String>,
@@ -527,7 +551,10 @@ impl WebSearchEngine {
                             .or_else(|| non_empty(candidate.title.clone())),
                         provider_ids: vec![candidate.provider_id],
                         source_type: source_type(&page),
+                        trust: SourceTrust::UntrustedWebSource,
+                        fetch_status: SourceFetchStatus::Fetched,
                         fetched_at: Some(page.fetched_at.clone()),
+                        retrieved_at: Some(page.fetched_at.clone()),
                         published_at: None,
                         score,
                         signals: source_signals(&page),
@@ -2267,7 +2294,10 @@ fn candidate_fallback_sources(
                 title,
                 provider_ids: vec![candidate.provider_id.clone()],
                 source_type: "search_candidate".to_owned(),
+                trust: SourceTrust::UntrustedWebSource,
+                fetch_status: SourceFetchStatus::CandidateOnly,
                 fetched_at: None,
+                retrieved_at: None,
                 published_at: None,
                 score: candidate_score(candidate, &task_keywords(&request.task)),
                 signals,

@@ -62,12 +62,8 @@ pub fn exposed_tools_for_task(input: ToolExposureInput<'_>) -> ToolExposure {
         }
 
         if expose_all_registered
-            || (expose_read_only && tool.permission_level == PermissionLevel::Read)
-            || (expose_read_or_execute
-                && matches!(
-                    tool.permission_level,
-                    PermissionLevel::Read | PermissionLevel::Execute
-                ))
+            || (expose_read_only && exposes_read_capability(tool))
+            || (expose_read_or_execute && exposes_read_or_execute_capability(tool))
         {
             exposed.push(tool.clone());
         }
@@ -104,6 +100,64 @@ fn can_expose_dynamic_tool(
     is_dynamic_factory_tool_name(name)
 }
 
+fn exposes_read_capability(tool: &EngineActionDefinition) -> bool {
+    if tool.capability_tags.is_empty() {
+        return tool.permission_level == PermissionLevel::Read;
+    }
+    has_read_capability_tag(tool) && !has_mutating_capability_tag(tool)
+}
+
+fn exposes_read_or_execute_capability(tool: &EngineActionDefinition) -> bool {
+    if tool.capability_tags.is_empty() {
+        return matches!(
+            tool.permission_level,
+            PermissionLevel::Read | PermissionLevel::Execute
+        );
+    }
+    (has_read_capability_tag(tool) || has_execute_capability_tag(tool))
+        && !has_write_capability_tag(tool)
+}
+
+fn has_read_capability_tag(tool: &EngineActionDefinition) -> bool {
+    tool.capability_tags.iter().any(|tag| {
+        matches!(
+            tag.as_str(),
+            "project.read"
+                | "project.write.preview"
+                | "web.search"
+                | "web.fetch"
+                | "data.refine"
+                | "document.read"
+                | "session.memory"
+        )
+    })
+}
+
+fn has_execute_capability_tag(tool: &EngineActionDefinition) -> bool {
+    tool.capability_tags
+        .iter()
+        .any(|tag| tag == "command.execute")
+}
+
+fn has_write_capability_tag(tool: &EngineActionDefinition) -> bool {
+    tool.capability_tags.iter().any(|tag| {
+        matches!(
+            tag.as_str(),
+            "project.write" | "document.generate" | "image.generate"
+        )
+    })
+}
+
+fn has_mutating_capability_tag(tool: &EngineActionDefinition) -> bool {
+    has_write_capability_tag(tool)
+        || has_execute_capability_tag(tool)
+        || has_plugin_capability_tag(tool)
+}
+
+fn has_plugin_capability_tag(tool: &EngineActionDefinition) -> bool {
+    tool.capability_tags.iter().any(|tag| tag == "plugin.call")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -119,7 +173,20 @@ mod tests {
             description: String::new(),
             input_schema: json!({"type": "object"}),
             permission_level,
+            output_schema: serde_json::json!({"type": "object"}),
+            visibility: opend_protocol::EngineActionVisibility::User,
+            side_effects: Vec::new(),
+            capability_tags: Vec::new(),
+            engine_id: None,
         }
+    }
+
+    fn tagged_tool(
+        name: &str,
+        permission_level: PermissionLevel,
+        tags: &[&str],
+    ) -> EngineActionDefinition {
+        tool(name, permission_level).with_capability_tags(tags.iter().copied())
     }
 
     #[test]
@@ -215,6 +282,43 @@ mod tests {
                 .map(|tool| tool.name.as_str())
                 .collect::<Vec<_>>(),
             vec!["read_file", "run_command"]
+        );
+    }
+
+    #[test]
+    fn tool_exposure_prefers_capability_tags_over_permission_fallback() {
+        let tools = vec![
+            tagged_tool("network_reader", PermissionLevel::Execute, &["web.fetch"]),
+            tagged_tool(
+                "misclassified_writer",
+                PermissionLevel::Read,
+                &["project.write"],
+            ),
+            tagged_tool("plugin_reader", PermissionLevel::Read, &["plugin.call"]),
+            tool("legacy_reader", PermissionLevel::Read),
+        ];
+        let task = compile_task("inspect the project context");
+        let policy = DynamicToolPolicyInput::default();
+        let capability_map = build_capability_map(CapabilityMapInput {
+            tools: &tools,
+            dynamic_policy: &policy,
+            project_root: None,
+            task: &task,
+        });
+
+        let exposure = exposed_tools_for_task(ToolExposureInput {
+            tools: &tools,
+            task: &task,
+            capability_map: &capability_map,
+        });
+
+        assert_eq!(
+            exposure
+                .tools
+                .iter()
+                .map(|tool| tool.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["network_reader", "legacy_reader"]
         );
     }
 

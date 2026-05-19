@@ -15,7 +15,12 @@ pub enum CapabilityGroup {
     CodeModify,
     CommandExecution,
     WebRead,
+    DataRefine,
     DocumentRead,
+    DocumentGenerate,
+    ImageGenerate,
+    PluginCall,
+    SessionMemory,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -23,6 +28,7 @@ pub struct ToolCapability {
     pub name: String,
     pub permission_level: PermissionLevel,
     pub groups: Vec<CapabilityGroup>,
+    pub capability_tags: Vec<String>,
     pub engine_id: Option<String>,
     pub engine_kind: Option<String>,
 }
@@ -133,7 +139,11 @@ fn build_capability_map_internal(
             name: definition.name.clone(),
             permission_level: definition.permission_level.clone(),
             groups,
-            engine_id: engine.as_ref().map(|engine| engine.id.clone()),
+            capability_tags: definition.capability_tags.clone(),
+            engine_id: definition
+                .engine_id
+                .clone()
+                .or_else(|| engine.as_ref().map(|engine| engine.id.clone())),
             engine_kind: engine
                 .as_ref()
                 .map(|engine| engine_kind_name(engine.kind).to_owned()),
@@ -197,6 +207,11 @@ fn classify_tool_with_engine(
     definition: &EngineActionDefinition,
     engine_kind: Option<EngineKind>,
 ) -> Vec<CapabilityGroup> {
+    let tag_groups = classify_capability_tags(&definition.capability_tags);
+    if !tag_groups.is_empty() {
+        return tag_groups;
+    }
+
     if let Some(engine_kind) = engine_kind {
         let mut groups = BTreeSet::new();
         match engine_kind {
@@ -233,6 +248,46 @@ fn classify_tool_with_engine(
     }
 
     classify_tool(definition)
+}
+
+fn classify_capability_tags(tags: &[String]) -> Vec<CapabilityGroup> {
+    let mut groups = BTreeSet::new();
+    for tag in tags {
+        match tag.as_str() {
+            "project.read" | "project.write.preview" => {
+                groups.insert(CapabilityGroup::CodeUnderstand);
+            }
+            "project.write" => {
+                groups.insert(CapabilityGroup::CodeModify);
+            }
+            "command.execute" => {
+                groups.insert(CapabilityGroup::CommandExecution);
+            }
+            "web.search" | "web.fetch" => {
+                groups.insert(CapabilityGroup::WebRead);
+            }
+            "data.refine" => {
+                groups.insert(CapabilityGroup::DataRefine);
+            }
+            "document.read" => {
+                groups.insert(CapabilityGroup::DocumentRead);
+            }
+            "document.generate" => {
+                groups.insert(CapabilityGroup::DocumentGenerate);
+            }
+            "image.generate" => {
+                groups.insert(CapabilityGroup::ImageGenerate);
+            }
+            "plugin.call" => {
+                groups.insert(CapabilityGroup::PluginCall);
+            }
+            "session.memory" => {
+                groups.insert(CapabilityGroup::SessionMemory);
+            }
+            _ => {}
+        }
+    }
+    groups.into_iter().collect()
 }
 
 fn engine_kind_name(kind: EngineKind) -> &'static str {
@@ -364,6 +419,11 @@ mod tests {
             description: String::new(),
             input_schema: json!({"type": "object"}),
             permission_level,
+            output_schema: serde_json::json!({"type": "object"}),
+            visibility: opend_protocol::EngineActionVisibility::User,
+            side_effects: Vec::new(),
+            capability_tags: Vec::new(),
+            engine_id: None,
         }
     }
 
@@ -454,6 +514,39 @@ mod tests {
         assert!(map.unknowns.is_empty(), "{map:#?}");
         assert_eq!(map.tools[0].engine_id.as_deref(), Some("search"));
         assert_eq!(map.tools[0].engine_kind.as_deref(), Some("search"));
+    }
+
+    #[test]
+    fn capability_map_prefers_action_capability_tags() {
+        let tools = vec![tool("custom_lookup", PermissionLevel::Read)
+            .with_capability_tags(["web.fetch"])
+            .with_engine_id("custom-search")];
+        let map = map_for_tools(&tools);
+
+        assert_has_group(&map, CapabilityGroup::WebRead);
+        assert!(map.unknowns.is_empty(), "{map:#?}");
+        assert_eq!(map.tools[0].engine_id.as_deref(), Some("custom-search"));
+        assert_eq!(map.tools[0].capability_tags, vec!["web.fetch".to_owned()]);
+    }
+
+    #[test]
+    fn capability_map_classifies_phase3_capability_tags() {
+        let tools = vec![
+            tool("refine_data", PermissionLevel::Read).with_capability_tags(["data.refine"]),
+            tool("generate_doc", PermissionLevel::Write)
+                .with_capability_tags(["document.generate"]),
+            tool("generate_image", PermissionLevel::Write).with_capability_tags(["image.generate"]),
+            tool("plugin_call", PermissionLevel::Execute).with_capability_tags(["plugin.call"]),
+            tool("session_summary", PermissionLevel::Read).with_capability_tags(["session.memory"]),
+        ];
+        let map = map_for_tools(&tools);
+
+        assert_has_group(&map, CapabilityGroup::DataRefine);
+        assert_has_group(&map, CapabilityGroup::DocumentGenerate);
+        assert_has_group(&map, CapabilityGroup::ImageGenerate);
+        assert_has_group(&map, CapabilityGroup::PluginCall);
+        assert_has_group(&map, CapabilityGroup::SessionMemory);
+        assert!(map.unknowns.is_empty(), "{map:#?}");
     }
 
     #[test]

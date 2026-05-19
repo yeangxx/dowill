@@ -3,8 +3,11 @@ import type {
   AuthorizationLevel,
   RuntimeEvent,
   RunActivityPayload,
+  SessionMessage,
 } from "../../../types";
-import { isTerminalRuntimeEvent } from "../domain/runtime-event";
+import {
+  isTerminalRuntimeEvent,
+} from "../domain/runtime-event";
 import type { RuntimeProjectionState } from "../domain/run-state";
 import type {
   RunTraceAction,
@@ -14,6 +17,7 @@ import type {
   RunTraceSummary,
   RunTraceView,
 } from "../domain/run-trace";
+import { latestRunTerminalEvent } from "./run-event-selectors";
 import {
   runTraceKindFromActivity,
   runTraceStatusFromActivity,
@@ -34,6 +38,23 @@ export interface RunTraceViewEntry {
   terminalAt?: string;
   finalText: string;
   trace: RunTraceView;
+}
+
+export interface RunTraceMessageViewStateInput {
+  messages: SessionMessage[];
+  runTraceView: RunTraceView;
+  runTraceViews: RunTraceViewEntry[];
+  runInProgress: boolean;
+  hasAnswerStreamingText?: boolean;
+}
+
+export interface RunTraceMessageViewState {
+  traceBindings: Map<number, RunTraceViewEntry>;
+  currentRunTraceBound: boolean;
+  currentRunTraceEntry?: RunTraceViewEntry;
+  showLiveRunCard: boolean;
+  showStandaloneRunningProgress: boolean;
+  showSeparateStreamingAnswer: boolean;
 }
 
 export function selectRunTraceView(
@@ -77,6 +98,62 @@ export function selectRunTraceViews(
       };
     })
     .filter(({ trace }) => trace.retained || trace.active);
+}
+
+export function selectRunTraceMessageViewState({
+  messages,
+  runTraceView,
+  runTraceViews,
+  runInProgress,
+  hasAnswerStreamingText = false,
+}: RunTraceMessageViewStateInput): RunTraceMessageViewState {
+  const liveRunHasReviewableProgress =
+    runTraceView.steps.length > 0 ||
+    runTraceView.permissions.length > 0 ||
+    Boolean(runTraceView.finalStep) ||
+    runTraceView.summary.status === "failed" ||
+    runTraceView.summary.status === "cancelled" ||
+    runTraceView.summary.status === "blocked";
+  const shouldRetainLiveRunCard =
+    runTraceView.retained && liveRunHasReviewableProgress;
+  const showLiveRunCard =
+    (runTraceView.active ||
+      shouldRetainLiveRunCard ||
+      runTraceView.summary.status === "failed" ||
+      runTraceView.summary.status === "cancelled" ||
+      runInProgress) &&
+    (
+      runTraceView.retained ||
+      runTraceView.steps.length > 0 ||
+      runTraceView.permissions.length > 0 ||
+      runInProgress
+    );
+  const traceBindings = bindRunTracesToAssistantMessages(messages, runTraceViews);
+  const currentRunTraceBound = traceBindingsContainsRun(
+    traceBindings,
+    runTraceView.runId,
+  );
+  const currentRunTraceEntry = runTraceViews.find(
+    (trace) => trace.runId === runTraceView.runId,
+  );
+  const showStandaloneRunningProgress =
+    showLiveRunCard &&
+    !currentRunTraceBound &&
+    canRenderRunTraceAsStandalone(
+      messages,
+      currentRunTraceEntry,
+      runTraceView,
+      runInProgress,
+    );
+  return {
+    traceBindings,
+    currentRunTraceBound,
+    currentRunTraceEntry,
+    showLiveRunCard,
+    showStandaloneRunningProgress,
+    showSeparateStreamingAnswer:
+      Boolean(hasAnswerStreamingText) && !showLiveRunCard,
+  };
 }
 
 function buildRunTraceView(
@@ -927,6 +1004,246 @@ function latestRunEvents(events: RuntimeEvent[], activeRunId?: string): RuntimeE
   return events.slice(start);
 }
 
+function bindRunTracesToAssistantMessages(
+  messages: SessionMessage[],
+  traces: RunTraceViewEntry[],
+): Map<number, RunTraceViewEntry> {
+  const bindings = new Map<number, RunTraceViewEntry>();
+  const usedAssistantIndexes = new Set<number>();
+  const orderedTraces = [...traces].sort(compareRunTraceEntries);
+
+  for (const trace of orderedTraces) {
+    const directIndex = findAssistantMessageIndexForTrace(
+      messages,
+      trace,
+      usedAssistantIndexes,
+    );
+    if (directIndex >= 0) {
+      bindings.set(directIndex, trace);
+      usedAssistantIndexes.add(directIndex);
+      continue;
+    }
+
+    const assistantIndex = findAssistantMessageIndexAfterUser(
+      messages,
+      trace,
+      usedAssistantIndexes,
+    );
+    if (assistantIndex >= 0) {
+      bindings.set(assistantIndex, trace);
+      usedAssistantIndexes.add(assistantIndex);
+    }
+  }
+
+  return bindings;
+}
+
+function traceBindingsContainsRun(
+  bindings: Map<number, RunTraceViewEntry>,
+  runId: string,
+): boolean {
+  for (const trace of bindings.values()) {
+    if (trace.runId === runId) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function canRenderRunTraceAsStandalone(
+  messages: SessionMessage[],
+  traceEntry: RunTraceViewEntry | undefined,
+  trace: RunTraceView,
+  runInProgress: boolean,
+): boolean {
+  if (trace.active || runInProgress) {
+    return true;
+  }
+  if (messages.length === 0) {
+    return trace.retained;
+  }
+
+  const latestUserIndex = findLatestUserMessageIndex(messages);
+  if (latestUserIndex < 0 || hasAssistantMessageAfter(messages, latestUserIndex)) {
+    return false;
+  }
+  if (!traceEntry) {
+    return false;
+  }
+  return traceEntryMatchesUserTurn(traceEntry, messages[latestUserIndex]);
+}
+
+function traceEntryMatchesUserTurn(
+  trace: RunTraceViewEntry,
+  userMessage: SessionMessage,
+): boolean {
+  const normalizedInput = normalizeTraceInput(trace.input);
+  if (normalizedInput) {
+    return normalizeTraceInput(userMessage.content) === normalizedInput;
+  }
+
+  const userTime = parseTime(userMessage.timestamp);
+  const traceStart = parseTime(trace.startedAt ?? trace.lastEventAt);
+  if (userTime === undefined || traceStart === undefined) {
+    return false;
+  }
+  return traceStart >= userTime - 30_000;
+}
+
+function findLatestUserMessageIndex(messages: SessionMessage[]): number {
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    if (messages[index].role === "user") {
+      return index;
+    }
+  }
+  return -1;
+}
+
+function hasAssistantMessageAfter(
+  messages: SessionMessage[],
+  userIndex: number,
+): boolean {
+  for (let index = userIndex + 1; index < messages.length; index += 1) {
+    if (messages[index].role === "assistant") {
+      return true;
+    }
+  }
+  return false;
+}
+
+function findAssistantMessageIndexAfterUser(
+  messages: SessionMessage[],
+  trace: RunTraceViewEntry,
+  usedAssistantIndexes: Set<number>,
+): number {
+  const normalizedInput = normalizeTraceInput(trace.input);
+  let fallbackAssistantIndex = -1;
+  for (let index = 0; index < messages.length; index += 1) {
+    const message = messages[index];
+    if (message.role !== "user") {
+      continue;
+    }
+    const inputMatches =
+      normalizedInput &&
+      normalizeTraceInput(message.content) === normalizedInput;
+    const nextUserIndex = findNextUserMessageIndex(messages, index + 1);
+    const assistantIndex = findAssistantMessageIndex(
+      messages,
+      index + 1,
+      nextUserIndex,
+      usedAssistantIndexes,
+    );
+    if (assistantIndex < 0) {
+      continue;
+    }
+    if (!assistantMessageCanOwnTrace(messages[assistantIndex], trace)) {
+      continue;
+    }
+    if (inputMatches) {
+      return assistantIndex;
+    }
+    if (fallbackAssistantIndex < 0) {
+      fallbackAssistantIndex = assistantIndex;
+    }
+  }
+  return normalizedInput ? -1 : fallbackAssistantIndex;
+}
+
+function findNextUserMessageIndex(
+  messages: SessionMessage[],
+  start: number,
+): number {
+  for (let index = start; index < messages.length; index += 1) {
+    if (messages[index].role === "user") {
+      return index;
+    }
+  }
+  return messages.length;
+}
+
+function findAssistantMessageIndex(
+  messages: SessionMessage[],
+  start: number,
+  end: number,
+  usedAssistantIndexes: Set<number>,
+): number {
+  for (let index = end - 1; index >= start; index -= 1) {
+    if (messages[index].role === "assistant" && !usedAssistantIndexes.has(index)) {
+      return index;
+    }
+  }
+  return -1;
+}
+
+function findAssistantMessageIndexForTrace(
+  messages: SessionMessage[],
+  trace: RunTraceViewEntry,
+  usedAssistantIndexes: Set<number>,
+): number {
+  const finalText = normalizeTraceInput(trace.finalText);
+  if (finalText) {
+    for (let index = 0; index < messages.length; index += 1) {
+      const message = messages[index];
+      if (
+        message.role === "assistant" &&
+        !usedAssistantIndexes.has(index) &&
+        normalizeTraceInput(message.content) === finalText
+      ) {
+        return index;
+      }
+    }
+  }
+
+  const terminalTime = parseTime(trace.terminalAt ?? trace.lastEventAt);
+  if (terminalTime === undefined) {
+    return -1;
+  }
+  let bestIndex = -1;
+  let bestDistance = Number.POSITIVE_INFINITY;
+  for (let index = 0; index < messages.length; index += 1) {
+    const message = messages[index];
+    if (message.role !== "assistant" || usedAssistantIndexes.has(index)) {
+      continue;
+    }
+    const messageTime = parseTime(message.timestamp);
+    if (messageTime === undefined) {
+      continue;
+    }
+    const distance = Math.abs(messageTime - terminalTime);
+    if (distance < bestDistance) {
+      bestDistance = distance;
+      bestIndex = index;
+    }
+  }
+  return bestDistance <= 30_000 ? bestIndex : -1;
+}
+
+function assistantMessageCanOwnTrace(
+  assistantMessage: SessionMessage,
+  trace: RunTraceViewEntry,
+): boolean {
+  const traceStart = parseTime(trace.startedAt);
+  const assistantTime = parseTime(assistantMessage.timestamp);
+  if (traceStart === undefined || assistantTime === undefined) {
+    return true;
+  }
+  return traceStart <= assistantTime + 30_000;
+}
+
+function compareRunTraceEntries(
+  left: RunTraceViewEntry,
+  right: RunTraceViewEntry,
+): number {
+  const leftTime = parseTime(left.startedAt ?? left.lastEventAt);
+  const rightTime = parseTime(right.startedAt ?? right.lastEventAt);
+  if (leftTime !== undefined && rightTime !== undefined && leftTime !== rightTime) {
+    return leftTime - rightTime;
+  }
+  if (leftTime !== undefined && rightTime === undefined) return -1;
+  if (leftTime === undefined && rightTime !== undefined) return 1;
+  return left.firstSequence - right.firstSequence;
+}
+
 interface RunEventGroup {
   runId: string;
   input: string;
@@ -1002,17 +1319,9 @@ function adoptLegacyRunGroup(
 }
 
 function hasTerminalEvent(events: RuntimeEvent[]): boolean {
-  const terminalIndex = findLastIndex(
-    events,
-    (event) => isTerminalRuntimeEvent(event) || isTerminalRunActivity(event),
-  );
-  if (terminalIndex < 0) {
-    return false;
-  }
-  return !isSupersededBlockedFinalActivity(
-    events[terminalIndex],
-    events.slice(terminalIndex + 1),
-  );
+  return latestRunTerminalEvent(events, {
+    ignore: isSupersededBlockedFinalActivity,
+  }) !== undefined;
 }
 
 function findLastIndex<T>(items: T[], predicate: (item: T) => boolean): number {
@@ -1027,10 +1336,7 @@ function lastEventTimestamp(events: RuntimeEvent[]): string | undefined {
 }
 
 function terminalEventTimestamp(events: RuntimeEvent[]): string | undefined {
-  return [...events]
-    .reverse()
-    .find((event) => isTerminalRuntimeEvent(event) || isTerminalRunActivity(event))
-    ?.timestamp;
+  return latestRunTerminalEvent(events)?.timestamp;
 }
 
 function finalTextFromEvents(events: RuntimeEvent[]): string {
@@ -1044,17 +1350,6 @@ function finalTextFromEvents(events: RuntimeEvent[]): string {
     }
   }
   return "";
-}
-
-function isTerminalRunActivity(event: RuntimeEvent): boolean {
-  if (event.type !== "run_activity") {
-    return false;
-  }
-  const payload = event.payload as Partial<RunActivityPayload>;
-  return (
-    (payload.kind === "final_response" || payload.kind === "error") &&
-    ["succeeded", "failed", "blocked", "cancelled"].includes(String(payload.status))
-  );
 }
 
 function isSupersededBlockedFinalStep(step: RunTraceStep, events: RuntimeEvent[]): boolean {
@@ -1185,6 +1480,16 @@ function permissionEventId(event: RuntimeEvent): string | undefined {
 
 function normalizeText(value: unknown): string {
   return typeof value === "string" ? value.trim() : "";
+}
+
+function normalizeTraceInput(value: string): string {
+  return value.trim().replace(/\s+/g, " ");
+}
+
+function parseTime(value: string | undefined): number | undefined {
+  if (!value) return undefined;
+  const parsed = Date.parse(value);
+  return Number.isFinite(parsed) ? parsed : undefined;
 }
 
 function publicStatusSummary(event: RuntimeEvent): string {

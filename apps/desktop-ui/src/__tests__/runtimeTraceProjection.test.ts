@@ -1,11 +1,12 @@
 import { describe, expect, it } from "vitest";
 import {
   buildRuntimeProjection,
+  selectRunTraceMessageViewState,
   selectRunTraceViews,
   selectRunTraceView,
 } from "../features/chat-runtime";
 import { persistLocale, t } from "../i18n";
-import type { RuntimeEvent } from "../types";
+import type { RuntimeEvent, SessionMessage } from "../types";
 
 function event(
   sequence: number,
@@ -20,6 +21,19 @@ function event(
     timestamp: `2026-05-01T00:00:${String(sequence).padStart(2, "0")}Z`,
     type,
     payload,
+  };
+}
+
+function message(
+  role: "user" | "assistant",
+  content: string,
+  timestamp: string,
+): SessionMessage {
+  return {
+    role,
+    content,
+    timestamp,
+    tool_calls: 0,
   };
 }
 
@@ -170,6 +184,80 @@ describe("runtime trace projection", () => {
     expect(view.debugEvents).toEqual([]);
   });
 
+  it("binds completed run traces to their assistant messages", () => {
+    const projection = buildRuntimeProjection([
+      event(1, "run_started", { input: "summarize repo" }),
+      event(2, "done", { message: { content: "repo summary" } }),
+    ]);
+    const runTraceViews = selectRunTraceViews(projection);
+    const state = selectRunTraceMessageViewState({
+      messages: [
+        message("user", "summarize repo", "2026-05-01T00:00:01Z"),
+        message("assistant", "repo summary", "2026-05-01T00:00:02Z"),
+      ],
+      runTraceView: runTraceViews[0].trace,
+      runTraceViews,
+      runInProgress: false,
+      hasAnswerStreamingText: true,
+    });
+
+    expect(state.traceBindings.get(1)?.runId).toBe("run-1");
+    expect(state.currentRunTraceBound).toBe(true);
+    expect(state.showLiveRunCard).toBe(true);
+    expect(state.showStandaloneRunningProgress).toBe(false);
+    expect(state.showSeparateStreamingAnswer).toBe(false);
+  });
+
+  it("shows an unbound active run trace as standalone progress", () => {
+    const projection = buildRuntimeProjection([
+      event(1, "run_started", { input: "inspect project" }),
+      event(2, "run_activity", {
+        activity_id: "tool:read-1",
+        kind: "file_read",
+        status: "running",
+        title: "Reading file",
+        target: "README.md",
+        visibility: "user",
+      }),
+    ]);
+    const runTraceView = selectRunTraceView(projection, {
+      activeRunId: "run-1",
+      runActive: true,
+    });
+    const runTraceViews = selectRunTraceViews(projection, {
+      activeRunId: "run-1",
+      runActive: true,
+    });
+
+    const state = selectRunTraceMessageViewState({
+      messages: [message("user", "inspect project", "2026-05-01T00:00:01Z")],
+      runTraceView,
+      runTraceViews,
+      runInProgress: true,
+    });
+
+    expect(state.traceBindings.size).toBe(0);
+    expect(state.currentRunTraceBound).toBe(false);
+    expect(state.showLiveRunCard).toBe(true);
+    expect(state.showStandaloneRunningProgress).toBe(true);
+    expect(state.showSeparateStreamingAnswer).toBe(false);
+  });
+
+  it("separates streaming answers when no live run card is visible", () => {
+    const projection = buildRuntimeProjection([]);
+    const state = selectRunTraceMessageViewState({
+      messages: [],
+      runTraceView: selectRunTraceView(projection),
+      runTraceViews: selectRunTraceViews(projection),
+      runInProgress: false,
+      hasAnswerStreamingText: true,
+    });
+
+    expect(state.showLiveRunCard).toBe(false);
+    expect(state.showStandaloneRunningProgress).toBe(false);
+    expect(state.showSeparateStreamingAnswer).toBe(true);
+  });
+
   it("projects plain text completion without treating text_delta as a step", () => {
     const view = trace([
       event(1, "run_started", { input: "hello" }),
@@ -307,6 +395,7 @@ describe("runtime trace projection", () => {
         visibility: "user",
         evidence_event_ids: ["event-4"],
         engine_call_id: "read-1",
+        duration_ms: 42,
       }),
     ]);
 
@@ -316,6 +405,7 @@ describe("runtime trace projection", () => {
       status: "done",
       target: "crates/opend-protocol/src/event.rs",
       toolCallId: "read-1",
+      durationMs: 42,
     });
     expect(view.steps[0].eventIds).toEqual(["event-2", "event-3", "event-5", "event-4"]);
   });

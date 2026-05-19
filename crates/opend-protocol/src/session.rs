@@ -308,6 +308,10 @@ pub struct TaskPlanStep {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub forbidden_tool_groups: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_capability_tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forbidden_capability_tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub expected_effects: Vec<String>,
     #[serde(default)]
     pub checkpoint_policy: TaskPlanCheckpointPolicy,
@@ -329,6 +333,8 @@ impl TaskPlanStep {
             target_refs: Vec::new(),
             allowed_tool_groups: Vec::new(),
             forbidden_tool_groups: Vec::new(),
+            allowed_capability_tags: Vec::new(),
+            forbidden_capability_tags: Vec::new(),
             expected_effects: Vec::new(),
             checkpoint_policy: TaskPlanCheckpointPolicy::default(),
             done_when: Vec::new(),

@@ -110,6 +110,21 @@ try {
             }
         }
 
+        Invoke-Step "Error taxonomy" {
+            $Output = Invoke-Opend --project $Project errors explain --text "agent run timed out after 30 seconds"
+            Assert-Contains $Output "category=timeout" "errors explain timeout"
+            Assert-Contains $Output "taxonomy=timeout" "errors explain timeout taxonomy"
+
+            $JsonOutput = Invoke-Opend --json --project $Project errors explain --text "model request was cancelled by the runtime"
+            $Diagnostic = $JsonOutput | ConvertFrom-Json
+            if ($Diagnostic.diagnostic.category -ne "cancellation") {
+                throw "errors explain --json did not classify cancellation. Output:`n$JsonOutput"
+            }
+            if ($Diagnostic.diagnostic.taxonomy -ne "cancellation") {
+                throw "errors explain --json did not include cancellation taxonomy. Output:`n$JsonOutput"
+            }
+        }
+
         Invoke-Step "Plan lifecycle" {
             $SessionId = "smoke-plan-session"
             $PlanBundle = [ordered]@{

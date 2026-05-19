@@ -27,6 +27,190 @@ impl PlanAction {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SubmitTaskRunAction {
+    pub run_id: String,
+    pub action: TaskRunAction,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TaskRunAction {
+    ApprovePlan {
+        plan_id: String,
+        revision: u64,
+        note: Option<String>,
+    },
+    RejectPlan {
+        plan_id: String,
+        revision: u64,
+        note: Option<String>,
+    },
+    RequestChanges {
+        plan_id: String,
+        revision: u64,
+        note: Option<String>,
+    },
+    SubmitClarification {
+        plan_id: String,
+        revision: u64,
+        clarification_id: String,
+        response: String,
+        responses: Vec<PlanClarificationResponseItem>,
+    },
+    ResumePlan {
+        plan_id: String,
+        revision: u64,
+    },
+    CancelRun {
+        plan_id: String,
+        revision: u64,
+        reason: Option<String>,
+    },
+}
+
+#[derive(Debug)]
+pub enum SubmittedTaskRunAction {
+    Append(PlanAction),
+    ResumePlan {
+        run_id: RunId,
+        plan_id: PlanId,
+        revision: u64,
+    },
+}
+
+pub fn submit_task_run_action(
+    session: &Session,
+    input: SubmitTaskRunAction,
+) -> Result<SubmittedTaskRunAction> {
+    match input.action {
+        TaskRunAction::ApprovePlan {
+            plan_id,
+            revision,
+            note,
+        } => {
+            validate_task_run_action_identity(
+                session,
+                &input.run_id,
+                &plan_id,
+                revision,
+                "action",
+            )?;
+            Ok(SubmittedTaskRunAction::Append(approve_plan_action(
+                session,
+                &plan_id,
+                revision,
+                TaskPlanApprovalDecision::Approved,
+                note,
+            )?))
+        }
+        TaskRunAction::RejectPlan {
+            plan_id,
+            revision,
+            note,
+        } => {
+            validate_task_run_action_identity(
+                session,
+                &input.run_id,
+                &plan_id,
+                revision,
+                "action",
+            )?;
+            Ok(SubmittedTaskRunAction::Append(approve_plan_action(
+                session,
+                &plan_id,
+                revision,
+                TaskPlanApprovalDecision::Rejected,
+                note,
+            )?))
+        }
+        TaskRunAction::RequestChanges {
+            plan_id,
+            revision,
+            note,
+        } => {
+            validate_task_run_action_identity(
+                session,
+                &input.run_id,
+                &plan_id,
+                revision,
+                "action",
+            )?;
+            Ok(SubmittedTaskRunAction::Append(approve_plan_action(
+                session,
+                &plan_id,
+                revision,
+                TaskPlanApprovalDecision::RequestChanges,
+                note,
+            )?))
+        }
+        TaskRunAction::SubmitClarification {
+            plan_id,
+            revision,
+            clarification_id,
+            response,
+            responses,
+        } => {
+            validate_task_run_action_identity(
+                session,
+                &input.run_id,
+                &plan_id,
+                revision,
+                "action",
+            )?;
+            Ok(SubmittedTaskRunAction::Append(
+                submit_clarification_action_with_responses(
+                    session,
+                    &plan_id,
+                    revision,
+                    &clarification_id,
+                    response,
+                    responses,
+                )?,
+            ))
+        }
+        TaskRunAction::ResumePlan { plan_id, revision } => {
+            let plan = validate_task_run_action_identity(
+                session,
+                &input.run_id,
+                &plan_id,
+                revision,
+                "resume",
+            )?;
+            if !plan.approved_by_user || plan.status != TaskPlanLifecycleStatus::Approved {
+                anyhow::bail!("task plan must be approved before execution");
+            }
+            let run_id = plan.run_id.clone().context(
+                "task plan has no run_id; legacy plans must be materialized before resume",
+            )?;
+            Ok(SubmittedTaskRunAction::ResumePlan {
+                run_id,
+                plan_id: plan.id.clone(),
+                revision: plan.revision,
+            })
+        }
+        TaskRunAction::CancelRun {
+            plan_id,
+            revision,
+            reason,
+        } => {
+            validate_task_run_action_identity(
+                session,
+                &input.run_id,
+                &plan_id,
+                revision,
+                "action",
+            )?;
+            Ok(SubmittedTaskRunAction::Append(cancel_task_run_action(
+                session,
+                &input.run_id,
+                &plan_id,
+                revision,
+                reason,
+            )?))
+        }
+    }
+}
+
 pub fn create_plan_action(session_id: &SessionId, goal: String) -> PlanAction {
     let run_id = RunId::new();
     let now = Utc::now();
@@ -341,6 +525,29 @@ pub fn validate_plan_identity(
         );
     }
     Ok(())
+}
+
+fn validate_task_run_action_identity<'a>(
+    session: &'a Session,
+    expected_run_id: &str,
+    expected_plan_id: &str,
+    expected_revision: u64,
+    action: &str,
+) -> Result<&'a TaskPlan> {
+    let plan = current_plan(session)?;
+    validate_plan_identity(plan, expected_plan_id, expected_revision, action)?;
+    let run_id = plan
+        .run_id
+        .as_ref()
+        .context("task plan has no run_id; legacy plans must be materialized before run action")?;
+    if run_id.as_str() != expected_run_id {
+        anyhow::bail!(
+            "stale task run {action}: expected run {}, found {}",
+            expected_run_id,
+            run_id.as_str()
+        );
+    }
+    Ok(plan)
 }
 
 pub fn append_plan_action_payloads(
@@ -764,6 +971,219 @@ mod tests {
         };
         assert!(payload.response.is_empty());
         assert!(payload.responses.is_empty());
+    }
+
+    #[test]
+    fn submit_task_run_action_routes_plan_review_decisions() {
+        let session = session_with_plan(task_plan(
+            Some(RunId::from("run-1")),
+            TaskPlanLifecycleStatus::AwaitingApproval,
+        ));
+
+        let SubmittedTaskRunAction::Append(action) = submit_task_run_action(
+            &session,
+            SubmitTaskRunAction {
+                run_id: "run-1".to_owned(),
+                action: TaskRunAction::ApprovePlan {
+                    plan_id: "plan-1".to_owned(),
+                    revision: 7,
+                    note: Some("looks good".to_owned()),
+                },
+            },
+        )
+        .unwrap() else {
+            panic!("expected append action");
+        };
+        assert_eq!(action.run_id, RunId::from("run-1"));
+        assert!(matches!(
+            action.payloads.as_slice(),
+            [
+                EventPayload::PlanApproved(payload),
+                EventPayload::TaskRunStatusChanged(status),
+                EventPayload::TaskPlanUpdated(_)
+            ] if payload.approval.decision == TaskPlanApprovalDecision::Approved
+                && payload.approval.note.as_deref() == Some("looks good")
+                && status.status == TaskRunStatus::ReadyToExecute
+        ));
+
+        let session = session_with_plan(task_plan(
+            Some(RunId::from("run-1")),
+            TaskPlanLifecycleStatus::AwaitingApproval,
+        ));
+        let SubmittedTaskRunAction::Append(action) = submit_task_run_action(
+            &session,
+            SubmitTaskRunAction {
+                run_id: "run-1".to_owned(),
+                action: TaskRunAction::RequestChanges {
+                    plan_id: "plan-1".to_owned(),
+                    revision: 7,
+                    note: Some("tighten scope".to_owned()),
+                },
+            },
+        )
+        .unwrap() else {
+            panic!("expected append action");
+        };
+        assert!(matches!(
+            action.payloads.as_slice(),
+            [
+                EventPayload::PlanRejected(payload),
+                EventPayload::TaskRunStatusChanged(status),
+                EventPayload::TaskPlanUpdated(_)
+            ] if payload.approval.decision == TaskPlanApprovalDecision::RequestChanges
+                && payload.approval.note.as_deref() == Some("tighten scope")
+                && status.status == TaskRunStatus::Rejected
+        ));
+    }
+
+    #[test]
+    fn submit_task_run_action_rejects_stale_run_identity() {
+        let session = session_with_plan(task_plan(
+            Some(RunId::from("run-1")),
+            TaskPlanLifecycleStatus::AwaitingApproval,
+        ));
+
+        let error = submit_task_run_action(
+            &session,
+            SubmitTaskRunAction {
+                run_id: "run-2".to_owned(),
+                action: TaskRunAction::ApprovePlan {
+                    plan_id: "plan-1".to_owned(),
+                    revision: 7,
+                    note: None,
+                },
+            },
+        )
+        .unwrap_err();
+
+        assert!(error.to_string().contains("expected run run-2"));
+    }
+
+    #[test]
+    fn submit_task_run_action_routes_clarification() {
+        let mut plan = task_plan(Some(RunId::from("run-1")), TaskPlanLifecycleStatus::Blocked);
+        plan.clarification = Some(structured_clarification());
+        let session = session_with_plan(plan);
+
+        let SubmittedTaskRunAction::Append(action) = submit_task_run_action(
+            &session,
+            SubmitTaskRunAction {
+                run_id: "run-1".to_owned(),
+                action: TaskRunAction::SubmitClarification {
+                    plan_id: "plan-1".to_owned(),
+                    revision: 7,
+                    clarification_id: "clarification-1".to_owned(),
+                    response: String::new(),
+                    responses: vec![
+                        PlanClarificationResponseItem {
+                            item_id: ClarificationItemId::from("audience"),
+                            response_text: "Internal engineering team".to_owned(),
+                        },
+                        PlanClarificationResponseItem {
+                            item_id: ClarificationItemId::from("scope"),
+                            response_text: "Security basics".to_owned(),
+                        },
+                    ],
+                },
+            },
+        )
+        .unwrap() else {
+            panic!("expected append action");
+        };
+
+        assert_eq!(action.run_id, RunId::from("run-1"));
+        assert!(matches!(
+            action.payloads.as_slice(),
+            [
+                EventPayload::PlanClarificationReceived(payload),
+                EventPayload::TaskRunStatusChanged(status)
+            ] if payload.responses.len() == 2
+                && payload.response == "Internal engineering team\n\nSecurity basics"
+                && status.status == TaskRunStatus::Planning
+        ));
+    }
+
+    #[test]
+    fn submit_task_run_action_validates_resume_plan() {
+        let mut plan = task_plan(
+            Some(RunId::from("run-1")),
+            TaskPlanLifecycleStatus::Approved,
+        );
+        plan.approved_by_user = true;
+        plan.approved_at = Some(Utc::now());
+        let session = session_with_plan(plan);
+
+        let SubmittedTaskRunAction::ResumePlan {
+            run_id,
+            plan_id,
+            revision,
+        } = submit_task_run_action(
+            &session,
+            SubmitTaskRunAction {
+                run_id: "run-1".to_owned(),
+                action: TaskRunAction::ResumePlan {
+                    plan_id: "plan-1".to_owned(),
+                    revision: 7,
+                },
+            },
+        )
+        .unwrap()
+        else {
+            panic!("expected resume action");
+        };
+        assert_eq!(run_id, RunId::from("run-1"));
+        assert_eq!(plan_id, PlanId::from("plan-1"));
+        assert_eq!(revision, 7);
+
+        let session = session_with_plan(task_plan(
+            Some(RunId::from("run-1")),
+            TaskPlanLifecycleStatus::AwaitingApproval,
+        ));
+        let error = submit_task_run_action(
+            &session,
+            SubmitTaskRunAction {
+                run_id: "run-1".to_owned(),
+                action: TaskRunAction::ResumePlan {
+                    plan_id: "plan-1".to_owned(),
+                    revision: 7,
+                },
+            },
+        )
+        .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("must be approved before execution"));
+    }
+
+    #[test]
+    fn submit_task_run_action_routes_cancel_run() {
+        let session = session_with_plan(task_plan(
+            Some(RunId::from("run-1")),
+            TaskPlanLifecycleStatus::Approved,
+        ));
+
+        let SubmittedTaskRunAction::Append(action) = submit_task_run_action(
+            &session,
+            SubmitTaskRunAction {
+                run_id: "run-1".to_owned(),
+                action: TaskRunAction::CancelRun {
+                    plan_id: "plan-1".to_owned(),
+                    revision: 7,
+                    reason: Some("stop".to_owned()),
+                },
+            },
+        )
+        .unwrap() else {
+            panic!("expected append action");
+        };
+
+        assert_eq!(action.run_id, RunId::from("run-1"));
+        assert!(matches!(
+            action.payloads.as_slice(),
+            [EventPayload::TaskRunCancelled(payload)]
+                if payload.status == TaskRunStatus::Cancelled
+                    && payload.message.as_deref() == Some("stop")
+        ));
     }
 
     #[test]

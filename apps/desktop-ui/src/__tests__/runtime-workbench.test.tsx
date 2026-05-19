@@ -46,7 +46,11 @@ function runtimeSurface(): RuntimeSurface {
       {
         name: "read_file",
         description: "Read a file.",
+        output_schema: { type: "object" },
         permission_level: "read",
+        visibility: "user",
+        side_effects: ["read"],
+        capability_tags: ["project.read"],
         owner: "file",
         owner_kind: "file",
         owner_display_name: "File Engine",
@@ -54,7 +58,11 @@ function runtimeSurface(): RuntimeSurface {
       {
         name: "run_command",
         description: "Run a command.",
+        output_schema: { type: "object" },
         permission_level: "execute",
+        visibility: "user",
+        side_effects: ["execute"],
+        capability_tags: ["command.execute"],
         owner: "command",
         owner_kind: "command",
         owner_display_name: "Command Engine",

@@ -39,6 +39,11 @@ async fn runtime_surface_lists_engine_tool_owners_and_capability_summary() {
     assert_eq!(read_file.owner, "file");
     assert_eq!(read_file.owner_kind, "file");
     assert_eq!(read_file.permission_level, "read");
+    assert_eq!(read_file.visibility, "user");
+    assert!(read_file.side_effects.contains(&"read".to_owned()));
+    assert!(read_file
+        .capability_tags
+        .contains(&"project.read".to_owned()));
 
     let run_command = surface
         .tools
@@ -48,6 +53,9 @@ async fn runtime_surface_lists_engine_tool_owners_and_capability_summary() {
     assert_eq!(run_command.owner, "command");
     assert_eq!(run_command.owner_kind, "command");
     assert_eq!(run_command.permission_level, "execute");
+    assert!(run_command
+        .capability_tags
+        .contains(&"command.execute".to_owned()));
 
     let data_refine = surface
         .internal_actions

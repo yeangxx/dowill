@@ -1,11 +1,3 @@
-import {
-  deriveAgentRunView,
-  deriveDebugTimeline,
-  deriveLiveRunView,
-  derivePermissionReview,
-  deriveUserActivityView,
-  latestRunActivityEvents,
-} from "../../../runView";
 import type {
   AgentRunView,
   AuthorizationLevel,
@@ -31,7 +23,11 @@ import {
   engineResultPath,
   engineResultStatus,
 } from "../../../runtimeEventV2";
-import { isTerminalRuntimeEvent } from "../domain/runtime-event";
+import {
+  eventEndsRun,
+  terminalRunActivityStatus,
+  isTerminalRuntimeEvent,
+} from "../domain/runtime-event";
 import type { RuntimeProjectionState } from "../domain/run-state";
 import type { RunTraceView } from "../domain/run-trace";
 import {
@@ -39,6 +35,14 @@ import {
   selectRunTraceViews,
   type RunTraceViewEntry,
 } from "./run-trace-selectors";
+import { latestRunActivityEvents } from "./run-event-selectors";
+import {
+  deriveAgentRunView,
+  deriveDebugTimeline,
+  deriveLiveRunView,
+  derivePermissionReview,
+  deriveUserActivityView,
+} from "./run-view-selectors";
 
 export interface RuntimeProjectionViewInput {
   messages: SessionMessage[];
@@ -343,12 +347,12 @@ function diagnosticStatus({
   if (terminal?.type === "cancelled") {
     return "cancelled";
   }
-  if (terminal?.type === "run_activity") {
-    const status = (terminal.payload as Partial<RunActivityPayload>).status;
-    if (status === "succeeded") return "succeeded";
-    if (status === "cancelled") return "cancelled";
-    if (status === "blocked") return "blocked";
-    if (status === "failed") return "failed";
+  const terminalActivityStatus = terminalRunActivityStatus(terminal);
+  if (terminalActivityStatus) {
+    if (terminalActivityStatus === "succeeded") return "succeeded";
+    if (terminalActivityStatus === "cancelled") return "cancelled";
+    if (terminalActivityStatus === "blocked") return "blocked";
+    if (terminalActivityStatus === "failed") return "failed";
   }
   if (liveRunView?.active || events.length > 0) {
     return "running";
@@ -398,6 +402,7 @@ function selectLastTool(events: RuntimeEvent[]): RuntimeDiagnosticTool | undefin
       durationMs:
         numberAt(payload, "duration_ms") ??
         numberAt(payload, "durationMs") ??
+        numberAt(payload, "result.diagnostics.trace.duration_ms") ??
         numberAt(payload, "result.duration_ms") ??
         previous?.durationMs,
       timestamp: event.timestamp ?? previous?.timestamp,
@@ -572,31 +577,12 @@ function isFailureEvidence(event: RuntimeEvent | undefined): event is RuntimeEve
   ) {
     return true;
   }
-  if (event.type !== "run_activity") return false;
-  const payload = event.payload as Partial<RunActivityPayload>;
-  return (
-    (payload.kind === "error" || payload.kind === "final_response") &&
-    (payload.status === "failed" ||
-      payload.status === "blocked" ||
-      payload.status === "cancelled")
-  );
+  const status = terminalRunActivityStatus(event);
+  return status === "failed" || status === "blocked" || status === "cancelled";
 }
 
 function isProjectionTerminalEvent(event: RuntimeEvent): boolean {
-  if (isTerminalRuntimeEvent(event)) {
-    return true;
-  }
-  if (event.type !== "run_activity") {
-    return false;
-  }
-  const payload = event.payload as Partial<RunActivityPayload>;
-  return (
-    (payload.kind === "final_response" || payload.kind === "error") &&
-    (payload.status === "succeeded" ||
-      payload.status === "failed" ||
-      payload.status === "blocked" ||
-      payload.status === "cancelled")
-  );
+  return eventEndsRun(event);
 }
 
 function terminalSucceeded(event: RuntimeEvent | undefined): boolean {
@@ -606,11 +592,7 @@ function terminalSucceeded(event: RuntimeEvent | undefined): boolean {
   if (event.type === "done" || event.type === "task_run_completed") {
     return true;
   }
-  if (event.type !== "run_activity") {
-    return false;
-  }
-  const payload = event.payload as Partial<RunActivityPayload>;
-  return payload.kind === "final_response" && payload.status === "succeeded";
+  return terminalRunActivityStatus(event) === "succeeded";
 }
 
 function isDiagnosticEvidenceEvent(event: RuntimeEvent): boolean {
@@ -652,6 +634,7 @@ function evidenceDetail(event: RuntimeEvent): string {
   return firstNonEmptyString(
     stringAt(event.payload, "detail"),
     protocolDiagnosticsSummary(event),
+    engineTraceSummary(event),
     stringAt(event.payload, "target"),
     stringAt(event.payload, "error"),
     stringAt(event.payload, "message.content"),
@@ -702,6 +685,18 @@ function protocolDiagnosticsSummary(event: RuntimeEvent): string | undefined {
     stringAt(diagnostics, "continuations_left"),
   ].filter(Boolean);
   return parts.length > 0 ? parts.join(" ") : undefined;
+}
+
+function engineTraceSummary(event: RuntimeEvent): string | undefined {
+  const durationMs = numberAt(event.payload, "result.diagnostics.trace.duration_ms");
+  const artifactCount = numberAt(event.payload, "result.diagnostics.trace.artifact_count");
+  const artifactSizeBytes = numberAt(event.payload, "result.diagnostics.trace.artifact_size_bytes");
+  const parts = [
+    durationMs !== undefined ? `${durationMs} ms` : undefined,
+    artifactCount !== undefined ? `${artifactCount} artifacts` : undefined,
+    artifactSizeBytes !== undefined ? `${artifactSizeBytes} bytes` : undefined,
+  ].filter(Boolean);
+  return parts.length > 0 ? parts.join(", ") : undefined;
 }
 
 function isToolEvent(event: RuntimeEvent): boolean {

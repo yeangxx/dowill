@@ -1550,6 +1550,8 @@ function CapabilityDetail({
   onDeleteDraft: () => Promise<void>;
 }) {
   const canDelete = capability.status === "draft";
+  const permissions = capability.permissions ?? [];
+  const sideEffects = capability.side_effects ?? [];
   return (
     <section className="settings-maintenance-group capability-detail-card">
       <div className="settings-maintenance-group-title">
@@ -1564,8 +1566,14 @@ function CapabilityDetail({
         <strong>{capability.risk_level}</strong>
         <span>{t("trustLevel")}</span>
         <strong>{capability.trust_level}</strong>
+        <span>{t("source")}</span>
+        <strong>{capability.source || t("none")}</strong>
         <span>{t("tools")}</span>
         <strong>{capability.tools.length ? capability.tools.join(", ") : t("none")}</strong>
+        <span>{t("permissions")}</span>
+        <strong>{permissions.length ? permissions.join(", ") : t("none")}</strong>
+        <span>{t("sideEffects")}</span>
+        <strong>{sideEffects.length ? sideEffects.join(", ") : t("none")}</strong>
       </div>
       <div className="capability-action-row capability-actions">
         <Button
@@ -1573,7 +1581,11 @@ function CapabilityDetail({
           variant="secondary"
           size="sm"
           loading={busyAction === "promote"}
-          onClick={() => void onPromote(false)}
+          onClick={() => {
+            if (window.confirm(t("confirmPromoteCapability"))) {
+              void onPromote(false);
+            }
+          }}
         >
           {t("promoteCapability")}
         </Button>
@@ -1582,7 +1594,11 @@ function CapabilityDetail({
           variant="secondary"
           size="sm"
           loading={busyAction === "promote"}
-          onClick={() => void onPromote(true)}
+          onClick={() => {
+            if (window.confirm(t("confirmTrustCapability"))) {
+              void onPromote(true);
+            }
+          }}
         >
           {t("trustCapability")}
         </Button>

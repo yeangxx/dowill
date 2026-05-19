@@ -5,12 +5,13 @@ use super::{
 };
 use crate::ToolsResult;
 use opend_protocol::{
-    EngineActionDefinition, GeneratedToolInstallStatus, GeneratedToolKind, GeneratedToolManifest,
-    GeneratedToolValidationStatus, ValidationReport,
+    EngineActionDefinition, EngineActionSideEffect, GeneratedToolInstallStatus, GeneratedToolKind,
+    GeneratedToolManifest, GeneratedToolMetadata, GeneratedToolStatus,
+    GeneratedToolValidationStatus, PermissionLevel, ValidationReport,
 };
 use serde_json::json;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
 };
@@ -98,16 +99,7 @@ impl DynamicToolRegistry {
     pub fn list_tools(&self) -> Vec<EngineActionDefinition> {
         self.tools
             .values()
-            .map(|tool| EngineActionDefinition {
-                name: tool.manifest.name.clone(),
-                description: tool.manifest.description.clone(),
-                input_schema: if tool.manifest.input_schema.is_null() {
-                    json!({"type": "object"})
-                } else {
-                    tool.manifest.input_schema.clone()
-                },
-                permission_level: generated_permission_level(&tool.manifest),
-            })
+            .map(generated_tool_action_definition)
             .collect()
     }
 
@@ -127,6 +119,16 @@ impl DynamicToolRegistry {
             return Ok(report);
         }
         let manifest = read_manifest(tool_dir)?;
+        let metadata = read_metadata(tool_dir)?;
+        let lifecycle_blockers = metadata_registration_blockers(&metadata);
+        if !lifecycle_blockers.is_empty() {
+            let mut blocked = report.clone();
+            blocked.passed = false;
+            blocked
+                .blocking_issues
+                .extend(lifecycle_blockers.into_iter().map(ToOwned::to_owned));
+            return Ok(blocked);
+        }
         if !self.policy.can_register(manifest.risk_level, report.passed) {
             let mut blocked = report.clone();
             blocked.passed = false;
@@ -203,12 +205,8 @@ impl DynamicToolRegistry {
                                 && self
                                     .policy
                                     .can_auto_load(manifest.risk_level, report.passed)
-                                && read_metadata(&tool_dir).is_ok_and(|metadata| {
-                                    metadata.validation_status
-                                        == GeneratedToolValidationStatus::Passed
-                                        || metadata.install_status
-                                            == GeneratedToolInstallStatus::Registered
-                                })
+                                && read_metadata(&tool_dir)
+                                    .is_ok_and(|metadata| metadata_allows_auto_load(&metadata))
                         }
                         Err(_) => false,
                     }
@@ -249,20 +247,195 @@ impl DynamicToolRegistry {
     }
 }
 
-fn generated_permission_level(manifest: &GeneratedToolManifest) -> opend_protocol::PermissionLevel {
+fn metadata_registration_blockers(metadata: &GeneratedToolMetadata) -> Vec<&'static str> {
+    let mut blockers = Vec::new();
+    match metadata.status {
+        GeneratedToolStatus::Disabled => {
+            blockers.push("metadata marks generated tool as disabled");
+        }
+        GeneratedToolStatus::Expired => {
+            blockers.push("metadata marks generated tool as expired");
+        }
+        GeneratedToolStatus::Failed => {
+            blockers.push("metadata marks generated tool status as failed");
+        }
+        GeneratedToolStatus::Quarantined => {
+            blockers.push("metadata marks generated tool as quarantined");
+        }
+        GeneratedToolStatus::Draft
+        | GeneratedToolStatus::Validated
+        | GeneratedToolStatus::Installed => {}
+    }
+    match metadata.validation_status {
+        GeneratedToolValidationStatus::Failed => {
+            blockers.push("metadata marks validation_status as failed");
+        }
+        GeneratedToolValidationStatus::Pending | GeneratedToolValidationStatus::Passed => {}
+    }
+    match metadata.install_status {
+        GeneratedToolInstallStatus::Skipped => {
+            blockers.push("metadata marks install_status as skipped");
+        }
+        GeneratedToolInstallStatus::Failed => {
+            blockers.push("metadata marks install_status as failed");
+        }
+        GeneratedToolInstallStatus::Pending | GeneratedToolInstallStatus::Registered => {}
+    }
+    blockers
+}
+
+fn metadata_allows_auto_load(metadata: &GeneratedToolMetadata) -> bool {
+    matches!(
+        metadata.status,
+        GeneratedToolStatus::Validated | GeneratedToolStatus::Installed
+    ) && metadata.validation_status == GeneratedToolValidationStatus::Passed
+        && metadata.install_status == GeneratedToolInstallStatus::Registered
+        && metadata_registration_blockers(metadata).is_empty()
+}
+
+fn generated_tool_action_definition(tool: &RegisteredGeneratedTool) -> EngineActionDefinition {
+    let permission_level = generated_permission_level(&tool.manifest);
+    EngineActionDefinition::new(
+        tool.manifest.name.clone(),
+        tool.manifest.description.clone(),
+        schema_or_default(&tool.manifest.input_schema),
+        permission_level.clone(),
+    )
+    .with_output_schema(schema_or_default(&tool.manifest.output_schema))
+    .with_side_effects(generated_side_effects(&tool.manifest, &permission_level))
+    .with_capability_tags(generated_capability_tags(&tool.manifest, &permission_level))
+    .with_engine_id("tool")
+}
+
+fn schema_or_default(schema: &serde_json::Value) -> serde_json::Value {
+    if schema.is_null() {
+        json!({"type": "object"})
+    } else {
+        schema.clone()
+    }
+}
+
+fn generated_permission_level(manifest: &GeneratedToolManifest) -> PermissionLevel {
     if manifest
         .permissions
         .iter()
+        .map(|permission| permission.to_ascii_lowercase())
         .any(|permission| permission.contains("execute") || permission.contains("network"))
     {
-        opend_protocol::PermissionLevel::Execute
+        PermissionLevel::Execute
     } else if manifest
         .permissions
         .iter()
+        .map(|permission| permission.to_ascii_lowercase())
         .any(|permission| permission.contains("write"))
     {
-        opend_protocol::PermissionLevel::Write
+        PermissionLevel::Write
     } else {
-        opend_protocol::PermissionLevel::Read
+        PermissionLevel::Read
     }
+}
+
+fn generated_side_effects(
+    manifest: &GeneratedToolManifest,
+    permission_level: &PermissionLevel,
+) -> Vec<EngineActionSideEffect> {
+    let mut effects = Vec::new();
+    for permission in manifest
+        .permissions
+        .iter()
+        .map(|value| value.to_ascii_lowercase())
+    {
+        if permission.contains("read") {
+            push_side_effect(&mut effects, EngineActionSideEffect::Read);
+        }
+        if permission.contains("write") {
+            push_side_effect(&mut effects, EngineActionSideEffect::Write);
+        }
+        if permission.contains("execute")
+            || permission.contains("command")
+            || permission.contains("shell")
+        {
+            push_side_effect(&mut effects, EngineActionSideEffect::Execute);
+        }
+        if permission.contains("network")
+            || permission.contains("web")
+            || permission.contains("http")
+            || permission.contains("fetch")
+        {
+            push_side_effect(&mut effects, EngineActionSideEffect::Network);
+        }
+    }
+    if effects.is_empty() {
+        effects.push(match permission_level {
+            PermissionLevel::Read => EngineActionSideEffect::Read,
+            PermissionLevel::Write => EngineActionSideEffect::Write,
+            PermissionLevel::Execute => EngineActionSideEffect::Execute,
+        });
+    }
+    effects
+}
+
+fn push_side_effect(effects: &mut Vec<EngineActionSideEffect>, effect: EngineActionSideEffect) {
+    if !effects.contains(&effect) {
+        effects.push(effect);
+    }
+}
+
+fn generated_capability_tags(
+    manifest: &GeneratedToolManifest,
+    permission_level: &PermissionLevel,
+) -> Vec<String> {
+    let mut tags = BTreeSet::new();
+    let category = manifest.category.to_ascii_lowercase();
+    for permission in manifest
+        .permissions
+        .iter()
+        .map(|value| value.to_ascii_lowercase())
+    {
+        if permission.contains("read") || permission.contains("file") {
+            tags.insert("project.read");
+        }
+        if permission.contains("write") {
+            tags.insert("project.write");
+        }
+        if permission.contains("execute")
+            || permission.contains("command")
+            || permission.contains("shell")
+        {
+            tags.insert("command.execute");
+        }
+        if permission.contains("network")
+            || permission.contains("web")
+            || permission.contains("http")
+            || permission.contains("fetch")
+        {
+            tags.insert("web.fetch");
+        }
+        if permission.contains("document") {
+            tags.insert(
+                if permission.contains("write") || permission.contains("generate") {
+                    "document.generate"
+                } else {
+                    "document.read"
+                },
+            );
+        }
+        if permission.contains("image") {
+            tags.insert("image.generate");
+        }
+        if permission.contains("data") {
+            tags.insert("data.refine");
+        }
+    }
+    if category.contains("data") || category.contains("refine") || category.contains("transform") {
+        tags.insert("data.refine");
+    }
+    if tags.is_empty() {
+        tags.insert(match permission_level {
+            PermissionLevel::Read => "project.read",
+            PermissionLevel::Write => "project.write",
+            PermissionLevel::Execute => "command.execute",
+        });
+    }
+    tags.into_iter().map(ToOwned::to_owned).collect()
 }

@@ -20,19 +20,23 @@ import {
   workbenchReducer,
 } from "./store";
 import {
-  latestRunActivityEvents,
-  mergeAssistantTurns,
-} from "./runView";
-import {
   engineResultHasFileChange,
   normalizeRuntimeEvent,
 } from "./runtimeEventV2";
 import {
   buildRuntimeProjection,
-  isTerminalRuntimeEvent as isDomainTerminalRuntimeEvent,
+  isBackendRuntimeEvent,
+  isBackendRuntimeEventForActiveRun,
+  mergeAssistantTurns,
+  runtimeEventRunId,
+  selectPlanCardViews,
   selectPendingPermission,
   selectPermissionReview,
   selectRuntimeProjectionView,
+  selectRuntimeEventCompletionState,
+  selectSessionRunStatus,
+  selectWorkspaceRunActivityState,
+  visibleConversationMessages,
 } from "./features/chat-runtime";
 import { formatError } from "./views";
 import type {
@@ -55,7 +59,6 @@ import type {
   ModelSettingsScope,
   LocaleMode,
   PlanActionRef,
-  PlanCardView,
   PlanClarificationResponseItem,
   PermissionMode,
   RunMode,
@@ -63,10 +66,8 @@ import type {
   SessionMessage,
   SessionSnapshot,
   SessionSummary,
-  TaskPlan,
   ThemeMode,
 } from "./types";
-import { isConversationMessage } from "./components/chat/ChatMessage";
 import type { SettingsSaveInput } from "./components/settings/SettingsDialog";
 import {
   loadProjectRegistry,
@@ -81,6 +82,8 @@ import {
 } from "./runtimeEvents";
 import { planCardCanSubmitClarification } from "./planCardState";
 import { findSessionById, sessionTitle } from "./utils";
+
+export { visibleConversationMessages };
 
 const BUILT_IN_TOOL_FALLBACKS: Omit<
   BuiltInToolSettingsSnapshot["tools"][number],
@@ -277,443 +280,6 @@ function mergeSessionsByProject(
   return next;
 }
 
-function sessionRunStatus(workspace: ReturnType<typeof emptyWorkspace>): AgentRunStatus {
-  const projection = buildRuntimeProjection(workspace.timeline);
-  const terminated = hasTerminalRunEvent(workspace.timeline, workspace.activeRunId);
-  const pendingPermission = terminated ? undefined : selectPendingPermission(projection);
-  if (pendingPermission) {
-    return "blocked";
-  }
-  const view = selectRuntimeProjectionView(projection, {
-    messages: workspace.messages,
-    plan: workspace.plan,
-    pendingPermission,
-  }).agentRunView;
-  if (terminated) {
-    return view.status;
-  }
-  if (workspace.runActive) {
-    return "running";
-  }
-  return view.status;
-}
-
-function selectPlanCardViews(
-  events: RuntimeEvent[],
-  snapshotPlan: TaskPlan | undefined,
-  fallbackSessionId: string | undefined,
-): PlanCardView[] {
-  const cards = new Map<string, PlanCardView & { order: number }>();
-  const stepOverlays = new Map<
-    string,
-    Pick<PlanCardView["steps"][number], "status" | "evidence">
-  >();
-  const runStarts = new Map<
-    string,
-    { startedAt?: string; turnOrdinal: number; input?: string }
-  >();
-  let order = 0;
-  let runStartOrdinal = 0;
-
-  for (const event of events) {
-    if (event.type !== "run_started") continue;
-    const payload = event.payload as Record<string, unknown>;
-    const runId = event.run_id ?? stringValue(payload.run_id);
-    if (!runId || runStarts.has(runId)) continue;
-    runStarts.set(runId, {
-      startedAt: event.timestamp,
-      turnOrdinal: runStartOrdinal++,
-      input: stringValue(payload.input),
-    });
-  }
-
-  function upsertPlan(plan: TaskPlan, event?: RuntimeEvent) {
-    const sessionId = plan.session_id ?? event?.session_id ?? fallbackSessionId;
-    const runId = plan.run_id;
-    const planId = plan.id;
-    const revision = plan.revision;
-    const key = runId ?? planId ?? `legacy-plan-${order}`;
-    const previous = cards.get(key);
-    const runStart = runId ? runStarts.get(runId) : undefined;
-    const createdAt = previous?.createdAt ?? event?.timestamp ?? plan.updated_at;
-    const updatedAt = plan.updated_at ?? event?.timestamp ?? previous?.updatedAt;
-    const planClarificationAlreadySubmitted = clarificationMatchesSubmitted(
-      plan.clarification,
-      previous?.submittedClarification,
-    );
-    const clarification = plan.clarification && !planClarificationAlreadySubmitted
-      ? plan.clarification
-      : previous?.submittedClarification
-        ? undefined
-        : previous?.clarification;
-    const submittedClarification = clarification
-      ? undefined
-      : previous?.submittedClarification;
-    const preserveTerminalProjection =
-      previous &&
-      planCardStatusIsTerminal(previous.status) &&
-      !timestampIsAfter(updatedAt, previous.updatedAt);
-    const baseSteps = preserveTerminalProjection
-      ? previous.steps
-      : plan.steps?.length
-        ? plan.steps
-        : previous?.steps ?? [];
-    const hasLiveStepOverlay = hasStepOverlay(planId, revision, baseSteps);
-    const steps = mergeStepOverlays(
-      planId,
-      revision,
-      baseSteps,
-    );
-    const statusFallback =
-      preserveTerminalProjection || planClarificationAlreadySubmitted
-        ? previous?.status
-        : plan.status ?? previous?.status;
-    const status = projectPlanStatusFromSteps(
-      steps,
-      statusFallback,
-      hasLiveStepOverlay,
-    );
-    cards.set(key, {
-      key,
-      order: previous?.order ?? order++,
-      sessionId,
-      runId,
-      planId,
-      revision,
-      createdAt,
-      runStartedAt: previous?.runStartedAt ?? runStart?.startedAt,
-      turnOrdinal: previous?.turnOrdinal ?? runStart?.turnOrdinal,
-      goal: plan.goal || previous?.goal || "",
-      summary: plan.summary ?? previous?.summary,
-      status,
-      approvalRequired: Boolean(plan.approval_required ?? previous?.approvalRequired),
-      clarification,
-      submittedClarification,
-      steps,
-      updatedAt,
-      actionable: false,
-      actionRef: stablePlanActionRef({
-        sessionId,
-        runId,
-        planId,
-        revision,
-        clarificationId: clarification?.id,
-      }),
-      staleReason: undefined,
-    });
-  }
-
-  function mergeStepOverlays(
-    planId: string | undefined,
-    revision: number | undefined,
-    steps: PlanCardView["steps"],
-  ) {
-    return steps.map((step) => {
-      const stepId = step.step_id ?? `step-${step.id}`;
-      const overlay =
-        planId && revision != null
-          ? stepOverlays.get(planStepOverlayKey(planId, revision, stepId))
-          : undefined;
-      return overlay
-        ? {
-            ...step,
-            status: overlay.status,
-            evidence: overlay.evidence ?? step.evidence,
-          }
-        : step;
-    });
-  }
-
-  function hasStepOverlay(
-    planId: string | undefined,
-    revision: number | undefined,
-    steps: PlanCardView["steps"],
-  ) {
-    return Boolean(
-      planId &&
-        revision != null &&
-        steps.some((step) =>
-          stepOverlays.has(
-            planStepOverlayKey(planId, revision, step.step_id ?? `step-${step.id}`),
-          ),
-        ),
-    );
-  }
-
-  function updatePlanIdentity(
-    event: RuntimeEvent,
-    input: {
-      runId?: string;
-      planId?: string;
-      revision?: number;
-      status?: PlanCardView["status"];
-      approvalRequired?: boolean;
-      clarification?: PlanCardView["clarification"];
-      clearClarification?: boolean;
-      submittedClarification?: PlanCardView["submittedClarification"];
-      clearSubmittedClarification?: boolean;
-    },
-  ) {
-    const key = input.runId ?? input.planId;
-    if (!key) return;
-    const previous = cards.get(key);
-    if (!previous) return;
-    const clarification = input.clearClarification
-      ? undefined
-      : input.clarification ?? previous.clarification;
-    const submittedClarification = input.submittedClarification
-      ? {
-          ...input.submittedClarification,
-          clarification:
-            input.submittedClarification.clarification ?? previous.clarification,
-        }
-      : input.clearSubmittedClarification
-        ? undefined
-      : previous.submittedClarification;
-    const runId = previous.runId ?? input.runId;
-    const runStart = runId ? runStarts.get(runId) : undefined;
-    cards.set(key, {
-      ...previous,
-      sessionId: previous.sessionId ?? event.session_id ?? fallbackSessionId,
-      runId,
-      planId: previous.planId ?? input.planId,
-      revision: previous.revision ?? input.revision,
-      runStartedAt: previous.runStartedAt ?? runStart?.startedAt,
-      turnOrdinal: previous.turnOrdinal ?? runStart?.turnOrdinal,
-      status: input.status ?? previous.status,
-      approvalRequired: input.approvalRequired ?? previous.approvalRequired,
-      clarification,
-      submittedClarification,
-      updatedAt: event.timestamp ?? previous.updatedAt,
-      actionRef: stablePlanActionRef({
-        sessionId: previous.sessionId ?? event.session_id ?? fallbackSessionId,
-        runId: previous.runId ?? input.runId,
-        planId: previous.planId ?? input.planId,
-        revision: previous.revision ?? input.revision,
-        clarificationId: clarification?.id,
-      }),
-    });
-  }
-
-  function applyPlanStepEvent(event: RuntimeEvent) {
-    const payload = event.payload as Record<string, unknown>;
-    const planId = stringValue(payload.plan_id);
-    const revision = numberValue(payload.plan_revision);
-    const stepId = stringValue(payload.step_id);
-    const status = planStepStatusValue(payload.status);
-    if (!planId || revision == null || !stepId || !status) return;
-    const overlay = {
-      status,
-      evidence: stringArrayValue(payload.evidence),
-    };
-    stepOverlays.set(planStepOverlayKey(planId, revision, stepId), overlay);
-    for (const [key, previous] of cards) {
-      if (previous.planId !== planId || previous.revision !== revision) continue;
-      const steps = previous.steps.map((step) => {
-        const currentStepId = step.step_id ?? `step-${step.id}`;
-        return currentStepId === stepId
-          ? {
-              ...step,
-              status,
-              evidence: overlay.evidence ?? step.evidence,
-            }
-          : step;
-      });
-      cards.set(key, {
-        ...previous,
-        steps,
-        status: projectPlanStatusFromSteps(steps, previous.status, true),
-        approvalRequired: false,
-        updatedAt: event.timestamp ?? previous.updatedAt,
-      });
-    }
-  }
-
-  function convergeRunPlanSteps(
-    runId: string | undefined,
-    status: Extract<PlanCardView["status"], "done" | "failed" | "cancelled">,
-    event: RuntimeEvent,
-  ) {
-    if (!runId) return;
-    for (const [key, previous] of cards) {
-      if (previous.runId !== runId) continue;
-      const steps = previous.steps.map((step) => {
-        if (!["pending", "running"].includes(step.status)) return step;
-        const nextStatus =
-          status === "done"
-            ? "done"
-            : status === "failed" && step.status === "running"
-              ? "failed"
-              : status === "cancelled" && step.status === "running"
-                ? "cancelled"
-                : "skipped";
-        return {
-          ...step,
-          status: nextStatus as PlanCardView["steps"][number]["status"],
-          evidence: step.evidence?.length
-            ? step.evidence
-            : [
-                status === "done"
-                  ? "task_run_completed"
-                  : status === "failed"
-                    ? "task_run_failed"
-                    : "task_run_cancelled",
-              ],
-        };
-      });
-      cards.set(key, {
-        ...previous,
-        steps,
-        status,
-        approvalRequired: false,
-        updatedAt: event.timestamp ?? previous.updatedAt,
-      });
-    }
-  }
-
-  for (const event of events) {
-    const plan = planFromRuntimeEvent(event);
-    if (plan) {
-      upsertPlan(plan, event);
-      continue;
-    }
-    const payload = event.payload as Record<string, unknown>;
-    if (
-      event.type === "plan_step_started" ||
-      event.type === "plan_step_completed" ||
-      event.type === "plan_step_failed"
-    ) {
-      applyPlanStepEvent(event);
-    } else if (event.type === "plan_approval_requested") {
-      updatePlanIdentity(event, {
-        runId: stringValue(payload.run_id),
-        planId: stringValue(payload.plan_id),
-        revision: numberValue(payload.plan_revision),
-        status: "awaiting_approval",
-        approvalRequired: true,
-      });
-    } else if (event.type === "plan_clarification_requested") {
-      updatePlanIdentity(event, {
-        runId: stringValue(payload.run_id),
-        planId: stringValue(payload.plan_id),
-        revision: numberValue(payload.plan_revision),
-        status: "blocked",
-        approvalRequired: false,
-        clarification: objectValue(payload.clarification) as PlanCardView["clarification"],
-        clearSubmittedClarification: true,
-      });
-    } else if (event.type === "plan_clarification_received") {
-      updatePlanIdentity(event, {
-        runId: stringValue(payload.run_id),
-        planId: stringValue(payload.plan_id),
-        revision: numberValue(payload.plan_revision),
-        status: "running",
-        approvalRequired: false,
-        clearClarification: true,
-        submittedClarification: {
-          clarificationId: stringValue(payload.clarification_id),
-          response: stringValue(payload.response),
-          responses: planClarificationResponseItemsValue(payload.responses),
-        },
-      });
-    } else if (event.type === "plan_approved" || event.type === "plan_rejected") {
-      const approval = objectValue(payload.approval);
-      updatePlanIdentity(event, {
-        runId: stringValue(approval?.run_id),
-        planId: stringValue(approval?.plan_id),
-        revision: numberValue(approval?.plan_revision),
-        status: event.type === "plan_approved" ? "approved" : "rejected",
-        approvalRequired: false,
-      });
-    } else if (
-      event.type === "task_run_completed" ||
-      event.type === "task_run_failed" ||
-      event.type === "task_run_cancelled"
-    ) {
-      const status =
-        event.type === "task_run_completed"
-          ? "done"
-          : event.type === "task_run_cancelled"
-            ? "cancelled"
-            : "failed";
-      updatePlanIdentity(event, {
-        runId: stringValue(payload.run_id),
-        status,
-        approvalRequired: false,
-        clearClarification: true,
-      });
-      convergeRunPlanSteps(stringValue(payload.run_id), status, event);
-    } else if (event.type === "cancelled") {
-      const runId = runtimeEventRunId(event);
-      updatePlanIdentity(event, {
-        runId,
-        status: "cancelled",
-        approvalRequired: false,
-        clearClarification: true,
-      });
-      convergeRunPlanSteps(runId, "cancelled", event);
-    }
-  }
-
-  if (snapshotPlan) {
-    upsertPlan(snapshotPlan);
-  }
-
-  const ordered = [...cards.values()].sort(comparePlanCards);
-  const latestActionableKey = [...ordered]
-    .reverse()
-    .find(
-      (card) =>
-        !planCardStatusIsTerminal(card.status) &&
-        (card.status === "awaiting_approval" || card.clarification),
-    )
-    ?.key;
-  return ordered.map(({ order: _order, ...card }) => {
-    const missingIdentity =
-      !card.sessionId || !card.runId || !card.planId || card.revision == null;
-    const superseded =
-      Boolean(latestActionableKey) &&
-      card.key !== latestActionableKey &&
-      !planCardStatusIsTerminal(card.status) &&
-      (card.status === "awaiting_approval" || Boolean(card.clarification));
-    const staleReason = missingIdentity
-      ? t("planIdentityIncomplete")
-      : superseded
-        ? t("planSuperseded")
-        : card.staleReason;
-    const actionRef = missingIdentity ? undefined : card.actionRef;
-    return {
-      ...card,
-      staleReason,
-      actionRef,
-      actionable:
-        !missingIdentity &&
-        !superseded &&
-        Boolean(latestActionableKey) &&
-        card.key === latestActionableKey,
-    };
-  });
-}
-
-function stablePlanActionRef(input: {
-  sessionId?: string;
-  runId?: string;
-  planId?: string;
-  revision?: number;
-  clarificationId?: string;
-}): PlanActionRef | undefined {
-  if (!input.sessionId || !input.runId || !input.planId || input.revision == null) {
-    return undefined;
-  }
-  return {
-    sessionId: input.sessionId,
-    runId: input.runId,
-    planId: input.planId,
-    revision: input.revision,
-    clarificationId: input.clarificationId,
-  };
-}
-
 function planActionRefsMatch(
   left: PlanActionRef | undefined,
   right: PlanActionRef | undefined,
@@ -731,270 +297,6 @@ function planActionRefsMatch(
   );
 }
 
-function planFromRuntimeEvent(event: RuntimeEvent): TaskPlan | undefined {
-  if (event.type !== "task_plan_created" && event.type !== "task_plan_updated") {
-    return undefined;
-  }
-  const plan = objectValue((event.payload as Record<string, unknown>).plan) as
-    | TaskPlan
-    | undefined;
-  if (!plan) return undefined;
-  return {
-    ...plan,
-    session_id: plan.session_id ?? event.session_id,
-    updated_at: plan.updated_at ?? event.timestamp,
-    steps: Array.isArray(plan.steps) ? plan.steps : [],
-  };
-}
-
-function planStepOverlayKey(planId: string, revision: number, stepId: string) {
-  return `${planId}:${revision}:${stepId}`;
-}
-
-function planStepStatusValue(
-  value: unknown,
-): PlanCardView["steps"][number]["status"] | undefined {
-  return value === "pending" ||
-    value === "running" ||
-    value === "done" ||
-    value === "blocked" ||
-    value === "skipped" ||
-    value === "superseded" ||
-    value === "cancelled" ||
-    value === "failed"
-    ? value
-    : undefined;
-}
-
-function stringArrayValue(value: unknown): string[] | undefined {
-  if (!Array.isArray(value)) return undefined;
-  const strings = value.filter((item): item is string => typeof item === "string");
-  return strings.length > 0 ? strings : undefined;
-}
-
-function projectPlanStatusFromSteps(
-  steps: PlanCardView["steps"],
-  fallback: PlanCardView["status"],
-  useStepProjection = false,
-): PlanCardView["status"] {
-  if (!useStepProjection) return fallback;
-  if (steps.some((step) => step.status === "failed")) return "failed";
-  if (steps.some((step) => step.status === "cancelled")) return "cancelled";
-  if (steps.some((step) => step.status === "blocked")) return "blocked";
-  if (steps.some((step) => step.status === "superseded")) return "superseded";
-  if (steps.some((step) => step.status === "running")) return "running";
-  if (
-    steps.length > 0 &&
-    steps.every((step) => step.status === "done" || step.status === "skipped")
-  ) {
-    return "done";
-  }
-  if (steps.some((step) => step.status === "done") && fallback !== "done") return "running";
-  return fallback;
-}
-
-function planCardStatusIsTerminal(status: PlanCardView["status"] | undefined) {
-  return (
-    status === "done" ||
-    status === "failed" ||
-    status === "cancelled" ||
-    status === "rejected" ||
-    status === "superseded"
-  );
-}
-
-function timestampIsAfter(candidate: string | undefined, reference: string | undefined) {
-  const candidateTime = timestampMs(candidate);
-  const referenceTime = timestampMs(reference);
-  if (candidateTime === undefined || referenceTime === undefined) return true;
-  return candidateTime > referenceTime;
-}
-
-function timestampMs(value: string | undefined) {
-  if (!value) return undefined;
-  const parsed = Date.parse(value);
-  return Number.isFinite(parsed) ? parsed : undefined;
-}
-
-function comparePlanCards(
-  left: PlanCardView & { order: number },
-  right: PlanCardView & { order: number },
-) {
-  if (
-    left.turnOrdinal !== undefined &&
-    right.turnOrdinal !== undefined &&
-    left.turnOrdinal !== right.turnOrdinal
-  ) {
-    return left.turnOrdinal - right.turnOrdinal;
-  }
-  const leftTime = Date.parse(left.createdAt ?? left.runStartedAt ?? left.updatedAt ?? "");
-  const rightTime = Date.parse(right.createdAt ?? right.runStartedAt ?? right.updatedAt ?? "");
-  if (Number.isFinite(leftTime) && Number.isFinite(rightTime) && leftTime !== rightTime) {
-    return leftTime - rightTime;
-  }
-  return left.order - right.order;
-}
-
-function objectValue(value: unknown): Record<string, unknown> | undefined {
-  return typeof value === "object" && value !== null
-    ? (value as Record<string, unknown>)
-    : undefined;
-}
-
-function stringValue(value: unknown): string | undefined {
-  return typeof value === "string" && value.trim() ? value : undefined;
-}
-
-function numberValue(value: unknown): number | undefined {
-  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
-}
-
-function planClarificationResponseItemsValue(
-  value: unknown,
-): PlanClarificationResponseItem[] {
-  if (!Array.isArray(value)) return [];
-  return value
-    .map((item) => {
-      const object = objectValue(item);
-      const itemId = stringValue(object?.item_id);
-      const responseText = stringValue(object?.response_text);
-      return itemId && responseText
-        ? {
-            item_id: itemId,
-            response_text: responseText,
-          }
-        : undefined;
-    })
-    .filter(Boolean) as PlanClarificationResponseItem[];
-}
-
-function clarificationMatchesSubmitted(
-  clarification: PlanCardView["clarification"],
-  submitted: PlanCardView["submittedClarification"],
-) {
-  return Boolean(
-    clarification?.id &&
-      submitted?.clarificationId &&
-      clarification.id === submitted.clarificationId,
-  );
-}
-
-export function visibleConversationMessages(
-  messages: SessionMessage[],
-  submittedMessage: SessionMessage | undefined,
-  timeline: RuntimeEvent[],
-  runInProgress: boolean,
-) {
-  const conversation = messages.filter(isConversationMessage);
-  if (
-    submittedMessage &&
-    !conversation.some(
-      (message) =>
-        message.role === "user" &&
-        message.timestamp === submittedMessage.timestamp &&
-        message.content.trim() === submittedMessage.content.trim(),
-    )
-  ) {
-    conversation.push(submittedMessage);
-  }
-  const fallback = runInProgress ? userMessageFromRunTimeline(timeline) : undefined;
-  if (
-    fallback &&
-    !fallbackMatchesCurrentUserEcho(fallback, submittedMessage, conversation.at(-1)) &&
-    !conversation.some(
-      (message) =>
-        message.role === "user" &&
-        message.timestamp === fallback.timestamp &&
-        message.content.trim() === fallback.content.trim(),
-    ) &&
-    messageIsNotOlderThan(fallback, conversation.at(-1))
-  ) {
-    conversation.push(fallback);
-  }
-  if (conversation.length > 0 || !runInProgress) {
-    return conversation;
-  }
-  return fallback ? [fallback] : conversation;
-}
-
-function fallbackMatchesCurrentUserEcho(
-  fallback: SessionMessage,
-  submittedMessage: SessionMessage | undefined,
-  lastMessage: SessionMessage | undefined,
-) {
-  if (submittedMessage && messagesHaveSameRoleAndContent(fallback, submittedMessage)) {
-    return true;
-  }
-  return (
-    !!lastMessage &&
-    lastMessage.role === "user" &&
-    messagesHaveSameRoleAndContent(fallback, lastMessage) &&
-    messagesAreSameInFlightEcho(fallback, lastMessage)
-  );
-}
-
-function messagesHaveSameRoleAndContent(left: SessionMessage, right: SessionMessage) {
-  return left.role === right.role && left.content.trim() === right.content.trim();
-}
-
-function messagesAreSameInFlightEcho(fallback: SessionMessage, message: SessionMessage) {
-  if (message.timestamp.startsWith("local-submitted-message-")) {
-    return true;
-  }
-  const fallbackTime = messageTimestampMs(fallback.timestamp);
-  const messageTime = messageTimestampMs(message.timestamp);
-  if (fallbackTime === undefined || messageTime === undefined) return false;
-  return Math.abs(fallbackTime - messageTime) <= 5_000;
-}
-
-function userMessageFromRunTimeline(
-  timeline: RuntimeEvent[],
-): SessionMessage | undefined {
-  for (const event of [...latestRunActivityEvents(timeline)].reverse()) {
-    const payload = event.payload as {
-      input?: unknown;
-      summary?: unknown;
-      source?: unknown;
-    };
-    let content = "";
-    if (event.type === "run_started") {
-      content = payloadText(payload.input);
-    } else if (event.type === "agent_status" && payload.source === "frontend") {
-      content = payloadText(payload.summary);
-    }
-    if (content && content !== t("agentWorking")) {
-      return {
-        role: "user",
-        content,
-        timestamp: event.timestamp ?? `runtime-input-${event.sequence ?? 0}`,
-        tool_calls: 0,
-      };
-    }
-  }
-  return undefined;
-}
-
-function messageIsNotOlderThan(
-  candidate: SessionMessage,
-  reference: SessionMessage | undefined,
-) {
-  if (!reference) return true;
-  const candidateTime = messageTimestampMs(candidate.timestamp);
-  const referenceTime = messageTimestampMs(reference.timestamp);
-  if (candidateTime === undefined || referenceTime === undefined) return true;
-  return candidateTime >= referenceTime;
-}
-
-function messageTimestampMs(timestamp: string | undefined) {
-  if (!timestamp) return undefined;
-  const parsed = Date.parse(timestamp);
-  return Number.isFinite(parsed) ? parsed : undefined;
-}
-
-function payloadText(value: unknown) {
-  return typeof value === "string" ? value.trim() : "";
-}
-
 function eventRequestId(event: RuntimeEvent): string | undefined {
   if (event.type === "permission_request") {
     return (event.payload as { id?: string }).id;
@@ -1003,131 +305,6 @@ function eventRequestId(event: RuntimeEvent): string | undefined {
     return (event.payload as { request_id?: string }).request_id;
   }
   return event.id;
-}
-
-function isBackendRuntimeEvent(event: RuntimeEvent) {
-  if (
-    event.type === "run_started" ||
-    event.type === "done" ||
-    event.type === "error" ||
-    event.type === "interrupted" ||
-    event.type === "cancelled" ||
-    isTaskRunTerminalEvent(event) ||
-    isBlockedFinalResponseRunActivity(event)
-  ) {
-    return true;
-  }
-  return (
-    event.type === "agent_status" &&
-    (event.payload as { source?: string }).source !== "frontend"
-  );
-}
-
-function isBackendRuntimeEventForActiveRun(
-  event: RuntimeEvent,
-  app: DesktopAppState,
-) {
-  if (!isBackendRuntimeEvent(event)) return false;
-  const activeRunId = app.active_run_id?.trim();
-  if (!activeRunId) return !isTerminalRunLifecycleEvent(event);
-  return runtimeEventRunId(event) === activeRunId;
-}
-
-function runtimeEventRunId(event: RuntimeEvent) {
-  const payload = event.payload as { run_id?: unknown; runId?: unknown };
-  const topLevel = (event as RuntimeEvent & { run_id?: unknown }).run_id;
-  const value = topLevel ?? payload.run_id ?? payload.runId;
-  return typeof value === "string" ? value : undefined;
-}
-
-function isTerminalRuntimeEvent(event: RuntimeEvent) {
-  return isDomainTerminalRuntimeEvent(event);
-}
-
-function isTaskRunTerminalEvent(event: RuntimeEvent) {
-  return (
-    event.type === "task_run_completed" ||
-    event.type === "task_run_failed" ||
-    event.type === "task_run_cancelled"
-  );
-}
-
-function isTerminalRunLifecycleEvent(event: RuntimeEvent) {
-  if (isTerminalRuntimeEvent(event) || isTaskRunTerminalEvent(event)) {
-    return true;
-  }
-  if (event.type !== "run_activity") return false;
-  const payload = event.payload as {
-    kind?: string;
-    status?: string;
-  };
-  return (
-    (payload.kind === "final_response" || payload.kind === "error") &&
-    (payload.status === "succeeded" ||
-      payload.status === "failed" ||
-      payload.status === "blocked" ||
-      payload.status === "cancelled")
-  );
-}
-
-function terminalEventPreservesStreamingText(event: RuntimeEvent) {
-  return (
-    event.type === "cancelled" ||
-    event.type === "task_run_cancelled" ||
-    event.type === "interrupted" ||
-    event.type === "error" ||
-    event.type === "task_run_failed"
-  );
-}
-
-function hasTerminalRunEvent(events: RuntimeEvent[], runId: string | undefined) {
-  const targetRunId = runId?.trim();
-  if (targetRunId) {
-    let inTargetRun = false;
-    for (const event of events) {
-      const eventRunId = runtimeEventRunId(event);
-      if (eventStartsRunBoundary(event) && eventRunId && eventRunId !== targetRunId) {
-        inTargetRun = false;
-      }
-      if (eventRunId === targetRunId) {
-        inTargetRun = true;
-      }
-      if (
-        inTargetRun &&
-        isTerminalRunLifecycleEvent(event) &&
-        (!eventRunId || eventRunId === targetRunId)
-      ) {
-        return true;
-      }
-    }
-    return false;
-  }
-  let boundaryIndex = -1;
-  for (let index = 0; index < events.length; index += 1) {
-    if (eventStartsRunBoundary(events[index])) {
-      boundaryIndex = index;
-    }
-  }
-  return events
-    .slice(boundaryIndex + 1)
-    .some((event) => isTerminalRunLifecycleEvent(event));
-}
-
-function eventStartsRunBoundary(event: RuntimeEvent) {
-  return (
-    event.type === "run_started" ||
-    (event.type === "agent_status" &&
-      (event.payload as { phase?: string }).phase === "submitted")
-  );
-}
-
-function isBlockedFinalResponseRunActivity(event: RuntimeEvent) {
-  if (event.type !== "run_activity") return false;
-  const payload = event.payload as {
-    kind?: string;
-    status?: string;
-  };
-  return payload.kind === "final_response" && payload.status === "blocked";
 }
 
 function isLocalSubmittedOnlyStatus(event: RuntimeEvent) {
@@ -1338,33 +515,25 @@ export function useWorkbenchController({
   const composerValue = currentWorkspace.composerDraft;
   const pendingAttachments = currentWorkspace.pendingAttachments;
   const streamingText = currentWorkspace.streamingText;
-  const workspaceRunTerminated = hasTerminalRunEvent(
-    currentWorkspace.timeline,
-    currentWorkspace.activeRunId ?? state.app?.active_run_id,
-  );
-  const backendRunInCurrentSession = state.app
-    ? appRunMatchesSession(
-        state.app,
-        selectedSessionId ?? state.app.current_session_id,
-      ) &&
-      !hasTerminalRunEvent(
-        currentWorkspace.timeline,
-        state.app.active_run_id ?? currentWorkspace.activeRunId,
-      )
-    : false;
-  const workspaceRunActive = currentWorkspace.runActive && !workspaceRunTerminated;
-  const pendingPermissionActive =
-    !workspaceRunTerminated && Boolean(currentWorkspace.pendingPermission);
-  const sessionHasActiveRun =
-    backendRunInCurrentSession ||
-    workspaceRunActive ||
-    pendingPermissionActive;
+  const {
+    workspaceRunTerminated,
+    sessionHasActiveRun,
+    currentRunInProgress,
+  } = selectWorkspaceRunActivityState({
+    timeline: currentWorkspace.timeline,
+    activeRunId: currentWorkspace.activeRunId,
+    backendActiveRunId: state.app?.active_run_id,
+    backendRunMatchesSession: state.app
+      ? appRunMatchesSession(
+          state.app,
+          selectedSessionId ?? state.app.current_session_id,
+        )
+      : false,
+    runActive: currentWorkspace.runActive,
+    pendingPermission: currentWorkspace.pendingPermission,
+  });
   const interactionBusy =
     state.busy || submittingMessage || sessionHasActiveRun;
-  const currentRunInProgress =
-    backendRunInCurrentSession ||
-    workspaceRunActive ||
-    pendingPermissionActive;
   const runtimeProjection = useMemo(
     () => buildRuntimeProjection(currentWorkspace.timeline),
     [currentWorkspace.timeline],
@@ -1516,7 +685,7 @@ export function useWorkbenchController({
   const sessionRunStatuses = useMemo(() => {
     const statuses: Record<string, AgentRunStatus> = {};
     for (const [sessionId, workspace] of Object.entries(state.sessionWorkspaces)) {
-      const status = sessionRunStatus(workspace);
+      const status = selectSessionRunStatus(workspace);
       if (["running", "planning", "blocked"].includes(status)) {
         statuses[sessionId] = status;
       }
@@ -1666,10 +835,10 @@ export function useWorkbenchController({
     const workspace = stateRef.current.sessionWorkspaces[sessionId];
     const hasBackendEvent =
       snapshot?.events.some((event) =>
-        isBackendRuntimeEventForActiveRun(event, app),
+        isBackendRuntimeEventForActiveRun(event, app.active_run_id),
       ) ||
       workspace?.timeline.some((event) =>
-        isBackendRuntimeEventForActiveRun(event, app),
+        isBackendRuntimeEventForActiveRun(event, app.active_run_id),
       );
     if (!hasBackendEvent) {
       dispatch({
@@ -1875,8 +1044,12 @@ export function useWorkbenchController({
       return;
     }
     const targetSessionId = eventSessionId || currentSessionId;
-    const blockedPlanApproval = isBlockedFinalResponseRunActivity(event);
-    const terminalRunEvent = isTerminalRunLifecycleEvent(event);
+    const {
+      blockedPlanApproval,
+      terminalRunEvent,
+      clearsActiveRun,
+      preserveStreamingText,
+    } = selectRuntimeEventCompletionState(event);
     if (
       targetSessionId &&
       (event.type === "agent_status" ||
@@ -1906,7 +1079,7 @@ export function useWorkbenchController({
       type: "runtime_event",
       event: eventSessionId ? event : { ...event, session_id: targetSessionId },
     });
-    if (blockedPlanApproval || terminalRunEvent) {
+    if (clearsActiveRun) {
       const app = stateRef.current.app;
       if (app && appRunMatchesSession(app, targetSessionId)) {
         dispatch({
@@ -1937,11 +1110,11 @@ export function useWorkbenchController({
         emptyWorkspace();
       await refreshFiles(workspace.currentDirectory, targetSessionId);
     }
-    if (terminalRunEvent || blockedPlanApproval) {
+    if (clearsActiveRun) {
       dispatch({
         type: "clear_transient_run_state",
         sessionId: targetSessionId,
-        preserveStreamingText: terminalEventPreservesStreamingText(event),
+        preserveStreamingText,
       });
       if (["error", "interrupted"].includes(event.type)) {
         await explainErrorFromEvent(event);

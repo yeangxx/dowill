@@ -32,14 +32,14 @@ mod tests {
     use chrono::Utc;
     use opend_config::DynamicToolSettings;
     use opend_protocol::{
-        EngineContext, GeneratedToolInstallStatus, GeneratedToolKind, GeneratedToolManifest,
-        GeneratedToolMetadata, GeneratedToolRiskLevel, GeneratedToolSourceType,
-        GeneratedToolStatus, GeneratedToolTests, GeneratedToolValidationStatus,
-        GeneratedToolsLoadMode, ReuseDecisionReport, ReuseRecommendedAction,
-        ToolAcquisitionStrategy,
+        EngineActionSideEffect, EngineContext, GeneratedToolInstallStatus, GeneratedToolKind,
+        GeneratedToolManifest, GeneratedToolMetadata, GeneratedToolRiskLevel,
+        GeneratedToolSourceType, GeneratedToolStatus, GeneratedToolTests,
+        GeneratedToolValidationStatus, GeneratedToolsLoadMode, PermissionLevel,
+        ReuseDecisionReport, ReuseRecommendedAction, ToolAcquisitionStrategy, ToolProposal,
     };
     use serde_json::json;
-    use std::fs;
+    use std::{fs, path::PathBuf};
     use tempfile::tempdir;
 
     fn settings(root: &std::path::Path) -> DynamicToolSettings {
@@ -55,7 +55,23 @@ mod tests {
         }
     }
 
-    fn write_persistent_tool(root: &std::path::Path, risk: GeneratedToolRiskLevel) {
+    fn write_persistent_tool(root: &std::path::Path, risk: GeneratedToolRiskLevel) -> PathBuf {
+        write_persistent_tool_with_metadata(
+            root,
+            risk,
+            GeneratedToolStatus::Validated,
+            GeneratedToolValidationStatus::Passed,
+            GeneratedToolInstallStatus::Registered,
+        )
+    }
+
+    fn write_persistent_tool_with_metadata(
+        root: &std::path::Path,
+        risk: GeneratedToolRiskLevel,
+        status: GeneratedToolStatus,
+        validation_status: GeneratedToolValidationStatus,
+        install_status: GeneratedToolInstallStatus,
+    ) -> PathBuf {
         let tool_dir = root.join("persistent").join("echo").join("0.1.0");
         fs::create_dir_all(&tool_dir).unwrap();
         let now = Utc::now();
@@ -88,9 +104,9 @@ mod tests {
                 created_from_task: "echo".to_owned(),
                 generated_at: now,
                 session_id: None,
-                status: GeneratedToolStatus::Validated,
-                validation_status: GeneratedToolValidationStatus::Passed,
-                install_status: GeneratedToolInstallStatus::Registered,
+                status,
+                validation_status,
+                install_status,
                 based_on_candidate: None,
                 discovery_report_ref: None,
             },
@@ -103,6 +119,7 @@ mod tests {
             "process.stdin.resume();let b='';process.stdin.on('data',d=>b+=d);process.stdin.on('end',()=>{const r=JSON.parse(b);console.log(JSON.stringify({jsonrpc:'2.0',id:r.id,result:{output:'ok'}}));});",
         )
         .unwrap();
+        tool_dir
     }
 
     #[test]
@@ -151,6 +168,37 @@ mod tests {
     }
 
     #[test]
+    fn generated_tool_definitions_include_manifest_metadata() {
+        let project = tempdir().unwrap();
+        let root = tempdir().unwrap();
+        fs::create_dir_all(root.path().join("temporary")).unwrap();
+        fs::create_dir_all(root.path().join("persistent")).unwrap();
+        write_persistent_tool(root.path(), GeneratedToolRiskLevel::Low);
+        let registry = DynamicToolRegistry::load_with_options(
+            project.path(),
+            DynamicToolPolicy::new(settings(root.path())),
+            DynamicToolRegistryLoadOptions {
+                auto_create: true,
+                cleanup_temporary_on_startup: false,
+            },
+        )
+        .unwrap()
+        .unwrap();
+
+        let tools = registry.list_tools();
+        let echo = tools
+            .iter()
+            .find(|tool| tool.name == "echo")
+            .expect("generated echo tool is listed");
+
+        assert_eq!(echo.permission_level, PermissionLevel::Read);
+        assert_eq!(echo.engine_id.as_deref(), Some("tool"));
+        assert_eq!(echo.side_effects, vec![EngineActionSideEffect::Read]);
+        assert_eq!(echo.capability_tags, vec!["project.read".to_owned()]);
+        assert_eq!(echo.output_schema, json!({"type": "object"}));
+    }
+
+    #[test]
     fn persistent_medium_risk_tool_is_not_auto_loaded() {
         let project = tempdir().unwrap();
         let root = tempdir().unwrap();
@@ -168,6 +216,127 @@ mod tests {
         .unwrap()
         .unwrap();
         assert!(registry.get("echo").is_none());
+    }
+
+    #[test]
+    fn persistent_draft_tool_is_not_auto_loaded() {
+        let project = tempdir().unwrap();
+        let root = tempdir().unwrap();
+        fs::create_dir_all(root.path().join("temporary")).unwrap();
+        fs::create_dir_all(root.path().join("persistent")).unwrap();
+        write_persistent_tool_with_metadata(
+            root.path(),
+            GeneratedToolRiskLevel::Low,
+            GeneratedToolStatus::Draft,
+            GeneratedToolValidationStatus::Passed,
+            GeneratedToolInstallStatus::Registered,
+        );
+
+        let registry = DynamicToolRegistry::load_with_options(
+            project.path(),
+            DynamicToolPolicy::new(settings(root.path())),
+            DynamicToolRegistryLoadOptions {
+                auto_create: true,
+                cleanup_temporary_on_startup: false,
+            },
+        )
+        .unwrap()
+        .unwrap();
+
+        assert!(registry.get("echo").is_none());
+        assert!(registry.list_tools().is_empty());
+    }
+
+    #[test]
+    fn quarantined_generated_tool_is_not_registered_or_exposed() {
+        let project = tempdir().unwrap();
+        let root = tempdir().unwrap();
+        fs::create_dir_all(root.path().join("temporary")).unwrap();
+        fs::create_dir_all(root.path().join("persistent")).unwrap();
+        write_persistent_tool_with_metadata(
+            root.path(),
+            GeneratedToolRiskLevel::Low,
+            GeneratedToolStatus::Quarantined,
+            GeneratedToolValidationStatus::Passed,
+            GeneratedToolInstallStatus::Registered,
+        );
+
+        let mut registry = DynamicToolRegistry::load_with_options(
+            project.path(),
+            DynamicToolPolicy::new(settings(root.path())),
+            DynamicToolRegistryLoadOptions {
+                auto_create: true,
+                cleanup_temporary_on_startup: false,
+            },
+        )
+        .unwrap()
+        .unwrap();
+        let tool_dir = registry
+            .workspace()
+            .tool_dir(GeneratedToolKind::Persistent, "echo", "0.1.0", None)
+            .unwrap();
+        let report = registry.register(&tool_dir).unwrap();
+
+        assert!(!report.passed);
+        assert!(
+            report
+                .blocking_issues
+                .iter()
+                .any(|issue| issue.contains("quarantined")),
+            "{:?}",
+            report.blocking_issues
+        );
+        assert!(registry.get("echo").is_none());
+        assert!(registry.list_tools().is_empty());
+    }
+
+    #[test]
+    fn disabled_or_expired_generated_tool_is_not_registered_or_exposed() {
+        let cases = vec![
+            (GeneratedToolStatus::Disabled, "disabled"),
+            (GeneratedToolStatus::Expired, "expired"),
+        ];
+        for (status, expected_issue) in cases {
+            let project = tempdir().unwrap();
+            let root = tempdir().unwrap();
+            fs::create_dir_all(root.path().join("temporary")).unwrap();
+            fs::create_dir_all(root.path().join("persistent")).unwrap();
+            write_persistent_tool_with_metadata(
+                root.path(),
+                GeneratedToolRiskLevel::Low,
+                status,
+                GeneratedToolValidationStatus::Passed,
+                GeneratedToolInstallStatus::Registered,
+            );
+
+            let mut registry = DynamicToolRegistry::load_with_options(
+                project.path(),
+                DynamicToolPolicy::new(settings(root.path())),
+                DynamicToolRegistryLoadOptions {
+                    auto_create: true,
+                    cleanup_temporary_on_startup: false,
+                },
+            )
+            .unwrap()
+            .unwrap();
+            let tool_dir = registry
+                .workspace()
+                .tool_dir(GeneratedToolKind::Persistent, "echo", "0.1.0", None)
+                .unwrap();
+            let report = registry.register(&tool_dir).unwrap();
+
+            assert!(!report.passed);
+            assert!(
+                report
+                    .blocking_issues
+                    .iter()
+                    .any(|issue| issue.contains(expected_issue)),
+                "{:?}",
+                report.blocking_issues
+            );
+            assert!(registry.get("echo").is_none());
+            assert!(registry.list_tools().is_empty());
+        }
     }
 
     #[tokio::test]
@@ -202,12 +371,82 @@ mod tests {
     }
 
     #[test]
+    fn tool_factory_install_persists_installed_lifecycle_metadata() {
+        let project = tempdir().unwrap();
+        let root = tempdir().unwrap();
+        fs::create_dir_all(root.path().join("temporary")).unwrap();
+        fs::create_dir_all(root.path().join("persistent")).unwrap();
+        let mut registry = DynamicToolRegistry::load_with_options(
+            project.path(),
+            DynamicToolPolicy::new(settings(root.path())),
+            DynamicToolRegistryLoadOptions {
+                auto_create: true,
+                cleanup_temporary_on_startup: false,
+            },
+        )
+        .unwrap()
+        .unwrap();
+        let policy = DynamicToolPolicy::new(settings(root.path()));
+        let mut factory = ToolFactory {
+            registry: &mut registry,
+            policy,
+            available_tools: Vec::new(),
+        };
+
+        let result = factory
+            .install(ToolFactoryInstallRequest {
+                task_description: "Create a helper for a not integrated external api".to_owned(),
+                proposal: ToolProposal {
+                    reason: "install helper".to_owned(),
+                    expected_benefit: "reuse".to_owned(),
+                    why_existing_tools_are_insufficient: "no current integration".to_owned(),
+                    expected_reusability: "similar workflows".to_owned(),
+                    estimated_risk: GeneratedToolRiskLevel::Low,
+                    proposed_category: "general".to_owned(),
+                },
+                tool_kind: GeneratedToolKind::Persistent,
+                session_id: None,
+                tool_name: "external_api_helper".to_owned(),
+                version: "0.1.0".to_owned(),
+                source_code: "process.stdin.resume();".to_owned(),
+                entrypoint: "index.js".to_owned(),
+                input_schema: json!({"type": "object"}),
+                output_schema: json!({"type": "object"}),
+            })
+            .unwrap();
+        let metadata = read_metadata(
+            &root
+                .path()
+                .join("persistent")
+                .join("external_api_helper")
+                .join("0.1.0"),
+        )
+        .unwrap();
+
+        assert!(result.registered);
+        assert_eq!(metadata.status, GeneratedToolStatus::Installed);
+        assert_eq!(
+            metadata.validation_status,
+            GeneratedToolValidationStatus::Passed
+        );
+        assert_eq!(
+            metadata.install_status,
+            GeneratedToolInstallStatus::Registered
+        );
+    }
+
+    #[test]
     fn reuse_analyzer_prefers_direct_reuse() {
         let tools = vec![opend_protocol::EngineActionDefinition {
             name: "read_file".to_owned(),
             description: "Read a file from the workspace".to_owned(),
             input_schema: json!({"type": "object"}),
             permission_level: opend_protocol::PermissionLevel::Read,
+            output_schema: serde_json::json!({"type": "object"}),
+            visibility: opend_protocol::EngineActionVisibility::User,
+            side_effects: Vec::new(),
+            capability_tags: Vec::new(),
+            engine_id: None,
         }];
         let candidates =
             ToolDiscoveryEngine::new(tools, Vec::new(), Vec::new()).discover("read file workspace");
@@ -238,6 +477,11 @@ mod tests {
             description: "Fetch a web page".to_owned(),
             input_schema: json!({"type": "object"}),
             permission_level: opend_protocol::PermissionLevel::Read,
+            output_schema: serde_json::json!({"type": "object"}),
+            visibility: opend_protocol::EngineActionVisibility::User,
+            side_effects: Vec::new(),
+            capability_tags: Vec::new(),
+            engine_id: None,
         }];
         let candidates = ToolDiscoveryEngine::new(tools.clone(), Vec::new(), Vec::new())
             .discover("fetch web page");

@@ -168,9 +168,11 @@ function RunTraceRow({
       />
       <span className="running-operation-text">
         <strong>{step.title}</strong>
-        {step.target || step.detail ? (
+        {step.target || step.detail || step.durationMs !== undefined ? (
           <small title={traceStepEvidenceLabel(step)}>
-            {[step.target, step.detail].filter(Boolean).join(" - ")}
+            {[step.target, step.detail, formatDuration(step.durationMs)]
+              .filter(Boolean)
+              .join(" - ")}
           </small>
         ) : null}
       </span>
@@ -211,4 +213,8 @@ function RunTraceRow({
       ) : null}
     </div>
   );
+}
+
+function formatDuration(durationMs?: number) {
+  return durationMs === undefined ? "" : `${durationMs} ms`;
 }
