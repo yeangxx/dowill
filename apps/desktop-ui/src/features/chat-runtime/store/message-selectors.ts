@@ -1,7 +1,7 @@
 import { t } from "../../../i18n";
 import type { RuntimeEvent, SessionMessage } from "../../../types";
 import { latestRunActivityEvents } from "./run-event-selectors";
-import { streamingTextLooksLikeFinalAnswer } from "./streaming-text-selectors";
+import { streamingTextLooksLikeToolDraft } from "./streaming-text-selectors";
 
 const localPartialAssistantToolCallId = "__opend_local_partial_assistant__";
 
@@ -160,7 +160,7 @@ function messagesAreSameTurn(left: SessionMessage, right: SessionMessage) {
 
 function localPartialAssistantMessage(text: string): SessionMessage | undefined {
   const content = text.trim();
-  if (!content || !streamingTextLooksLikeFinalAnswer(content)) return undefined;
+  if (!content || streamingTextLooksLikeToolDraft(content)) return undefined;
   return {
     role: "assistant",
     content,

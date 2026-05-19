@@ -3439,6 +3439,65 @@ describe("App", () => {
     ).toBe(true);
   });
 
+  it("commits streamed answer text into a retained assistant message when stopping generation", async () => {
+    const api = createApi({
+      getAppState: vi.fn().mockResolvedValue({
+        ...appState,
+        active_run: true,
+        active_run_session_id: "session-1",
+        active_run_id: "run-1",
+      }),
+      getSessionSnapshot: vi.fn().mockResolvedValue({
+        session_id: "session-1",
+        messages: [
+          {
+            role: "user",
+            content: "write a partial answer",
+            timestamp: "2026-05-01T00:00:00Z",
+            tool_calls: 0,
+          },
+        ],
+        checkpoints: [],
+        events: [],
+      }),
+    });
+    let listener: ((event: { payload: RuntimeEvent }) => void) | undefined;
+    render(
+      <App
+        api={api}
+        listenRuntimeEvent={async (handler) => {
+          listener = handler as (event: { payload: RuntimeEvent }) => void;
+          return () => undefined;
+        }}
+      />,
+    );
+
+    expect((await screen.findAllByText("write a partial answer")).length).toBeGreaterThan(0);
+    await act(async () => {
+      listener?.({
+        payload: {
+          ...sequencedRuntimeEvent(2, "text_delta", {
+            text: "Partial answer before stop.",
+          }),
+          run_id: "run-1",
+          session_id: "session-1",
+        },
+      });
+    });
+    expect(document.querySelector(".content-card-running .content-card-streaming")?.textContent).toContain(
+      "Partial answer before stop.",
+    );
+
+    fireEvent.click(await screen.findByRole("button", { name: /Stop/ }));
+
+    await waitFor(() => expect(api.stopGeneration).toHaveBeenCalledWith("session-1"));
+    await waitFor(() => expect(document.querySelector(".content-card-running")).toBeNull());
+    expect(
+      [...document.querySelectorAll(".msg-thread-content > .content-card-assistant:not(.content-card-running)")]
+        .some((node) => node.textContent?.includes("Partial answer before stop.")),
+    ).toBe(true);
+  });
+
   it("shows run activity instead of agent status narration in the trace", async () => {
     const api = createApi({
       getAppState: vi.fn().mockResolvedValue({ ...appState, active_run: true }),
@@ -5689,6 +5748,91 @@ describe("App", () => {
       expect(api.sendMessage).toHaveBeenCalledWith("hi", [], "session-1"),
     );
     expect(document.querySelector(".plan-progress-panel")).toBeNull();
+  });
+
+  it("does not render a stopped old plan trace below a later ordinary message", async () => {
+    const api = createApi({
+      getAppState: vi
+        .fn()
+        .mockResolvedValueOnce({
+          ...appState,
+          active_run: true,
+          active_run_session_id: "session-1",
+          active_run_id: "run-old",
+        })
+        .mockResolvedValue({
+          ...appState,
+          active_run: false,
+          active_run_session_id: undefined,
+          active_run_id: undefined,
+        }),
+      getSessionSnapshot: vi.fn().mockResolvedValue({
+        session_id: "session-1",
+        messages: [
+          {
+            role: "user",
+            content: "old document plan",
+            timestamp: "2026-05-01T00:00:00Z",
+            tool_calls: 0,
+          },
+        ],
+        checkpoints: [],
+        events: [
+          {
+            ...sequencedRuntimeEvent(1, "run_started", {
+              input: "old document plan",
+              run_id: "run-old",
+            }),
+            id: "old-run-started",
+            run_id: "run-old",
+            session_id: "session-1",
+            timestamp: "2026-05-01T00:00:00Z",
+          },
+          {
+            ...sequencedRuntimeEvent(2, "run_activity", {
+              activity_id: "run:run-old:planning",
+              kind: "thinking",
+              status: "running",
+              title: "Planning",
+              visibility: "summary",
+              run_id: "run-old",
+            }),
+            id: "old-run-planning",
+            run_id: "run-old",
+            session_id: "session-1",
+            timestamp: "2026-05-01T00:00:01Z",
+          },
+        ],
+      }),
+    });
+    render(<App api={api} listenRuntimeEvent={async () => () => undefined} />);
+
+    expect((await screen.findAllByText("old document plan")).length).toBeGreaterThan(0);
+    fireEvent.click(await screen.findByRole("button", { name: /Stop/ }));
+    await waitFor(() => expect(api.stopGeneration).toHaveBeenCalledWith("session-1"));
+
+    const composer = await screen.findByRole("textbox", { name: /Ask DoWill/ });
+    fireEvent.change(composer, { target: { value: "你好啊" } });
+    fireEvent.click(screen.getByRole("button", { name: /Send/ }));
+
+    await waitFor(() =>
+      expect(api.sendMessage).toHaveBeenCalledWith("你好啊", [], "session-1"),
+    );
+    expect((await screen.findAllByText("你好啊")).length).toBeGreaterThan(0);
+    await waitFor(() => {
+      const cards = [...document.querySelectorAll(".msg-thread-content > .content-card")];
+      const newUserIndex = cards.findIndex(
+        (card) =>
+          card.classList.contains("content-card-user") &&
+          card.textContent?.includes("你好啊"),
+      );
+      expect(newUserIndex).toBeGreaterThanOrEqual(0);
+      const afterNewUserText = cards
+        .slice(newUserIndex + 1)
+        .map((card) => card.textContent ?? "")
+        .join(" ");
+      expect(afterNewUserText).not.toContain("Planning");
+    });
   });
 
   it("hides stale plan progress while a new ordinary message is pending", async () => {

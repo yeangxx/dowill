@@ -85,6 +85,50 @@ function trace(events: RuntimeEvent[], runActive = false) {
 }
 
 describe("runtime trace projection", () => {
+  it("does not render a retained cancelled trace under a later unmatched user message", () => {
+    const events: RuntimeEvent[] = [
+      {
+        id: "local-submit",
+        type: "agent_status",
+        run_id: "__pending__",
+        session_id: "session-1",
+        sequence: 0,
+        timestamp: "2026-05-01T00:00:00Z",
+        payload: {
+          phase: "submitted",
+          summary: "old document plan",
+          source: "frontend",
+          run_id: "__pending__",
+        },
+      },
+      {
+        id: "old-cancelled",
+        type: "cancelled",
+        run_id: "run-old",
+        session_id: "session-1",
+        sequence: 1,
+        timestamp: "2026-05-01T00:00:01Z",
+        payload: { run_id: "run-old", message: "user stopped generation" },
+      },
+    ];
+    const projection = buildRuntimeProjection(events);
+    const runTraceViews = selectRunTraceViews(projection);
+    const runTraceView = selectRunTraceView(projection, { activeRunId: "run-old" });
+    const messageViewState = selectRunTraceMessageViewState({
+      messages: [
+        message("user", "old document plan", "2026-05-01T00:00:00Z"),
+        message("user", "你好啊", "2026-05-01T00:00:02Z"),
+      ],
+      runTraceView,
+      runTraceViews,
+      runInProgress: false,
+    });
+
+    expect(runTraceViews[0]?.input).toBe("old document plan");
+    expect(messageViewState.showStandaloneRunningProgress).toBe(false);
+    expect(messageViewState.traceBindings.size).toBe(0);
+  });
+
   it("keeps repeated per-run sequences in chronological input order", () => {
     const events: RuntimeEvent[] = [
       {

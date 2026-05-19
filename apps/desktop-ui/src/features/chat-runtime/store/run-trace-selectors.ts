@@ -1294,6 +1294,11 @@ function groupedRunEvents(events: RuntimeEvent[]): RunEventGroup[] {
     if (event.type === "run_started") {
       group.input = firstNonEmptyString(group.input, stringAt(event.payload, "input"), "") ?? "";
       group.startedAt = group.startedAt ?? event.timestamp;
+    } else if (
+      event.type === "agent_status" &&
+      stringAt(event.payload, "source") === "frontend"
+    ) {
+      group.input = firstNonEmptyString(group.input, stringAt(event.payload, "summary"), "") ?? "";
     }
   }
 

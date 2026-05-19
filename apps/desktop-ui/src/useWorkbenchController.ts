@@ -538,6 +538,11 @@ export function useWorkbenchController({
     () => buildRuntimeProjection(currentWorkspace.timeline),
     [currentWorkspace.timeline],
   );
+  const projectionActiveRunId = projectionRunIdForWorkspace(
+    currentWorkspace.timeline,
+    currentWorkspace.activeRunId,
+    Boolean(currentWorkspace.submittedMessage),
+  );
   const runtimeProjectionView = useMemo(
     () =>
       selectRuntimeProjectionView(runtimeProjection, {
@@ -548,7 +553,7 @@ export function useWorkbenchController({
           ? undefined
           : currentWorkspace.pendingPermission,
         liveRuns: currentWorkspace.liveRuns,
-        activeRunId: currentWorkspace.activeRunId,
+        activeRunId: projectionActiveRunId,
         runActive: currentRunInProgress,
       }),
     [
@@ -558,7 +563,7 @@ export function useWorkbenchController({
       currentWorkspace.pendingPermission,
       workspaceRunTerminated,
       currentWorkspace.liveRuns,
-      currentWorkspace.activeRunId,
+      projectionActiveRunId,
       currentRunInProgress,
       state.app?.authorization_level,
       authorizationDraft,
@@ -2336,7 +2341,7 @@ export function useWorkbenchController({
     dispatch({
       type: "clear_transient_run_state",
       sessionId: currentSessionId,
-      preserveStreamingText: true,
+      commitStreamingText: true,
       clearRunIdentity: true,
     });
     dispatch({ type: "set_run_active", sessionId: currentSessionId, active: false });
@@ -2916,4 +2921,38 @@ async function syncNativeWindowTheme(theme: ThemeMode) {
 
 function isNearScrollBottom(el: HTMLElement, threshold = 160) {
   return el.scrollHeight - el.scrollTop - el.clientHeight < threshold;
+}
+
+function projectionRunIdForWorkspace(
+  timeline: RuntimeEvent[],
+  activeRunId: string | undefined,
+  hasSubmittedMessage: boolean,
+) {
+  if (!hasSubmittedMessage) {
+    return activeRunId;
+  }
+  return pendingSubmittedIsNewerThanRun(timeline, activeRunId)
+    ? "__pending__"
+    : activeRunId ?? "__pending__";
+}
+
+function pendingSubmittedIsNewerThanRun(
+  timeline: RuntimeEvent[],
+  activeRunId: string | undefined,
+) {
+  let pendingIndex = -1;
+  let activeRunIndex = -1;
+  timeline.forEach((event, index) => {
+    if (
+      event.type === "agent_status" &&
+      runtimeEventRunId(event) === "__pending__" &&
+      (event.payload as { source?: string }).source === "frontend"
+    ) {
+      pendingIndex = index;
+    }
+    if (activeRunId && runtimeEventRunId(event) === activeRunId) {
+      activeRunIndex = index;
+    }
+  });
+  return pendingIndex >= 0 && pendingIndex > activeRunIndex;
 }

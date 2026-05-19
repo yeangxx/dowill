@@ -189,7 +189,8 @@ export function applyRuntimeEventToWorkspaceState<T extends RuntimeWorkspaceEven
         (item) =>
           !(
             item.type === "agent_status" &&
-            (item.payload as { source?: string }).source === "frontend"
+            (item.payload as { source?: string }).source === "frontend" &&
+            lifecycleEventReplacesFrontendStatus(state, event, item)
           ),
       )
     : state.timeline;
@@ -198,9 +199,13 @@ export function applyRuntimeEventToWorkspaceState<T extends RuntimeWorkspaceEven
     timeline: mergeTimelineEvents([...timelineBase, event]),
   };
   const runId = runtimeEventRunId(event);
+  const targetsCurrentRun = eventTargetsCurrentRun(state, event);
+  const terminalForCurrentRun = eventEndsRun(event) && targetsCurrentRun;
   if (runId) {
-    next.activeRunId = runId;
-    if (next.pendingAssistantDraft) {
+    if (!eventEndsRun(event) || targetsCurrentRun) {
+      next.activeRunId = eventEndsRun(event) ? undefined : runId;
+    }
+    if (next.pendingAssistantDraft && !eventEndsRun(event)) {
       next.liveRuns = appendLiveRunDraft(
         next.liveRuns,
         runId,
@@ -227,7 +232,7 @@ export function applyRuntimeEventToWorkspaceState<T extends RuntimeWorkspaceEven
       next.pendingPermission = undefined;
     }
   }
-  if (event.type === "interrupted") {
+  if (event.type === "interrupted" && terminalForCurrentRun) {
     next.pendingPermission = undefined;
     next.pendingAssistantDraft = "";
     next.runActive = false;
@@ -244,7 +249,7 @@ export function applyRuntimeEventToWorkspaceState<T extends RuntimeWorkspaceEven
         options.runtimeInterruptedMessage,
     );
   }
-  if (event.type === "cancelled") {
+  if (event.type === "cancelled" && terminalForCurrentRun) {
     next.error = "";
     next.errorDiagnostic = undefined;
     next.pendingPermission = undefined;
@@ -253,9 +258,10 @@ export function applyRuntimeEventToWorkspaceState<T extends RuntimeWorkspaceEven
     next.submittedMessage = undefined;
   }
   if (
-    event.type === "task_run_completed" ||
-    event.type === "task_run_cancelled" ||
-    event.type === "task_run_failed"
+    terminalForCurrentRun &&
+    (event.type === "task_run_completed" ||
+      event.type === "task_run_cancelled" ||
+      event.type === "task_run_failed")
   ) {
     next.pendingPermission = undefined;
     next.pendingAssistantDraft = "";
@@ -277,7 +283,7 @@ export function applyRuntimeEventToWorkspaceState<T extends RuntimeWorkspaceEven
   if (isRunActivityEvent(event) && !eventEndsRun(event)) {
     next.runActive = true;
   }
-  if (event.type === "run_activity" && eventEndsRun(event)) {
+  if (event.type === "run_activity" && terminalForCurrentRun) {
     const payload = event.payload as Partial<RunActivityPayload>;
     next.pendingPermission = undefined;
     next.runActive = false;
@@ -290,14 +296,14 @@ export function applyRuntimeEventToWorkspaceState<T extends RuntimeWorkspaceEven
   if (event.type === "run_started") {
     next.runActive = true;
   }
-  if (event.type === "done") {
+  if (event.type === "done" && terminalForCurrentRun) {
     next.pendingPermission = undefined;
     next.streamingText = "";
     next.pendingAssistantDraft = "";
     next.runActive = false;
     next.submittedMessage = undefined;
   }
-  if (event.type === "error") {
+  if (event.type === "error" && terminalForCurrentRun) {
     next.pendingPermission = undefined;
     next.pendingAssistantDraft = "";
     next.runActive = false;
@@ -311,6 +317,60 @@ export function applyRuntimeEventToWorkspaceState<T extends RuntimeWorkspaceEven
     );
   }
   return next;
+}
+
+function lifecycleEventReplacesFrontendStatus(
+  state: RuntimeWorkspaceEventState,
+  event: RuntimeEvent,
+  frontendStatus: RuntimeEvent,
+): boolean {
+  const eventRunId = runtimeEventRunId(event);
+  const statusRunId = runtimeEventRunId(frontendStatus);
+  if (eventRunId && statusRunId && eventRunId === statusRunId) {
+    return true;
+  }
+  if (statusRunId !== "__pending__" || !eventTargetsCurrentRun(state, event)) {
+    return false;
+  }
+  if (event.type !== "run_started") {
+    return !eventEndsRun(event);
+  }
+  const frontendSummary = stringPayload(frontendStatus.payload, "summary")?.trim();
+  const submitted = state.submittedMessage?.content.trim();
+  if (frontendSummary && submitted) {
+    return frontendSummary === submitted;
+  }
+  const input = stringPayload(event.payload, "input")?.trim();
+  return !frontendSummary || !input || frontendSummary === input;
+}
+
+function eventTargetsCurrentRun(
+  state: RuntimeWorkspaceEventState,
+  event: RuntimeEvent,
+): boolean {
+  const runId = runtimeEventRunId(event);
+  if (!runId) return true;
+  if (state.activeRunId && state.activeRunId !== "__pending__") {
+    return state.activeRunId === runId;
+  }
+  if (event.type === "run_started") {
+    const input = stringPayload(event.payload, "input");
+    const submitted = state.submittedMessage?.content.trim();
+    return !submitted || !input || input.trim() === submitted;
+  }
+  if (state.submittedMessage || state.runActive) {
+    return !eventEndsRun(event) && !timelineHasRunId(state.timeline, runId);
+  }
+  return true;
+}
+
+function stringPayload(payload: RuntimeEvent["payload"], key: string): string | undefined {
+  const value = (payload as Record<string, unknown>)[key];
+  return typeof value === "string" ? value : undefined;
+}
+
+function timelineHasRunId(events: RuntimeEvent[], runId: string): boolean {
+  return events.some((event) => runtimeEventRunId(event) === runId);
 }
 
 function latestRuntimeRunId(events: RuntimeEvent[]): string | undefined {

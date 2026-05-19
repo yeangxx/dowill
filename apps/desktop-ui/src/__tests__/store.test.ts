@@ -501,7 +501,7 @@ describe("workbench state", () => {
     ).toEqual(["next question"]);
   });
 
-  it("does not commit streamed progress narration before starting the next local run", () => {
+  it("commits streamed progress narration before starting the next local run", () => {
     const initial = workbenchReducer(createInitialState("light"), {
       type: "set_selected_session",
       sessionId: "session-1",
@@ -527,7 +527,53 @@ describe("workbench state", () => {
 
     expect(
       submitted.sessionWorkspaces["session-1"]?.messages.map((message) => message.content),
-    ).toEqual(["next question"]);
+    ).toEqual(["I will inspect the project files first.", "next question"]);
+  });
+
+  it("does not let stale cancellation clear a newly submitted local run", () => {
+    const initial = workbenchReducer(createInitialState("light"), {
+      type: "set_selected_session",
+      sessionId: "session-1",
+    });
+    const oldStarted = workbenchReducer(initial, {
+      type: "runtime_event",
+      event: {
+        type: "run_started",
+        run_id: "run-old",
+        session_id: "session-1",
+        payload: { input: "old plan" },
+      },
+    });
+    const locallyStopped = workbenchReducer(oldStarted, {
+      type: "clear_transient_run_state",
+      sessionId: "session-1",
+      clearRunIdentity: true,
+    });
+    const submitted = workbenchReducer(locallyStopped, {
+      type: "local_run_submitted",
+      sessionId: "session-1",
+      message: "你好啊",
+    });
+    const staleCancelled = workbenchReducer(submitted, {
+      type: "runtime_event",
+      event: {
+        type: "cancelled",
+        run_id: "run-old",
+        session_id: "session-1",
+        payload: { run_id: "run-old", message: "user stopped generation" },
+      },
+    });
+
+    const workspace = staleCancelled.sessionWorkspaces["session-1"];
+    expect(workspace?.submittedMessage?.content).toBe("你好啊");
+    expect(workspace?.runActive).toBe(true);
+    expect(
+      workspace?.timeline.some(
+        (event) =>
+          event.type === "agent_status" &&
+          (event.payload as { source?: string }).source === "frontend",
+      ),
+    ).toBe(true);
   });
 
   it("retains completed run trace activity when the final snapshot only contains terminal events", () => {

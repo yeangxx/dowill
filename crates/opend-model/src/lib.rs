@@ -2575,7 +2575,7 @@ impl PartialToolCall {
 
 #[derive(Debug, Deserialize)]
 struct OpenAIStreamChunk {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     choices: Vec<OpenAIChoice>,
     usage: Option<OpenAIUsage>,
 }
@@ -2591,8 +2591,16 @@ struct OpenAIChoice {
 struct OpenAIDelta {
     content: Option<String>,
     reasoning_content: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_to_default")]
     tool_calls: Vec<OpenAIToolCallDelta>,
+}
+
+fn null_to_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 #[derive(Debug, Deserialize)]
@@ -4858,6 +4866,25 @@ mod tests {
             completion.message.tool_calls[0].arguments,
             r#"{"path":"README.md"}"#
         );
+    }
+
+    #[test]
+    fn openai_stream_state_treats_null_arrays_as_empty() {
+        let mut state = OpenAIStreamState::default();
+
+        let no_choices = state.apply_json(r#"{"choices":null}"#).unwrap();
+        assert!(no_choices.is_empty());
+
+        let text_events = state
+            .apply_json(
+                r#"{"choices":[{"delta":{"content":"ok","tool_calls":null},"finish_reason":"stop"}]}"#,
+            )
+            .unwrap();
+
+        assert_eq!(text_events, vec![ModelEvent::TextDelta("ok".to_owned())]);
+        let completion = state.finish();
+        assert_eq!(completion.message.content.as_deref(), Some("ok"));
+        assert!(completion.message.tool_calls.is_empty());
     }
 
     #[test]

@@ -7637,6 +7637,126 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn stop_generation_does_not_cancel_another_session_lane_or_task_run() {
+        let project = tempdir().unwrap();
+        let sessions = tempdir().unwrap();
+        let runtime = tempdir().unwrap();
+        let project_path = project.path().canonicalize().unwrap();
+        let store = ConfiguredSessionStore::json(sessions.path()).unwrap();
+        let session_a = store
+            .create_session(CreateSession {
+                project_path: project_path.display().to_string(),
+                model_name: "gpt-test".to_owned(),
+            })
+            .await
+            .unwrap();
+        let session_b = store
+            .create_session(CreateSession {
+                project_path: project_path.display().to_string(),
+                model_name: "gpt-test".to_owned(),
+            })
+            .await
+            .unwrap();
+        let run_a = RunId::from("run-stop-a");
+        let run_b = RunId::from("run-stop-b");
+        persist_running_plan_session(&store, &session_a.id, &run_a);
+        persist_running_plan_session(&store, &session_b.id, &run_b);
+        let cancel_a = CancellationToken::new();
+        let cancel_b = CancellationToken::new();
+        let state = test_state(
+            AppConfig::default(),
+            project_path.clone(),
+            store.clone(),
+            Some(session_a.id.clone()),
+            runtime.path(),
+        );
+        {
+            let mut bindings = state.inner.session_bindings.lock().unwrap();
+            bindings.insert(
+                session_a.id.clone(),
+                SessionBinding {
+                    project_path: project_path.clone(),
+                    config: AppConfig::default(),
+                    session_store: store.clone(),
+                },
+            );
+            bindings.insert(
+                session_b.id.clone(),
+                SessionBinding {
+                    project_path,
+                    config: AppConfig::default(),
+                    session_store: store.clone(),
+                },
+            );
+        }
+        state.inner.active_runs.lock().unwrap().extend([
+            (
+                session_a.id.clone(),
+                ActiveRunLane {
+                    lane_id: 1,
+                    run_id: run_a.clone(),
+                    phase: AgentStatusPhase::Queued,
+                    cancel: cancel_a.clone(),
+                },
+            ),
+            (
+                session_b.id.clone(),
+                ActiveRunLane {
+                    lane_id: 2,
+                    run_id: run_b.clone(),
+                    phase: AgentStatusPhase::Queued,
+                    cancel: cancel_b.clone(),
+                },
+            ),
+        ]);
+
+        state
+            .stop_generation(Some(session_a.id.as_str()))
+            .await
+            .unwrap();
+
+        assert!(cancel_a.is_cancelled());
+        assert!(!cancel_b.is_cancelled());
+        let active_runs = state.inner.active_runs.lock().unwrap();
+        assert!(!active_runs.contains_key(&session_a.id));
+        assert!(active_runs.contains_key(&session_b.id));
+        drop(active_runs);
+
+        let projected_a = store.load(&session_a.id).unwrap();
+        let projected_b = store.load(&session_b.id).unwrap();
+        assert_eq!(
+            projected_a
+                .runs
+                .iter()
+                .find(|run| run.id == run_a)
+                .map(|run| run.status),
+            Some(TaskRunStatus::Cancelled)
+        );
+        assert_eq!(
+            projected_b
+                .runs
+                .iter()
+                .find(|run| run.id == run_b)
+                .map(|run| run.status),
+            Some(TaskRunStatus::Executing)
+        );
+
+        let events_b = store
+            .session_events(SessionEventQuery {
+                session_id: session_b.id,
+                tail: None,
+            })
+            .unwrap()
+            .events;
+        assert!(!events_b.iter().any(|event| {
+            matches!(
+                &event.payload,
+                EventPayload::TaskRunCancelled(payload) if payload.run_id == run_b
+            )
+        }));
+    }
+
     #[test]
     fn cancel_all_active_runs_cancels_and_clears_every_lane() {
         let project = tempdir().unwrap();
