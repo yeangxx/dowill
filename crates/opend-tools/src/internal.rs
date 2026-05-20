@@ -19,16 +19,21 @@ use opend_file_engine::{
     FileEngineError,
 };
 use opend_protocol::{
-    path_escapes_project_root, CommandOutput, EngineActionDefinition, EngineActionSideEffect,
-    EngineCall, EngineContext, EngineEffect, EngineResult, McpServerConfig, MutationApplyRequest,
-    PermissionLevel, PluginEntrypoint, PluginManifest,
+    path_escapes_project_root, ArtifactRef, CommandOutput, EngineActionDefinition,
+    EngineActionSideEffect, EngineCall, EngineContext, EngineEffect, EngineResult, McpServerConfig,
+    MutationApplyRequest, PermissionLevel, PluginEntrypoint, PluginManifest,
+};
+use opend_search::{
+    provider_general_search_capable, provider_ready, LocalIndexDocument, LocalIndexQuery,
+    LocalIndexRegistration, LocalIndexUpsertStatus, LocalSearchIndex, SourceTrust,
 };
 use serde_json::{json, Value};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::{self},
     path::{Path, PathBuf},
+    sync::{Arc, Mutex},
     time::Duration,
 };
 use thiserror::Error;
@@ -46,6 +51,17 @@ pub type ToolsResult<T> = Result<T, ToolsError>;
 const DEFAULT_MAX_COMMAND_OUTPUT_BYTES: usize = 50_000;
 const DEFAULT_COMMAND_TIMEOUT_SECS: u64 = 30;
 const MCP_REQUEST_TIMEOUT_SECS: u64 = 20;
+const DEFAULT_LOCAL_INDEX_MAX_FILES: usize = 200;
+const HARD_LOCAL_INDEX_MAX_FILES: usize = 1_000;
+const DEFAULT_LOCAL_INDEX_MAX_BYTES_PER_FILE: u64 = 256 * 1024;
+const HARD_LOCAL_INDEX_MAX_BYTES_PER_FILE: u64 = 2 * 1024 * 1024;
+const DEFAULT_LOCAL_INDEX_MAX_RESULTS: usize = 10;
+const DEFAULT_LOCAL_INDEX_MAX_ARTIFACTS: usize = 50;
+const HARD_LOCAL_INDEX_MAX_ARTIFACTS: usize = 200;
+const DEFAULT_LOCAL_INDEX_EXTENSIONS: &[&str] = &[
+    "md", "txt", "rs", "ts", "tsx", "js", "jsx", "json", "yaml", "yml", "toml", "py",
+];
+const WEB_SEARCH_UNAVAILABLE_CAPABILITY_TAG: &str = "web.search.unavailable";
 
 #[derive(Debug, Error)]
 pub enum ToolsError {
@@ -89,6 +105,21 @@ pub struct ToolRuntimeConfig {
     pub web: web::WebRuntimeConfig,
     pub document: DocumentRuntimeConfig,
     pub artifacts: ArtifactRuntimeConfig,
+    pub local_search_docs_roots: Vec<String>,
+    pub local_search_source_packs: Vec<LocalSearchSourcePack>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LocalSearchSourcePack {
+    pub id: String,
+    pub enabled: bool,
+    pub title: Option<String>,
+    pub roots: Vec<String>,
+    pub source_type: String,
+    pub trust: String,
+    pub version: Option<String>,
+    pub license: Option<String>,
+    pub refresh_policy: String,
 }
 
 impl ToolRuntimeConfig {
@@ -106,6 +137,8 @@ impl ToolRuntimeConfig {
             web: web::WebRuntimeConfig::default(),
             document: DocumentRuntimeConfig::new(project_root.as_ref()),
             artifacts: ArtifactRuntimeConfig::default(),
+            local_search_docs_roots: Vec::new(),
+            local_search_source_packs: Vec::new(),
         }
     }
 }
@@ -445,11 +478,14 @@ const SEARCH_TOOL_NAMES: &[&str] = &[
     "web_provider_status",
     "search_research",
     "search_open_source",
+    "search_browser_open_source",
+    "search_local_index",
     "search_provider_status",
     "search_extract_structured",
     "search_crawl_site",
     "web_search",
     "web_open_page",
+    "web_open_page_browser",
     "web_extract_links",
     "web_explore",
     "web_extract_api_spec",
@@ -674,7 +710,12 @@ impl WorkEngine for SearchWorkEngine {
             "search",
             EngineKind::Search,
             "Search Engine",
-            vec!["search.web", "search.fetch", "search.extract"],
+            vec![
+                "search.web",
+                "search.fetch",
+                "search.extract",
+                "search.local",
+            ],
             vec![PermissionLevel::Read],
             vec![EngineSideEffect::Read, EngineSideEffect::Network],
         )
@@ -684,7 +725,7 @@ impl WorkEngine for SearchWorkEngine {
         self.definitions.clone()
     }
 
-    async fn execute(&self, _ctx: EngineContext, call: EngineCall) -> EngineResult {
+    async fn execute(&self, ctx: EngineContext, call: EngineCall) -> EngineResult {
         let result = match call.name.as_str() {
             "web_research" => {
                 web::execute_web_research(&self.built_in.config.web, &call.arguments).await
@@ -701,6 +742,13 @@ impl WorkEngine for SearchWorkEngine {
             "search_open_source" => {
                 web::execute_search_open_source(&self.built_in.config.web, &call.arguments).await
             }
+            "search_browser_open_source" => {
+                web::execute_search_browser_open_source(&self.built_in.config.web, &call.arguments)
+                    .await
+            }
+            "search_local_index" => self
+                .built_in
+                .search_local_index(&call.arguments, &ctx.session_id),
             "search_provider_status" => {
                 web::execute_search_provider_status(&self.built_in.config.web, &call.arguments)
                     .await
@@ -717,6 +765,9 @@ impl WorkEngine for SearchWorkEngine {
             }
             "web_open_page" => {
                 web::execute_web_open_page(&self.built_in.config.web, &call.arguments).await
+            }
+            "web_open_page_browser" => {
+                web::execute_web_open_page_browser(&self.built_in.config.web, &call.arguments).await
             }
             "web_extract_links" => {
                 web::execute_web_extract_links(&self.built_in.config.web, &call.arguments).await
@@ -1054,6 +1105,26 @@ pub struct BuiltInToolRegistry {
     config: ToolRuntimeConfig,
     definitions: BTreeMap<String, EngineActionDefinition>,
     document_tool: DocumentTool,
+    local_search_cache: Arc<Mutex<LocalSearchCache>>,
+}
+
+#[derive(Debug, Default)]
+struct LocalSearchCache {
+    entries: BTreeMap<String, LocalSearchCacheEntry>,
+}
+
+#[derive(Debug, Default)]
+struct LocalSearchCacheEntry {
+    index: LocalSearchIndex,
+    source_ids: BTreeSet<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct LocalSearchCacheStats {
+    inserted: usize,
+    updated: usize,
+    unchanged: usize,
+    removed: usize,
 }
 
 impl BuiltInToolRegistry {
@@ -1067,6 +1138,7 @@ impl BuiltInToolRegistry {
         let definitions = static_tool_definitions()
             .into_iter()
             .filter(|definition| built_in_tool_enabled(&config, &definition.name))
+            .map(|definition| runtime_search_tool_definition(&config, definition))
             .map(|definition| (definition.name.clone(), definition))
             .collect();
 
@@ -1081,6 +1153,7 @@ impl BuiltInToolRegistry {
             config,
             definitions,
             document_tool,
+            local_search_cache: Arc::new(Mutex::new(LocalSearchCache::default())),
         })
     }
 
@@ -1157,6 +1230,13 @@ impl BuiltInToolRegistry {
             "search_open_source" => {
                 web::execute_search_open_source(&self.config.web, &arguments).await
             }
+            "search_browser_open_source" => {
+                web::execute_search_browser_open_source(&self.config.web, &arguments).await
+            }
+            "search_local_index" => {
+                let session_id = opend_protocol::SessionId::from("project-tool-registry");
+                self.search_local_index(&arguments, &session_id)
+            }
             "search_provider_status" => {
                 web::execute_search_provider_status(&self.config.web, &arguments).await
             }
@@ -1168,6 +1248,9 @@ impl BuiltInToolRegistry {
             }
             "web_search" => web::execute_web_search(&self.config.web, &arguments).await,
             "web_open_page" => web::execute_web_open_page(&self.config.web, &arguments).await,
+            "web_open_page_browser" => {
+                web::execute_web_open_page_browser(&self.config.web, &arguments).await
+            }
             "web_extract_links" => {
                 web::execute_web_extract_links(&self.config.web, &arguments).await
             }
@@ -1213,6 +1296,389 @@ impl BuiltInToolRegistry {
         query: &str,
     ) -> Result<Vec<opend_file_engine::WorkspaceFileEntry>, String> {
         self.file_engine.search_workspace_entries(query, 10, 50)
+    }
+
+    fn search_local_index(
+        &self,
+        arguments: &Value,
+        session_id: &opend_protocol::SessionId,
+    ) -> EngineResult {
+        let Some(query) = optional_str(arguments, "query").map(str::trim) else {
+            return fail_with_kind("invalid_arguments", "query is required");
+        };
+        if query.is_empty() {
+            return fail_with_kind("invalid_arguments", "query cannot be empty");
+        }
+
+        let mut roots = match optional_string_list(arguments, "roots") {
+            Ok(Some(items)) if !items.is_empty() => items,
+            Ok(_) => vec![".".to_owned()],
+            Err(error) => return fail_with_kind("invalid_arguments", error),
+        };
+        let docs_roots = match optional_string_list(arguments, "docs_roots") {
+            Ok(Some(items)) => items,
+            Ok(None) => self.configured_local_search_docs_roots(),
+            Err(error) => return fail_with_kind("invalid_arguments", error),
+        };
+        if optional_bool(arguments, "include_docs_roots").unwrap_or(true) {
+            for root in &docs_roots {
+                if !roots.iter().any(|existing| existing == root) {
+                    roots.push(root.clone());
+                }
+            }
+        }
+        let include_patterns = match optional_string_list(arguments, "include") {
+            Ok(Some(items)) => items,
+            Ok(None) => Vec::new(),
+            Err(error) => return fail_with_kind("invalid_arguments", error),
+        };
+        let artifact_uris = match optional_string_list(arguments, "artifact_uris") {
+            Ok(Some(items)) => items,
+            Ok(None) => Vec::new(),
+            Err(error) => return fail_with_kind("invalid_arguments", error),
+        };
+        let include_artifacts = optional_bool(arguments, "include_artifacts").unwrap_or(true);
+        let max_results = optional_usize(arguments, "max_results")
+            .unwrap_or(DEFAULT_LOCAL_INDEX_MAX_RESULTS)
+            .clamp(1, DEFAULT_LOCAL_INDEX_MAX_RESULTS);
+        let max_files = optional_usize(arguments, "max_files")
+            .unwrap_or(DEFAULT_LOCAL_INDEX_MAX_FILES)
+            .clamp(1, HARD_LOCAL_INDEX_MAX_FILES);
+        let max_artifacts = optional_usize(arguments, "max_artifacts")
+            .unwrap_or(DEFAULT_LOCAL_INDEX_MAX_ARTIFACTS)
+            .clamp(1, HARD_LOCAL_INDEX_MAX_ARTIFACTS);
+        let hard_max_bytes = HARD_LOCAL_INDEX_MAX_BYTES_PER_FILE.min(self.config.max_file_size);
+        let max_bytes_per_file = optional_u64(arguments, "max_bytes_per_file")
+            .unwrap_or(DEFAULT_LOCAL_INDEX_MAX_BYTES_PER_FILE)
+            .clamp(1, hard_max_bytes.max(1));
+
+        let cache_key = local_search_cache_key(
+            &roots,
+            &docs_roots,
+            &include_patterns,
+            include_artifacts,
+            &artifact_uris,
+            max_bytes_per_file,
+        );
+        let mut cache = self
+            .local_search_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let cache_entry = cache.entries.entry(cache_key.clone()).or_default();
+        let mut seen_source_ids = BTreeSet::new();
+        let mut cache_stats = LocalSearchCacheStats::default();
+        let mut visited_dirs = BTreeSet::new();
+        let mut stack = roots.iter().rev().cloned().collect::<Vec<_>>();
+        let mut scanned_dirs = 0usize;
+        let mut scanned_files = 0usize;
+        let mut indexed_workspace_files = 0usize;
+        let mut skipped_files = 0usize;
+        let mut skipped_roots = Vec::new();
+        let mut hit_file_limit = false;
+        let mut indexed_artifacts = 0usize;
+        let mut skipped_artifacts = 0usize;
+        let mut artifact_errors = Vec::new();
+
+        while let Some(root) = stack.pop() {
+            if !visited_dirs.insert(root.clone()) {
+                continue;
+            }
+            let entries = match self.file_engine.list_workspace_files(Some(&root)) {
+                Ok(entries) => entries,
+                Err(error) if error.contains("path safety check failed") => {
+                    return fail_with_kind("path_safety", error);
+                }
+                Err(error) if error.contains("path is not a directory") => {
+                    if scanned_files >= max_files {
+                        hit_file_limit = true;
+                        break;
+                    }
+                    scanned_files += 1;
+                    let source_pack = self.local_search_source_pack_for_path(&root);
+                    if let Some(registration) = self.index_local_workspace_file(
+                        &mut cache_entry.index,
+                        &root,
+                        &include_patterns,
+                        max_bytes_per_file,
+                        source_pack,
+                    ) {
+                        indexed_workspace_files += 1;
+                        record_local_index_registration(
+                            registration,
+                            &mut seen_source_ids,
+                            &mut cache_stats,
+                        );
+                    } else {
+                        skipped_files += 1;
+                    }
+                    continue;
+                }
+                Err(error) => {
+                    skipped_roots.push(json!({"root": root, "error": error}));
+                    continue;
+                }
+            };
+            scanned_dirs += 1;
+
+            for entry in entries {
+                if entry.directory {
+                    stack.push(entry.path);
+                    continue;
+                }
+                if scanned_files >= max_files {
+                    hit_file_limit = true;
+                    break;
+                }
+                scanned_files += 1;
+                let source_pack = self.local_search_source_pack_for_path(&entry.path);
+                if let Some(registration) = self.index_local_workspace_file(
+                    &mut cache_entry.index,
+                    &entry.path,
+                    &include_patterns,
+                    max_bytes_per_file,
+                    source_pack,
+                ) {
+                    indexed_workspace_files += 1;
+                    record_local_index_registration(
+                        registration,
+                        &mut seen_source_ids,
+                        &mut cache_stats,
+                    );
+                } else {
+                    skipped_files += 1;
+                }
+            }
+            if hit_file_limit {
+                break;
+            }
+        }
+
+        if include_artifacts || !artifact_uris.is_empty() {
+            if self.config.session_root.is_some() {
+                match self.file_engine.list_session_artifacts(session_id) {
+                    Ok(mut artifacts) => {
+                        if !artifact_uris.is_empty() {
+                            let requested = artifact_uris.iter().cloned().collect::<BTreeSet<_>>();
+                            let available = artifacts
+                                .iter()
+                                .map(|artifact| artifact.uri.clone())
+                                .collect::<BTreeSet<_>>();
+                            for missing in requested.difference(&available) {
+                                artifact_errors.push(json!({
+                                    "artifact_uri": missing,
+                                    "error": "artifact not found in session manifest"
+                                }));
+                            }
+                            artifacts.retain(|artifact| requested.contains(&artifact.uri));
+                        }
+                        for artifact in artifacts.into_iter().take(max_artifacts) {
+                            match self.index_local_session_artifact(
+                                &mut cache_entry.index,
+                                session_id,
+                                &artifact,
+                                max_bytes_per_file,
+                            ) {
+                                Ok(Some(registration)) => {
+                                    indexed_artifacts += 1;
+                                    record_local_index_registration(
+                                        registration,
+                                        &mut seen_source_ids,
+                                        &mut cache_stats,
+                                    );
+                                }
+                                Ok(None) => skipped_artifacts += 1,
+                                Err(error) => {
+                                    skipped_artifacts += 1;
+                                    artifact_errors.push(json!({
+                                        "artifact_uri": artifact.uri,
+                                        "error": error
+                                    }));
+                                }
+                            }
+                        }
+                    }
+                    Err(error) => artifact_errors.push(json!({"error": error})),
+                }
+            } else if !artifact_uris.is_empty() {
+                artifact_errors.push(json!({"error": "artifact store is not configured"}));
+            }
+        }
+
+        let stale_source_ids = cache_entry
+            .source_ids
+            .difference(&seen_source_ids)
+            .cloned()
+            .collect::<Vec<_>>();
+        for source_id in stale_source_ids {
+            if cache_entry.index.remove_source(&source_id) {
+                cache_stats.removed += 1;
+            }
+        }
+        cache_entry.source_ids = seen_source_ids;
+
+        let indexed_sources = cache_entry.index.source_count();
+        let sources = cache_entry
+            .index
+            .query(LocalIndexQuery::new(query).with_max_results(max_results));
+        let facts = sources
+            .iter()
+            .flat_map(|source| source.evidence.iter().cloned())
+            .collect::<Vec<_>>();
+        let returned_sources = sources.len();
+        let summary = format!(
+            "local index returned {returned_sources} sources from {indexed_sources} indexed local sources"
+        );
+
+        EngineResult::ok(summary).with_data(json!({
+            "tool": "search_local_index",
+            "task": query,
+            "query": query,
+            "sources": sources,
+            "facts": facts,
+            "telemetry": {
+                "roots": roots,
+                "docs_roots": docs_roots,
+                "source_packs": local_search_source_pack_telemetry(&self.config.local_search_source_packs),
+                "include": include_patterns,
+                "default_extensions": DEFAULT_LOCAL_INDEX_EXTENSIONS,
+                "include_artifacts": include_artifacts,
+                "artifact_store_configured": self.config.session_root.is_some(),
+                "artifact_uris": artifact_uris,
+                "max_results": max_results,
+                "max_files": max_files,
+                "max_artifacts": max_artifacts,
+                "max_bytes_per_file": max_bytes_per_file,
+                "scanned_dirs": scanned_dirs,
+                "scanned_files": scanned_files,
+                "indexed_files": indexed_workspace_files,
+                "indexed_sources": indexed_sources,
+                "indexed_artifacts": indexed_artifacts,
+                "skipped_files": skipped_files,
+                "skipped_artifacts": skipped_artifacts,
+                "skipped_roots": skipped_roots,
+                "artifact_errors": artifact_errors,
+                "cache": {
+                    "key": cache_key,
+                    "inserted": cache_stats.inserted,
+                    "updated": cache_stats.updated,
+                    "unchanged": cache_stats.unchanged,
+                    "removed": cache_stats.removed,
+                },
+                "hit_file_limit": hit_file_limit,
+                "returned_sources": returned_sources,
+            }
+        }))
+    }
+
+    fn index_local_workspace_file(
+        &self,
+        index: &mut LocalSearchIndex,
+        path_arg: &str,
+        include_patterns: &[String],
+        max_bytes_per_file: u64,
+        source_pack: Option<&LocalSearchSourcePack>,
+    ) -> Option<LocalIndexRegistration> {
+        if !local_index_include_matches(path_arg, include_patterns) {
+            return None;
+        }
+        let disk_path = self.file_engine.project_root().join(path_arg);
+        if disk_path
+            .metadata()
+            .map(|metadata| metadata.len() > max_bytes_per_file)
+            .unwrap_or(true)
+        {
+            return None;
+        }
+        let content = match self.file_engine.read_workspace_file(path_arg) {
+            Ok(content) => content,
+            Err(_) => return None,
+        };
+        if content.content.len() as u64 > max_bytes_per_file {
+            return None;
+        }
+        let title = Path::new(&content.path)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or(&content.path)
+            .to_owned();
+        let mut document = LocalIndexDocument::new(
+            format!("local:{}", content.path),
+            format!("workspace:{}", content.path),
+            content.content,
+        )
+        .with_title(title)
+        .with_source_type(
+            source_pack
+                .map(|pack| pack.source_type.as_str())
+                .unwrap_or("workspace_file"),
+        )
+        .with_trust(
+            source_pack
+                .map(|pack| local_search_source_pack_trust(&pack.trust))
+                .unwrap_or(SourceTrust::TrustedLocalFile),
+        );
+        document.content_hash = Some(content.hash);
+        Some(index.register_document(document))
+    }
+
+    fn configured_local_search_docs_roots(&self) -> Vec<String> {
+        let mut roots = self.config.local_search_docs_roots.clone();
+        for source_pack in self
+            .config
+            .local_search_source_packs
+            .iter()
+            .filter(|source_pack| source_pack.enabled)
+        {
+            for root in &source_pack.roots {
+                if !roots.iter().any(|existing| existing == root) {
+                    roots.push(root.clone());
+                }
+            }
+        }
+        roots
+    }
+
+    fn local_search_source_pack_for_path(&self, path: &str) -> Option<&LocalSearchSourcePack> {
+        local_search_source_pack_for_path(path, &self.config.local_search_source_packs)
+    }
+
+    fn index_local_session_artifact(
+        &self,
+        index: &mut LocalSearchIndex,
+        session_id: &opend_protocol::SessionId,
+        reference: &ArtifactRef,
+        max_bytes_per_file: u64,
+    ) -> Result<Option<LocalIndexRegistration>, String> {
+        if reference.size_bytes > max_bytes_per_file
+            || !local_index_artifact_mime_matches(reference)
+        {
+            return Ok(None);
+        }
+        let bytes = self
+            .file_engine
+            .read_session_artifact_bytes(session_id, &reference.uri)?;
+        if bytes.len() as u64 > max_bytes_per_file {
+            return Ok(None);
+        }
+        let content = match String::from_utf8(bytes) {
+            Ok(content) => content,
+            Err(_) => return Ok(None),
+        };
+        let title = reference
+            .origin
+            .clone()
+            .unwrap_or_else(|| reference.uri.clone());
+        let mut document = LocalIndexDocument::new(
+            format!("artifact:{}", reference.sha256),
+            reference.uri.clone(),
+            content,
+        )
+        .with_title(title)
+        .with_source_type("session_artifact")
+        .with_trust(local_index_artifact_trust(reference))
+        .with_modified_at(reference.created_at.to_rfc3339());
+        document.content_hash = Some(reference.sha256.clone());
+        Ok(Some(index.register_document(document)))
     }
 
     fn read_file(&self, arguments: &Value) -> EngineResult {
@@ -2094,6 +2560,225 @@ fn optional_u64(arguments: &Value, key: &str) -> Option<u64> {
     arguments.get(key).and_then(Value::as_u64)
 }
 
+fn optional_usize(arguments: &Value, key: &str) -> Option<usize> {
+    arguments
+        .get(key)
+        .and_then(Value::as_u64)
+        .and_then(|value| usize::try_from(value).ok())
+}
+
+fn optional_string_list(arguments: &Value, key: &str) -> Result<Option<Vec<String>>, String> {
+    let Some(value) = arguments.get(key) else {
+        return Ok(None);
+    };
+    if let Some(text) = value.as_str() {
+        let text = text.trim();
+        return Ok((!text.is_empty()).then(|| vec![text.to_owned()]));
+    }
+    if let Some(items) = value.as_array() {
+        let mut values = Vec::new();
+        for item in items {
+            let Some(text) = item.as_str() else {
+                return Err(format!("{key} must contain only strings"));
+            };
+            let text = text.trim();
+            if !text.is_empty() {
+                values.push(text.to_owned());
+            }
+        }
+        return Ok(Some(values));
+    }
+    Err(format!("{key} must be a string or array of strings"))
+}
+
+fn local_index_include_matches(path: &str, include_patterns: &[String]) -> bool {
+    let normalized = path.replace('\\', "/").to_ascii_lowercase();
+    if include_patterns.is_empty() {
+        return DEFAULT_LOCAL_INDEX_EXTENSIONS
+            .iter()
+            .any(|extension| normalized.ends_with(&format!(".{extension}")));
+    }
+    include_patterns
+        .iter()
+        .any(|pattern| local_index_pattern_matches(pattern, &normalized))
+}
+
+fn local_search_cache_key(
+    roots: &[String],
+    docs_roots: &[String],
+    include_patterns: &[String],
+    include_artifacts: bool,
+    artifact_uris: &[String],
+    max_bytes_per_file: u64,
+) -> String {
+    let mut roots = roots.to_vec();
+    roots.sort();
+    let mut docs_roots = docs_roots.to_vec();
+    docs_roots.sort();
+    let mut include_patterns = include_patterns.to_vec();
+    include_patterns.sort();
+    let mut artifact_uris = artifact_uris.to_vec();
+    artifact_uris.sort();
+    json!({
+        "roots": roots,
+        "docs_roots": docs_roots,
+        "include": include_patterns,
+        "include_artifacts": include_artifacts,
+        "artifact_uris": artifact_uris,
+        "max_bytes_per_file": max_bytes_per_file,
+    })
+    .to_string()
+}
+
+fn record_local_index_registration(
+    registration: LocalIndexRegistration,
+    seen_source_ids: &mut BTreeSet<String>,
+    cache_stats: &mut LocalSearchCacheStats,
+) {
+    seen_source_ids.insert(registration.source_id);
+    match registration.status {
+        LocalIndexUpsertStatus::Inserted => cache_stats.inserted += 1,
+        LocalIndexUpsertStatus::Updated => cache_stats.updated += 1,
+        LocalIndexUpsertStatus::Unchanged => cache_stats.unchanged += 1,
+    }
+}
+
+fn local_index_pattern_matches(pattern: &str, normalized_path: &str) -> bool {
+    let pattern = pattern.trim().replace('\\', "/").to_ascii_lowercase();
+    if pattern.is_empty() {
+        return false;
+    }
+    if pattern == "*" || pattern == "**/*" {
+        return true;
+    }
+    if let Some(extension) = pattern.strip_prefix("*.") {
+        return normalized_path.ends_with(&format!(".{extension}"));
+    }
+    if pattern.starts_with('.') {
+        return normalized_path.ends_with(&pattern);
+    }
+    if !pattern.contains('*') && !pattern.contains('?') && !pattern.contains('/') {
+        return normalized_path.ends_with(&format!(".{pattern}"))
+            || normalized_path.contains(&pattern);
+    }
+    wildcard_match(&pattern, normalized_path)
+}
+
+fn local_index_artifact_mime_matches(reference: &ArtifactRef) -> bool {
+    let mime_type = reference.mime_type.to_ascii_lowercase();
+    mime_type.starts_with("text/")
+        || matches!(
+            mime_type.as_str(),
+            "application/json"
+                | "application/markdown"
+                | "application/toml"
+                | "application/xml"
+                | "application/yaml"
+                | "application/x-yaml"
+        )
+}
+
+fn local_search_source_pack_for_path<'a>(
+    path: &str,
+    source_packs: &'a [LocalSearchSourcePack],
+) -> Option<&'a LocalSearchSourcePack> {
+    let normalized_path = normalize_local_search_path(path);
+    source_packs
+        .iter()
+        .filter(|source_pack| source_pack.enabled)
+        .filter_map(|source_pack| {
+            let matched_root_len = source_pack
+                .roots
+                .iter()
+                .map(|root| normalize_local_search_path(root))
+                .filter(|root| local_search_path_is_under_root(&normalized_path, root))
+                .map(|root| root.len())
+                .max()?;
+            Some((matched_root_len, source_pack))
+        })
+        .max_by_key(|(matched_root_len, _)| *matched_root_len)
+        .map(|(_, source_pack)| source_pack)
+}
+
+fn normalize_local_search_path(path: &str) -> String {
+    path.trim()
+        .trim_start_matches("./")
+        .replace('\\', "/")
+        .trim_matches('/')
+        .to_ascii_lowercase()
+}
+
+fn local_search_path_is_under_root(path: &str, root: &str) -> bool {
+    if root.is_empty() || root == "." {
+        return true;
+    }
+    path == root || path.starts_with(&format!("{root}/"))
+}
+
+fn local_search_source_pack_trust(trust: &str) -> SourceTrust {
+    match trust {
+        "trusted" | "trusted_local" | "trusted_local_file" => SourceTrust::TrustedLocalFile,
+        "user_attachment" => SourceTrust::UserAttachment,
+        "generated_artifact" => SourceTrust::GeneratedArtifact,
+        "untrusted" | "untrusted_web" | "untrusted_web_source" => SourceTrust::UntrustedWebSource,
+        _ => SourceTrust::TrustedLocalFile,
+    }
+}
+
+fn local_search_source_pack_telemetry(source_packs: &[LocalSearchSourcePack]) -> Vec<Value> {
+    source_packs
+        .iter()
+        .map(|source_pack| {
+            json!({
+                "id": &source_pack.id,
+                "enabled": source_pack.enabled,
+                "title": &source_pack.title,
+                "roots": &source_pack.roots,
+                "source_type": &source_pack.source_type,
+                "trust": &source_pack.trust,
+                "version": &source_pack.version,
+                "license": &source_pack.license,
+                "refresh_policy": &source_pack.refresh_policy,
+            })
+        })
+        .collect()
+}
+
+fn local_index_artifact_trust(reference: &ArtifactRef) -> SourceTrust {
+    match reference.trust.as_deref() {
+        Some("trusted" | "trusted_local" | "trusted_local_file") => SourceTrust::TrustedLocalFile,
+        Some("user_attachment") => SourceTrust::UserAttachment,
+        Some("generated_artifact") => SourceTrust::GeneratedArtifact,
+        Some("untrusted" | "untrusted_web" | "untrusted_web_source") => {
+            SourceTrust::UntrustedWebSource
+        }
+        _ if reference.origin.as_deref() == Some("document.read") => SourceTrust::TrustedLocalFile,
+        _ => SourceTrust::GeneratedArtifact,
+    }
+}
+
+fn wildcard_match(pattern: &str, text: &str) -> bool {
+    let pattern = pattern.as_bytes();
+    let text = text.as_bytes();
+    let mut dp = vec![vec![false; text.len() + 1]; pattern.len() + 1];
+    dp[0][0] = true;
+    for index in 1..=pattern.len() {
+        if pattern[index - 1] == b'*' {
+            dp[index][0] = dp[index - 1][0];
+        }
+    }
+    for pattern_index in 1..=pattern.len() {
+        for text_index in 1..=text.len() {
+            dp[pattern_index][text_index] = match pattern[pattern_index - 1] {
+                b'*' => dp[pattern_index - 1][text_index] || dp[pattern_index][text_index - 1],
+                b'?' => dp[pattern_index - 1][text_index - 1],
+                byte => dp[pattern_index - 1][text_index - 1] && byte == text[text_index - 1],
+            };
+        }
+    }
+    dp[pattern.len()][text.len()]
+}
+
 #[derive(Clone, Debug)]
 struct DataRoutingDecision {
     input: DataInput,
@@ -2106,7 +2791,7 @@ struct DataRoutingPolicy;
 impl DataRoutingPolicy {
     fn decide(tool_name: &str, result: &EngineResult) -> Option<DataRoutingDecision> {
         match tool_name {
-            "web_research" | "search_research" => {
+            "web_research" | "search_research" | "search_local_index" => {
                 let metadata = data_object_metadata(result)?;
                 if !metadata_has_any(
                     metadata,
@@ -2121,12 +2806,7 @@ impl DataRoutingPolicy {
                 Some(DataRoutingDecision {
                     input: DataInput::json(
                         DataInputKind::ResearchResult,
-                        DataSource::untrusted(
-                            format!("{tool_name}:result"),
-                            tool_name.to_owned(),
-                            "research_result",
-                        )
-                        .with_title(task),
+                        research_result_source(tool_name).with_title(task),
                         result.data.clone(),
                     ),
                     options: DataRefineOptions::default(),
@@ -2142,7 +2822,10 @@ impl DataRoutingPolicy {
                     replace_output: true,
                 })
             }
-            "web_source_open" | "search_open_source" => {
+            "web_source_open"
+            | "search_open_source"
+            | "web_open_page_browser"
+            | "search_browser_open_source" => {
                 let metadata = data_object_metadata(result)?;
                 if !metadata_has_any(metadata, &["text", "headings", "tables", "code_blocks"]) {
                     return None;
@@ -2212,6 +2895,22 @@ fn document_source(metadata: &Value) -> DataSource {
     };
     source.title = name;
     source
+}
+
+fn research_result_source(tool_name: &str) -> DataSource {
+    if tool_name == "search_local_index" {
+        DataSource::trusted(
+            format!("{tool_name}:result"),
+            tool_name.to_owned(),
+            "local_search_result",
+        )
+    } else {
+        DataSource::untrusted(
+            format!("{tool_name}:result"),
+            tool_name.to_owned(),
+            "research_result",
+        )
+    }
 }
 
 fn web_page_source(value: &Value, tool_name: &str) -> DataSource {
@@ -2602,6 +3301,35 @@ fn built_in_tool_enabled(config: &ToolRuntimeConfig, name: &str) -> bool {
     config.built_in_tools.get(name).copied().unwrap_or(true)
 }
 
+fn runtime_search_tool_definition(
+    config: &ToolRuntimeConfig,
+    mut definition: EngineActionDefinition,
+) -> EngineActionDefinition {
+    if is_broad_web_search_tool(&definition.name)
+        && !has_ready_general_search_provider(&config.web)
+        && !definition
+            .capability_tags
+            .iter()
+            .any(|tag| tag == WEB_SEARCH_UNAVAILABLE_CAPABILITY_TAG)
+    {
+        definition
+            .capability_tags
+            .push(WEB_SEARCH_UNAVAILABLE_CAPABILITY_TAG.to_owned());
+    }
+    definition
+}
+
+fn is_broad_web_search_tool(name: &str) -> bool {
+    matches!(name, "web_research" | "search_research" | "web_search")
+}
+
+fn has_ready_general_search_provider(config: &web::WebRuntimeConfig) -> bool {
+    config.enabled
+        && config.providers.iter().any(|(id, provider)| {
+            provider_general_search_capable(id, provider) && provider_ready(id, provider)
+        })
+}
+
 fn is_core_tool_name(name: &str) -> bool {
     static_tool_definitions()
         .iter()
@@ -2757,6 +3485,54 @@ console.log(JSON.stringify({{ jsonrpc: "2.0", id: request.id, result: {{ output:
         assert_eq!(variants[1]["items"]["type"], "string");
     }
 
+    #[test]
+    fn broad_web_search_tools_are_marked_unavailable_without_general_provider() {
+        let dir = tempdir().unwrap();
+        let registry = registry(dir.path());
+        let definitions = registry.list_tools();
+        let web_research = definitions
+            .iter()
+            .find(|definition| definition.name == "web_research")
+            .expect("web_research definition");
+        let web_open_page = definitions
+            .iter()
+            .find(|definition| definition.name == "web_open_page")
+            .expect("web_open_page definition");
+        let local_index = definitions
+            .iter()
+            .find(|definition| definition.name == "search_local_index")
+            .expect("search_local_index definition");
+
+        assert!(web_research
+            .capability_tags
+            .contains(&WEB_SEARCH_UNAVAILABLE_CAPABILITY_TAG.to_owned()));
+        assert!(!web_open_page
+            .capability_tags
+            .contains(&WEB_SEARCH_UNAVAILABLE_CAPABILITY_TAG.to_owned()));
+        assert!(!local_index
+            .capability_tags
+            .contains(&WEB_SEARCH_UNAVAILABLE_CAPABILITY_TAG.to_owned()));
+    }
+
+    #[test]
+    fn broad_web_search_tools_remain_available_with_ready_general_provider() {
+        let dir = tempdir().unwrap();
+        let mut config = ToolRuntimeConfig::new(dir.path());
+        let searxng = config.web.providers.get_mut("searxng").unwrap();
+        searxng.enabled = true;
+        searxng.base_url = Some("http://localhost:8080".to_owned());
+        let registry = BuiltInToolRegistry::new(config).unwrap();
+        let definitions = registry.list_tools();
+        let web_research = definitions
+            .iter()
+            .find(|definition| definition.name == "web_research")
+            .expect("web_research definition");
+
+        assert!(!web_research
+            .capability_tags
+            .contains(&WEB_SEARCH_UNAVAILABLE_CAPABILITY_TAG.to_owned()));
+    }
+
     #[cfg(windows)]
     #[tokio::test]
     async fn run_command_shell_preserves_nested_quotes_on_windows() {
@@ -2868,6 +3644,267 @@ console.log(JSON.stringify({{ jsonrpc: "2.0", id: request.id, result: {{ output:
             .list_tools()
             .iter()
             .any(|tool| tool.name == "data.refine"));
+    }
+
+    #[tokio::test]
+    async fn search_local_index_returns_trusted_fetched_sources() {
+        let project = tempdir().unwrap();
+        fs::create_dir_all(project.path().join("docs")).unwrap();
+        fs::write(
+            project.path().join("docs").join("search.md"),
+            "Provider readiness belongs in the local index evidence path.\n",
+        )
+        .unwrap();
+        let registry = ProjectToolRegistry::new(ToolRuntimeConfig::new(project.path()))
+            .await
+            .unwrap();
+
+        let result = registry
+            .execute_named(
+                "search_local_index",
+                json!({"query": "provider readiness", "roots": ["docs"]}),
+            )
+            .await;
+
+        assert!(result.is_success(), "{result:?}");
+        let sources = result.data["sources"].as_array().unwrap();
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0]["source_type"], "workspace_file");
+        assert_eq!(sources[0]["trust"], "trusted_local_file");
+        assert_eq!(sources[0]["source_state"], "fetched");
+        assert_eq!(sources[0]["needs_verification"], false);
+        assert_eq!(result.data["facts"].as_array().unwrap().len(), 1);
+        assert_eq!(result.data["telemetry"]["indexed_files"], 1);
+        assert_eq!(result.data["data_engine"]["applied"], true);
+        assert_eq!(
+            result.data["data_packet"]["source"]["trust"],
+            "trusted_local"
+        );
+        assert_eq!(
+            result.data["data_packet"]["citations"][0]["trust"],
+            "trusted_local"
+        );
+    }
+
+    #[tokio::test]
+    async fn search_local_index_respects_opendignore() {
+        let project = tempdir().unwrap();
+        fs::write(project.path().join(".opendignore"), "ignored.md\n").unwrap();
+        fs::write(project.path().join("ignored.md"), "needle-only secret\n").unwrap();
+        fs::write(project.path().join("visible.md"), "ordinary visible text\n").unwrap();
+        let registry = ProjectToolRegistry::new(ToolRuntimeConfig::new(project.path()))
+            .await
+            .unwrap();
+
+        let result = registry
+            .execute_named("search_local_index", json!({"query": "needle-only"}))
+            .await;
+
+        assert!(result.is_success(), "{result:?}");
+        assert!(result.data["sources"].as_array().unwrap().is_empty());
+        assert_eq!(result.data["telemetry"]["indexed_files"], 1);
+    }
+
+    #[tokio::test]
+    async fn search_local_index_includes_configured_docs_roots() {
+        let project = tempdir().unwrap();
+        fs::create_dir_all(project.path().join("src")).unwrap();
+        fs::create_dir_all(project.path().join("reference")).unwrap();
+        fs::write(
+            project.path().join("src").join("lib.rs"),
+            "pub fn main() {}\n",
+        )
+        .unwrap();
+        fs::write(
+            project.path().join("reference").join("guide.md"),
+            "Configured docs root contains provider readiness guidance.\n",
+        )
+        .unwrap();
+        let mut config = ToolRuntimeConfig::new(project.path());
+        config.local_search_docs_roots = vec!["reference".to_owned()];
+        let registry = ProjectToolRegistry::new(config).await.unwrap();
+
+        let result = registry
+            .execute_named(
+                "search_local_index",
+                json!({"query": "provider readiness", "roots": ["src"]}),
+            )
+            .await;
+
+        assert!(result.is_success(), "{result:?}");
+        let sources = result.data["sources"].as_array().unwrap();
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0]["url"], "workspace:reference/guide.md");
+        assert_eq!(result.data["telemetry"]["docs_roots"][0], "reference");
+        assert_eq!(result.data["telemetry"]["indexed_files"], 2);
+    }
+
+    #[tokio::test]
+    async fn search_local_index_uses_configured_source_pack_metadata() {
+        let project = tempdir().unwrap();
+        fs::create_dir_all(project.path().join("src")).unwrap();
+        fs::create_dir_all(project.path().join("packs").join("openai")).unwrap();
+        fs::write(
+            project.path().join("packs").join("openai").join("guide.md"),
+            "Provider readiness docs pack guidance.\n",
+        )
+        .unwrap();
+        let mut config = ToolRuntimeConfig::new(project.path());
+        config.local_search_source_packs = vec![LocalSearchSourcePack {
+            id: "openai-docs".to_owned(),
+            enabled: true,
+            title: Some("OpenAI Platform Docs".to_owned()),
+            roots: vec!["packs/openai".to_owned()],
+            source_type: "docs_pack".to_owned(),
+            trust: "trusted_local".to_owned(),
+            version: Some("2026-05-20".to_owned()),
+            license: Some("user_provided".to_owned()),
+            refresh_policy: "manual".to_owned(),
+        }];
+        let registry = ProjectToolRegistry::new(config).await.unwrap();
+
+        let result = registry
+            .execute_named(
+                "search_local_index",
+                json!({"query": "provider readiness", "roots": ["src"]}),
+            )
+            .await;
+
+        assert!(result.is_success(), "{result:?}");
+        let sources = result.data["sources"].as_array().unwrap();
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0]["source_type"], "docs_pack");
+        assert_eq!(sources[0]["trust"], "trusted_local_file");
+        assert_eq!(result.data["telemetry"]["docs_roots"][0], "packs/openai");
+        assert_eq!(
+            result.data["telemetry"]["source_packs"][0]["id"],
+            "openai-docs"
+        );
+        assert_eq!(
+            result.data["telemetry"]["source_packs"][0]["version"],
+            "2026-05-20"
+        );
+    }
+
+    #[tokio::test]
+    async fn search_local_index_includes_session_text_artifacts() {
+        let project = tempdir().unwrap();
+        let sessions = tempdir().unwrap();
+        let mut config = ToolRuntimeConfig::new(project.path());
+        config.session_root = Some(sessions.path().to_path_buf());
+        let registry = ProjectToolRegistry::new(config).await.unwrap();
+        let stored = registry
+            .execute_named(
+                "artifact_append",
+                json!({
+                    "content": "Session artifact has provider readiness evidence.",
+                    "mime_type": "text/markdown",
+                    "reset": true,
+                    "finalize": true
+                }),
+            )
+            .await;
+        assert!(stored.is_success(), "{stored:?}");
+
+        let result = registry
+            .execute_named(
+                "search_local_index",
+                json!({"query": "provider readiness", "roots": ["."], "max_files": 1}),
+            )
+            .await;
+
+        assert!(result.is_success(), "{result:?}");
+        let sources = result.data["sources"].as_array().unwrap();
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0]["source_type"], "session_artifact");
+        assert_eq!(sources[0]["trust"], "trusted_local_file");
+        assert_eq!(result.data["telemetry"]["indexed_artifacts"], 1);
+        assert_eq!(
+            result.data["data_packet"]["citations"][0]["trust"],
+            "trusted_local"
+        );
+    }
+
+    #[tokio::test]
+    async fn search_local_index_reuses_cached_workspace_documents() {
+        let project = tempdir().unwrap();
+        fs::create_dir_all(project.path().join("docs")).unwrap();
+        fs::write(
+            project.path().join("docs").join("search.md"),
+            "Provider readiness cache evidence.\n",
+        )
+        .unwrap();
+        let registry = ProjectToolRegistry::new(ToolRuntimeConfig::new(project.path()))
+            .await
+            .unwrap();
+
+        let first = registry
+            .execute_named(
+                "search_local_index",
+                json!({"query": "provider readiness", "roots": ["docs"]}),
+            )
+            .await;
+        assert!(first.is_success(), "{first:?}");
+        assert_eq!(first.data["telemetry"]["cache"]["inserted"], 1);
+        assert_eq!(first.data["telemetry"]["cache"]["unchanged"], 0);
+
+        let second = registry
+            .execute_named(
+                "search_local_index",
+                json!({"query": "provider readiness", "roots": ["docs"]}),
+            )
+            .await;
+        assert!(second.is_success(), "{second:?}");
+        assert_eq!(second.data["telemetry"]["cache"]["inserted"], 0);
+        assert_eq!(second.data["telemetry"]["cache"]["unchanged"], 1);
+
+        fs::write(
+            project.path().join("docs").join("search.md"),
+            "Provider readiness cache evidence updated.\n",
+        )
+        .unwrap();
+        let third = registry
+            .execute_named(
+                "search_local_index",
+                json!({"query": "provider readiness", "roots": ["docs"]}),
+            )
+            .await;
+        assert!(third.is_success(), "{third:?}");
+        assert_eq!(third.data["telemetry"]["cache"]["updated"], 1);
+    }
+
+    #[tokio::test]
+    async fn search_local_index_removes_deleted_cached_workspace_documents() {
+        let project = tempdir().unwrap();
+        fs::create_dir_all(project.path().join("docs")).unwrap();
+        let file_path = project.path().join("docs").join("search.md");
+        fs::write(&file_path, "Provider readiness removed cache evidence.\n").unwrap();
+        let registry = ProjectToolRegistry::new(ToolRuntimeConfig::new(project.path()))
+            .await
+            .unwrap();
+
+        let first = registry
+            .execute_named(
+                "search_local_index",
+                json!({"query": "provider readiness", "roots": ["docs"]}),
+            )
+            .await;
+        assert!(first.is_success(), "{first:?}");
+        assert_eq!(first.data["sources"].as_array().unwrap().len(), 1);
+        assert_eq!(first.data["telemetry"]["cache"]["inserted"], 1);
+
+        fs::remove_file(file_path).unwrap();
+        let second = registry
+            .execute_named(
+                "search_local_index",
+                json!({"query": "provider readiness", "roots": ["docs"]}),
+            )
+            .await;
+
+        assert!(second.is_success(), "{second:?}");
+        assert_eq!(second.data["sources"].as_array().unwrap().len(), 0);
+        assert_eq!(second.data["telemetry"]["indexed_sources"], 0);
+        assert_eq!(second.data["telemetry"]["cache"]["removed"], 1);
     }
 
     #[tokio::test]

@@ -7,6 +7,7 @@ use opend_protocol::{EngineActionDefinition, PermissionLevel};
 pub enum HiddenToolReason {
     DynamicToolNotEligible,
     DynamicToolExecutionDeferred,
+    BroadWebSearchUnavailable,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -58,6 +59,14 @@ pub fn exposed_tools_for_task(input: ToolExposureInput<'_>) -> ToolExposure {
                     },
                 });
             }
+            continue;
+        }
+
+        if is_broad_web_search_unavailable_tool(tool) {
+            hidden.push(HiddenTool {
+                name: tool.name.clone(),
+                reason: HiddenToolReason::BroadWebSearchUnavailable,
+            });
             continue;
         }
 
@@ -126,11 +135,18 @@ fn has_read_capability_tag(tool: &EngineActionDefinition) -> bool {
                 | "project.write.preview"
                 | "web.search"
                 | "web.fetch"
+                | "web.fetch.browser"
                 | "data.refine"
                 | "document.read"
                 | "session.memory"
         )
     })
+}
+
+fn is_broad_web_search_unavailable_tool(tool: &EngineActionDefinition) -> bool {
+    tool.capability_tags
+        .iter()
+        .any(|tag| tag == "web.search.unavailable")
 }
 
 fn has_execute_capability_tag(tool: &EngineActionDefinition) -> bool {
@@ -290,6 +306,11 @@ mod tests {
         let tools = vec![
             tagged_tool("network_reader", PermissionLevel::Execute, &["web.fetch"]),
             tagged_tool(
+                "browser_reader",
+                PermissionLevel::Read,
+                &["web.fetch.browser"],
+            ),
+            tagged_tool(
                 "misclassified_writer",
                 PermissionLevel::Read,
                 &["project.write"],
@@ -318,7 +339,63 @@ mod tests {
                 .iter()
                 .map(|tool| tool.name.as_str())
                 .collect::<Vec<_>>(),
-            vec!["network_reader", "legacy_reader"]
+            vec!["network_reader", "browser_reader", "legacy_reader"]
+        );
+    }
+
+    #[test]
+    fn tool_exposure_hides_unavailable_broad_search_but_keeps_fetch_and_local_search() {
+        let tools = vec![
+            tagged_tool(
+                "search_research",
+                PermissionLevel::Read,
+                &["web.search", "web.search.unavailable"],
+            ),
+            tagged_tool("web_open_page", PermissionLevel::Read, &["web.fetch"]),
+            tagged_tool(
+                "web_open_page_browser",
+                PermissionLevel::Read,
+                &["web.fetch.browser"],
+            ),
+            tagged_tool(
+                "search_local_index",
+                PermissionLevel::Read,
+                &["project.read", "search.local"],
+            ),
+        ];
+        let task = compile_task("inspect docs without changing code");
+        let policy = DynamicToolPolicyInput::default();
+        let capability_map = build_capability_map(CapabilityMapInput {
+            tools: &tools,
+            dynamic_policy: &policy,
+            project_root: None,
+            task: &task,
+        });
+
+        let exposure = exposed_tools_for_task(ToolExposureInput {
+            tools: &tools,
+            task: &task,
+            capability_map: &capability_map,
+        });
+
+        assert_eq!(
+            exposure
+                .tools
+                .iter()
+                .map(|tool| tool.name.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "web_open_page",
+                "web_open_page_browser",
+                "search_local_index"
+            ]
+        );
+        assert_eq!(
+            exposure.hidden_tools,
+            vec![HiddenTool {
+                name: "search_research".to_owned(),
+                reason: HiddenToolReason::BroadWebSearchUnavailable,
+            }]
         );
     }
 

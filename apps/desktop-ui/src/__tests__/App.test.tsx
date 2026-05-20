@@ -20,6 +20,7 @@ import type {
   RunActivityVisibility,
   RuntimeEvent,
   RuntimeSurface,
+  SearchStatusReport,
 } from "../types";
 
 const appState = {
@@ -217,6 +218,61 @@ function runtimeSurfaceSnapshot(): RuntimeSurface {
   };
 }
 
+function searchStatusReportSnapshot(): SearchStatusReport {
+  return {
+    tool: "search_provider_status",
+    enabled: true,
+    providers: [
+      {
+        provider_id: "catalog",
+        enabled: true,
+        configured: true,
+        ready: true,
+        diagnosis: "Catalog fallback is available.",
+        tier: "catalog",
+        provider_class: "catalog",
+        general_search_capable: false,
+      },
+      {
+        provider_id: "searxng",
+        enabled: true,
+        configured: false,
+        ready: false,
+        diagnosis: "SearXNG base_url is not configured.",
+        tier: "self_hosted_metasearch",
+        provider_class: "self_hosted_metasearch",
+        general_search_capable: true,
+        base_url_configured: false,
+        health: {
+          checked: false,
+          healthy: false,
+          diagnosis: "SearXNG health check skipped until base_url is configured.",
+        },
+      },
+    ],
+    local_search: {
+      workspace: {
+        enabled: true,
+        root: "F:/workspace/home/doWill",
+      },
+      docs_roots: ["F:/workspace/home/doWill/docs"],
+      docs_roots_count: 1,
+      source_packs: [],
+      source_packs_count: 0,
+      enabled_source_packs_count: 0,
+      session_artifacts_enabled: true,
+    },
+    diagnostics: [
+      {
+        severity: "warning",
+        code: "no_general_provider_configured",
+        summary: "No ready general web search provider is configured.",
+        action: "Enable SearXNG or configure a commercial provider key.",
+      },
+    ],
+  };
+}
+
 function createApi(overrides: Partial<ApiClient> = {}): ApiClient {
   const api = {
     getAppState: vi.fn().mockResolvedValue(appState),
@@ -316,6 +372,7 @@ function createApi(overrides: Partial<ApiClient> = {}): ApiClient {
       .fn()
       .mockResolvedValue(runCapabilitySummarySnapshot()),
     getRuntimeSurface: vi.fn().mockResolvedValue(runtimeSurfaceSnapshot()),
+    getSearchStatus: vi.fn().mockResolvedValue(searchStatusReportSnapshot()),
     saveProviderSettings: vi.fn().mockResolvedValue(appState),
     saveBuiltinToolSettings: vi.fn().mockResolvedValue(appState),
     validateGeneratedToolsRoot: vi.fn().mockResolvedValue(undefined),
@@ -6682,6 +6739,29 @@ describe("App", () => {
         scope: "global",
       }),
     );
+  });
+
+  it("shows search provider status in the settings tools panel", async () => {
+    const getSearchStatus = vi
+      .fn()
+      .mockResolvedValue(searchStatusReportSnapshot());
+    const api = createApi({ getSearchStatus });
+    render(<App api={api} listenRuntimeEvent={async () => () => undefined} />);
+
+    fireEvent.click(await screen.findByRole("button", { name: /Settings/ }));
+    const dialog = await screen.findByRole("dialog", { name: /Settings/ });
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: /Built-in Tools/ }),
+    );
+
+    await waitFor(() => expect(getSearchStatus).toHaveBeenCalledWith("session-1"));
+    expect(await within(dialog).findByText("SearXNG")).toBeInTheDocument();
+    expect(
+      await within(dialog).findByText(/no_general_provider_configured/),
+    ).toBeInTheDocument();
+    expect(
+      await within(dialog).findByText(/SearXNG base_url is not configured/),
+    ).toBeInTheDocument();
   });
 
   it("keeps the settings dialog usable while builtin tools are still loading", async () => {

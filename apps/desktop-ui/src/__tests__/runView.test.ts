@@ -357,6 +357,37 @@ describe("run view derivation", () => {
     expect(view.operations.map((item) => item.detail).join(" ")).not.toMatch(/raw web results|stdout|stderr/i);
   });
 
+  it("classifies browser-backed page opens as web page activity", () => {
+    const start = sequencedEvent(1, "engine_call_started", {
+      engine_call: {
+        id: "browser-open-1",
+        name: "web_open_page_browser",
+        arguments: { url: "https://example.com/js-docs" },
+      },
+    });
+
+    const running = deriveUserActivityView([start]);
+    expect(running.current.title).toMatch(/Reading web page|鐠囪褰囩純鎴︺€?/);
+    expect(running.current.title).not.toMatch(/Inspecting project|閺屻儳婀呮い鍦窗/);
+
+    const view = deriveUserActivityView([
+      start,
+      sequencedEvent(2, "engine_call_finished", {
+        engine_call_id: "browser-open-1",
+        result: {
+          ...engineTextResult("browser rendered output"),
+          data: { source_state: "browser_fetched" },
+        },
+      }),
+    ]);
+
+    expect(view.metrics.webPageCount).toBe(1);
+    expect(view.metrics.inspectedCount).toBe(0);
+    expect(view.milestones.some((item) => item.kind === "web" && item.title.match(/Read web page|鐠囪褰囩純鎴︺€?/))).toBe(true);
+    expect(view.operations.map((item) => item.detail).join(" ")).toContain("https://example.com/js-docs");
+    expect(view.operations.map((item) => item.detail).join(" ")).not.toMatch(/browser rendered output|stdout|stderr/i);
+  });
+
   it("derives activity from the latest run instead of previous completed runs", () => {
     const events = [
       sequencedEvent(1, "run_started", { input: "previous task" }),

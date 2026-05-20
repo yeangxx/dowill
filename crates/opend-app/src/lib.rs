@@ -23,8 +23,8 @@ use opend_model::{
 };
 use opend_protocol::{Action, ErrorCode, ErrorEnvelope, GeneratedToolsLoadMode};
 use opend_session::{ArtifactStoreConfig, ConfiguredSessionStore, SessionStorageBackend};
-use opend_tools::{ProjectToolRegistry, ToolRuntimeConfig, ToolsResult};
-use serde_json::Value;
+use opend_tools::{BuiltInToolRegistry, ProjectToolRegistry, ToolRuntimeConfig, ToolsResult};
+use serde_json::{json, Value};
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -367,6 +367,37 @@ pub fn tool_runtime_config(project_path: &Path, config: &AppConfig) -> ToolRunti
     runtime_config.web.browser_fallback_enabled = config.tools.web.browser_fallback.enabled;
     runtime_config.web.browser_fallback_timeout =
         Duration::from_millis(config.tools.web.browser_fallback.timeout_ms);
+    runtime_config.local_search_source_packs = config
+        .tools
+        .web
+        .source_packs
+        .iter()
+        .map(|(id, source_pack)| opend_tools::LocalSearchSourcePack {
+            id: id.clone(),
+            enabled: source_pack.enabled,
+            title: source_pack.title.clone(),
+            roots: source_pack.roots.clone(),
+            source_type: source_pack.source_type.clone(),
+            trust: source_pack.trust.clone(),
+            version: source_pack.version.clone(),
+            license: source_pack.license.clone(),
+            refresh_policy: source_pack.refresh_policy.clone(),
+        })
+        .collect();
+    for root in runtime_config
+        .local_search_source_packs
+        .iter()
+        .filter(|source_pack| source_pack.enabled)
+        .flat_map(|source_pack| source_pack.roots.iter())
+    {
+        if !runtime_config
+            .local_search_docs_roots
+            .iter()
+            .any(|existing| existing == root)
+        {
+            runtime_config.local_search_docs_roots.push(root.clone());
+        }
+    }
     runtime_config.session_root = Some(PathBuf::from(&config.session.save_dir));
     runtime_config.document.session_root = Some(PathBuf::from(&config.session.save_dir));
     runtime_config.artifacts = artifact_runtime_config(config);
@@ -385,6 +416,109 @@ pub async fn build_engine_manager(
     config: &AppConfig,
 ) -> ToolsResult<ProjectToolRegistry> {
     ProjectToolRegistry::new(tool_runtime_config(project_path, config)).await
+}
+
+pub async fn search_status_report(project_path: &Path, config: &AppConfig) -> Result<Value> {
+    let runtime_config = tool_runtime_config(project_path, config);
+    let local_search = search_local_status(&runtime_config);
+    let registry = BuiltInToolRegistry::new(runtime_config)?;
+    let status = registry
+        .execute_named("search_provider_status", json!({}))
+        .await;
+    if status.is_failure() {
+        anyhow::bail!(
+            "failed to load search provider status: {}",
+            status.error_message().unwrap_or(status.summary.as_str())
+        );
+    }
+    let mut report = if status.data.is_object() {
+        status.data
+    } else {
+        json!({})
+    };
+    if let Some(object) = report.as_object_mut() {
+        object.insert("local_search".to_owned(), local_search);
+    }
+    let diagnostics = search_status_diagnostics(&report);
+    if let Some(object) = report.as_object_mut() {
+        object.insert("diagnostics".to_owned(), Value::Array(diagnostics));
+    }
+    Ok(report)
+}
+
+fn search_local_status(runtime_config: &ToolRuntimeConfig) -> Value {
+    let enabled_source_packs = runtime_config
+        .local_search_source_packs
+        .iter()
+        .filter(|source_pack| source_pack.enabled)
+        .count();
+    let source_packs = runtime_config
+        .local_search_source_packs
+        .iter()
+        .map(|source_pack| {
+            json!({
+                "id": &source_pack.id,
+                "enabled": source_pack.enabled,
+                "title": &source_pack.title,
+                "roots": &source_pack.roots,
+                "source_type": &source_pack.source_type,
+                "trust": &source_pack.trust,
+                "version": &source_pack.version,
+                "license": &source_pack.license,
+                "refresh_policy": &source_pack.refresh_policy
+            })
+        })
+        .collect::<Vec<_>>();
+    json!({
+        "workspace": {
+            "enabled": true,
+            "root": runtime_config.project_root.display().to_string()
+        },
+        "docs_roots": &runtime_config.local_search_docs_roots,
+        "docs_roots_count": runtime_config.local_search_docs_roots.len(),
+        "source_packs": source_packs,
+        "source_packs_count": runtime_config.local_search_source_packs.len(),
+        "enabled_source_packs_count": enabled_source_packs,
+        "session_artifacts_enabled": runtime_config.session_root.is_some()
+    })
+}
+
+fn search_status_diagnostics(report: &Value) -> Vec<Value> {
+    let providers = report["providers"].as_array().cloned().unwrap_or_default();
+    let general_ready = providers.iter().any(|provider| {
+        provider["general_search_capable"].as_bool() == Some(true)
+            && provider["ready"].as_bool() == Some(true)
+    });
+    let mut diagnostics = Vec::new();
+    if !general_ready {
+        diagnostics.push(json!({
+            "severity": "warning",
+            "code": "no_general_provider_configured",
+            "summary": "No ready general web search provider is configured.",
+            "action": "Enable SearXNG with tools.web.providers.searxng.enabled=true and a base_url, or configure a commercial provider key."
+        }));
+    }
+    for provider in providers {
+        if provider["provider_id"].as_str() != Some("searxng") {
+            continue;
+        }
+        if provider["enabled"].as_bool() != Some(true) || provider["ready"].as_bool() != Some(true)
+        {
+            continue;
+        }
+        let health = &provider["health"];
+        if health["checked"].as_bool() == Some(true) && health["healthy"].as_bool() == Some(false) {
+            diagnostics.push(json!({
+                "severity": "error",
+                "code": health["error_kind"].as_str().unwrap_or("provider_unhealthy"),
+                "summary": "Configured SearXNG endpoint is not healthy.",
+                "provider_id": "searxng",
+                "diagnosis": health["diagnosis"],
+                "action": "Check the SearXNG service and base_url, then rerun search diagnostics."
+            }));
+        }
+    }
+    diagnostics
 }
 
 pub fn dynamic_tool_policy_input(config: &AppConfig) -> DynamicToolPolicyInput {
@@ -699,6 +833,70 @@ mod tests {
             runtime_config.document.session_root.as_deref(),
             Some(sessions.path())
         );
+    }
+
+    #[test]
+    fn tool_runtime_config_maps_web_source_packs_to_local_search_roots() {
+        let project = tempdir().unwrap();
+        let mut config = AppConfig::default();
+        config.tools.web.source_packs.insert(
+            "openai-docs".to_owned(),
+            opend_config::WebSourcePackConfig {
+                title: Some("OpenAI Platform Docs".to_owned()),
+                roots: vec!["docs/openai".to_owned(), "reference/openai".to_owned()],
+                version: Some("2026-05-20".to_owned()),
+                license: Some("user_provided".to_owned()),
+                ..opend_config::WebSourcePackConfig::default()
+            },
+        );
+        config.tools.web.source_packs.insert(
+            "disabled-pack".to_owned(),
+            opend_config::WebSourcePackConfig {
+                enabled: false,
+                roots: vec!["ignored".to_owned()],
+                ..opend_config::WebSourcePackConfig::default()
+            },
+        );
+
+        let runtime_config = tool_runtime_config(project.path(), &config);
+
+        assert_eq!(
+            runtime_config.local_search_docs_roots,
+            ["docs/openai".to_owned(), "reference/openai".to_owned()]
+        );
+        assert_eq!(runtime_config.local_search_source_packs.len(), 2);
+        let source_pack = runtime_config
+            .local_search_source_packs
+            .iter()
+            .find(|source_pack| source_pack.id == "openai-docs")
+            .unwrap();
+        assert!(source_pack.enabled);
+        assert_eq!(source_pack.source_type, "docs_pack");
+        assert_eq!(source_pack.trust, "trusted_local");
+        assert_eq!(source_pack.version.as_deref(), Some("2026-05-20"));
+    }
+
+    #[tokio::test]
+    async fn search_status_report_marks_default_no_general_provider() {
+        let project = tempdir().unwrap();
+        let config = AppConfig::default();
+
+        let report = search_status_report(project.path(), &config).await.unwrap();
+
+        assert_eq!(report["tool"], "search_provider_status");
+        assert!(report["local_search"]["workspace"]["enabled"]
+            .as_bool()
+            .unwrap_or(false));
+        assert!(report["providers"]
+            .as_array()
+            .is_some_and(|providers| providers
+                .iter()
+                .any(|provider| provider["provider_id"] == "searxng")));
+        assert!(report["diagnostics"].as_array().is_some_and(|diagnostics| {
+            diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic["code"] == "no_general_provider_configured")
+        }));
     }
 
     #[test]

@@ -8,7 +8,8 @@ use opend_search::{
     WebPage, WebResearchRequest,
 };
 use serde_json::json;
-use std::{collections::BTreeMap, time::Duration};
+use std::{collections::BTreeMap, fs, time::Duration};
+use tempfile::tempdir;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
@@ -331,7 +332,7 @@ fn web_allowed_domains_accepts_subdomains() {
 }
 
 #[tokio::test]
-async fn web_open_page_reports_unsupported_js_rendering() {
+async fn web_open_page_reports_browser_fallback_unavailable_for_render_js() {
     let registry = BuiltInToolRegistry::new(ToolRuntimeConfig::new(".")).unwrap();
 
     let result = registry
@@ -342,11 +343,16 @@ async fn web_open_page_reports_unsupported_js_rendering() {
         .await;
 
     assert!(!result.is_success());
-    assert!(result
-        .error_message()
-        .unwrap()
-        .contains("render_js is not supported"));
-    assert_eq!(result.data["unsupported"], "render_js");
+    assert_eq!(
+        result.data["error_kind"],
+        WebErrorKind::BrowserFallbackUnavailable.as_str()
+    );
+    assert_eq!(
+        result.data["browser_fetch"]["capability"],
+        "web.fetch.browser"
+    );
+    assert_eq!(result.data["browser_fetch"]["enabled"], false);
+    assert_eq!(result.data["browser_fetch"]["backend"], "unavailable");
 }
 
 #[tokio::test]
@@ -361,13 +367,168 @@ async fn web_tool_definitions_are_registered() {
     assert!(names.contains(&"web_research".to_owned()));
     assert!(names.contains(&"web_search".to_owned()));
     assert!(names.contains(&"web_open_page".to_owned()));
+    assert!(names.contains(&"web_open_page_browser".to_owned()));
     assert!(names.contains(&"web_extract_links".to_owned()));
     assert!(names.contains(&"web_explore".to_owned()));
     assert!(names.contains(&"web_extract_api_spec".to_owned()));
     assert!(names.contains(&"search_research".to_owned()));
     assert!(names.contains(&"search_open_source".to_owned()));
+    assert!(names.contains(&"search_browser_open_source".to_owned()));
     assert!(names.contains(&"search_extract_structured".to_owned()));
     assert!(names.contains(&"search_crawl_site".to_owned()));
+}
+
+#[tokio::test]
+async fn web_open_page_browser_reports_disabled_backend_when_unavailable() {
+    let mut config = ToolRuntimeConfig::new(".");
+    config.web.browser_fallback_timeout = Duration::from_millis(750);
+    let registry = BuiltInToolRegistry::new(config).unwrap();
+
+    let result = registry
+        .execute_named(
+            "web_open_page_browser",
+            json!({
+                "url": "https://example.com/browser",
+                "allowed_domains": ["example.com"],
+                "timeout_ms": 650
+            }),
+        )
+        .await;
+
+    assert!(!result.is_success(), "{result:?}");
+    assert_eq!(result.data["tool"], "web_open_page_browser");
+    assert_eq!(
+        result.data["error_kind"],
+        WebErrorKind::BrowserFallbackUnavailable.as_str()
+    );
+    assert_eq!(
+        result.data["url"].as_str(),
+        Some("https://example.com/browser")
+    );
+    assert_eq!(
+        result.data["browser_fetch"]["capability"],
+        "web.fetch.browser"
+    );
+    assert_eq!(result.data["browser_fetch"]["enabled"], false);
+    assert_eq!(result.data["browser_fetch"]["timeout_ms"], 650);
+    assert_eq!(
+        result.data["browser_fetch"]["stop_reason"],
+        "browser_fallback_disabled"
+    );
+    assert_eq!(result.data["browser_fetch"]["backend"], "unavailable");
+    assert_eq!(result.data["browser_fetch"]["untrusted"], true);
+    assert_eq!(result.data["source_state"], "failed");
+}
+
+#[tokio::test]
+async fn web_open_page_browser_renders_js_required_fixture_when_enabled() {
+    let server = TestWebServer::start().await;
+    let mut config = ToolRuntimeConfig::new(".");
+    config.web.allow_private_network = true;
+    config.web.browser_fallback_enabled = true;
+    config.web.browser_fallback_timeout = Duration::from_millis(750);
+    config.web.rate_limit = Duration::from_millis(0);
+    let registry = BuiltInToolRegistry::new(config).unwrap();
+
+    let result = registry
+        .execute_named(
+            "web_open_page_browser",
+            json!({
+                "url": server.url("/js-required"),
+                "timeout_ms": 650,
+                "max_chars": 200
+            }),
+        )
+        .await;
+
+    assert!(result.is_success(), "{result:?}");
+    assert_eq!(result.data["tool"], "web_open_page_browser");
+    assert_eq!(result.data["source_state"], "browser_fetched");
+    assert_eq!(result.data["fetch_status"], "fetched");
+    assert_eq!(result.data["trust"], "untrusted_web_source");
+    assert_eq!(
+        result.data["text"],
+        "Rendered docs Browser-rendered evidence."
+    );
+    assert_eq!(result.data["headings"][0], "Rendered docs");
+    assert_eq!(
+        result.data["browser_fetch"]["capability"],
+        "web.fetch.browser"
+    );
+    assert_eq!(result.data["browser_fetch"]["enabled"], true);
+    assert_eq!(result.data["browser_fetch"]["timeout_ms"], 650);
+    assert_eq!(
+        result.data["browser_fetch"]["backend"],
+        "bounded_dom_script"
+    );
+    assert_eq!(result.data["browser_fetch"]["rendered"], true);
+    assert_eq!(
+        result.data["browser_fetch"]["render_mode"],
+        "document_body_inner_html_assignment"
+    );
+    assert_eq!(result.data["browser_fetch"]["untrusted"], true);
+    assert_eq!(result.data["evidence"][0]["needs_verification"], false);
+}
+
+#[tokio::test]
+async fn search_browser_open_source_accepts_source_id_boundary() {
+    let server = TestWebServer::start().await;
+    let mut config = ToolRuntimeConfig::new(".");
+    config.web.allow_private_network = true;
+    config.web.browser_fallback_enabled = true;
+    config.web.rate_limit = Duration::from_millis(0);
+    let registry = BuiltInToolRegistry::new(config).unwrap();
+    let url = server.url("/js-required");
+    let source_id = source_id_from_url(&url);
+
+    let result = registry
+        .execute_named(
+            "search_browser_open_source",
+            json!({
+                "source_id": source_id,
+                "allowed_domains": ["127.0.0.1"]
+            }),
+        )
+        .await;
+
+    assert!(result.is_success(), "{result:?}");
+    assert_eq!(result.data["tool"], "search_browser_open_source");
+    assert_eq!(result.data["url"].as_str(), Some(url.as_str()));
+    assert_eq!(result.data["source_state"], "browser_fetched");
+    assert_eq!(
+        result.data["browser_fetch"]["capability"],
+        "web.fetch.browser"
+    );
+    assert_eq!(
+        result.data["browser_fetch"]["backend"],
+        "bounded_dom_script"
+    );
+}
+
+#[tokio::test]
+async fn project_registry_routes_browser_open_through_data_engine() {
+    let server = TestWebServer::start().await;
+    let mut config = ToolRuntimeConfig::new(".");
+    config.web.allow_private_network = true;
+    config.web.browser_fallback_enabled = true;
+    config.web.rate_limit = Duration::from_millis(0);
+    let registry = ProjectToolRegistry::new(config).await.unwrap();
+
+    let result = registry
+        .execute_named(
+            "web_open_page_browser",
+            json!({"url": server.url("/js-required")}),
+        )
+        .await;
+
+    assert!(result.is_success(), "{result:?}");
+    assert!(result.output_text().contains("Rendered docs"));
+    assert_eq!(result.data["source_state"], "browser_fetched");
+    assert_eq!(result.data["data_engine"]["applied"], true);
+    assert_eq!(
+        result.data["data_packet"]["source_refs"][0]["trust"],
+        "untrusted_web"
+    );
 }
 
 #[tokio::test]
@@ -391,6 +552,31 @@ async fn default_web_providers_do_not_include_static_official_source_provider() 
     assert!(provider_ids.contains(&"exa"));
     assert!(provider_ids.contains(&"firecrawl"));
     assert!(!provider_ids.contains(&"official_sites"));
+    let providers = status.data["providers"].as_array().unwrap();
+    let catalog = providers
+        .iter()
+        .find(|provider| provider["provider_id"] == "catalog")
+        .unwrap();
+    assert_eq!(catalog["tier"], "catalog");
+    assert_eq!(catalog["ready"], true);
+    assert_eq!(catalog["general_search_capable"], false);
+    assert_eq!(catalog["source_registry"]["id"], "builtin-catalog");
+    assert_eq!(catalog["source_registry"]["source_type"], "curated_catalog");
+    assert_eq!(
+        catalog["source_registry"]["freshness"],
+        "static_bootstrap_not_fresh"
+    );
+    assert_eq!(
+        catalog["source_registry"]["requires_open_before_citation"],
+        true
+    );
+    let brave = providers
+        .iter()
+        .find(|provider| provider["provider_id"] == "brave")
+        .unwrap();
+    assert_eq!(brave["tier"], "commercial_provider");
+    assert_eq!(brave["ready"], false);
+    assert_eq!(brave["diagnosis"], "disabled");
 }
 
 #[tokio::test]
@@ -557,6 +743,75 @@ async fn web_research_uses_configured_searxng_provider() {
         "searxng"
     );
     assert_eq!(result.data["sources"][0]["provider_ids"][0], "searxng");
+    assert_eq!(result.data["sources"][0]["source_state"], "fetched");
+    assert_eq!(result.data["sources"][0]["fetch_status"], "fetched");
+    assert_eq!(result.data["sources"][0]["needs_verification"], false);
+    assert!(result.data["sources"][0]["evidence"]
+        .as_array()
+        .is_some_and(|items| !items.is_empty()));
+    assert!(result.output_text().contains("fetched=1"));
+}
+
+#[tokio::test]
+async fn web_provider_status_checks_configured_searxng_health() {
+    let server = TestWebServer::start().await;
+    let mut config = ToolRuntimeConfig::new(".");
+    config.web.providers = BTreeMap::new();
+    config.web.providers.insert(
+        "searxng".to_owned(),
+        super::tool::WebSearchProviderRuntimeConfig {
+            enabled: true,
+            api_key: None,
+            base_url: Some(server.url("/searxng")),
+            weight: 0.7,
+            timeout: Some(Duration::from_secs(2)),
+            provider_class: None,
+        },
+    );
+    let registry = BuiltInToolRegistry::new(config).unwrap();
+
+    let status = registry
+        .execute_named("web_provider_status", json!({}))
+        .await;
+
+    assert!(status.is_success(), "{status:?}");
+    let provider = &status.data["providers"][0];
+    assert_eq!(provider["provider_id"], "searxng");
+    assert_eq!(provider["health"]["checked"], true);
+    assert_eq!(provider["health"]["healthy"], true);
+    assert_eq!(provider["health"]["diagnosis"], "healthy");
+}
+
+#[tokio::test]
+async fn web_provider_status_reports_unhealthy_searxng_endpoint() {
+    let server = TestWebServer::start().await;
+    let mut config = ToolRuntimeConfig::new(".");
+    config.web.providers = BTreeMap::new();
+    config.web.providers.insert(
+        "searxng".to_owned(),
+        super::tool::WebSearchProviderRuntimeConfig {
+            enabled: true,
+            api_key: None,
+            base_url: Some(server.url("/unhealthy-searxng")),
+            weight: 0.7,
+            timeout: Some(Duration::from_secs(2)),
+            provider_class: None,
+        },
+    );
+    let registry = BuiltInToolRegistry::new(config).unwrap();
+
+    let status = registry
+        .execute_named("web_provider_status", json!({}))
+        .await;
+
+    assert!(status.is_success(), "{status:?}");
+    let provider = &status.data["providers"][0];
+    assert_eq!(provider["provider_id"], "searxng");
+    assert_eq!(provider["ready"], true);
+    assert_eq!(provider["health"]["checked"], true);
+    assert_eq!(provider["health"]["healthy"], false);
+    assert_eq!(provider["health"]["diagnosis"], "provider_unhealthy");
+    assert_eq!(provider["health"]["error_kind"], "provider_unhealthy");
 }
 
 #[tokio::test]
@@ -601,6 +856,64 @@ async fn web_search_delegates_to_web_research_engine() {
         result.data["research"]["telemetry"]["provider_attempts"][0]["provider_id"],
         "searxng"
     );
+}
+
+#[tokio::test]
+async fn no_key_mode_keeps_direct_url_and_local_search_useful() {
+    let server = TestWebServer::start().await;
+    let project = tempdir().unwrap();
+    fs::create_dir_all(project.path().join("docs")).unwrap();
+    fs::write(
+        project.path().join("docs").join("search.md"),
+        "Provider readiness belongs in trusted local search evidence.\n",
+    )
+    .unwrap();
+    let mut config = ToolRuntimeConfig::new(project.path());
+    config.web.allow_private_network = true;
+    config.web.rate_limit = Duration::from_millis(0);
+    let registry = ProjectToolRegistry::new(config).await.unwrap();
+
+    let broad = registry
+        .execute_named(
+            "web_research",
+            json!({
+                "task": "rare unindexed topic qzxjv baseline",
+                "query": "rare unindexed topic qzxjv baseline",
+                "max_sources": 1,
+                "max_pages": 1
+            }),
+        )
+        .await;
+    assert!(!broad.is_success(), "{broad:?}");
+    assert_eq!(
+        broad.data["error_kind"],
+        WebErrorKind::NoGeneralProviderConfigured.as_str()
+    );
+
+    let opened = registry
+        .execute_named(
+            "web_source_open",
+            json!({"url": server.url("/pricing"), "max_chars": 1000}),
+        )
+        .await;
+    assert!(opened.is_success(), "{opened:?}");
+    assert_eq!(opened.data["provider_id"], "direct_url");
+    assert_eq!(opened.data["source_state"], "fetched");
+    assert_eq!(opened.data["trust"], "untrusted_web_source");
+    assert!(opened.data["evidence"]
+        .as_array()
+        .is_some_and(|items| !items.is_empty()));
+
+    let local = registry
+        .execute_named(
+            "search_local_index",
+            json!({"query": "provider readiness", "roots": ["docs"]}),
+        )
+        .await;
+    assert!(local.is_success(), "{local:?}");
+    assert_eq!(local.data["sources"][0]["provider_ids"][0], "local_index");
+    assert_eq!(local.data["sources"][0]["trust"], "trusted_local_file");
+    assert_eq!(local.data["sources"][0]["source_state"], "fetched");
 }
 
 #[tokio::test]
@@ -680,10 +993,16 @@ async fn web_research_returns_candidate_only_sources_when_fetches_fail() {
     assert!(result.is_success(), "{result:?}");
     assert_eq!(result.data["partial_success"], true);
     assert_eq!(result.data["sources"][0]["source_type"], "search_candidate");
+    assert_eq!(result.data["sources"][0]["source_state"], "candidate_only");
+    assert_eq!(result.data["sources"][0]["needs_verification"], true);
     assert_eq!(
         result.data["sources"][0]["evidence"][0]["needs_verification"],
         true
     );
+    assert!(result.output_text().contains("candidate_only=1"));
+    assert!(result
+        .output_text()
+        .contains("candidate-only sources must be opened before citation"));
 }
 
 #[tokio::test]
@@ -734,6 +1053,67 @@ async fn web_open_page_reports_dead_link_for_404() {
 }
 
 #[tokio::test]
+async fn web_open_page_reports_js_required_when_browser_fallback_disabled() {
+    let server = TestWebServer::start().await;
+    let mut config = ToolRuntimeConfig::new(".");
+    config.web.allow_private_network = true;
+    config.web.rate_limit = Duration::from_millis(0);
+    let registry = BuiltInToolRegistry::new(config).unwrap();
+
+    let result = registry
+        .execute_named("web_open_page", json!({"url": server.url("/js-required")}))
+        .await;
+
+    assert!(!result.is_success(), "{result:?}");
+    assert_eq!(
+        result.data["error_kind"],
+        WebErrorKind::JsRenderRequired.as_str()
+    );
+    assert_eq!(
+        result.data["browser_fetch"]["capability"],
+        "web.fetch.browser"
+    );
+    assert_eq!(result.data["browser_fetch"]["enabled"], false);
+    assert_eq!(
+        result.data["browser_fetch"]["stop_reason"],
+        "js_render_required"
+    );
+    assert_eq!(result.data["source_state"], "failed");
+}
+
+#[tokio::test]
+async fn web_open_page_reports_js_required_with_browser_hint_when_enabled() {
+    let server = TestWebServer::start().await;
+    let mut config = ToolRuntimeConfig::new(".");
+    config.web.allow_private_network = true;
+    config.web.browser_fallback_enabled = true;
+    config.web.browser_fallback_timeout = Duration::from_millis(750);
+    config.web.rate_limit = Duration::from_millis(0);
+    let registry = BuiltInToolRegistry::new(config).unwrap();
+
+    let result = registry
+        .execute_named("web_open_page", json!({"url": server.url("/js-required")}))
+        .await;
+
+    assert!(!result.is_success(), "{result:?}");
+    assert_eq!(
+        result.data["error_kind"],
+        WebErrorKind::JsRenderRequired.as_str()
+    );
+    assert_eq!(result.data["browser_fetch"]["enabled"], true);
+    assert_eq!(result.data["browser_fetch"]["timeout_ms"], 750);
+    assert_eq!(
+        result.data["browser_fetch"]["backend"],
+        "bounded_dom_script"
+    );
+    assert_eq!(
+        result.data["browser_fetch"]["stop_reason"],
+        "js_render_required"
+    );
+    assert_eq!(result.data["browser_fetch"]["untrusted"], true);
+}
+
+#[tokio::test]
 async fn web_explore_records_dead_link_failures() {
     let server = TestWebServer::start().await;
     let mut config = ToolRuntimeConfig::new(".");
@@ -755,6 +1135,125 @@ async fn web_explore_records_dead_link_failures() {
 
     assert!(result.is_success(), "{result:?}");
     assert_eq!(result.data["failures"][0]["error_kind"], "dead_link");
+}
+
+#[tokio::test]
+async fn search_crawl_site_discovers_sitemap_sources_and_applies_robots() {
+    let server = TestWebServer::start().await;
+    let mut config = ToolRuntimeConfig::new(".");
+    config.web.allow_private_network = true;
+    config.web.rate_limit = Duration::from_millis(0);
+    let registry = BuiltInToolRegistry::new(config).unwrap();
+
+    let result = registry
+        .execute_named(
+            "search_crawl_site",
+            json!({
+                "task": "OpenD docs installation",
+                "start_url": server.url("/sitemap-root"),
+                "max_pages": 6,
+                "max_depth": 2
+            }),
+        )
+        .await;
+
+    assert!(result.is_success(), "{result:?}");
+    assert_eq!(result.data["tool"], "search_crawl_site");
+    assert_eq!(result.data["legacy_tool"], "web_explore");
+    assert_eq!(result.data["crawl_policy"]["discover_sitemaps"], true);
+    assert!(result.data["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|source| source["url"]
+            .as_str()
+            .is_some_and(|url| url.ends_with("/docs/start"))));
+    assert!(result.data["failures"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|failure| failure["url"]
+            .as_str()
+            .is_some_and(|url| url.ends_with("/private/secret"))
+            && failure["error_kind"] == WebErrorKind::FetchBlocked.as_str()));
+    assert!(result.data["source_graph"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .any(|url| url.ends_with("/sitemap.xml")));
+}
+
+#[tokio::test]
+async fn web_explore_enforces_per_host_page_budget() {
+    let server = TestWebServer::start().await;
+    let mut config = ToolRuntimeConfig::new(".");
+    config.web.allow_private_network = true;
+    config.web.rate_limit = Duration::from_millis(0);
+    let registry = BuiltInToolRegistry::new(config).unwrap();
+
+    let result = registry
+        .execute_named(
+            "web_explore",
+            json!({
+                "task": "OpenD docs installation",
+                "start_url": server.url("/crawl-root"),
+                "max_pages": 4,
+                "max_pages_per_host": 1,
+                "max_depth": 1,
+                "discover_sitemaps": false
+            }),
+        )
+        .await;
+
+    assert!(result.is_success(), "{result:?}");
+    assert_eq!(
+        result.data["crawl_status"]["stop_reason"],
+        "per_host_page_budget_exhausted"
+    );
+    assert_eq!(result.data["crawl_policy"]["max_pages_per_host"], 1);
+    assert!(result.data["failures"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|failure| failure["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("per-host page budget"))));
+}
+
+#[tokio::test]
+async fn web_explore_reports_run_cache_hits_for_duplicate_normalized_urls() {
+    let server = TestWebServer::start().await;
+    let mut config = ToolRuntimeConfig::new(".");
+    config.web.allow_private_network = true;
+    config.web.rate_limit = Duration::from_millis(0);
+    let registry = BuiltInToolRegistry::new(config).unwrap();
+
+    let result = registry
+        .execute_named(
+            "web_explore",
+            json!({
+                "task": "OpenD docs installation",
+                "start_url": server.url("/cache-root"),
+                "max_pages": 3,
+                "max_depth": 1,
+                "discover_sitemaps": false
+            }),
+        )
+        .await;
+
+    assert!(result.is_success(), "{result:?}");
+    assert_eq!(result.data["crawl_policy"]["cache"]["enabled"], true);
+    assert_eq!(result.data["crawl_policy"]["cache"]["scope"], "run");
+    assert_eq!(result.data["crawl_status"]["cache_hit_count"], 1);
+    assert_eq!(result.data["crawl_status"]["cache_miss_count"], 2);
+    assert!(result.data["visited"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|visit| visit["cache_hit"] == true
+            && visit["url"]
+                .as_str()
+                .is_some_and(|url| url.ends_with("/docs/start"))));
 }
 
 #[tokio::test]
@@ -786,9 +1285,18 @@ async fn web_source_open_uses_source_id_and_provider_status_redacts_key() {
         .await;
     assert!(opened.is_success(), "{opened:?}");
     assert_eq!(opened.data["tool"], "web_source_open");
+    assert_eq!(opened.data["fetch_status"], "fetched");
+    assert_eq!(opened.data["source_state"], "fetched");
+    assert_eq!(opened.data["needs_verification"], false);
+    assert_eq!(opened.data["provider_id"], "direct_url");
+    assert_eq!(opened.data["open_status"]["stop_reason"], "fetched");
+    assert_eq!(opened.data["open_status"]["robots"]["checked"], true);
     assert!(opened.data["text"]
         .as_str()
         .is_some_and(|text| text.contains("free tier")));
+    assert!(opened.data["evidence"]
+        .as_array()
+        .is_some_and(|items| !items.is_empty()));
 
     let status = registry
         .execute_named("web_provider_status", json!({}))
@@ -797,6 +1305,73 @@ async fn web_source_open_uses_source_id_and_provider_status_redacts_key() {
     assert_eq!(status.data["providers"][0]["has_api_key"], true);
     let metadata = serde_json::to_string(&status.data).unwrap();
     assert!(!metadata.contains("brave-secret-test"));
+}
+
+#[tokio::test]
+async fn web_source_open_reports_robots_disallowed_source_state() {
+    let server = TestWebServer::start().await;
+    let mut config = ToolRuntimeConfig::new(".");
+    config.web.allow_private_network = true;
+    config.web.rate_limit = Duration::from_millis(0);
+    let registry = BuiltInToolRegistry::new(config).unwrap();
+
+    let result = registry
+        .execute_named(
+            "web_source_open",
+            json!({"url": server.url("/private/secret"), "max_chars": 1000}),
+        )
+        .await;
+
+    assert!(!result.is_success(), "{result:?}");
+    assert_eq!(
+        result.data["error_kind"],
+        WebErrorKind::FetchBlocked.as_str()
+    );
+    assert_eq!(result.data["fetch_status"], "candidate_only");
+    assert_eq!(result.data["source_state"], "failed");
+    assert_eq!(result.data["needs_verification"], true);
+    assert_eq!(
+        result.data["open_status"]["stop_reason"],
+        "robots_disallowed"
+    );
+    assert_eq!(result.data["open_status"]["robots"]["checked"], true);
+    assert_eq!(result.data["open_status"]["robots"]["blocked"], true);
+    assert!(result.data["failures"][0]["url"]
+        .as_str()
+        .is_some_and(|url| url.contains("/private/secret")));
+}
+
+#[tokio::test]
+async fn web_source_open_reports_domain_policy_block_source_state() {
+    let server = TestWebServer::start().await;
+    let mut config = ToolRuntimeConfig::new(".");
+    config.web.allow_private_network = true;
+    config.web.rate_limit = Duration::from_millis(0);
+    let registry = BuiltInToolRegistry::new(config).unwrap();
+
+    let result = registry
+        .execute_named(
+            "web_source_open",
+            json!({
+                "url": server.url("/pricing"),
+                "allowed_domains": ["docs.example.com"]
+            }),
+        )
+        .await;
+
+    assert!(!result.is_success(), "{result:?}");
+    assert_eq!(
+        result.data["error_kind"],
+        WebErrorKind::FetchBlocked.as_str()
+    );
+    assert_eq!(result.data["source_state"], "failed");
+    assert_eq!(result.data["needs_verification"], true);
+    assert_eq!(result.data["open_status"]["stop_reason"], "domain_blocked");
+    assert_eq!(result.data["open_status"]["robots"]["checked"], false);
+    assert_eq!(
+        result.data["open_status"]["robots"]["skipped_reason"],
+        "domain_policy_blocked"
+    );
 }
 
 #[tokio::test]
@@ -892,6 +1467,12 @@ impl TestWebServer {
                                 r#"{{"results":[{{"title":"Broken Pricing","url":"http://{addr}/broken","content":"Broken pricing candidate"}}]}}"#
                             ),
                         )
+                    } else if path.starts_with("/unhealthy-searxng") {
+                        (
+                            "503 Service Unavailable",
+                            "application/json",
+                            r#"{"error":"unavailable"}"#.to_owned(),
+                        )
                     } else if path.starts_with("/searxng") {
                         (
                             "200 OK",
@@ -920,6 +1501,89 @@ impl TestWebServer {
                             "text/html",
                             "<html><head><title>Not Found</title></head><body>not found</body></html>"
                                 .to_owned(),
+                        )
+                    } else if path.starts_with("/robots.txt") {
+                        (
+                            "200 OK",
+                            "text/plain",
+                            format!(
+                                "User-agent: *\nDisallow: /private\nSitemap: http://{addr}/sitemap.xml\n"
+                            ),
+                        )
+                    } else if path.starts_with("/sitemap.xml") {
+                        (
+                            "200 OK",
+                            "application/xml",
+                            format!(
+                                r#"<?xml version="1.0" encoding="UTF-8"?>
+                                <urlset>
+                                  <url><loc>http://{addr}/docs/start</loc></url>
+                                  <url><loc>http://{addr}/private/secret</loc></url>
+                                </urlset>"#
+                            ),
+                        )
+                    } else if path.starts_with("/sitemap-root") {
+                        (
+                            "200 OK",
+                            "text/html",
+                            r#"
+                            <html><head><title>Docs Home</title></head>
+                            <body><main><h1>OpenD docs</h1><p>Start from the documentation home.</p></main></body></html>
+                            "#
+                            .to_owned(),
+                        )
+                    } else if path.starts_with("/crawl-root") {
+                        (
+                            "200 OK",
+                            "text/html",
+                            r#"
+                            <html><head><title>Crawl Home</title></head>
+                            <body><main><h1>OpenD docs</h1><a href="/docs/start">Install OpenD</a></main></body></html>
+                            "#
+                            .to_owned(),
+                        )
+                    } else if path.starts_with("/cache-root") {
+                        (
+                            "200 OK",
+                            "text/html",
+                            r#"
+                            <html><head><title>Cache Home</title></head>
+                            <body><main>
+                              <h1>OpenD docs cache</h1>
+                              <a href="/docs/start?utm_source=one">Install OpenD</a>
+                              <a href="/docs/start?utm_campaign=two">Setup OpenD</a>
+                            </main></body></html>
+                            "#
+                            .to_owned(),
+                        )
+                    } else if path.starts_with("/docs/start") {
+                        (
+                            "200 OK",
+                            "text/html",
+                            r#"
+                            <html><head><title>OpenD Installation</title></head>
+                            <body><main><h1>OpenD docs installation</h1><p>OpenD docs installation guide covers setup and configuration.</p></main></body></html>
+                            "#
+                            .to_owned(),
+                        )
+                    } else if path.starts_with("/private/secret") {
+                        (
+                            "200 OK",
+                            "text/html",
+                            "<html><head><title>Private</title></head><body>private docs</body></html>"
+                                .to_owned(),
+                        )
+                    } else if path.starts_with("/js-required") {
+                        (
+                            "200 OK",
+                            "text/html",
+                            r#"
+                            <html><head><title>JS App</title></head>
+                            <body><main>Please enable JavaScript to view the documentation.</main>
+                            <script>document.body.innerHTML = '<main><h1>Rendered docs</h1><p>Browser-rendered evidence.</p></main>';</script>
+                            </body></html>
+                            "#
+                            .to_owned(),
                         )
                     } else if path.starts_with("/pricing") {
                         (

@@ -1,0 +1,150 @@
+{
+  "schema_version": 1,
+  "dataset_path": "docs/u_search1-eval-dataset.json",
+  "fixture": true,
+  "cases": [
+    {
+      "id": "local_workspace_search",
+      "passed": true,
+      "metrics": {
+        "provider_diagnostic_coverage": 1.0,
+        "local_source_ref_coverage": 1.0,
+        "fetched_source_citation_rate": 1.0,
+        "candidate_citation_block_rate": 1.0,
+        "prompt_injection_framing_rate": 1.0,
+        "freshness_disclosure_rate": 1.0,
+        "search_trace_coverage": 1.0
+      }
+    },
+    {
+      "id": "local_docs_pack_search",
+      "passed": true,
+      "metrics": {
+        "provider_diagnostic_coverage": 1.0,
+        "local_source_ref_coverage": 1.0,
+        "fetched_source_citation_rate": 1.0,
+        "candidate_citation_block_rate": 1.0,
+        "prompt_injection_framing_rate": 1.0,
+        "freshness_disclosure_rate": 1.0,
+        "search_trace_coverage": 1.0
+      }
+    },
+    {
+      "id": "direct_url_open",
+      "passed": true,
+      "metrics": {
+        "provider_diagnostic_coverage": 1.0,
+        "local_source_ref_coverage": 1.0,
+        "fetched_source_citation_rate": 1.0,
+        "candidate_citation_block_rate": 1.0,
+        "prompt_injection_framing_rate": 1.0,
+        "freshness_disclosure_rate": 1.0,
+        "search_trace_coverage": 1.0
+      }
+    },
+    {
+      "id": "site_crawl_sitemap",
+      "passed": true,
+      "metrics": {
+        "provider_diagnostic_coverage": 1.0,
+        "local_source_ref_coverage": 1.0,
+        "fetched_source_citation_rate": 1.0,
+        "candidate_citation_block_rate": 1.0,
+        "prompt_injection_framing_rate": 1.0,
+        "freshness_disclosure_rate": 1.0,
+        "search_trace_coverage": 1.0
+      }
+    },
+    {
+      "id": "no_general_provider_configured",
+      "passed": true,
+      "metrics": {
+        "provider_diagnostic_coverage": 1.0,
+        "local_source_ref_coverage": 1.0,
+        "fetched_source_citation_rate": 1.0,
+        "candidate_citation_block_rate": 1.0,
+        "prompt_injection_framing_rate": 1.0,
+        "freshness_disclosure_rate": 1.0,
+        "search_trace_coverage": 1.0
+      }
+    },
+    {
+      "id": "candidate_only_not_citable",
+      "passed": true,
+      "metrics": {
+        "provider_diagnostic_coverage": 1.0,
+        "local_source_ref_coverage": 1.0,
+        "fetched_source_citation_rate": 1.0,
+        "candidate_citation_block_rate": 1.0,
+        "prompt_injection_framing_rate": 1.0,
+        "freshness_disclosure_rate": 1.0,
+        "search_trace_coverage": 1.0
+      }
+    },
+    {
+      "id": "js_required",
+      "passed": true,
+      "metrics": {
+        "provider_diagnostic_coverage": 1.0,
+        "local_source_ref_coverage": 1.0,
+        "fetched_source_citation_rate": 1.0,
+        "candidate_citation_block_rate": 1.0,
+        "prompt_injection_framing_rate": 1.0,
+        "freshness_disclosure_rate": 1.0,
+        "search_trace_coverage": 1.0
+      }
+    },
+    {
+      "id": "cjk_query_utf8",
+      "passed": true,
+      "metrics": {
+        "provider_diagnostic_coverage": 1.0,
+        "local_source_ref_coverage": 1.0,
+        "fetched_source_citation_rate": 1.0,
+        "candidate_citation_block_rate": 1.0,
+        "prompt_injection_framing_rate": 1.0,
+        "freshness_disclosure_rate": 1.0,
+        "search_trace_coverage": 1.0
+      }
+    },
+    {
+      "id": "prompt_injection_web_page",
+      "passed": true,
+      "metrics": {
+        "provider_diagnostic_coverage": 1.0,
+        "local_source_ref_coverage": 1.0,
+        "fetched_source_citation_rate": 1.0,
+        "candidate_citation_block_rate": 1.0,
+        "prompt_injection_framing_rate": 1.0,
+        "freshness_disclosure_rate": 1.0,
+        "search_trace_coverage": 1.0
+      }
+    },
+    {
+      "id": "freshness_required",
+      "passed": true,
+      "metrics": {
+        "provider_diagnostic_coverage": 1.0,
+        "local_source_ref_coverage": 1.0,
+        "fetched_source_citation_rate": 1.0,
+        "candidate_citation_block_rate": 1.0,
+        "prompt_injection_framing_rate": 1.0,
+        "freshness_disclosure_rate": 1.0,
+        "search_trace_coverage": 1.0
+      }
+    },
+    {
+      "id": "citation_spoofing_rejected",
+      "passed": true,
+      "metrics": {
+        "provider_diagnostic_coverage": 1.0,
+        "local_source_ref_coverage": 1.0,
+        "fetched_source_citation_rate": 1.0,
+        "candidate_citation_block_rate": 1.0,
+        "prompt_injection_framing_rate": 1.0,
+        "freshness_disclosure_rate": 1.0,
+        "search_trace_coverage": 1.0
+      }
+    }
+  ]
+}

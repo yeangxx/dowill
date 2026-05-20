@@ -1,6 +1,8 @@
+use opend_search::config::provider_source_registry_metadata;
 use opend_search::{
-    SearchBudget, SearchFilters, SearchMode, SearchOrchestrator, SearchOutputPolicy, SearchRequest,
-    SearchRuntimeConfig,
+    provider_diagnosis, provider_effective_class, provider_general_search_capable, provider_ready,
+    provider_tier, SearchBudget, SearchFilters, SearchMode, SearchOrchestrator, SearchOutputPolicy,
+    SearchRequest, SearchRuntimeConfig,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -105,7 +107,7 @@ async fn handle_request(
         ),
         "search.getStatus" => ok_response(
             request.id,
-            json!({"status": "stateless", "transport": "stdio"}),
+            json!({"status": "stateless", "transport": "stdio", "service_mode": "default_config"}),
         ),
         "search.clearCache" => ok_response(
             request.id,
@@ -213,13 +215,19 @@ fn usize_field(object: &serde_json::Map<String, Value>, key: &str) -> Option<usi
 fn provider_status(config: &SearchRuntimeConfig) -> Value {
     json!({
         "transport": "stdio",
+        "service_mode": "default_config",
         "enabled": config.enabled,
         "providers": config.providers.iter().map(|(id, provider)| {
             json!({
                 "provider_id": id,
                 "enabled": provider.enabled,
                 "configured": provider.api_key.as_deref().is_some_and(|value| !value.trim().is_empty()) || provider.base_url.is_some() || id == "catalog" || id == "duckduckgo_html",
-                "provider_class": provider.provider_class,
+                "ready": provider_ready(id, provider),
+                "diagnosis": provider_diagnosis(id, provider),
+                "tier": provider_tier(id, provider),
+                "provider_class": provider_effective_class(id, provider),
+                "general_search_capable": provider_general_search_capable(id, provider),
+                "source_registry": provider_source_registry_metadata(id, provider),
                 "has_api_key": provider.api_key.as_deref().is_some_and(|value| !value.trim().is_empty()),
                 "base_url_configured": provider.base_url.is_some()
             })
@@ -258,7 +266,7 @@ fn error_response(
 mod tests {
     use serde_json::json;
 
-    use super::{parse_search_request, provider_status};
+    use super::{handle_request, parse_search_request, provider_status, JsonRpcRequest};
 
     #[test]
     fn parses_minimal_research_request() {
@@ -279,9 +287,50 @@ mod tests {
         let mut config = opend_search::SearchRuntimeConfig::default();
         config.providers.get_mut("brave").unwrap().api_key = Some("secret-key".to_owned());
 
-        let status = provider_status(&config).to_string();
+        let status_value = provider_status(&config);
+        let status = status_value.to_string();
+        let catalog = status_value["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|provider| provider["provider_id"] == "catalog")
+            .unwrap();
 
         assert!(status.contains("\"has_api_key\":true"));
+        assert!(status.contains("\"service_mode\":\"default_config\""));
+        assert!(status.contains("\"tier\":\"commercial_provider\""));
+        assert_eq!(catalog["source_registry"]["id"], "builtin-catalog");
+        assert_eq!(
+            catalog["source_registry"]["freshness"],
+            "static_bootstrap_not_fresh"
+        );
+        assert_eq!(
+            catalog["source_registry"]["requires_open_before_citation"],
+            true
+        );
         assert!(!status.contains("secret-key"));
+    }
+
+    #[tokio::test]
+    async fn get_status_reports_default_config_service_mode() {
+        let config = opend_search::SearchRuntimeConfig::default();
+        let orchestrator = opend_search::SearchOrchestrator::new(config.clone());
+
+        let response = handle_request(
+            &orchestrator,
+            &config,
+            JsonRpcRequest {
+                jsonrpc: Some("2.0".to_owned()),
+                id: json!(1),
+                method: "search.getStatus".to_owned(),
+                params: json!({}),
+            },
+        )
+        .await;
+
+        assert_eq!(
+            response.result.unwrap()["service_mode"],
+            json!("default_config")
+        );
     }
 }

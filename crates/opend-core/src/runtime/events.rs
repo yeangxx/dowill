@@ -381,8 +381,11 @@ fn tool_activity_kind(call: &EngineCall) -> RunActivityKind {
     if matches!(
         normalized.as_str(),
         "web_research"
+            | "search_research"
             | "web_provider_status"
+            | "search_provider_status"
             | "web_search"
+            | "search_crawl_site"
             | "search_web"
             | "search_internet"
             | "brave_search"
@@ -397,6 +400,9 @@ fn tool_activity_kind(call: &EngineCall) -> RunActivityKind {
         normalized.as_str(),
         "web_open_page"
             | "web_source_open"
+            | "search_open_source"
+            | "search_browser_open_source"
+            | "search_extract_structured"
             | "web_extract_links"
             | "web_explore"
             | "web_extract_api_spec"
@@ -419,6 +425,7 @@ fn tool_activity_kind(call: &EngineCall) -> RunActivityKind {
             | "file_search"
             | "search_in_file"
             | "search_file"
+            | "search_local_index"
             | "semantic_search"
             | "ripgrep"
             | "rg"
@@ -550,6 +557,16 @@ fn tool_activity_detail(
         return tool_activity_target(call, None);
     }
     if let Some(result) = result {
+        if let Some(detail) = search_result_activity_detail(result) {
+            if result.is_failure() {
+                let error = result
+                    .error_message()
+                    .filter(|error| !error.trim().is_empty())
+                    .unwrap_or("Tool failed");
+                return Some(trim_activity_detail(&format!("{error}; {detail}")));
+            }
+            return Some(trim_activity_detail(&detail));
+        }
         if let Some(command) = result.command_output() {
             return Some(trim_activity_detail(&command_activity_detail(
                 &call.arguments,
@@ -586,6 +603,124 @@ fn tool_activity_detail(
         }
     }
     tool_activity_target(call, result)
+}
+
+fn search_result_activity_detail(result: &EngineResult) -> Option<String> {
+    let tool = string_field(&result.data, "tool")?;
+    if tool == "search_local_index" {
+        return local_index_activity_detail(&result.data);
+    }
+    if !matches!(
+        tool.as_str(),
+        "web_research"
+            | "search_research"
+            | "web_search"
+            | "search_provider_status"
+            | "web_provider_status"
+            | "search_crawl_site"
+    ) {
+        return None;
+    }
+
+    let research = result.data.get("research").unwrap_or(&result.data);
+    let sources = research
+        .get("sources")
+        .and_then(Value::as_array)
+        .or_else(|| result.data.get("results").and_then(Value::as_array));
+    let source_counts = sources.map(|items| source_state_counts(items));
+    let failure_count = array_len(research, "failures")
+        .or_else(|| array_len(&result.data, "failures"))
+        .unwrap_or(0);
+    let telemetry = research.get("telemetry").unwrap_or(&Value::Null);
+
+    let mut parts = Vec::new();
+    if let Some(count) = array_len(research, "query_plan") {
+        parts.push(format!("query_plan={count}"));
+    }
+    if let Some(counts) = source_counts {
+        parts.push(format!("fetched={}", counts.fetched));
+        parts.push(format!("candidate_only={}", counts.candidate_only));
+        parts.push(format!("failed={}", counts.failed));
+        if counts.candidate_only > 0 {
+            parts.push("open before citing".to_owned());
+        }
+    }
+    if failure_count > 0 {
+        parts.push(format!("provider_failures={failure_count}"));
+    }
+    if let Some(stop_reason) = string_field(telemetry, "stop_reason") {
+        parts.push(format!("stop_reason={stop_reason}"));
+    }
+
+    (!parts.is_empty()).then(|| parts.join(", "))
+}
+
+fn local_index_activity_detail(data: &Value) -> Option<String> {
+    let telemetry = data.get("telemetry").unwrap_or(&Value::Null);
+    let returned = u64_field(telemetry, "returned_sources").or_else(|| {
+        data.get("sources")
+            .and_then(Value::as_array)
+            .map(|sources| sources.len() as u64)
+    });
+    let mut parts = Vec::new();
+    if let Some(returned) = returned {
+        parts.push(format!("local_index_returned={returned}"));
+    }
+    if let Some(indexed) = u64_field(telemetry, "indexed_sources") {
+        parts.push(format!("indexed_sources={indexed}"));
+    }
+    if let Some(scanned) = u64_field(telemetry, "scanned_files") {
+        parts.push(format!("scanned_files={scanned}"));
+    }
+    if let Some(artifacts) = u64_field(telemetry, "indexed_artifacts") {
+        parts.push(format!("indexed_artifacts={artifacts}"));
+    }
+    (!parts.is_empty()).then(|| parts.join(", "))
+}
+
+#[derive(Clone, Copy)]
+struct SourceStateCounts {
+    fetched: usize,
+    candidate_only: usize,
+    failed: usize,
+}
+
+fn source_state_counts(sources: &[Value]) -> SourceStateCounts {
+    let mut counts = SourceStateCounts {
+        fetched: 0,
+        candidate_only: 0,
+        failed: 0,
+    };
+    for source in sources {
+        match string_field(source, "source_state")
+            .or_else(|| string_field(source, "fetch_status"))
+            .or_else(|| string_field(source, "state"))
+            .as_deref()
+        {
+            Some("fetched" | "browser_fetched" | "artifact_ref") => counts.fetched += 1,
+            Some("candidate_only" | "stale") => counts.candidate_only += 1,
+            Some("failed") => counts.failed += 1,
+            _ => {}
+        }
+    }
+    counts
+}
+
+fn array_len(value: &Value, key: &str) -> Option<usize> {
+    value.get(key).and_then(Value::as_array).map(Vec::len)
+}
+
+fn u64_field(value: &Value, key: &str) -> Option<u64> {
+    value.get(key).and_then(Value::as_u64)
+}
+
+fn string_field(value: &Value, key: &str) -> Option<String> {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(ToOwned::to_owned)
 }
 
 fn command_activity_detail(
@@ -809,6 +944,77 @@ mod tests {
 
         assert_eq!(payload.duration_ms, Some(42));
         assert_eq!(payload.engine_call_id, Some(call.id));
+    }
+
+    #[test]
+    fn tool_activity_payload_summarizes_web_search_trace_details() {
+        let call = EngineCall {
+            id: ToolCallId::from("call-1"),
+            name: "web_research".to_owned(),
+            arguments: serde_json::json!({"task": "search pricing"}),
+        };
+        let result =
+            EngineResult::ok("web research selected sources").with_data(serde_json::json!({
+                "tool": "web_research",
+                "query_plan": [{"query": "pricing"}, {"query": "pricing docs"}],
+                "sources": [
+                    {"source_state": "fetched"},
+                    {"source_state": "candidate_only"}
+                ],
+                "failures": [{"provider_id": "searxng", "error_kind": "timeout"}],
+                "telemetry": {"stop_reason": "partial"}
+            }));
+
+        let payload = tool_activity_payload(
+            &call,
+            RunActivityStatus::Succeeded,
+            Some(&result),
+            vec![EventId::from("event-1")],
+        );
+
+        assert_eq!(payload.kind, RunActivityKind::WebSearch);
+        let detail = payload.detail.as_deref().unwrap_or_default();
+        assert!(detail.contains("query_plan=2"));
+        assert!(detail.contains("fetched=1"));
+        assert!(detail.contains("candidate_only=1"));
+        assert!(detail.contains("provider_failures=1"));
+        assert!(detail.contains("stop_reason=partial"));
+        assert!(detail.contains("open before citing"));
+    }
+
+    #[test]
+    fn tool_activity_payload_summarizes_local_index_status() {
+        let call = EngineCall {
+            id: ToolCallId::from("call-1"),
+            name: "search_local_index".to_owned(),
+            arguments: serde_json::json!({"query": "provider readiness"}),
+        };
+        let result =
+            EngineResult::ok("local index returned sources").with_data(serde_json::json!({
+                "tool": "search_local_index",
+                "sources": [{"source_state": "fetched"}],
+                "telemetry": {
+                    "returned_sources": 1,
+                    "indexed_sources": 12,
+                    "scanned_files": 20,
+                    "indexed_artifacts": 2
+                }
+            }));
+
+        let payload = tool_activity_payload(
+            &call,
+            RunActivityStatus::Succeeded,
+            Some(&result),
+            vec![EventId::from("event-1")],
+        );
+
+        assert_eq!(payload.kind, RunActivityKind::CodeSearch);
+        assert_eq!(
+            payload.detail.as_deref(),
+            Some(
+                "local_index_returned=1, indexed_sources=12, scanned_files=20, indexed_artifacts=2"
+            )
+        );
     }
 
     #[test]

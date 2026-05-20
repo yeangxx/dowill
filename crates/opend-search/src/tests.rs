@@ -138,6 +138,171 @@ fn default_search_providers_use_local_discovery_before_external_search() {
 }
 
 #[tokio::test]
+async fn broad_query_with_only_local_catalog_reports_no_general_provider() {
+    let config = SearchRuntimeConfig {
+        rate_limit: Duration::from_millis(0),
+        ..SearchRuntimeConfig::default()
+    };
+    let engine = WebSearchEngine::new(config);
+
+    let result = engine
+        .research(WebResearchRequest {
+            task: "rare unindexed topic qzxjv baseline".to_owned(),
+            query: Some("rare unindexed topic qzxjv baseline".to_owned()),
+            mode: SearchMode::Research,
+            language: None,
+            region: None,
+            freshness: None,
+            allowed_domains: Vec::new(),
+            blocked_domains: Vec::new(),
+            max_sources: 1,
+            max_pages: 1,
+            search_depth: "standard".to_owned(),
+            include_raw_content: false,
+        })
+        .await;
+
+    assert!(result.sources.is_empty(), "{result:?}");
+    assert_eq!(
+        result
+            .failures
+            .last()
+            .map(|failure| failure.error_kind.as_str()),
+        Some(WebErrorKind::NoGeneralProviderConfigured.as_str())
+    );
+    assert_eq!(
+        result.telemetry.stop_reason,
+        "no_general_provider_configured"
+    );
+}
+
+#[tokio::test]
+async fn research_with_all_providers_disabled_still_reports_provider_disabled() {
+    let mut config = SearchRuntimeConfig::default();
+    for provider in config.providers.values_mut() {
+        provider.enabled = false;
+    }
+    let engine = WebSearchEngine::new(config);
+
+    let result = engine
+        .research(WebResearchRequest {
+            task: "OpenD docs".to_owned(),
+            query: Some("OpenD docs".to_owned()),
+            mode: SearchMode::Research,
+            language: None,
+            region: None,
+            freshness: None,
+            allowed_domains: Vec::new(),
+            blocked_domains: Vec::new(),
+            max_sources: 1,
+            max_pages: 1,
+            search_depth: "standard".to_owned(),
+            include_raw_content: false,
+        })
+        .await;
+
+    assert_eq!(
+        result
+            .failures
+            .first()
+            .map(|failure| failure.error_kind.as_str()),
+        Some(WebErrorKind::ProviderDisabled.as_str())
+    );
+}
+
+#[tokio::test]
+async fn searxng_search_reports_provider_unhealthy_for_5xx() {
+    let server = TestWebServer::start().await;
+    let mut providers = BTreeMap::new();
+    providers.insert(
+        "searxng".to_owned(),
+        SearchProviderConfig {
+            enabled: true,
+            base_url: Some(server.url("/unhealthy-searxng")),
+            weight: 0.7,
+            timeout: Some(Duration::from_secs(2)),
+            ..SearchProviderConfig::default()
+        },
+    );
+    let config = SearchRuntimeConfig {
+        providers,
+        max_provider_time: Duration::from_secs(2),
+        rate_limit: Duration::from_millis(0),
+        ..SearchRuntimeConfig::default()
+    };
+    let engine = WebSearchEngine::new(config);
+
+    let result = engine
+        .research(WebResearchRequest {
+            task: "OpenD docs".to_owned(),
+            query: Some("OpenD docs".to_owned()),
+            mode: SearchMode::Research,
+            language: None,
+            region: None,
+            freshness: None,
+            allowed_domains: Vec::new(),
+            blocked_domains: Vec::new(),
+            max_sources: 1,
+            max_pages: 1,
+            search_depth: "standard".to_owned(),
+            include_raw_content: false,
+        })
+        .await;
+
+    assert!(result.sources.is_empty(), "{result:?}");
+    assert!(result
+        .failures
+        .iter()
+        .any(|failure| failure.error_kind == WebErrorKind::ProviderUnhealthy.as_str()));
+    assert_eq!(
+        result
+            .telemetry
+            .provider_attempts
+            .first()
+            .and_then(|attempt| attempt.error_kind.as_ref())
+            .map(|kind| kind.as_str()),
+        Some(WebErrorKind::ProviderUnhealthy.as_str())
+    );
+}
+
+#[tokio::test]
+async fn cjk_query_utf8_survives_query_plan_and_telemetry() {
+    let config = SearchRuntimeConfig {
+        rate_limit: Duration::from_millis(0),
+        ..SearchRuntimeConfig::default()
+    };
+    let engine = WebSearchEngine::new(config);
+    let query = "AI Agent 最新论文 工业实践";
+
+    let result = engine
+        .research(WebResearchRequest {
+            task: query.to_owned(),
+            query: Some(query.to_owned()),
+            mode: SearchMode::Research,
+            language: None,
+            region: None,
+            freshness: None,
+            allowed_domains: Vec::new(),
+            blocked_domains: Vec::new(),
+            max_sources: 1,
+            max_pages: 1,
+            search_depth: "standard".to_owned(),
+            include_raw_content: false,
+        })
+        .await;
+
+    assert!(result
+        .query_plan
+        .iter()
+        .any(|step| step.query.contains("最新论文")));
+    assert!(result
+        .telemetry
+        .provider_attempts
+        .iter()
+        .any(|attempt| attempt.query.contains("工业实践")));
+}
+
+#[tokio::test]
 async fn local_discovery_crawls_seed_site_without_search_api() {
     let server = TestWebServer::start().await;
     let mut providers = BTreeMap::new();
@@ -185,6 +350,8 @@ async fn local_discovery_crawls_seed_site_without_search_api() {
     );
     assert_eq!(result.sources.len(), 1, "{result:?}");
     assert_eq!(result.sources[0].provider_ids, ["local_discover"]);
+    assert_eq!(result.sources[0].source_state, crate::SourceState::Fetched);
+    assert!(!result.sources[0].needs_verification);
     assert!(result.sources[0].canonical_url.ends_with("/pricing"));
     assert!(result
         .facts
@@ -259,10 +426,27 @@ async fn orchestrator_returns_candidate_only_when_fetch_is_blocked() {
 
     assert_eq!(result.request_id, "req-catalog");
     assert!(!result.sources.is_empty(), "{result:?}");
+    assert_eq!(
+        result.sources[0].source_state,
+        crate::SourceState::CandidateOnly
+    );
+    assert!(result.sources[0].needs_verification);
     assert!(result.sources[0]
         .evidence
         .iter()
         .any(|evidence| evidence.needs_verification));
+    assert!(result.sources[0]
+        .signals
+        .iter()
+        .any(|signal| signal == "source_registry:builtin-catalog"));
+    assert!(result.sources[0]
+        .signals
+        .iter()
+        .any(|signal| signal == "freshness:static_bootstrap_not_fresh"));
+    assert!(result.sources[0]
+        .signals
+        .iter()
+        .any(|signal| signal == "requires_open_before_citation"));
 }
 
 #[test]
@@ -312,8 +496,9 @@ impl TestWebServer {
                         .next()
                         .and_then(|line| line.split_whitespace().nth(1))
                         .unwrap_or("/");
-                    let (content_type, body) = if path.starts_with("/sitemap.xml") {
+                    let (status, content_type, body) = if path.starts_with("/sitemap.xml") {
                         (
+                            "200 OK",
                             "application/xml",
                             format!(
                                 r#"<urlset><url><loc>http://{addr}/pricing</loc></url></urlset>"#
@@ -321,6 +506,7 @@ impl TestWebServer {
                         )
                     } else if path.starts_with("/robots.txt") {
                         (
+                            "200 OK",
                             "text/plain",
                             format!(
                                 "User-agent: *\nAllow: /\nSitemap: http://{addr}/sitemap.xml\n"
@@ -328,6 +514,7 @@ impl TestWebServer {
                         )
                     } else if path.starts_with("/pricing") {
                         (
+                            "200 OK",
                             "text/html",
                             r#"
                             <html><head><title>GLM Coding Plan pricing</title></head>
@@ -341,8 +528,15 @@ impl TestWebServer {
                             "#
                             .to_owned(),
                         )
+                    } else if path.starts_with("/unhealthy-searxng") {
+                        (
+                            "503 Service Unavailable",
+                            "application/json",
+                            r#"{"error":"unavailable"}"#.to_owned(),
+                        )
                     } else {
                         (
+                            "200 OK",
                             "text/html",
                             r#"
                             <html><head><title>GLM Coding Plan docs</title></head>
@@ -355,7 +549,7 @@ impl TestWebServer {
                         )
                     };
                     let response = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
                     );
                     let _ = stream.write_all(response.as_bytes()).await;

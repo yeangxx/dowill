@@ -1407,6 +1407,7 @@ pub(crate) fn task_plan_model_request(
             format!("\nPending-plan conversation context for resolving references:\n{context}\n")
         })
         .unwrap_or_default();
+    let runtime_tool_policy = runtime_tool_policy_guidance(runtime_decision);
     let prompt = format!(
         concat!(
             "You are OpenD's planning assistant. Return exactly one JSON object and no markdown. ",
@@ -1431,6 +1432,7 @@ pub(crate) fn task_plan_model_request(
             "Target: {target}\n",
             "Next action: {next_action}\n",
             "Runtime reasons: {reasons}\n",
+            "{runtime_tool_policy}",
             "Schema: {{\"goal\":\"one clean revised user-visible goal\",",
             "\"summary\":\"one concise sentence\",",
             "\"steps\":[{{\"title\":\"short imperative step title\",",
@@ -1439,7 +1441,7 @@ pub(crate) fn task_plan_model_request(
             "\"target_refs\":[\"optional concrete file/module/area\"],",
             "\"allowed_tool_groups\":[\"file_read|search|file_write|command|git|plugin\"],",
             "\"forbidden_tool_groups\":[\"optional groups\"],",
-            "\"allowed_capability_tags\":[\"project.read|project.write|command.execute|web.search|web.fetch|document.read|data.refine|plugin.call\"],",
+            "\"allowed_capability_tags\":[\"project.read|project.write|command.execute|web.search|search.local|web.fetch|web.fetch.browser|document.read|data.refine|plugin.call\"],",
             "\"forbidden_capability_tags\":[\"optional capability tags\"],",
             "\"expected_effects\":[\"auditable expected effect\"],",
             "\"checkpoint_policy\":\"inherit|required_before|optional|not_needed\",",
@@ -1451,6 +1453,7 @@ pub(crate) fn task_plan_model_request(
         target = task.target.description,
         next_action = task.next_action.description,
         reasons = runtime_decision.reasons.join("; "),
+        runtime_tool_policy = runtime_tool_policy,
     );
     ModelRequest {
         messages: vec![Message {
@@ -1487,6 +1490,7 @@ pub(crate) fn task_clarification_model_request(
         .map(|item| item.description.as_str())
         .collect::<Vec<_>>()
         .join("; ");
+    let runtime_tool_policy = runtime_tool_policy_guidance(runtime_decision);
     let prompt = format!(
         concat!(
             "You are OpenD's planning clarification assistant. Return exactly one JSON object and no markdown. ",
@@ -1504,6 +1508,7 @@ pub(crate) fn task_clarification_model_request(
             "Next action: {next_action}\n",
             "Missing context: {missing_context}\n",
             "Runtime reasons: {reasons}\n",
+            "{runtime_tool_policy}",
             "Schema: {{\"kind\":\"clarification|confirmation|choice|review\",",
             "\"submit_mode\":\"all_required|any_one|optional\",",
             "\"question\":\"one concise fallback question\",",
@@ -1521,6 +1526,7 @@ pub(crate) fn task_clarification_model_request(
         next_action = task.next_action.description,
         missing_context = missing_context,
         reasons = runtime_decision.reasons.join("; "),
+        runtime_tool_policy = runtime_tool_policy,
     );
     ModelRequest {
         messages: vec![Message {
@@ -1536,6 +1542,27 @@ pub(crate) fn task_clarification_model_request(
         max_tokens: Some(500),
         tool_choice: ToolChoice::Auto,
     }
+}
+
+fn runtime_tool_policy_guidance(runtime_decision: &crate::RuntimeDecision) -> String {
+    let hidden_broad_web_tools = runtime_decision
+        .tool_exposure
+        .hidden_tools
+        .iter()
+        .filter(|tool| tool.reason == crate::HiddenToolReason::BroadWebSearchUnavailable)
+        .map(|tool| tool.name.as_str())
+        .collect::<Vec<_>>();
+    if hidden_broad_web_tools.is_empty() {
+        return String::new();
+    }
+    format!(
+        "\nRuntime tool policy:\n\
+         - Broad web search is unavailable because no ready general web search provider or self-hosted metasearch is configured. Hidden tools: {}.\n\
+         - Do not plan broad web research as the evidence path or rely on web.search for provider-backed broad queries.\n\
+         - If fresh broad web evidence is required, ask for a URL, local docs/workspace sources, or ask the user to enable/configure a provider.\n\
+         - Direct URL fetch/open, browser fetch when exposed, local search, and project/document reads may still be used when applicable.\n",
+        hidden_broad_web_tools.join(", ")
+    )
 }
 
 pub(crate) fn plan_step_clarification_model_request(
@@ -1679,6 +1706,11 @@ fn task_clarification_submit_mode_from_value(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        CapabilityGroup, CapabilityMap, CompletionDecision, DynamicToolPolicySnapshot,
+        ExecutionGraphTriggerDecision, HiddenTool, HiddenToolReason, ProjectCapabilitySnapshot,
+        StepRunnerTriggerDecision, ToolExposure,
+    };
 
     fn sample_plan(run_id: &RunId) -> TaskPlan {
         TaskPlan {
@@ -1700,6 +1732,50 @@ mod tests {
             revision: 2,
             clarification: None,
             updated_at: Utc::now(),
+        }
+    }
+
+    fn runtime_decision_with_hidden_broad_web_search(
+        task: &crate::TaskCompilation,
+    ) -> crate::RuntimeDecision {
+        crate::RuntimeDecision {
+            task: task.clone(),
+            capability_map: CapabilityMap {
+                groups: vec![CapabilityGroup::Answer],
+                tools: Vec::new(),
+                dynamic_tool_policy: DynamicToolPolicySnapshot {
+                    registered: false,
+                    enabled: false,
+                    eligible_for_current_task: false,
+                    generated_tools_load_mode: "manual".to_owned(),
+                    allow_temporary_tools: true,
+                    allow_persistent_tools: false,
+                    require_validation_before_load: true,
+                },
+                project: ProjectCapabilitySnapshot {
+                    root: None,
+                    languages: Vec::new(),
+                    unknowns: Vec::new(),
+                },
+                unknowns: Vec::new(),
+            },
+            tool_exposure: ToolExposure {
+                tools: Vec::new(),
+                hidden_tools: vec![HiddenTool {
+                    name: "web_research".to_owned(),
+                    reason: HiddenToolReason::BroadWebSearchUnavailable,
+                }],
+            },
+            execution_graph: ExecutionGraphTriggerDecision {
+                should_enter: false,
+                reasons: Vec::new(),
+            },
+            code_step: StepRunnerTriggerDecision {
+                should_enter: false,
+                reasons: Vec::new(),
+            },
+            completion: CompletionDecision::Complete,
+            reasons: vec!["tools_hidden_by_exposure_policy".to_owned()],
         }
     }
 
@@ -1748,5 +1824,30 @@ mod tests {
         assert_eq!(failed.step_id, "step-1");
         assert_eq!(failed.status, TaskPlanStatus::Failed);
         assert_eq!(failed.evidence, vec!["task_run_failed"]);
+    }
+
+    #[test]
+    fn plan_prompts_include_broad_web_search_unavailable_policy() {
+        let user_request = "research the latest search engine options";
+        let task = crate::compile_task(user_request);
+        let decision = runtime_decision_with_hidden_broad_web_search(&task);
+
+        let plan_request = task_plan_model_request(user_request, None, &task, &decision);
+        let plan_prompt = plan_request.messages[0].content.as_deref().unwrap();
+
+        assert!(plan_prompt.contains("Broad web search is unavailable"));
+        assert!(plan_prompt.contains("ask for a URL, local docs/workspace sources"));
+        assert!(plan_prompt.contains("search.local"));
+        assert!(plan_prompt.contains("web.fetch.browser"));
+
+        let clarification_request =
+            task_clarification_model_request(user_request, None, &task, &decision);
+        let clarification_prompt = clarification_request.messages[0]
+            .content
+            .as_deref()
+            .unwrap();
+
+        assert!(clarification_prompt.contains("Broad web search is unavailable"));
+        assert!(clarification_prompt.contains("enable/configure a provider"));
     }
 }

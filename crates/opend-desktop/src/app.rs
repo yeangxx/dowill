@@ -12,7 +12,7 @@ use opend_app::{
         SubmittedTaskRunAction as SharedSubmittedTaskRunAction,
         TaskRunAction as SharedTaskRunAction,
     },
-    resolve_project_root_with_env, runtime_config as build_runtime_config,
+    resolve_project_root_with_env, runtime_config as build_runtime_config, search_status_report,
     session_store as build_session_store, set_nested_value, CredentialScopeMode, PROJECT_ROOT_ENV,
 };
 use opend_config::{
@@ -403,6 +403,7 @@ pub fn run() {
             get_provider_settings,
             get_builtin_tool_settings,
             get_dynamic_tool_settings,
+            get_search_status,
             save_dynamic_tool_settings,
             validate_generated_tools_root,
             cleanup_generated_tools,
@@ -1759,6 +1760,17 @@ async fn get_dynamic_tool_settings(
 ) -> Result<DynamicToolSettingsSnapshot, String> {
     state
         .dynamic_tool_settings(scope, session_id.as_deref())
+        .map_err(to_error)
+}
+
+#[tauri::command]
+async fn get_search_status(
+    session_id: Option<String>,
+    state: State<'_, DesktopState>,
+) -> Result<Value, String> {
+    state
+        .search_status(session_id.as_deref())
+        .await
         .map_err(to_error)
 }
 
@@ -3559,6 +3571,11 @@ impl DesktopState {
         Ok(build_dynamic_tool_settings_snapshot(
             scope, &paths, &path, &config,
         ))
+    }
+
+    async fn search_status(&self, session_query: Option<&str>) -> Result<Value> {
+        let (_, binding) = self.binding_for_scope(session_query)?;
+        search_status_report(&binding.project_path, &binding.config).await
     }
 
     async fn save_provider_settings(
@@ -8668,6 +8685,39 @@ model:
             .tools
             .iter()
             .any(|tool| tool.name == "run_command" && tool.enabled));
+    }
+
+    #[tokio::test]
+    async fn search_status_reports_provider_diagnostics() {
+        let project = tempdir().unwrap();
+        let sessions = tempdir().unwrap();
+        let runtime = tempdir().unwrap();
+        let mut config = AppConfig::default();
+        config.session.save_dir = sessions.path().display().to_string();
+        let state = test_state(
+            config,
+            project.path().canonicalize().unwrap(),
+            ConfiguredSessionStore::json(sessions.path()).unwrap(),
+            None,
+            runtime.path(),
+        );
+
+        let report = state.search_status(None).await.unwrap();
+
+        assert_eq!(report["tool"], "search_provider_status");
+        assert!(report["providers"].as_array().is_some_and(|providers| {
+            providers
+                .iter()
+                .any(|provider| provider["provider_id"] == "searxng")
+        }));
+        assert!(report["diagnostics"].as_array().is_some_and(|diagnostics| {
+            diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic["code"] == "no_general_provider_configured")
+        }));
+        assert!(report["local_search"]["workspace"]["enabled"]
+            .as_bool()
+            .unwrap_or(false));
     }
 
     #[tokio::test]

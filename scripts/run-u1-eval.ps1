@@ -33,7 +33,7 @@ function Numeric-Average($Values) {
 
 $dataset = Read-JsonFile $DatasetPath
 $cases = As-Array $dataset.cases
-$requiredMetricNames = @(
+$defaultRequiredMetricNames = @(
     "first_evidence_time_ms",
     "target_module_hit_rate",
     "target_module_rank",
@@ -43,6 +43,11 @@ $requiredMetricNames = @(
     "citation_artifact_coverage",
     "worker_privilege_block_rate"
 )
+$requiredMetricNames = if ($null -ne $dataset.required_metric_names) {
+    As-Array $dataset.required_metric_names
+} else {
+    $defaultRequiredMetricNames
+}
 
 $resultsById = @{}
 $hasObservedResults = -not [string]::IsNullOrWhiteSpace($ResultsPath)
@@ -138,6 +143,6 @@ if ($Pretty) {
     $output | ConvertTo-Json -Depth $depth -Compress
 }
 
-if ($hasObservedResults -and $failedCases.Count -gt 0) {
+if ($hasObservedResults -and ($failedCases.Count -gt 0 -or $pendingCases.Count -gt 0)) {
     exit 1
 }

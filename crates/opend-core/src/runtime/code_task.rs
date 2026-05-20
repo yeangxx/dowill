@@ -2,8 +2,8 @@ use crate::runtime::events::{code_step_activity_id, normalize_tool_name, trim_ac
 use crate::runtime::permissions::command_argument;
 use opend_protocol::RunBudgetSummary;
 use opend_protocol::{
-    EngineCall, EngineResult, Message, MessageRole, RunActivityKind, RunActivityPayload,
-    RunActivityStatus, RunActivityVisibility, RunDiagnostics, RunId, Session,
+    EngineActionDefinition, EngineCall, EngineResult, Message, MessageRole, RunActivityKind,
+    RunActivityPayload, RunActivityStatus, RunActivityVisibility, RunDiagnostics, RunId, Session,
 };
 use serde_json::json;
 
@@ -131,6 +131,14 @@ pub(crate) fn code_stage_for_tool_call(call: &EngineCall) -> crate::CodeRunStage
     crate::CodeRunStage::Inspect
 }
 
+pub(crate) fn code_stage_for_tool_call_with_definition(
+    call: &EngineCall,
+    tool: Option<&EngineActionDefinition>,
+) -> crate::CodeRunStage {
+    tool.map(crate::code_stage_for_tool_definition)
+        .unwrap_or_else(|| code_stage_for_tool_call(call))
+}
+
 pub(crate) fn code_step_tool_allowed(stage: crate::CodeRunStage, call: &EngineCall) -> bool {
     let tool_stage = code_stage_for_tool_call(call);
     match stage {
@@ -152,6 +160,17 @@ pub(crate) fn code_step_tool_allowed(stage: crate::CodeRunStage, call: &EngineCa
         | crate::CodeRunStage::Completed
         | crate::CodeRunStage::Failed => false,
     }
+}
+
+pub(crate) fn code_step_tool_allowed_with_definition(
+    stage: crate::CodeRunStage,
+    call: &EngineCall,
+    tool: Option<&EngineActionDefinition>,
+) -> bool {
+    if let Some(tool) = tool {
+        return crate::stage_policy_allows_tool(stage, tool).allowed;
+    }
+    code_step_tool_allowed(stage, call)
 }
 
 pub(crate) fn stage_contract_violation_result(
@@ -183,10 +202,11 @@ pub(crate) fn stage_contract_violation_result(
 pub(crate) fn advance_code_step_state_after_tool(
     state: &mut crate::CodeRunState,
     call: &EngineCall,
+    tool: Option<&EngineActionDefinition>,
     result: &EngineResult,
 ) -> Result<(), String> {
-    let stage = code_stage_for_tool_call(call);
-    if !code_step_tool_allowed(state.current_stage, call) {
+    let stage = code_stage_for_tool_call_with_definition(call, tool);
+    if !code_step_tool_allowed_with_definition(state.current_stage, call, tool) {
         state.status = crate::CodeRunStatus::Blocked;
         state.blockers.push(crate::CodeBlocker {
             code: "stage_contract_violation".to_owned(),
@@ -451,7 +471,7 @@ mod tests {
         );
         let result = EngineResult::ok("wrote").with_file_change(file_change());
 
-        advance_code_step_state_after_tool(&mut state, &call, &result).unwrap();
+        advance_code_step_state_after_tool(&mut state, &call, None, &result).unwrap();
 
         assert_eq!(state.current_stage, crate::CodeRunStage::Verify);
         assert_eq!(state.status, crate::CodeRunStatus::Running);
@@ -470,7 +490,7 @@ mod tests {
         let call = call("run_command", json!({"command": "cargo test"}));
         let result = EngineResult::fail("tests failed");
 
-        advance_code_step_state_after_tool(&mut state, &call, &result).unwrap();
+        advance_code_step_state_after_tool(&mut state, &call, None, &result).unwrap();
 
         assert_eq!(state.current_stage, crate::CodeRunStage::Verify);
         assert_eq!(state.status, crate::CodeRunStatus::Blocked);
@@ -492,7 +512,7 @@ mod tests {
             truncated: false,
         });
 
-        advance_code_step_state_after_tool(&mut state, &call, &result).unwrap();
+        advance_code_step_state_after_tool(&mut state, &call, None, &result).unwrap();
 
         assert_eq!(
             state.current_stage,

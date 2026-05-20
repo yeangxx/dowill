@@ -132,8 +132,12 @@ impl WebExploreState {
     }
 
     pub fn record_page(&mut self, page: WebPage) {
-        self.visited_urls.insert(page.final_url.clone());
-        self.page_cache.insert(page.final_url.clone(), page);
+        let requested_url = page.url.clone();
+        let final_url = page.final_url.clone();
+        self.visited_urls.insert(requested_url.clone());
+        self.visited_urls.insert(final_url.clone());
+        self.page_cache.insert(requested_url, page.clone());
+        self.page_cache.insert(final_url, page);
     }
 
     pub fn record_source(&mut self, page: &WebPage) {

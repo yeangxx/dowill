@@ -4,6 +4,8 @@
 //! transforms data already obtained by a source engine into a compact packet
 //! that is safe to pass through the agent loop.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use scraper::{Html, Selector};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -250,6 +252,10 @@ pub struct DataSourceRef {
     pub title: Option<String>,
     pub source_type: String,
     pub trust: DataTrust,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub needs_verification: Option<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -265,6 +271,10 @@ pub struct DataCitation {
     pub locator: Option<String>,
     pub text: String,
     pub trust: DataTrust,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub needs_verification: Option<bool>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -395,6 +405,8 @@ impl DataPacket {
                 locator: evidence.locator.clone(),
                 text: evidence.text.clone(),
                 trust: source_ref.trust,
+                source_state: source_ref.source_state.clone(),
+                needs_verification: source_ref.needs_verification,
             });
         }
         self.citations = citations;
@@ -410,22 +422,19 @@ impl DataSourceRef {
             title: source.title.clone(),
             source_type: source.source_type.clone(),
             trust: source.trust,
+            source_state: None,
+            needs_verification: None,
         }
     }
 
-    fn untrusted(
-        source_id: impl Into<String>,
-        uri: impl Into<String>,
-        title: Option<String>,
-        source_type: impl Into<String>,
+    fn with_source_state(
+        mut self,
+        source_state: Option<String>,
+        needs_verification: Option<bool>,
     ) -> Self {
-        Self {
-            source_id: source_id.into(),
-            uri: uri.into(),
-            title,
-            source_type: source_type.into(),
-            trust: DataTrust::UntrustedWeb,
-        }
+        self.source_state = source_state;
+        self.needs_verification = needs_verification;
+        self
     }
 }
 
@@ -574,13 +583,22 @@ fn refine_research_result(input: DataInput, options: &DataRefineOptions) -> Data
     let task = string_field(&value, "task").unwrap_or_else(|| "web research".to_owned());
     let mut source = input.source;
     source.title = Some(task.clone());
-    source.trust = DataTrust::UntrustedWeb;
+    let source_trust = source.trust;
     let mut packet = DataPacket::new(source, input.kind);
-    let mut markdown = format!("# Web Research Evidence\n\nTask: {task}\n\n");
-    markdown.push_str(
-        "> Untrusted external evidence. Use source attribution and verify before citing.\n\n",
-    );
+    let mut markdown = if source_trust == DataTrust::TrustedLocal {
+        format!("# Local Research Evidence\n\nTask: {task}\n\n")
+    } else {
+        format!("# Web Research Evidence\n\nTask: {task}\n\n")
+    };
+    if source_trust == DataTrust::TrustedLocal {
+        markdown.push_str("> Trusted local workspace evidence.\n\n");
+    } else {
+        markdown.push_str(
+            "> Untrusted external evidence. Use source attribution and verify before citing.\n\n",
+        );
+    }
 
+    let mut source_trust_by_id = BTreeMap::new();
     if let Some(sources) = value.get("sources").and_then(Value::as_array) {
         if !sources.is_empty() {
             markdown.push_str("## Sources\n\n");
@@ -590,23 +608,36 @@ fn refine_research_result(input: DataInput, options: &DataRefineOptions) -> Data
                 let title = string_field(source, "title").unwrap_or_else(|| url.clone());
                 markdown.push_str(&format!("- [{source_id}] {title} - {url}\n"));
                 if !source_id.is_empty() || !url.is_empty() {
-                    packet.source_refs.push(DataSourceRef::untrusted(
-                        if source_id.is_empty() {
-                            url.clone()
-                        } else {
-                            source_id
-                        },
-                        url,
-                        Some(title),
-                        string_field(source, "source_type")
-                            .unwrap_or_else(|| "web_source".to_owned()),
-                    ));
+                    let source_state = research_source_state(source);
+                    let needs_verification =
+                        research_source_needs_verification(source, source_state.as_deref());
+                    let source_ref_id = if source_id.is_empty() {
+                        url.clone()
+                    } else {
+                        source_id
+                    };
+                    let source_trust = research_source_trust(source).unwrap_or(packet.source.trust);
+                    source_trust_by_id.insert(source_ref_id.clone(), source_trust);
+                    packet.source_refs.push(
+                        DataSourceRef {
+                            source_id: source_ref_id,
+                            uri: url,
+                            title: Some(title),
+                            source_type: string_field(source, "source_type")
+                                .unwrap_or_else(|| "web_source".to_owned()),
+                            trust: source_trust,
+                            source_state: None,
+                            needs_verification: None,
+                        }
+                        .with_source_state(source_state, Some(needs_verification)),
+                    );
                 }
             }
             markdown.push('\n');
         }
     }
 
+    let unverified_source_ids = unverified_research_source_ids(&value);
     let facts = value
         .get("facts")
         .or_else(|| value.get("evidence"))
@@ -614,7 +645,8 @@ fn refine_research_result(input: DataInput, options: &DataRefineOptions) -> Data
         .cloned()
         .unwrap_or_default();
     if !facts.is_empty() {
-        markdown.push_str("## Evidence\n\n");
+        let mut evidence_markdown = String::new();
+        let mut lead_markdown = String::new();
         for (index, fact) in facts.iter().take(options.max_evidence_items).enumerate() {
             let source_id =
                 string_field(fact, "source_id").unwrap_or_else(|| packet.source.id.clone());
@@ -624,14 +656,31 @@ fn refine_research_result(input: DataInput, options: &DataRefineOptions) -> Data
                 .get("locator")
                 .map(locator_text)
                 .filter(|value| !value.is_empty());
-            markdown.push_str(&format!(
+            let line = format!(
                 "- [{source_id}] {}{}\n",
                 text.trim(),
                 locator
                     .as_ref()
                     .map(|value| format!(" ({value})"))
                     .unwrap_or_default()
-            ));
+            );
+            let needs_verification = fact
+                .get("needs_verification")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                || unverified_source_ids.contains(&source_id);
+            if needs_verification {
+                lead_markdown.push_str(&line);
+                packet.warnings.push(format!(
+                    "candidate-only evidence from {source_id} requires opening the source before citation"
+                ));
+                continue;
+            }
+            evidence_markdown.push_str(&line);
+            let evidence_trust = source_trust_by_id
+                .get(&source_id)
+                .copied()
+                .unwrap_or(packet.source.trust);
             packet.evidence.push(DataEvidence {
                 evidence_id: string_field(fact, "evidence_id")
                     .unwrap_or_else(|| format!("{}:evidence-{}", packet.source.id, index + 1)),
@@ -643,10 +692,20 @@ fn refine_research_result(input: DataInput, options: &DataRefineOptions) -> Data
                     .get("confidence")
                     .and_then(Value::as_f64)
                     .unwrap_or(0.6),
-                trust: DataTrust::UntrustedWeb,
+                trust: evidence_trust,
             });
         }
-        markdown.push('\n');
+        if !evidence_markdown.is_empty() {
+            markdown.push_str("## Evidence\n\n");
+            markdown.push_str(&evidence_markdown);
+            markdown.push('\n');
+        }
+        if !lead_markdown.is_empty() {
+            markdown.push_str("## Candidate Leads\n\n");
+            markdown.push_str("> Candidate-only sources must be opened before citation.\n\n");
+            markdown.push_str(&lead_markdown);
+            markdown.push('\n');
+        }
     }
 
     push_string_array_section(&value, "open_questions", "Open Questions", &mut markdown);
@@ -1026,6 +1085,41 @@ fn push_failures(value: &Value, markdown: &mut String) {
     markdown.push('\n');
 }
 
+fn unverified_research_source_ids(value: &Value) -> BTreeSet<String> {
+    value
+        .get("sources")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|source| {
+            let source_state = research_source_state(source);
+            research_source_needs_verification(source, source_state.as_deref())
+        })
+        .filter_map(|source| string_field(source, "source_id"))
+        .collect()
+}
+
+fn research_source_state(source: &Value) -> Option<String> {
+    string_field(source, "source_state")
+        .or_else(|| string_field(source, "fetch_status"))
+        .or_else(|| string_field(source, "state"))
+}
+
+fn research_source_trust(source: &Value) -> Option<DataTrust> {
+    source
+        .get("trust")
+        .cloned()
+        .and_then(|value| serde_json::from_value(value).ok())
+}
+
+fn research_source_needs_verification(source: &Value, source_state: Option<&str>) -> bool {
+    source
+        .get("needs_verification")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        || matches!(source_state, Some("candidate_only" | "failed" | "stale"))
+}
+
 fn select_first_text(document: &Html, selector: &str) -> Option<String> {
     Selector::parse(selector)
         .ok()
@@ -1197,7 +1291,13 @@ mod tests {
                 DataSource::untrusted("research", "web_research", "research_result"),
                 json!({
                     "task": "pricing",
-                    "sources": [{"source_id": "s1", "url": "https://example.test", "title": "Pricing"}],
+                    "sources": [{
+                        "source_id": "s1",
+                        "url": "https://example.test",
+                        "title": "Pricing",
+                        "source_state": "fetched",
+                        "needs_verification": false
+                    }],
                     "facts": [{"evidence_id": "e1", "source_id": "s1", "kind": "quote", "text": "$1 per unit"}],
                     "failures": [{"error_kind": "partial_success", "message": "one page failed"}]
                 }),
@@ -1216,6 +1316,93 @@ mod tests {
                 && source_ref.uri == "https://example.test"));
         assert_eq!(packet.citations[0].source_id, "s1");
         assert_eq!(packet.citations[0].uri, "https://example.test");
+        assert_eq!(
+            packet.source_refs[1].source_state.as_deref(),
+            Some("fetched")
+        );
+        assert_eq!(packet.citations[0].source_state.as_deref(), Some("fetched"));
+        assert_eq!(packet.citations[0].needs_verification, Some(false));
+    }
+
+    #[test]
+    fn research_result_keeps_candidate_only_as_uncited_leads() {
+        let packet = DataEngine::new().refine(
+            DataInput::json(
+                DataInputKind::ResearchResult,
+                DataSource::untrusted("research", "web_research", "research_result"),
+                json!({
+                    "task": "pricing",
+                    "sources": [{
+                        "source_id": "lead-1",
+                        "url": "https://example.test/lead",
+                        "title": "Candidate",
+                        "fetch_status": "candidate_only"
+                    }],
+                    "facts": [{
+                        "evidence_id": "lead-e1",
+                        "source_id": "lead-1",
+                        "kind": "metadata",
+                        "text": "Candidate snippet",
+                        "needs_verification": true
+                    }]
+                }),
+            ),
+            DataRefineOptions::default(),
+        );
+
+        assert!(packet.markdown.contains("## Candidate Leads"));
+        assert!(packet.markdown.contains("opened before citation"));
+        assert_eq!(
+            packet
+                .source_refs
+                .iter()
+                .find(|source_ref| source_ref.source_id == "lead-1")
+                .and_then(|source_ref| source_ref.source_state.as_deref()),
+            Some("candidate_only")
+        );
+        assert!(packet.evidence.is_empty());
+        assert!(packet.citations.is_empty());
+        assert!(packet
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("requires opening the source")));
+    }
+
+    #[test]
+    fn research_result_preserves_trusted_local_source_citations() {
+        let packet = DataEngine::new().refine(
+            DataInput::json(
+                DataInputKind::ResearchResult,
+                DataSource::trusted("local", "search_local_index", "local_search_result"),
+                json!({
+                    "task": "provider readiness",
+                    "sources": [{
+                        "source_id": "local:docs/search.md",
+                        "url": "workspace:docs/search.md",
+                        "title": "search.md",
+                        "source_type": "workspace_file",
+                        "trust": "trusted_local_file",
+                        "source_state": "fetched",
+                        "needs_verification": false
+                    }],
+                    "facts": [{
+                        "evidence_id": "local-e1",
+                        "source_id": "local:docs/search.md",
+                        "kind": "quote",
+                        "text": "Provider readiness belongs in local evidence.",
+                        "needs_verification": false
+                    }]
+                }),
+            ),
+            DataRefineOptions::default(),
+        );
+
+        assert_eq!(packet.source.trust, DataTrust::TrustedLocal);
+        assert!(packet.markdown.contains("Trusted local workspace evidence"));
+        assert_eq!(packet.evidence[0].trust, DataTrust::TrustedLocal);
+        assert_eq!(packet.citations[0].trust, DataTrust::TrustedLocal);
+        assert_eq!(packet.citations[0].source_state.as_deref(), Some("fetched"));
+        assert_eq!(packet.citations[0].needs_verification, Some(false));
     }
 
     #[test]

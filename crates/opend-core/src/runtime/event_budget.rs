@@ -79,19 +79,36 @@ fn budget_json_value<'a>(
                         .map(ToOwned::to_owned);
                     if let Some(text) = large_text {
                         let preview = truncate_chars(&text, budget.preview_bytes);
-                        if let Some(reference) = store_text_artifact(
+                        let content_alias = should_alias_web_content_ref(map, &key);
+                        let artifact_origin = content_alias
+                            .then(|| string_field(map, "tool"))
+                            .flatten()
+                            .unwrap_or_else(|| origin.to_owned());
+                        let artifact_trust = content_alias
+                            .then(|| string_field(map, "trust"))
+                            .flatten()
+                            .unwrap_or_else(|| "trusted".to_owned());
+                        if let Some(reference) = store_text_artifact_with_trust(
                             store,
                             session_id,
                             &text,
                             "text/plain",
-                            origin,
+                            &artifact_origin,
                             Some(preview.clone()),
+                            Some(artifact_trust),
                         )
                         .await?
                         {
+                            let reference_value = artifact_ref_json(&reference);
                             map.remove(&key);
-                            map.insert(format!("{key}_ref"), artifact_ref_json(&reference));
-                            map.insert(format!("{key}_preview"), Value::String(preview));
+                            map.insert(format!("{key}_ref"), reference_value.clone());
+                            map.insert(format!("{key}_preview"), Value::String(preview.clone()));
+                            if content_alias {
+                                map.entry("content_ref")
+                                    .or_insert_with(|| reference_value.clone());
+                                map.entry("content_preview")
+                                    .or_insert_with(|| Value::String(preview.clone()));
+                            }
                         } else if let Some(entry) = map.get_mut(&key) {
                             *entry = Value::String(preview);
                         }
@@ -366,6 +383,27 @@ async fn store_text_artifact(
     origin: &str,
     preview: Option<String>,
 ) -> CoreResult<Option<ArtifactRef>> {
+    store_text_artifact_with_trust(
+        store,
+        session_id,
+        text,
+        mime_type,
+        origin,
+        preview,
+        Some("trusted".to_owned()),
+    )
+    .await
+}
+
+async fn store_text_artifact_with_trust(
+    store: &dyn SessionStore,
+    session_id: &SessionId,
+    text: &str,
+    mime_type: &str,
+    origin: &str,
+    preview: Option<String>,
+    trust: Option<String>,
+) -> CoreResult<Option<ArtifactRef>> {
     store
         .store_artifact(
             session_id.clone(),
@@ -373,9 +411,34 @@ async fn store_text_artifact(
             mime_type.to_owned(),
             preview,
             Some(origin.to_owned()),
-            Some("trusted".to_owned()),
+            trust,
         )
         .await
+}
+
+fn should_alias_web_content_ref(map: &serde_json::Map<String, Value>, key: &str) -> bool {
+    key == "text"
+        && matches!(
+            string_field(map, "tool").as_deref(),
+            Some(
+                "web_source_open"
+                    | "search_open_source"
+                    | "web_open_page_browser"
+                    | "search_browser_open_source"
+            )
+        )
+        && matches!(
+            string_field(map, "source_type").as_deref(),
+            Some("web_page")
+        )
+}
+
+fn string_field(map: &serde_json::Map<String, Value>, key: &str) -> Option<String> {
+    map.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(ToOwned::to_owned)
 }
 
 fn artifact_ref_json(reference: &ArtifactRef) -> Value {

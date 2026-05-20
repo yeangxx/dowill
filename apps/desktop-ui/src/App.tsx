@@ -65,6 +65,8 @@ function bindSessionApi(
       api.getRunCapabilitySummary(requestedSessionId ?? sessionId),
     getRuntimeSurface: (requestedSessionId?: string) =>
       api.getRuntimeSurface(requestedSessionId ?? sessionId),
+    getSearchStatus: (requestedSessionId?: string) =>
+      api.getSearchStatus(requestedSessionId ?? sessionId),
     readFile: (path: string) => api.readFile(path, sessionId),
     previewMutation: (request) => api.previewMutation(request, sessionId),
     applyMutation: (request) => api.applyMutation(request, sessionId),
@@ -157,6 +159,7 @@ export function App({ api = defaultApi, listenRuntimeEvent }: AppProps) {
     dynamicToolSettings,
     capabilityLibrary,
     runCapabilitySummary,
+    searchStatus,
     workbenchModelSettings,
     modelSettingsScope,
     modelSettingsResult,
@@ -431,6 +434,7 @@ export function App({ api = defaultApi, listenRuntimeEvent }: AppProps) {
             dynamicTools={dynamicToolSettings}
             capabilityLibrary={capabilityLibrary}
             runCapabilitySummary={runCapabilitySummary}
+            searchStatus={searchStatus}
             scope={modelSettingsScope}
             result={modelSettingsResult}
             testResult={modelSettingsTestResult}

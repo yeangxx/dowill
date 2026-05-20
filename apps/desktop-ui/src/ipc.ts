@@ -37,6 +37,7 @@ import type {
   RunMode,
   RunCapabilitySummary,
   RuntimeSurface,
+  SearchStatusReport,
   SessionSnapshot,
   SessionSummary,
   TaskPlan,
@@ -179,6 +180,8 @@ export const api = {
     invokeTauri<RuntimeSurface>("get_runtime_surface", {
       input: { session_id: sessionId },
     }),
+  getSearchStatus: (sessionId?: string) =>
+    invokeTauri<SearchStatusReport>("get_search_status", { sessionId }),
   newSession: () => invokeTauri<string>("new_session"),
   resumeSession: (id: string) => invokeTauri<string>("resume_session", { id }),
   deleteSession: (id: string) => invokeTauri<void>("delete_session", { id }),

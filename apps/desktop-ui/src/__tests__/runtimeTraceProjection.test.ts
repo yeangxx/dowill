@@ -637,6 +637,60 @@ describe("runtime trace projection", () => {
     expect(view.steps.map((step) => step.title)).not.toContain("Plan awaiting approval");
   });
 
+  it("preserves web search diagnostics in run trace detail", () => {
+    const view = trace([
+      event(1, "run_started", { input: "research search provider readiness" }),
+      event(2, "run_activity", {
+        activity_id: "tool:web-search-1",
+        kind: "web_search",
+        status: "succeeded",
+        title: "Searched web",
+        target: "search provider readiness",
+        detail:
+          "query_plan=2, fetched=1, candidate_only=1, failed=0, open before citing, provider_failures=1, stop_reason=partial_success",
+        visibility: "user",
+        evidence_event_ids: ["event-3"],
+        engine_call_id: "web-search-1",
+      }),
+    ]);
+
+    expect(view.steps).toHaveLength(1);
+    expect(view.steps[0]).toMatchObject({
+      kind: "web",
+      status: "done",
+      target: "search provider readiness",
+      detail:
+        "query_plan=2, fetched=1, candidate_only=1, failed=0, open before citing, provider_failures=1, stop_reason=partial_success",
+    });
+  });
+
+  it("preserves local index status in run trace detail", () => {
+    const view = trace([
+      event(1, "run_started", { input: "search local docs for provider readiness" }),
+      event(2, "run_activity", {
+        activity_id: "tool:local-search-1",
+        kind: "code_search",
+        status: "succeeded",
+        title: "Searched code",
+        target: "provider readiness",
+        detail:
+          "local_index_returned=3, indexed_sources=24, scanned_files=42, indexed_artifacts=2",
+        visibility: "user",
+        evidence_event_ids: ["event-3"],
+        engine_call_id: "local-search-1",
+      }),
+    ]);
+
+    expect(view.steps).toHaveLength(1);
+    expect(view.steps[0]).toMatchObject({
+      kind: "search",
+      status: "done",
+      target: "provider readiness",
+      detail:
+        "local_index_returned=3, indexed_sources=24, scanned_files=42, indexed_artifacts=2",
+    });
+  });
+
   it("projects plan control events as same-run trace rows", () => {
     const view = trace([
       event(1, "task_plan_created", {

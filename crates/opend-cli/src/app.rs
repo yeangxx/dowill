@@ -10,8 +10,8 @@ use opend_app::{
         SubmittedTaskRunAction as SharedSubmittedTaskRunAction,
         TaskRunAction as SharedTaskRunAction,
     },
-    runtime_config as build_runtime_config, session_store as build_session_store, set_nested_value,
-    CredentialScopeMode,
+    runtime_config as build_runtime_config, search_status_report,
+    session_store as build_session_store, set_nested_value, CredentialScopeMode,
 };
 use opend_config::{
     diagnose_model_config, error_taxonomy_for_category, evaluate_permission_rules,
@@ -173,6 +173,10 @@ enum Command {
         #[command(subcommand)]
         action: CapabilitiesCommand,
     },
+    Search {
+        #[command(subcommand)]
+        action: SearchCommand,
+    },
     Doctor {
         #[arg(long)]
         last_error: bool,
@@ -232,6 +236,12 @@ enum ErrorsCommand {
         #[arg(long)]
         text: String,
     },
+}
+
+#[derive(Debug, Subcommand)]
+enum SearchCommand {
+    Status,
+    Doctor,
 }
 
 #[derive(Debug, Subcommand)]
@@ -474,6 +484,9 @@ async fn run_cli(cli: Cli) -> Result<()> {
         }
         Some(Command::Capabilities { action }) => {
             handle_capabilities_command(&project_path, &config, action, json_output).await
+        }
+        Some(Command::Search { action }) => {
+            handle_search_command(&project_path, &config, action, json_output).await
         }
         Some(Command::Doctor { last_error }) => {
             handle_doctor_command(&project_path, &config, last_error, json_output).await
@@ -2283,6 +2296,89 @@ fn capability_trust_level_name(trust_level: CapabilityTrustLevel) -> &'static st
     }
 }
 
+async fn handle_search_command(
+    project_path: &Path,
+    config: &AppConfig,
+    action: SearchCommand,
+    json_output: bool,
+) -> Result<()> {
+    let report = search_status_report(project_path, config).await?;
+    if json_output {
+        print_json_value(json!({"search": report}))?;
+        return Ok(());
+    }
+    print_search_status(&report, matches!(action, SearchCommand::Doctor));
+    Ok(())
+}
+
+fn print_search_status(report: &Value, include_diagnostics: bool) {
+    println!(
+        "search.enabled={}",
+        report["enabled"].as_bool().unwrap_or(false)
+    );
+    println!(
+        "search.providers={}",
+        report["providers"].as_array().map(Vec::len).unwrap_or(0)
+    );
+    if let Some(providers) = report["providers"].as_array() {
+        for provider in providers {
+            let health = if provider["health"].is_object() {
+                format!(
+                    " health={} diagnosis={}",
+                    provider["health"]["healthy"].as_bool().unwrap_or(false),
+                    provider["health"]["diagnosis"]
+                        .as_str()
+                        .unwrap_or("unknown")
+                )
+            } else {
+                String::new()
+            };
+            println!(
+                "  {} tier={} enabled={} ready={} diagnosis={}{}",
+                provider["provider_id"].as_str().unwrap_or("unknown"),
+                provider["tier"].as_str().unwrap_or("unknown"),
+                provider["enabled"].as_bool().unwrap_or(false),
+                provider["ready"].as_bool().unwrap_or(false),
+                provider["diagnosis"].as_str().unwrap_or("unknown"),
+                health
+            );
+        }
+    }
+    println!(
+        "search.local.docs_roots={}",
+        report["local_search"]["docs_roots_count"]
+            .as_u64()
+            .unwrap_or(0)
+    );
+    println!(
+        "search.local.source_packs={}/{}",
+        report["local_search"]["enabled_source_packs_count"]
+            .as_u64()
+            .unwrap_or(0),
+        report["local_search"]["source_packs_count"]
+            .as_u64()
+            .unwrap_or(0)
+    );
+    let diagnostics = report["diagnostics"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    println!("search.diagnostics={}", diagnostics.len());
+    if include_diagnostics {
+        for diagnostic in diagnostics {
+            println!(
+                "  {} {}: {}",
+                diagnostic["severity"].as_str().unwrap_or("info"),
+                diagnostic["code"].as_str().unwrap_or("unknown"),
+                diagnostic["summary"].as_str().unwrap_or("")
+            );
+            if let Some(action) = diagnostic["action"].as_str() {
+                println!("    action={action}");
+            }
+        }
+    }
+}
+
 fn print_error_diagnostic(diagnostic: &ErrorDiagnostic) {
     println!("category={}", diagnostic.category);
     println!(
@@ -2814,6 +2910,23 @@ mod tests {
         assert!(json_doctor.json);
         assert!(matches!(json_doctor.command, Some(Command::Doctor { .. })));
 
+        let search_status = Cli::try_parse_from(["opend", "search", "status"]).unwrap();
+        assert!(matches!(
+            search_status.command,
+            Some(Command::Search {
+                action: SearchCommand::Status
+            })
+        ));
+
+        let search_doctor = Cli::try_parse_from(["opend", "--json", "search", "doctor"]).unwrap();
+        assert!(search_doctor.json);
+        assert!(matches!(
+            search_doctor.command,
+            Some(Command::Search {
+                action: SearchCommand::Doctor
+            })
+        ));
+
         let config_get = Cli::try_parse_from(["opend", "config", "get", "model.default"]).unwrap();
         assert!(matches!(
             config_get.command,
@@ -3124,6 +3237,28 @@ mod tests {
         assert_eq!(runtime_config.max_file_size, 1234);
         assert_eq!(runtime_config.max_output_lines, 12);
         assert_eq!(runtime_config.denied_command_patterns, vec!["danger"]);
+    }
+
+    #[tokio::test]
+    async fn search_status_report_marks_default_no_general_provider() {
+        let config = AppConfig::default();
+
+        let report = search_status_report(Path::new("."), &config).await.unwrap();
+
+        assert_eq!(report["tool"], "search_provider_status");
+        assert!(report["local_search"]["workspace"]["enabled"]
+            .as_bool()
+            .unwrap_or(false));
+        assert!(report["providers"]
+            .as_array()
+            .is_some_and(|providers| providers
+                .iter()
+                .any(|provider| provider["provider_id"] == "searxng")));
+        assert!(report["diagnostics"].as_array().is_some_and(|diagnostics| {
+            diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic["code"] == "no_general_provider_configured")
+        }));
     }
 
     /// Mode controls what is auto-approved, never what is auto-denied.

@@ -424,6 +424,39 @@ impl FileEngine {
         read_session_artifact(session_root, session_id, uri, &self.config.artifacts)
     }
 
+    pub fn list_session_artifacts(
+        &self,
+        session_id: &opend_protocol::SessionId,
+    ) -> Result<Vec<ArtifactRef>, String> {
+        let session_root = self
+            .config
+            .session_root
+            .as_ref()
+            .ok_or_else(|| "artifact store is not configured".to_owned())?;
+        let dir = artifact_dir(session_root, session_id);
+        let manifest_path = artifact_manifest_path(&dir);
+        if !manifest_path.exists() {
+            return Ok(Vec::new());
+        }
+        let text = fs::read_to_string(&manifest_path)
+            .map_err(|error| format!("failed to read artifact manifest: {error}"))?;
+        let manifest = serde_json::from_str::<ArtifactManifest>(&text)
+            .map_err(|error| format!("failed to parse artifact manifest: {error}"))?;
+        Ok(manifest
+            .artifacts
+            .into_iter()
+            .map(|entry| entry.reference)
+            .collect())
+    }
+
+    pub fn read_session_artifact_bytes(
+        &self,
+        session_id: &opend_protocol::SessionId,
+        uri: &str,
+    ) -> Result<Vec<u8>, String> {
+        self.read_artifact_bytes(session_id, uri)
+    }
+
     pub fn read_workspace_file(&self, path_arg: &str) -> Result<WorkspaceFileContent, String> {
         let path = self
             .policy
@@ -4249,6 +4282,13 @@ mod tests {
         assert!(second.is_success(), "{second:?}");
         let content_ref: ArtifactRef =
             serde_json::from_value(second.data_value()["artifact_ref"].clone()).unwrap();
+        let artifacts = engine.list_session_artifacts(&session_id).unwrap();
+        assert_eq!(artifacts.len(), 1);
+        assert_eq!(artifacts[0].uri, content_ref.uri);
+        let artifact_bytes = engine
+            .read_session_artifact_bytes(&session_id, &content_ref.uri)
+            .unwrap();
+        assert_eq!(artifact_bytes, b"print('hello')\nprint('world')\n");
 
         let written = engine.write_file_from_ref_tool(
             &session_id,

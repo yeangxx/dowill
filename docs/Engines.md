@@ -216,6 +216,58 @@ classification only for older plans or tools without tags.
   their own boundary, but they must be converted to `EngineResult` before
   entering runtime events or session logs.
 
+## Search Source Contract
+
+Search results must preserve source state, trust, and freshness signals in
+structured `data`, not only in summary text.
+
+- `source_state` is the citation gate. `fetched`, `browser_fetched`, and
+  `artifact_ref` may be cited as factual evidence when the source record also
+  carries evidence. `candidate_only`, `failed`, and `stale` are leads only and
+  must be opened or refreshed before citation.
+- `search_local_index` is the local-first read path for workspace files,
+  configured docs/source packs, and session text artifacts. Workspace reads must
+  stay path-safe and ignore-aware; session artifacts must be read through the
+  artifact manifest and hash-checked artifact store.
+- `tools.web.source_packs` is the app configuration surface for local source
+  registry entries. Enabled pack roots feed local search as trusted local
+  content, and result telemetry must keep pack provenance such as id, roots,
+  source type, trust, version, license, and refresh policy.
+- The built-in `catalog` provider is a static bootstrap catalog, not a general
+  search provider and not proof of freshness. Catalog-only results remain
+  `candidate_only`, carry `requires_open_before_citation`, and must not be used
+  as factual citations until the target source is fetched.
+- DataEngine refinement may keep candidate-only sources as leads or warnings,
+  but it must not turn candidate-only, failed, stale, or
+  `needs_verification=true` records into factual citations.
+
+### Self-Hosted Metasearch Setup
+
+SearXNG is the preferred no-commercial-key general web search path. It is
+disabled by default and only becomes a general provider when the user enables it
+and provides a `base_url`:
+
+```yaml
+tools:
+  web:
+    providers:
+      searxng:
+        enabled: true
+        base_url: http://localhost:8080
+```
+
+`OPEND_SEARXNG_BASE_URL` may provide the endpoint, and
+`OPEND_TOOLS__WEB__PROVIDERS__SEARXNG__ENABLED=true` may enable the provider in
+environments that prefer env overrides. Provider status surfaces the configured
+tier, readiness diagnosis, and SearXNG health probe. If the endpoint is down or
+returns a server error, search reports `provider_unhealthy` so users can fix or
+restart the self-hosted service instead of treating it as a generic search
+failure.
+
+CLI users can inspect this path with `opend search status` or
+`opend search doctor`; JSON mode returns the same provider readiness, health,
+local source pack, and diagnostic fields for automation.
+
 ## User Expression
 
 The final user-visible message comes from assistant synthesis. The runtime feeds

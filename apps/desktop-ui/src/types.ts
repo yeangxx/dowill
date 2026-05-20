@@ -459,6 +459,71 @@ export interface RunCapabilitySummary {
   diagnostics: CapabilityDiagnostic[];
 }
 
+export interface SearchProviderHealthStatus {
+  checked: boolean;
+  healthy: boolean;
+  diagnosis: string;
+  error_kind?: string;
+  latency_ms?: number;
+}
+
+export interface SearchProviderStatus {
+  provider_id: string;
+  enabled: boolean;
+  configured?: boolean;
+  ready?: boolean;
+  diagnosis?: string;
+  tier?: string;
+  provider_class?: string;
+  general_search_capable?: boolean;
+  source_registry?: unknown;
+  has_api_key?: boolean;
+  base_url_configured?: boolean;
+  weight?: number;
+  timeout_ms?: number;
+  health?: SearchProviderHealthStatus | null;
+}
+
+export interface SearchLocalStatus {
+  workspace?: {
+    enabled?: boolean;
+    root?: string;
+  };
+  docs_roots?: string[];
+  docs_roots_count?: number;
+  source_packs?: Array<{
+    id?: string;
+    enabled?: boolean;
+    title?: string;
+    roots?: string[];
+    source_type?: string;
+    trust?: string;
+    version?: string;
+    license?: string;
+    refresh_policy?: string;
+  }>;
+  source_packs_count?: number;
+  enabled_source_packs_count?: number;
+  session_artifacts_enabled?: boolean;
+}
+
+export interface SearchStatusDiagnostic {
+  severity: "warning" | "error" | string;
+  code: string;
+  summary: string;
+  action?: string;
+  provider_id?: string;
+  diagnosis?: string;
+}
+
+export interface SearchStatusReport {
+  tool?: string;
+  enabled: boolean;
+  providers: SearchProviderStatus[];
+  local_search?: SearchLocalStatus;
+  diagnostics?: SearchStatusDiagnostic[];
+}
+
 export interface RuntimeSurface {
   engines: RuntimeEngine[];
   tools: RuntimeTool[];

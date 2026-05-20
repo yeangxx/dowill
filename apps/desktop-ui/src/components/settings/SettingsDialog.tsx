@@ -29,6 +29,7 @@ import type {
   ProviderSettingsSnapshot,
   PermissionMode,
   RunCapabilitySummary,
+  SearchStatusReport,
   ThemeMode,
   LocaleMode,
 } from "../../types";
@@ -167,6 +168,7 @@ export function SettingsDialog({
   dynamicTools,
   capabilityLibrary,
   runCapabilitySummary,
+  searchStatus,
   scope,
   result,
   testResult,
@@ -196,6 +198,7 @@ export function SettingsDialog({
   dynamicTools?: DynamicToolSettingsSnapshot;
   capabilityLibrary?: CapabilityLibrary;
   runCapabilitySummary?: RunCapabilitySummary;
+  searchStatus?: SearchStatusReport;
   scope: ModelSettingsScope;
   result: string;
   testResult?: ProviderSettingsTestResult;
@@ -403,6 +406,7 @@ export function SettingsDialog({
             className="settings-tab-panel"
             hidden={activeCategory !== "tools"}
           >
+            <SearchStatusPanel status={searchStatus} />
             <BuiltInToolsSettingsPanel
               ref={builtinToolsRef}
               settings={builtinTools}
@@ -913,6 +917,161 @@ function SecuritySettingsPanel() {
       </div>
     </div>
   );
+}
+
+function SearchStatusPanel({ status }: { status?: SearchStatusReport }) {
+  const providers = status?.providers ?? [];
+  const diagnostics = status?.diagnostics ?? [];
+  const localSearch = status?.local_search;
+  const readyProviderCount = providers.filter((provider) => provider.ready).length;
+  const generalReadyCount = providers.filter(
+    (provider) => provider.general_search_capable && provider.ready,
+  ).length;
+  const docsRootCount =
+    localSearch?.docs_roots_count ?? localSearch?.docs_roots?.length ?? 0;
+  const sourcePackCount =
+    localSearch?.source_packs_count ?? localSearch?.source_packs?.length ?? 0;
+  const enabledSourcePackCount =
+    localSearch?.enabled_source_packs_count ??
+    localSearch?.source_packs?.filter((sourcePack) => sourcePack.enabled).length ??
+    0;
+
+  return (
+    <div className="settings-panel capability-library-panel">
+      <div className="settings-section-title dynamic-tools-heading">
+        <div>
+          <h2>{t("search")}</h2>
+          <span>{status?.tool ?? "search_provider_status"}</span>
+        </div>
+        {status && (
+          <span className={`tool-status-pill ${status.enabled ? "enabled" : ""}`}>
+            {status.enabled ? t("enabled") : t("disabled")}
+          </span>
+        )}
+      </div>
+
+      {status ? (
+        <>
+          <section className="settings-maintenance-group">
+            <div className="settings-maintenance-group-title">
+              <h3>{t("providers")}</h3>
+              <span>
+                {readyProviderCount}/{providers.length} {t("ready")}
+              </span>
+            </div>
+            <div className="capability-summary-grid">
+              <CapabilityMetric label={t("providers")} value={providers.length} />
+              <CapabilityMetric label={t("ready")} value={readyProviderCount} />
+              <CapabilityMetric label={t("general")} value={generalReadyCount} />
+              <CapabilityMetric label="Local" value={docsRootCount + sourcePackCount} />
+            </div>
+            <div className="capability-list">
+              {providers.length ? (
+                providers.map((provider) => (
+                  <div key={provider.provider_id} className="capability-list-item">
+                    <span className="item-title">
+                      {displaySearchProviderName(provider.provider_id)}
+                    </span>
+                    <span className="item-meta">{searchProviderMeta(provider)}</span>
+                    <span className={`capability-status ${searchProviderStatusClass(provider)}`}>
+                      {searchProviderStatusLabel(provider)}
+                    </span>
+                    {provider.diagnosis && (
+                      <span className="item-meta">{provider.diagnosis}</span>
+                    )}
+                    {provider.health && (
+                      <span className="item-meta">
+                        {provider.health.diagnosis}
+                        {provider.health.latency_ms !== undefined
+                          ? ` (${provider.health.latency_ms} ms)`
+                          : ""}
+                      </span>
+                    )}
+                  </div>
+                ))
+              ) : (
+                <div className="settings-placeholder">{t("noProviders")}</div>
+              )}
+            </div>
+          </section>
+
+          <section className="settings-maintenance-group">
+            <div className="settings-maintenance-group-title">
+              <h3>Local search</h3>
+              <span>{localSearch?.workspace?.root ?? ""}</span>
+            </div>
+            <div className="capability-run-flags">
+              <span>
+                docs_roots: {docsRootCount}
+              </span>
+              <span>
+                source_packs: {enabledSourcePackCount}/{sourcePackCount}
+              </span>
+              <span>
+                session_artifacts:{" "}
+                {localSearch?.session_artifacts_enabled ? t("enabled") : t("disabled")}
+              </span>
+            </div>
+          </section>
+
+          {diagnostics.length > 0 && (
+            <div className="capability-diagnostics">
+              {diagnostics.map((diagnostic, index) => (
+                <div
+                  key={`${diagnostic.code}-${index}`}
+                  className={`settings-banner ${diagnostic.severity === "error" ? "error" : ""}`}
+                >
+                  {[
+                    diagnostic.code,
+                    diagnostic.summary,
+                    diagnostic.diagnosis,
+                    diagnostic.action,
+                  ]
+                    .filter(Boolean)
+                    .join(" - ")}
+                </div>
+              ))}
+            </div>
+          )}
+        </>
+      ) : (
+        <div className="muted">{t("loading")}</div>
+      )}
+    </div>
+  );
+}
+
+function displaySearchProviderName(providerId: string) {
+  return providerId === "searxng" ? "SearXNG" : providerId;
+}
+
+function searchProviderMeta(provider: SearchStatusReport["providers"][number]) {
+  return [
+    provider.tier,
+    provider.provider_class,
+    provider.general_search_capable ? t("general") : undefined,
+  ]
+    .filter(Boolean)
+    .join(" - ");
+}
+
+function searchProviderStatusLabel(
+  provider: SearchStatusReport["providers"][number],
+) {
+  if (!provider.enabled) return t("disabled");
+  if (provider.ready) return t("ready");
+  if (provider.configured || provider.base_url_configured || provider.has_api_key) {
+    return t("configured");
+  }
+  return t("notConfigured");
+}
+
+function searchProviderStatusClass(
+  provider: SearchStatusReport["providers"][number],
+) {
+  if (provider.ready) return "verified";
+  if (!provider.enabled) return "blocked";
+  return "";
 }
 
 const BuiltInToolsSettingsPanel = forwardRef<

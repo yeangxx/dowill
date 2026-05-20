@@ -14,12 +14,16 @@ npm run test --prefix apps/desktop-ui
 npm run build --prefix apps/desktop-ui
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\smoke-cli.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\run-u1-eval.ps1 -Pretty
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\run-u1-eval.ps1 -DatasetPath docs\u_search1-eval-dataset.json -Pretty
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\run-u1-eval.ps1 -DatasetPath docs\u_search1-eval-dataset.json -ResultsPath docs\u_search1-eval-results.sample.json -Pretty
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\run-u-search1-smoke.ps1 -Pretty
 ```
 
 On Unix runners, run:
 
 ```bash
 bash scripts/smoke-cli.sh
+bash scripts/run-u-search1-smoke.sh --pretty
 ```
 
 ## Evidence To Record
@@ -34,6 +38,9 @@ bash scripts/smoke-cli.sh
 - Error taxonomy: `opend errors explain` smoke output for timeout and cancellation.
 - Eval dataset: `cargo test -p opend-core u1_eval_dataset`.
 - Eval runner JSON: `powershell -NoProfile -ExecutionPolicy Bypass -File scripts\run-u1-eval.ps1 -Pretty`.
+- Search eval runner JSON: `powershell -NoProfile -ExecutionPolicy Bypass -File scripts\run-u1-eval.ps1 -DatasetPath docs\u_search1-eval-dataset.json -Pretty`.
+- Search eval fixture validation: `powershell -NoProfile -ExecutionPolicy Bypass -File scripts\run-u1-eval.ps1 -DatasetPath docs\u_search1-eval-dataset.json -ResultsPath docs\u_search1-eval-results.sample.json -Pretty`.
+- Search smoke eval: `powershell -NoProfile -ExecutionPolicy Bypass -File scripts\run-u-search1-smoke.ps1 -Pretty`.
 
 ## Release Gates
 

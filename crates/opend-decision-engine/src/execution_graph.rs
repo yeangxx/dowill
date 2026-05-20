@@ -923,6 +923,14 @@ fn validate_node(
                 ));
                 return;
             };
+            if broad_web_search_unavailable(tool) {
+                errors.push(validation_error(
+                    GraphErrorCode::ToolNotAllowed,
+                    Some(&node.id),
+                    "web_research requires a ready general web search provider; provide a URL, use local docs, or enable a provider",
+                ));
+                return;
+            }
             if tool.permission_level != PermissionLevel::Read {
                 errors.push(validation_error(
                     GraphErrorCode::ToolNotAllowed,
@@ -1012,6 +1020,12 @@ fn validate_node(
         }
         GraphNodeKind::ContextCollect | GraphNodeKind::Replan | GraphNodeKind::Finalize => {}
     }
+}
+
+fn broad_web_search_unavailable(tool: &EngineActionDefinition) -> bool {
+    tool.capability_tags
+        .iter()
+        .any(|tag| tag == "web.search.unavailable")
 }
 
 fn validate_tool_ref(
@@ -1167,6 +1181,10 @@ mod tests {
         }
     }
 
+    fn tagged_tool(name: &str, level: PermissionLevel, tags: &[&str]) -> EngineActionDefinition {
+        tool(name, level).with_capability_tags(tags.iter().copied())
+    }
+
     fn capability_map_for<'a>(
         tools: &'a [EngineActionDefinition],
         policy: &'a DynamicToolPolicyInput,
@@ -1286,6 +1304,42 @@ mod tests {
             .errors
             .iter()
             .any(|error| error.code == GraphErrorCode::ToolNotFound));
+    }
+
+    #[test]
+    fn graph_policy_validator_rejects_unavailable_broad_web_search() {
+        let request = "I need a realistic basketball dunk video";
+        let task = compile_task(request);
+        let policy = DynamicToolPolicyInput::default();
+        let tools = vec![tagged_tool(
+            "web_research",
+            PermissionLevel::Read,
+            &["web.search", "web.search.unavailable"],
+        )];
+        let map = capability_map_for(&tools, &policy, &task);
+        let graph = build_execution_graph(ExecutionGraphPlanInput {
+            user_request: request,
+            task: &task,
+            capability_map: &map,
+            needs_web_research: true,
+            needs_tool_draft: true,
+            needs_skill_draft: false,
+            runtime_config: &ExecutionGraphRuntimeConfig::default(),
+        });
+
+        let validation = validate_execution_graph(GraphValidationInput {
+            graph: &graph,
+            tools: &tools,
+            capability_map: &map,
+            dynamic_policy: &policy,
+        });
+
+        assert!(!validation.valid);
+        assert!(validation.errors.iter().any(|error| {
+            error.code == GraphErrorCode::ToolNotAllowed
+                && error.message.contains("ready general web search provider")
+        }));
+        assert!(validation.resolved_tools.is_empty());
     }
 
     #[test]

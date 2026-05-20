@@ -560,6 +560,7 @@ pub fn static_tool_definitions() -> Vec<EngineActionDefinition> {
                     "timeout_ms": {"type": "integer", "description": "Request timeout in milliseconds."},
                     "max_bytes": {"type": "integer", "description": "Maximum retained response body bytes; larger pages are truncated before parsing."},
                     "max_chars": {"type": "integer", "description": "Maximum returned text characters."},
+                    "respect_robots": {"type": "boolean", "description": "Check same-origin robots.txt before opening the source. Defaults to runtime search policy."},
                     "render_js": {"type": "boolean", "description": "Reserved for browser-backed rendering; true is unsupported in the MVP."}
                 }
             }),
@@ -609,8 +610,71 @@ pub fn static_tool_definitions() -> Vec<EngineActionDefinition> {
                     "allowed_domains": {"type": "array", "items": {"type": "string"}},
                     "timeout_ms": {"type": "integer"},
                     "max_bytes": {"type": "integer"},
+                    "max_chars": {"type": "integer"},
+                    "respect_robots": {"type": "boolean"}
+                }
+            }),
+        ),
+        tool_definition(
+            "search_browser_open_source",
+            "Open a source with browser-backed rendering and return bounded untrusted page evidence when a browser backend is available.",
+            PermissionLevel::Read,
+            json!({
+                "type": "object",
+                "properties": {
+                    "source_id": {"type": "string"},
+                    "url": {"type": "string"},
+                    "allowed_domains": {"type": "array", "items": {"type": "string"}},
+                    "timeout_ms": {"type": "integer"},
+                    "max_bytes": {"type": "integer"},
                     "max_chars": {"type": "integer"}
                 }
+            }),
+        ),
+        tool_definition(
+            "search_local_index",
+            "Search workspace files, configured docs roots, and session text artifacts with a bounded local lexical index.",
+            PermissionLevel::Read,
+            json!({
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Local search query."},
+                    "roots": {
+                        "description": "Workspace-relative directories or files to index for this query.",
+                        "oneOf": [
+                            {"type": "string"},
+                            {"type": "array", "items": {"type": "string"}}
+                        ]
+                    },
+                    "docs_roots": {
+                        "description": "Additional workspace-relative docs directories or files to index for this query.",
+                        "oneOf": [
+                            {"type": "string"},
+                            {"type": "array", "items": {"type": "string"}}
+                        ]
+                    },
+                    "include_docs_roots": {"type": "boolean", "description": "When true, include configured docs roots and docs_roots."},
+                    "include": {
+                        "description": "Optional extensions or glob-like patterns. Defaults to common text/code files.",
+                        "oneOf": [
+                            {"type": "string"},
+                            {"type": "array", "items": {"type": "string"}}
+                        ]
+                    },
+                    "include_artifacts": {"type": "boolean", "description": "When true, include text-like artifacts from the current session artifact manifest."},
+                    "artifact_uris": {
+                        "description": "Optional session artifact URIs to index instead of all session artifacts.",
+                        "oneOf": [
+                            {"type": "string"},
+                            {"type": "array", "items": {"type": "string"}}
+                        ]
+                    },
+                    "max_results": {"type": "integer", "minimum": 1, "maximum": 10},
+                    "max_files": {"type": "integer", "minimum": 1, "maximum": 1000},
+                    "max_artifacts": {"type": "integer", "minimum": 1, "maximum": 200},
+                    "max_bytes_per_file": {"type": "integer", "minimum": 1}
+                },
+                "required": ["query"]
             }),
         ),
         tool_definition(
@@ -653,8 +717,11 @@ pub fn static_tool_definitions() -> Vec<EngineActionDefinition> {
                     "query": {"type": "string"},
                     "allowed_domains": {"type": "array", "items": {"type": "string"}},
                     "max_pages": {"type": "integer"},
+                    "max_pages_per_host": {"type": "integer"},
                     "max_depth": {"type": "integer"},
-                    "top_k_sources": {"type": "integer"}
+                    "top_k_sources": {"type": "integer"},
+                    "discover_sitemaps": {"type": "boolean"},
+                    "respect_robots": {"type": "boolean"}
                 },
                 "required": ["task"]
             }),
@@ -693,6 +760,22 @@ pub fn static_tool_definitions() -> Vec<EngineActionDefinition> {
             }),
         ),
         tool_definition(
+            "web_open_page_browser",
+            "Open a web page with browser-backed rendering and return bounded untrusted page evidence when a browser backend is available.",
+            PermissionLevel::Read,
+            json!({
+                "type": "object",
+                "properties": {
+                    "url": {"type": "string", "description": "HTTP or HTTPS URL to open."},
+                    "timeout_ms": {"type": "integer", "description": "Browser render timeout in milliseconds."},
+                    "allowed_domains": {"type": "array", "items": {"type": "string"}, "description": "Allowed hostnames or parent domains."},
+                    "max_bytes": {"type": "integer", "description": "Maximum retained rendered body bytes."},
+                    "max_chars": {"type": "integer", "description": "Maximum returned text characters."}
+                },
+                "required": ["url"]
+            }),
+        ),
+        tool_definition(
             "web_extract_links",
             "Open a page and return links, optionally ranked against a task.",
             PermissionLevel::Read,
@@ -720,8 +803,11 @@ pub fn static_tool_definitions() -> Vec<EngineActionDefinition> {
                     "allowed_domains": {"type": "array", "items": {"type": "string"}, "description": "Allowed hostnames or parent domains."},
                     "max_depth": {"type": "integer", "description": "Maximum link depth to explore."},
                     "max_pages": {"type": "integer", "description": "Maximum pages to open."},
+                    "max_pages_per_host": {"type": "integer", "description": "Maximum pages to open per host."},
                     "top_k_sources": {"type": "integer", "description": "Maximum source pages to return."},
                     "timeout_ms": {"type": "integer", "description": "Request timeout in milliseconds."},
+                    "discover_sitemaps": {"type": "boolean", "description": "Discover same-origin sitemap.xml and robots.txt sitemap references."},
+                    "respect_robots": {"type": "boolean", "description": "Apply basic robots.txt Disallow path blocking when robots.txt is discovered."},
                     "render_js": {"type": "boolean", "description": "Reserved for browser-backed rendering; true is unsupported in the MVP."}
                 },
                 "required": ["task"]
@@ -1052,6 +1138,7 @@ fn tool_side_effects(
         | "show_diff"
         | "preview_mutation"
         | "read_document"
+        | "search_local_index"
         | "web_provider_status"
         | "search_provider_status"
         | "tool_discovery_analysis"
@@ -1072,10 +1159,12 @@ fn tool_side_effects(
         | "web_source_open"
         | "search_research"
         | "search_open_source"
+        | "search_browser_open_source"
         | "search_extract_structured"
         | "search_crawl_site"
         | "web_search"
         | "web_open_page"
+        | "web_open_page_browser"
         | "web_extract_links"
         | "web_explore"
         | "web_extract_api_spec" => {
@@ -1113,6 +1202,7 @@ fn tool_capability_tags(name: &str, permission_level: &PermissionLevel) -> Vec<&
         "read_file" | "list_directory" | "project_graph" | "find_files" | "search_files"
         | "show_diff" => vec!["project.read"],
         "symbol_search" | "code_index" => vec!["project.read", "code.search", "code.symbols"],
+        "search_local_index" => vec!["project.read", "search.local"],
         "preview_mutation" => vec!["project.write.preview"],
         "apply_mutation"
         | "write_file"
@@ -1138,6 +1228,7 @@ fn tool_capability_tags(name: &str, permission_level: &PermissionLevel) -> Vec<&
         | "web_open_page"
         | "web_extract_links"
         | "web_extract_api_spec" => vec!["web.fetch"],
+        "search_browser_open_source" | "web_open_page_browser" => vec!["web.fetch.browser"],
         "search_extract_structured" => vec!["web.fetch", "data.refine"],
         "read_document" => vec!["document.read"],
         "run_command" => vec!["command.execute"],
@@ -1308,6 +1399,19 @@ mod tests {
             ]
         );
         assert_eq!(web_search.capability_tags, vec!["web.search".to_owned()]);
+
+        let browser_open = find_definition(&definitions, "web_open_page_browser");
+        assert_eq!(
+            browser_open.side_effects,
+            vec![
+                EngineActionSideEffect::Read,
+                EngineActionSideEffect::Network
+            ]
+        );
+        assert_eq!(
+            browser_open.capability_tags,
+            vec!["web.fetch.browser".to_owned()]
+        );
 
         let search_extract = find_definition(&definitions, "search_extract_structured");
         assert_eq!(

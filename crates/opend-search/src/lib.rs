@@ -5,6 +5,7 @@ pub mod client;
 pub mod config;
 pub mod engine;
 pub mod local;
+pub mod local_index;
 pub mod parse;
 pub mod score;
 pub mod search;
@@ -19,7 +20,9 @@ pub use api_spec::{
 };
 pub use client::{FetchRequest, FetchResponse, WebClient};
 pub use config::{
-    default_provider_configs, ProviderClass, SearchProviderConfig, SearchRuntimeConfig,
+    default_provider_configs, provider_diagnosis, provider_effective_class,
+    provider_general_search_capable, provider_ready, provider_tier, ProviderClass,
+    SearchProviderConfig, SearchRuntimeConfig,
 };
 pub use engine::{
     classify_fetch_error, failure_metadata, plan_queries, source_id_from_url, url_from_source_id,
@@ -27,10 +30,14 @@ pub use engine::{
     EvidenceRecord, ExaSearchProvider, FirecrawlSearchProvider, ProviderCapabilities,
     ProviderSearchRequest, ProviderSearchResult, ResearchLimits, ResearchSourceRecord,
     SearchOrchestrator, SearchProvider, SearchQuerySpec, SearxngSearchProvider, SourceFetchStatus,
-    SourceTrust, TavilySearchProvider, WebErrorKind, WebFailure, WebResearchRequest,
+    SourceState, SourceTrust, TavilySearchProvider, WebErrorKind, WebFailure, WebResearchRequest,
     WebResearchResult, WebSearchEngine, WebSearchTelemetry,
 };
 pub use local::LocalDiscoveryProvider;
+pub use local_index::{
+    LocalIndexDocument, LocalIndexQuery, LocalIndexRegistration, LocalIndexUpsertStatus,
+    LocalSearchIndex,
+};
 pub use parse::{parse_page, truncate, WebLink, WebPage};
 pub use score::{rank_links, score_page, task_keywords, ScoredLink};
 pub use search::{canonicalize_http_url, parse_duckduckgo_html, search_web, SerpSearchResult};

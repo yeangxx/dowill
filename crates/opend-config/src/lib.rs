@@ -255,6 +255,8 @@ pub struct WebToolConfig {
     #[serde(default = "default_web_providers")]
     pub providers: BTreeMap<String, WebSearchProviderConfig>,
     #[serde(default)]
+    pub source_packs: BTreeMap<String, WebSourcePackConfig>,
+    #[serde(default)]
     pub browser_fallback: WebBrowserFallbackConfig,
 }
 
@@ -274,6 +276,7 @@ impl Default for WebToolConfig {
             cache_ttl_seconds: default_web_cache_ttl_seconds(),
             rate_limit_ms: default_web_rate_limit_ms(),
             providers: default_web_providers(),
+            source_packs: BTreeMap::new(),
             browser_fallback: WebBrowserFallbackConfig::default(),
         }
     }
@@ -301,6 +304,41 @@ impl Default for WebSearchProviderConfig {
             base_url: None,
             weight: default_web_provider_weight(),
             timeout_ms: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WebSourcePackConfig {
+    #[serde(default = "default_source_pack_enabled")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub roots: Vec<String>,
+    #[serde(default = "default_source_pack_type")]
+    pub source_type: String,
+    #[serde(default = "default_source_pack_trust")]
+    pub trust: String,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub license: Option<String>,
+    #[serde(default = "default_source_pack_refresh_policy")]
+    pub refresh_policy: String,
+}
+
+impl Default for WebSourcePackConfig {
+    fn default() -> Self {
+        Self {
+            enabled: default_source_pack_enabled(),
+            title: None,
+            roots: Vec::new(),
+            source_type: default_source_pack_type(),
+            trust: default_source_pack_trust(),
+            version: None,
+            license: None,
+            refresh_policy: default_source_pack_refresh_policy(),
         }
     }
 }
@@ -372,6 +410,22 @@ fn default_web_rate_limit_ms() -> u64 {
 
 fn default_web_provider_weight() -> f64 {
     1.0
+}
+
+fn default_source_pack_enabled() -> bool {
+    true
+}
+
+fn default_source_pack_type() -> String {
+    "docs_pack".to_owned()
+}
+
+fn default_source_pack_trust() -> String {
+    "trusted_local".to_owned()
+}
+
+fn default_source_pack_refresh_policy() -> String {
+    "manual".to_owned()
 }
 
 fn default_web_browser_fallback_timeout_ms() -> u64 {
@@ -2387,6 +2441,17 @@ tools:
       duckduckgo_html:
         enabled: true
         weight: 0.2
+    source_packs:
+      openai-docs:
+        title: OpenAI Platform Docs
+        roots:
+          - docs/openai
+          - reference/openai
+        source_type: docs_pack
+        trust: trusted_local
+        version: "2026-05-20"
+        license: user_provided
+        refresh_policy: manual
     browser_fallback:
       enabled: false
       timeout_ms: 18000
@@ -2411,6 +2476,18 @@ tools:
         assert_eq!(brave.api_key.as_deref(), Some("brave-secret"));
         assert_eq!(brave.weight, 1.2);
         assert_eq!(brave.timeout_ms, Some(3000));
+        let source_pack = config.tools.web.source_packs.get("openai-docs").unwrap();
+        assert!(source_pack.enabled);
+        assert_eq!(source_pack.title.as_deref(), Some("OpenAI Platform Docs"));
+        assert_eq!(
+            source_pack.roots,
+            ["docs/openai".to_owned(), "reference/openai".to_owned()]
+        );
+        assert_eq!(source_pack.source_type, "docs_pack");
+        assert_eq!(source_pack.trust, "trusted_local");
+        assert_eq!(source_pack.version.as_deref(), Some("2026-05-20"));
+        assert_eq!(source_pack.license.as_deref(), Some("user_provided"));
+        assert_eq!(source_pack.refresh_policy, "manual");
         assert_eq!(config.tools.web.browser_fallback.timeout_ms, 18000);
 
         let serialized = serde_json::to_value(&config).unwrap();

@@ -13,7 +13,7 @@ use url::Url;
 
 use crate::{
     client::{FetchRequest, WebClient},
-    config::{SearchProviderConfig, SearchRuntimeConfig},
+    config::{provider_general_search_capable, SearchProviderConfig, SearchRuntimeConfig},
     local::LocalDiscoveryProvider,
     parse::{parse_page, truncate, WebPage},
     score::{score_page, task_keywords},
@@ -42,6 +42,7 @@ pub enum WebErrorKind {
     ProviderAuthFailed,
     ProviderRateLimited,
     ProviderTimeout,
+    ProviderUnhealthy,
     ProviderHttpError,
     ProviderParseFailed,
     FetchTimeout,
@@ -54,10 +55,13 @@ pub enum WebErrorKind {
     RequiredFieldMissing,
     ApiPackIncomplete,
     JsRenderRequired,
+    BrowserFallbackUnavailable,
+    BrowserFetchTimeout,
     CacheStale,
     FreshnessUnverified,
     SourceOpenRequired,
     BudgetExhausted,
+    NoGeneralProviderConfigured,
     AllProvidersFailed,
     PartialSuccess,
     VerificationConflict,
@@ -77,6 +81,7 @@ impl WebErrorKind {
             Self::ProviderAuthFailed => "provider_auth_failed",
             Self::ProviderRateLimited => "provider_rate_limited",
             Self::ProviderTimeout => "provider_timeout",
+            Self::ProviderUnhealthy => "provider_unhealthy",
             Self::ProviderHttpError => "provider_http_error",
             Self::ProviderParseFailed => "provider_parse_failed",
             Self::FetchTimeout => "fetch_timeout",
@@ -89,10 +94,13 @@ impl WebErrorKind {
             Self::RequiredFieldMissing => "required_field_missing",
             Self::ApiPackIncomplete => "api_pack_incomplete",
             Self::JsRenderRequired => "js_render_required",
+            Self::BrowserFallbackUnavailable => "browser_fallback_unavailable",
+            Self::BrowserFetchTimeout => "browser_fetch_timeout",
             Self::CacheStale => "cache_stale",
             Self::FreshnessUnverified => "freshness_unverified",
             Self::SourceOpenRequired => "source_open_required",
             Self::BudgetExhausted => "budget_exhausted",
+            Self::NoGeneralProviderConfigured => "no_general_provider_configured",
             Self::AllProvidersFailed => "all_providers_failed",
             Self::PartialSuccess => "partial_success",
             Self::VerificationConflict => "verification_conflict",
@@ -216,6 +224,27 @@ pub enum SourceFetchStatus {
     Fetched,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceState {
+    #[default]
+    CandidateOnly,
+    Fetched,
+    BrowserFetched,
+    ArtifactRef,
+    Failed,
+    Stale,
+}
+
+impl SourceState {
+    pub fn can_cite_as_fact(self) -> bool {
+        matches!(
+            self,
+            Self::Fetched | Self::BrowserFetched | Self::ArtifactRef
+        )
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ResearchSourceRecord {
     pub source_id: String,
@@ -228,6 +257,10 @@ pub struct ResearchSourceRecord {
     pub trust: SourceTrust,
     #[serde(default)]
     pub fetch_status: SourceFetchStatus,
+    #[serde(default)]
+    pub source_state: SourceState,
+    #[serde(default)]
+    pub needs_verification: bool,
     pub fetched_at: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retrieved_at: Option<String>,
@@ -311,6 +344,17 @@ pub struct ProviderSearchResult {
     pub failure: Option<WebFailure>,
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ProviderHealthStatus {
+    pub checked: bool,
+    pub healthy: bool,
+    pub diagnosis: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_ms: Option<u128>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProviderCapabilities {
     pub freshness: bool,
@@ -381,6 +425,12 @@ impl WebSearchEngine {
             ));
             return empty_result(request, failures, started, "no providers enabled");
         }
+        let has_general_provider = providers.iter().any(|provider| {
+            self.config
+                .providers
+                .get(provider.id())
+                .is_some_and(|config| provider_general_search_capable(provider.id(), config))
+        });
 
         let mut provider_candidates = Vec::new();
         let mut unhealthy_providers = BTreeSet::new();
@@ -553,6 +603,8 @@ impl WebSearchEngine {
                         source_type: source_type(&page),
                         trust: SourceTrust::UntrustedWebSource,
                         fetch_status: SourceFetchStatus::Fetched,
+                        source_state: SourceState::Fetched,
+                        needs_verification: false,
                         fetched_at: Some(page.fetched_at.clone()),
                         retrieved_at: Some(page.fetched_at.clone()),
                         published_at: None,
@@ -583,11 +635,19 @@ impl WebSearchEngine {
                 .iter()
                 .all(|attempt| !attempt.success || attempt.returned == 0)
         {
-            failures.push(WebFailure::new(
-                WebErrorKind::AllProvidersFailed,
-                "all enabled providers failed or returned no usable candidates",
-            ));
-            telemetry.stop_reason = "all_providers_failed".to_owned();
+            if has_general_provider {
+                failures.push(WebFailure::new(
+                    WebErrorKind::AllProvidersFailed,
+                    "all enabled general search providers failed or returned no usable candidates",
+                ));
+                telemetry.stop_reason = "all_providers_failed".to_owned();
+            } else {
+                failures.push(WebFailure::new(
+                    WebErrorKind::NoGeneralProviderConfigured,
+                    "no general web search provider is configured; only local discovery or catalog sources were available",
+                ));
+                telemetry.stop_reason = "no_general_provider_configured".to_owned();
+            }
         } else if !failures.is_empty() {
             telemetry.stop_reason = "partial_success".to_owned();
         }
@@ -994,6 +1054,113 @@ impl SearxngSearchProvider {
         Self { config }
     }
 
+    pub async fn health_check(
+        config: &SearchProviderConfig,
+        timeout: Duration,
+    ) -> ProviderHealthStatus {
+        if !config.enabled {
+            return ProviderHealthStatus {
+                checked: false,
+                healthy: false,
+                diagnosis: "disabled".to_owned(),
+                error_kind: None,
+                latency_ms: None,
+            };
+        }
+        let Some(endpoint) = config
+            .base_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        else {
+            return ProviderHealthStatus {
+                checked: false,
+                healthy: false,
+                diagnosis: "missing_base_url".to_owned(),
+                error_kind: Some(WebErrorKind::ProviderDisabled.as_str().to_owned()),
+                latency_ms: None,
+            };
+        };
+        let mut url = match searxng_search_url(endpoint) {
+            Ok(url) => url,
+            Err(_) => {
+                return ProviderHealthStatus {
+                    checked: false,
+                    healthy: false,
+                    diagnosis: "invalid_base_url".to_owned(),
+                    error_kind: Some(WebErrorKind::ProviderDisabled.as_str().to_owned()),
+                    latency_ms: None,
+                };
+            }
+        };
+        {
+            let mut query = url.query_pairs_mut();
+            query.append_pair("q", "opend health check");
+            query.append_pair("format", "json");
+            query.append_pair("categories", "general");
+        }
+        let started = Instant::now();
+        let client = reqwest::Client::new();
+        let sent = time::timeout(
+            timeout.min(Duration::from_secs(2)),
+            client
+                .get(url)
+                .header(header::ACCEPT, "application/json")
+                .send(),
+        )
+        .await;
+        match sent {
+            Ok(Ok(response)) if response.status().is_success() => match response.text().await {
+                Ok(body) => match serde_json::from_str::<Value>(&body) {
+                    Ok(value) if value.get("results").and_then(Value::as_array).is_some() => {
+                        ProviderHealthStatus {
+                            checked: true,
+                            healthy: true,
+                            diagnosis: "healthy".to_owned(),
+                            error_kind: None,
+                            latency_ms: Some(started.elapsed().as_millis()),
+                        }
+                    }
+                    Ok(_) | Err(_) => ProviderHealthStatus {
+                        checked: true,
+                        healthy: false,
+                        diagnosis: "parse_failed".to_owned(),
+                        error_kind: Some(WebErrorKind::ProviderParseFailed.as_str().to_owned()),
+                        latency_ms: Some(started.elapsed().as_millis()),
+                    },
+                },
+                Err(_) => ProviderHealthStatus {
+                    checked: true,
+                    healthy: false,
+                    diagnosis: "provider_unhealthy".to_owned(),
+                    error_kind: Some(WebErrorKind::ProviderUnhealthy.as_str().to_owned()),
+                    latency_ms: Some(started.elapsed().as_millis()),
+                },
+            },
+            Ok(Ok(_response)) => ProviderHealthStatus {
+                checked: true,
+                healthy: false,
+                diagnosis: "provider_unhealthy".to_owned(),
+                error_kind: Some(WebErrorKind::ProviderUnhealthy.as_str().to_owned()),
+                latency_ms: Some(started.elapsed().as_millis()),
+            },
+            Ok(Err(_)) => ProviderHealthStatus {
+                checked: true,
+                healthy: false,
+                diagnosis: "provider_unhealthy".to_owned(),
+                error_kind: Some(WebErrorKind::ProviderUnhealthy.as_str().to_owned()),
+                latency_ms: Some(started.elapsed().as_millis()),
+            },
+            Err(_) => ProviderHealthStatus {
+                checked: true,
+                healthy: false,
+                diagnosis: "timeout".to_owned(),
+                error_kind: Some(WebErrorKind::ProviderTimeout.as_str().to_owned()),
+                latency_ms: Some(started.elapsed().as_millis()),
+            },
+        }
+    }
+
     pub fn parse_response(body: &str, top_k: usize, weight: f64) -> ProviderSearchResult {
         let parsed: Value = match serde_json::from_str(body) {
             Ok(value) => value,
@@ -1065,13 +1232,8 @@ impl SearchProvider for SearxngSearchProvider {
             .base_url
             .as_deref()
             .unwrap_or("http://localhost:8080");
-        let mut url = match Url::parse(endpoint) {
-            Ok(mut url) => {
-                if url.path().is_empty() || url.path() == "/" {
-                    url.set_path("search");
-                }
-                url
-            }
+        let mut url = match searxng_search_url(endpoint) {
+            Ok(url) => url,
             Err(error) => {
                 return ProviderSearchResult {
                     candidates: Vec::new(),
@@ -1123,7 +1285,7 @@ impl SearchProvider for SearxngSearchProvider {
                     candidates: Vec::new(),
                     failure: Some(WebFailure::provider(
                         self.id(),
-                        WebErrorKind::ProviderHttpError,
+                        WebErrorKind::ProviderUnhealthy,
                         format!("SearXNG request failed: {error}"),
                     )),
                 };
@@ -1164,11 +1326,16 @@ impl SearchProvider for SearxngSearchProvider {
             };
         }
         if !status.is_success() {
+            let error_kind = if status.is_server_error() {
+                WebErrorKind::ProviderUnhealthy
+            } else {
+                WebErrorKind::ProviderHttpError
+            };
             return ProviderSearchResult {
                 candidates: Vec::new(),
                 failure: Some(WebFailure::provider(
                     self.id(),
-                    WebErrorKind::ProviderHttpError,
+                    error_kind,
                     format!("SearXNG returned status {}", status.as_u16()),
                 )),
             };
@@ -2273,7 +2440,7 @@ fn candidate_fallback_sources(
             let canonical_url = canonicalize_http_url(&candidate.url)?;
             let source_id = source_id_from_url(&canonical_url);
             let title = non_empty(candidate.title.clone());
-            let signals = vec!["candidate_only".to_owned()];
+            let signals = candidate_fallback_signals(candidate);
             let evidence_text = if candidate.snippet.trim().is_empty() {
                 format!(
                     "Search candidate from {}: {}",
@@ -2296,6 +2463,8 @@ fn candidate_fallback_sources(
                 source_type: "search_candidate".to_owned(),
                 trust: SourceTrust::UntrustedWebSource,
                 fetch_status: SourceFetchStatus::CandidateOnly,
+                source_state: SourceState::CandidateOnly,
+                needs_verification: true,
                 fetched_at: None,
                 retrieved_at: None,
                 published_at: None,
@@ -2319,6 +2488,19 @@ fn candidate_fallback_sources(
             })
         })
         .collect()
+}
+
+fn candidate_fallback_signals(candidate: &ProviderCandidate) -> Vec<String> {
+    let mut signals = vec!["candidate_only".to_owned()];
+    if candidate.provider_id == "catalog" {
+        signals.extend([
+            "source_registry:builtin-catalog".to_owned(),
+            "source_type:curated_catalog".to_owned(),
+            "freshness:static_bootstrap_not_fresh".to_owned(),
+            "requires_open_before_citation".to_owned(),
+        ]);
+    }
+    signals
 }
 
 async fn fetch_page_for_research(
@@ -2466,7 +2648,7 @@ fn split_sentences_with_offsets(text: &str) -> Vec<(usize, String)> {
     let mut sentences = Vec::new();
     let mut start = 0usize;
     for (index, ch) in text.char_indices() {
-        if matches!(ch, '.' | ';' | '\n' | '。' | '；' | '！' | '？') {
+        if matches!(ch, '.' | ';' | '\n' | '。' | '；' | '，' | '！' | '？') {
             let sentence = text[start..index]
                 .split_whitespace()
                 .collect::<Vec<_>>()
@@ -2703,6 +2885,14 @@ fn provider_weight(config: &SearchRuntimeConfig, id: &str) -> f64 {
         .unwrap_or(1.0)
 }
 
+fn searxng_search_url(endpoint: &str) -> Result<Url, url::ParseError> {
+    let mut url = Url::parse(endpoint)?;
+    if url.path().is_empty() || url.path() == "/" {
+        url.set_path("search");
+    }
+    Ok(url)
+}
+
 fn provider_timeout(config: &SearchRuntimeConfig, id: &str) -> Duration {
     config
         .providers
@@ -2718,6 +2908,7 @@ fn should_circuit_break_provider(failure: &WebFailure) -> bool {
             | "provider_auth_failed"
             | "provider_rate_limited"
             | "provider_timeout"
+            | "provider_unhealthy"
             | "provider_http_error"
             | "provider_parse_failed"
     )

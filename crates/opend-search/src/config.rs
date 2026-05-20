@@ -53,6 +53,21 @@ pub struct SearchProviderConfig {
     pub provider_class: Option<ProviderClass>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderSourceRegistryMetadata {
+    pub id: String,
+    pub title: String,
+    pub source_type: String,
+    pub trust: String,
+    pub version: String,
+    pub license: String,
+    pub refresh_policy: String,
+    pub provenance: String,
+    pub freshness: String,
+    pub candidate_only: bool,
+    pub requires_open_before_citation: bool,
+}
+
 impl Default for SearchRuntimeConfig {
     fn default() -> Self {
         Self {
@@ -181,4 +196,123 @@ pub fn default_provider_configs() -> BTreeMap<String, SearchProviderConfig> {
         },
     );
     providers
+}
+
+pub fn provider_effective_class(
+    provider_id: &str,
+    provider: &SearchProviderConfig,
+) -> Option<ProviderClass> {
+    provider
+        .provider_class
+        .or_else(|| default_provider_class(provider_id))
+}
+
+pub fn provider_tier(provider_id: &str, provider: &SearchProviderConfig) -> &'static str {
+    match provider_id {
+        "duckduckgo_html" => "html_serp",
+        "local_discover" => "local",
+        "catalog" => "catalog",
+        _ => match provider_effective_class(provider_id, provider) {
+            Some(ProviderClass::SelfHostedMetasearch) => "self_hosted_metasearch",
+            Some(ProviderClass::LocalDiscovery) => "local",
+            Some(ProviderClass::Catalog) => "catalog",
+            Some(ProviderClass::StructuredExtraction) => "structured_extraction",
+            Some(
+                ProviderClass::AgentAnswerSearch
+                | ProviderClass::SemanticSearch
+                | ProviderClass::SerpSearch
+                | ProviderClass::ScrapeRefinement
+                | ProviderClass::RawCollection,
+            ) => "commercial_provider",
+            None => "unknown",
+        },
+    }
+}
+
+pub fn provider_general_search_capable(provider_id: &str, provider: &SearchProviderConfig) -> bool {
+    matches!(
+        provider_tier(provider_id, provider),
+        "commercial_provider" | "self_hosted_metasearch" | "html_serp"
+    )
+}
+
+pub fn provider_ready(provider_id: &str, provider: &SearchProviderConfig) -> bool {
+    if !provider.enabled {
+        return false;
+    }
+    match provider_tier(provider_id, provider) {
+        "commercial_provider" => provider
+            .api_key
+            .as_deref()
+            .is_some_and(|value| !value.trim().is_empty()),
+        "self_hosted_metasearch" => provider
+            .base_url
+            .as_deref()
+            .is_some_and(|value| !value.trim().is_empty()),
+        _ => true,
+    }
+}
+
+pub fn provider_diagnosis(provider_id: &str, provider: &SearchProviderConfig) -> &'static str {
+    if !provider.enabled {
+        return "disabled";
+    }
+    match provider_tier(provider_id, provider) {
+        "commercial_provider"
+            if !provider
+                .api_key
+                .as_deref()
+                .is_some_and(|value| !value.trim().is_empty()) =>
+        {
+            "missing_api_key"
+        }
+        "self_hosted_metasearch"
+            if !provider
+                .base_url
+                .as_deref()
+                .is_some_and(|value| !value.trim().is_empty()) =>
+        {
+            "missing_base_url"
+        }
+        "html_serp" => "best_effort_html_serp",
+        "local" => "local_discovery_ready",
+        "catalog" => "catalog_candidate_source",
+        _ => "ready",
+    }
+}
+
+pub fn provider_source_registry_metadata(
+    provider_id: &str,
+    provider: &SearchProviderConfig,
+) -> Option<ProviderSourceRegistryMetadata> {
+    if provider_tier(provider_id, provider) != "catalog" {
+        return None;
+    }
+    Some(ProviderSourceRegistryMetadata {
+        id: "builtin-catalog".to_owned(),
+        title: "Built-in Search Bootstrap Catalog".to_owned(),
+        source_type: "curated_catalog".to_owned(),
+        trust: "curated_bootstrap".to_owned(),
+        version: "builtin".to_owned(),
+        license: "project_bundled".to_owned(),
+        refresh_policy: "code_release".to_owned(),
+        provenance: "opend_search_builtin_catalog".to_owned(),
+        freshness: "static_bootstrap_not_fresh".to_owned(),
+        candidate_only: true,
+        requires_open_before_citation: true,
+    })
+}
+
+fn default_provider_class(provider_id: &str) -> Option<ProviderClass> {
+    match provider_id {
+        "duckduckgo_html" => Some(ProviderClass::SerpSearch),
+        "brave" => Some(ProviderClass::SerpSearch),
+        "tavily" => Some(ProviderClass::AgentAnswerSearch),
+        "exa" => Some(ProviderClass::SemanticSearch),
+        "firecrawl" => Some(ProviderClass::ScrapeRefinement),
+        "searxng" => Some(ProviderClass::SelfHostedMetasearch),
+        "local_discover" => Some(ProviderClass::LocalDiscovery),
+        "catalog" => Some(ProviderClass::Catalog),
+        _ => None,
+    }
 }

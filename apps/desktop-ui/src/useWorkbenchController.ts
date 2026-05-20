@@ -63,6 +63,7 @@ import type {
   PermissionMode,
   RunMode,
   RuntimeEvent,
+  SearchStatusReport,
   SessionMessage,
   SessionSnapshot,
   SessionSummary,
@@ -478,6 +479,7 @@ export function useWorkbenchController({
     useState<Awaited<ReturnType<ApiClient["getRunCapabilitySummary"]>>>();
   const [runtimeSurface, setRuntimeSurface] =
     useState<Awaited<ReturnType<ApiClient["getRuntimeSurface"]>>>();
+  const [searchStatus, setSearchStatus] = useState<SearchStatusReport>();
   const [workbenchModelSettings, setWorkbenchModelSettings] =
     useState<ProviderSettingsSnapshot>();
   const [modelSettingsResult, setModelSettingsResult] = useState("");
@@ -1766,8 +1768,10 @@ export function useWorkbenchController({
     setModelSettings(primed.providers);
     setBuiltinToolSettings(primed.builtins);
     setDynamicToolSettings(primed.dynamicTools);
+    setSearchStatus(undefined);
     void loadModelSettings(modelSettingsScope);
     void loadCapabilityLibrary(selectedSessionId);
+    void loadSearchStatus(selectedSessionId);
   }
 
   function clearRunConfirmationTimer(sessionId: string | undefined) {
@@ -1819,6 +1823,7 @@ export function useWorkbenchController({
     setModelSettingsResult("");
     setModelSettingsError("");
     setModelSettingsTestResult(undefined);
+    setSearchStatus(undefined);
   }
 
   async function loadModelSettings(scope: ModelSettingsScope) {
@@ -1918,6 +1923,25 @@ export function useWorkbenchController({
         },
       });
       return undefined;
+    }
+  }
+
+  async function loadSearchStatus(sessionId = selectedSessionId) {
+    try {
+      setSearchStatus(await api.getSearchStatus(sessionId));
+    } catch (error) {
+      setSearchStatus({
+        tool: "search_provider_status",
+        enabled: false,
+        providers: [],
+        diagnostics: [
+          {
+            severity: "warning",
+            code: "search_status_unavailable",
+            summary: formatError(error),
+          },
+        ],
+      });
     }
   }
 
@@ -2820,6 +2844,7 @@ export function useWorkbenchController({
     capabilityLibrary,
     runCapabilitySummary,
     runtimeSurface,
+    searchStatus,
     workbenchModelSettings,
     modelSettingsScope,
     modelSettingsResult,

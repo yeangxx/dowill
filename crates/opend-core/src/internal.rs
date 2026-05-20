@@ -1,9 +1,10 @@
 //! Runtime boundary traits and the first Rust agent loop.
 
 use crate::runtime::code_task::{
-    advance_code_step_state_after_tool, code_stage_for_tool_call, code_step_activity_payload,
-    code_step_followup_message, code_step_restore_context_message, code_step_run_diagnostics,
-    code_step_timeout_activity_payload, code_step_tool_allowed, restored_code_run_state,
+    advance_code_step_state_after_tool, code_stage_for_tool_call_with_definition,
+    code_step_activity_payload, code_step_followup_message, code_step_restore_context_message,
+    code_step_run_diagnostics, code_step_timeout_activity_payload,
+    code_step_tool_allowed_with_definition, restored_code_run_state,
     restored_code_task_goal_for_run, stage_contract_violation_result,
 };
 use crate::runtime::errors::{
@@ -876,22 +877,21 @@ impl AgentRuntime {
                 runtime_config: orchestration_config,
             });
             if orchestration_plan.mode == OrchestrationMode::MultiWorker {
-                return self
-                    .run_orchestration_graph(OrchestrationRunInput {
-                        run_id: &run_id,
-                        session_id: &request.session_id,
-                        project_root: &request.project_root,
-                        user_request: task_request,
-                        task: &task_compilation,
-                        runtime_decision: &runtime_decision,
-                        tools: &available_tools,
-                        engine_descriptors: &engine_descriptors,
-                        registered_tools: &registered_tools,
-                        model_name: &session.model_name,
-                        sequence: &mut sequence,
-                        cancellation: cancellation.clone(),
-                    })
-                    .await;
+                return Box::pin(self.run_orchestration_graph(OrchestrationRunInput {
+                    run_id: &run_id,
+                    session_id: &request.session_id,
+                    project_root: &request.project_root,
+                    user_request: task_request,
+                    task: &task_compilation,
+                    runtime_decision: &runtime_decision,
+                    tools: &available_tools,
+                    engine_descriptors: &engine_descriptors,
+                    registered_tools: &registered_tools,
+                    model_name: &session.model_name,
+                    sequence: &mut sequence,
+                    cancellation: cancellation.clone(),
+                }))
+                .await;
             }
         }
 
@@ -2121,13 +2121,23 @@ impl AgentRuntime {
                     }
                 }
 
+                let tool_definition = round_exposed_tools
+                    .iter()
+                    .find(|tool| tool.name == call.name);
                 let mut stage_contract_blocked = false;
                 let result = if let Some(state) = code_step_state.as_mut() {
-                    if !code_step_tool_allowed(state.current_stage, &call) {
+                    if !code_step_tool_allowed_with_definition(
+                        state.current_stage,
+                        &call,
+                        tool_definition,
+                    ) {
                         stage_contract_blocked = true;
                         stage_contract_violation_result(state, &call)
                     } else {
-                        if matches!(code_stage_for_tool_call(&call), crate::CodeRunStage::Verify) {
+                        if matches!(
+                            code_stage_for_tool_call_with_definition(&call, tool_definition),
+                            crate::CodeRunStage::Verify
+                        ) {
                             self.create_runtime_checkpoint(RuntimeCheckpointRequest {
                                 run_id: &run_id,
                                 session_id: &request.session_id,
@@ -2205,13 +2215,10 @@ impl AgentRuntime {
                 )
                 .await?;
                 if let Some(state) = code_step_state.as_mut() {
-                    let tool_definition = round_exposed_tools
-                        .iter()
-                        .find(|tool| tool.name == call.name);
-                    let stage = code_stage_for_tool_call(&call);
+                    let stage = code_stage_for_tool_call_with_definition(&call, tool_definition);
                     if !stage_contract_blocked {
                         state.record_tool_result(stage, &call.name, tool_definition, &result);
-                        advance_code_step_state_after_tool(state, &call, &result)
+                        advance_code_step_state_after_tool(state, &call, tool_definition, &result)
                             .map_err(CoreError::Runtime)?;
                     }
                     let checkpoint_reason = code_step_checkpoint_reason_after_tool(
@@ -6497,6 +6504,47 @@ mod tests {
         assert!(diff_artifact.1.is_some());
         assert!(*diff_artifact.2);
         assert_eq!(store.artifacts.lock().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn event_budget_adds_content_ref_for_large_web_open_text() {
+        for (tool, source_state) in [
+            ("web_source_open", "fetched"),
+            ("search_open_source", "fetched"),
+            ("web_open_page_browser", "browser_fetched"),
+            ("search_browser_open_source", "browser_fetched"),
+        ] {
+            let store = MockSessionStore::default();
+            let session_id = SessionId::from(format!("session-{tool}"));
+            let budget = EventBudgetConfig {
+                inline_string_threshold_bytes: 32,
+                argument_delta_threshold_bytes: 4,
+                preview_bytes: 8,
+                event_jsonl_max_bytes: 128,
+            };
+            let mut result = EngineResult::ok("opened source").with_data(json!({
+                "tool": tool,
+                "source_type": "web_page",
+                "source_state": source_state,
+                "trust": "untrusted_web_source",
+                "url": "https://example.com/large",
+                "text": "0123456789".repeat(8)
+            }));
+
+            budget_engine_result(&store, &session_id, &mut result, &budget)
+                .await
+                .unwrap();
+
+            assert!(result.data.get("text").is_none(), "{tool}");
+            assert_eq!(result.data["text_preview"], result.data["content_preview"]);
+            assert_eq!(
+                result.data["text_ref"]["uri"], result.data["content_ref"]["uri"],
+                "{tool}"
+            );
+            assert_eq!(result.data["content_ref"]["origin"], tool);
+            assert_eq!(result.data["content_ref"]["trust"], "untrusted_web_source");
+            assert_eq!(store.artifacts.lock().unwrap().len(), 1, "{tool}");
+        }
     }
 
     #[tokio::test]
@@ -13369,25 +13417,30 @@ mod tests {
             arguments: json!({"command": "cargo test"}),
         };
 
-        assert!(code_step_tool_allowed(
+        assert!(code_step_tool_allowed_with_definition(
             crate::CodeRunStage::Inspect,
-            &read_call
+            &read_call,
+            None
         ));
-        assert!(!code_step_tool_allowed(
+        assert!(!code_step_tool_allowed_with_definition(
             crate::CodeRunStage::Inspect,
-            &write_call
+            &write_call,
+            None
         ));
-        assert!(!code_step_tool_allowed(
+        assert!(!code_step_tool_allowed_with_definition(
             crate::CodeRunStage::Verify,
-            &write_call
+            &write_call,
+            None
         ));
-        assert!(code_step_tool_allowed(
+        assert!(code_step_tool_allowed_with_definition(
             crate::CodeRunStage::Verify,
-            &verify_call
+            &verify_call,
+            None
         ));
-        assert!(!code_step_tool_allowed(
+        assert!(!code_step_tool_allowed_with_definition(
             crate::CodeRunStage::Completed,
-            &read_call
+            &read_call,
+            None
         ));
     }
 
