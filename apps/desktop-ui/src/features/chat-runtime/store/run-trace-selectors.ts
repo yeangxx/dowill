@@ -302,7 +302,7 @@ function upsertStep(
 
 function stepFromRunActivity(event: RuntimeEvent): RunTraceStep | undefined {
   const payload = event.payload as Partial<RunActivityPayload>;
-  const kind = runTraceKindFromActivity(payload.kind);
+  const kind = runTraceKindForActivity(payload);
   if (!payload.activity_id || !kind || payload.visibility === "debug") {
     return undefined;
   }
@@ -325,6 +325,26 @@ function stepFromRunActivity(event: RuntimeEvent): RunTraceStep | undefined {
     actions: actionsForStep(kind, payload.permission_request_id),
     debugPayload: event.payload,
   };
+}
+
+function runTraceKindForActivity(
+  payload: Partial<RunActivityPayload>,
+): RunTraceStepKind | undefined {
+  if (isOrchestrationWorkerActivity(payload)) {
+    return "worker";
+  }
+  return runTraceKindFromActivity(payload.kind);
+}
+
+function isOrchestrationWorkerActivity(
+  payload: Partial<RunActivityPayload>,
+): boolean {
+  const activityId = normalizeText(payload.activity_id);
+  return (
+    payload.kind === "thinking" &&
+    payload.diagnostics?.stage === "orchestration" &&
+    activityId.split(":").includes("worker")
+  );
 }
 
 function thinkingStepFromAgentStatus(event: RuntimeEvent): RunTraceStep | undefined {
@@ -891,6 +911,8 @@ function titleForStep(
   switch (kind) {
     case "thinking":
       return t("runTraceThinking");
+    case "worker":
+      return fallbackText || t("runTraceThinking");
     case "plan":
       return t("plan");
     case "read":

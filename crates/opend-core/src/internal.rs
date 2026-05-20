@@ -22,9 +22,9 @@ use crate::runtime::events::{
     engine_call_finished_payload, engine_call_started_payload, redacted_event, redacted_message,
     request_activity_payload, run_started_payload, session_message, task_run_created_payload,
     task_run_status_changed_payload, task_run_terminal_payload, terminal_activity,
-    text_delta_payload, tool_activity_payload, trim_activity_detail, usage_updated_payload,
-    AgentStatusPayloadInput, CheckpointActivityPayloadInput, RunEventSequencer,
-    TaskRunCreatedPayloadInput,
+    terminal_activity_with_diagnostics, text_delta_payload, tool_activity_payload,
+    trim_activity_detail, usage_updated_payload, AgentStatusPayloadInput,
+    CheckpointActivityPayloadInput, RunEventSequencer, TaskRunCreatedPayloadInput,
 };
 use crate::runtime::finalization::{
     extend_cold_path_answer, final_response_activity_payload, plan_verification_activity_payload,
@@ -45,8 +45,8 @@ use crate::runtime::model_loop::{
 use crate::runtime::orchestration_adapter::{
     apply_worker_execution, blocked_worker_execution, deterministic_orchestration_answer,
     find_node, orchestration_activity_payload, orchestration_diagnostics,
-    orchestration_evidence_kind, orchestration_has_cancelled, orchestration_worker_prompt,
-    worker_allowed_tool_definitions, worker_execution_from_parts,
+    orchestration_evidence_kind, orchestration_has_cancelled, orchestration_runtime_state,
+    orchestration_worker_prompt, worker_allowed_tool_definitions, worker_execution_from_parts,
     OrchestrationActivityPayloadInput, WorkerExecution,
 };
 use crate::runtime::permissions::{
@@ -575,10 +575,12 @@ struct OrchestrationCheckpointRequest<'a> {
     run_id: &'a RunId,
     session_id: &'a SessionId,
     sequencer: &'a RunEventSequencer,
+    plan: &'a OrchestrationPlan,
     label: &'a str,
     trigger: &'a str,
     description: &'a str,
     state: &'a OrchestrationState,
+    tools: &'a [EngineActionDefinition],
 }
 
 struct OrchestrationActivityRequest<'a> {
@@ -2264,14 +2266,48 @@ impl AgentRuntime {
                         "tool '{}' failed {} times with identical arguments",
                         call.name, identical_failures
                     );
-                    self.emit(
+                    let error_event = self
+                        .emit(
+                            &run_id,
+                            &request.session_id,
+                            &mut sequence,
+                            EventPayload::Error(error_payload(ErrorCode::Tool, message.clone())),
+                        )
+                        .await?;
+                    self.emit_run_activity(
                         &run_id,
                         &request.session_id,
                         &mut sequence,
-                        EventPayload::Error(error_payload(ErrorCode::Tool, message.clone())),
+                        terminal_activity_with_diagnostics(
+                            &run_id,
+                            RunActivityStatus::Blocked,
+                            "Run blocked",
+                            &message,
+                            vec![error_event.id.clone()],
+                            RunDiagnostics {
+                                stage: Some("tool_dispatch".to_owned()),
+                                status: Some("blocked".to_owned()),
+                                final_outcome: Some("CircuitBreaker".to_owned()),
+                                recoverable: Some(true),
+                                failure_kind: Some("repeated_tool_failure".to_owned()),
+                                circuit_breaker: Some("identical_tool_failure".to_owned()),
+                                recovery_action: Some("revise_tool_arguments".to_owned()),
+                                reasons: vec![format!("identical_failures:{identical_failures}")],
+                                ..RunDiagnostics::default()
+                            },
+                        ),
                     )
                     .await?;
-                    return Err(CoreError::ToolFailure(message));
+                    self.block_task_run_if_active(&run_id, &request.session_id, &mut sequence)
+                        .await?;
+                    return Ok(RunOutcome {
+                        run_id,
+                        session_id: request.session_id,
+                        message: None,
+                        finish_reason: Some("circuit_breaker_repeated_tool_failure".to_owned()),
+                        cancelled: false,
+                        interrupted: false,
+                    });
                 }
 
                 // Check for repeated Write/Execute calls with identical args - Read tools
@@ -2289,14 +2325,50 @@ impl AgentRuntime {
                          arguments; the agent appears to be looping. Stopping run.",
                         call.name, consecutive_identical
                     );
-                    self.emit(
+                    let error_event = self
+                        .emit(
+                            &run_id,
+                            &request.session_id,
+                            &mut sequence,
+                            EventPayload::Error(error_payload(ErrorCode::Runtime, message.clone())),
+                        )
+                        .await?;
+                    self.emit_run_activity(
                         &run_id,
                         &request.session_id,
                         &mut sequence,
-                        EventPayload::Error(error_payload(ErrorCode::Runtime, message.clone())),
+                        terminal_activity_with_diagnostics(
+                            &run_id,
+                            RunActivityStatus::Blocked,
+                            "Run blocked",
+                            &message,
+                            vec![error_event.id.clone()],
+                            RunDiagnostics {
+                                stage: Some("tool_dispatch".to_owned()),
+                                status: Some("blocked".to_owned()),
+                                final_outcome: Some("CircuitBreaker".to_owned()),
+                                recoverable: Some(true),
+                                failure_kind: Some("mutation_loop".to_owned()),
+                                circuit_breaker: Some("identical_mutation_loop".to_owned()),
+                                recovery_action: Some("review_mutation_strategy".to_owned()),
+                                reasons: vec![format!(
+                                    "consecutive_identical:{consecutive_identical}"
+                                )],
+                                ..RunDiagnostics::default()
+                            },
+                        ),
                     )
                     .await?;
-                    return Err(CoreError::Runtime(message));
+                    self.block_task_run_if_active(&run_id, &request.session_id, &mut sequence)
+                        .await?;
+                    return Ok(RunOutcome {
+                        run_id,
+                        session_id: request.session_id,
+                        message: None,
+                        finish_reason: Some("circuit_breaker_mutation_loop".to_owned()),
+                        cancelled: false,
+                        interrupted: false,
+                    });
                 }
 
                 let tool_message = tool_result_message_for_model(&call, &result, &call_id_lookup);
@@ -2318,8 +2390,8 @@ impl AgentRuntime {
             }
             if semantic_no_progress_rounds >= SEMANTIC_NO_PROGRESS_THRESHOLD {
                 let message = format!(
-                    "agent made no semantic progress for {semantic_no_progress_rounds} consecutive productive rounds"
-                );
+                        "agent made no semantic progress for {semantic_no_progress_rounds} consecutive productive rounds"
+                    );
                 let error_event = self
                     .emit(
                         &run_id,
@@ -2332,16 +2404,38 @@ impl AgentRuntime {
                     &run_id,
                     &request.session_id,
                     &mut sequence,
-                    terminal_activity(
+                    terminal_activity_with_diagnostics(
                         &run_id,
                         RunActivityStatus::Blocked,
                         "Run blocked",
                         &message,
                         vec![error_event.id.clone()],
+                        RunDiagnostics {
+                            stage: Some("model_loop".to_owned()),
+                            status: Some("blocked".to_owned()),
+                            final_outcome: Some("CircuitBreaker".to_owned()),
+                            recoverable: Some(true),
+                            failure_kind: Some("no_progress_loop".to_owned()),
+                            circuit_breaker: Some("semantic_no_progress".to_owned()),
+                            recovery_action: Some("revise_plan_or_add_context".to_owned()),
+                            reasons: vec![format!(
+                                "no_progress_rounds:{semantic_no_progress_rounds}"
+                            )],
+                            ..RunDiagnostics::default()
+                        },
                     ),
                 )
                 .await?;
-                return Err(CoreError::Runtime(message));
+                self.block_task_run_if_active(&run_id, &request.session_id, &mut sequence)
+                    .await?;
+                return Ok(RunOutcome {
+                    run_id,
+                    session_id: request.session_id,
+                    message: None,
+                    finish_reason: Some("circuit_breaker_no_progress".to_owned()),
+                    cancelled: false,
+                    interrupted: false,
+                });
             }
         } // end 'run loop
 
@@ -3309,6 +3403,46 @@ impl AgentRuntime {
         Ok(())
     }
 
+    async fn block_task_run_if_active(
+        &self,
+        run_id: &RunId,
+        session_id: &SessionId,
+        sequence: &mut u64,
+    ) -> CoreResult<()> {
+        let session = self.sessions.load_session(session_id.clone()).await?;
+        let Some(previous_status) = session
+            .runs
+            .iter()
+            .find(|run| &run.id == run_id)
+            .map(|run| run.status)
+        else {
+            return Ok(());
+        };
+        if matches!(
+            previous_status,
+            TaskRunStatus::Completed
+                | TaskRunStatus::Rejected
+                | TaskRunStatus::Cancelled
+                | TaskRunStatus::Failed
+                | TaskRunStatus::Blocked
+        ) {
+            return Ok(());
+        }
+        self.emit(
+            run_id,
+            session_id,
+            sequence,
+            EventPayload::TaskRunStatusChanged(task_run_status_changed_payload(
+                run_id,
+                previous_status,
+                TaskRunStatus::Blocked,
+                Some("circuit_breaker".to_owned()),
+            )),
+        )
+        .await?;
+        Ok(())
+    }
+
     async fn cancel_task_run_if_active(
         &self,
         run_id: &RunId,
@@ -3608,10 +3742,12 @@ impl AgentRuntime {
                 run_id: input.run_id,
                 session_id: input.session_id,
                 sequencer: &sequencer,
+                plan: &plan,
                 label: "orchestration blocked",
                 trigger: "orchestration_validation",
                 description: "orchestration plan failed validation",
                 state: &state,
+                tools: input.tools,
             })
             .await?;
             sequencer.sync_back(input.sequence).await;
@@ -3628,10 +3764,12 @@ impl AgentRuntime {
             run_id: input.run_id,
             session_id: input.session_id,
             sequencer: &sequencer,
+            plan: &plan,
             label: "orchestration entered",
             trigger: "auto",
             description: "entered controlled multi-worker orchestration",
             state: &state,
+            tools: input.tools,
         })
         .await?;
 
@@ -3648,10 +3786,12 @@ impl AgentRuntime {
                     run_id: input.run_id,
                     session_id: input.session_id,
                     sequencer: &sequencer,
+                    plan: &plan,
                     label: "orchestration cancelled",
                     trigger: "cancelled",
                     description: "cancelled during orchestration",
                     state: &state,
+                    tools: input.tools,
                 })
                 .await?;
                 sequencer.sync_back(input.sequence).await;
@@ -3691,7 +3831,10 @@ impl AgentRuntime {
                                 )
                                 .await?
                             }
-                            TaskNodeKind::Worker | TaskNodeKind::ValidationGate => {
+                            TaskNodeKind::ValidationGate => {
+                                self.run_orchestration_validation_gate(node, None, &state)
+                            }
+                            TaskNodeKind::Worker => {
                                 self.run_orchestration_node(&input, &plan, &state, node, &sequencer)
                                     .await?
                             }
@@ -3712,10 +3855,12 @@ impl AgentRuntime {
                     run_id: input.run_id,
                     session_id: input.session_id,
                     sequencer: &sequencer,
+                    plan: &plan,
                     label: "orchestration cancelled",
                     trigger: "cancelled",
                     description: "cancelled during orchestration",
                     state: &state,
+                    tools: input.tools,
                 })
                 .await?;
                 sequencer.sync_back(input.sequence).await;
@@ -3727,10 +3872,12 @@ impl AgentRuntime {
                 run_id: input.run_id,
                 session_id: input.session_id,
                 sequencer: &sequencer,
+                plan: &plan,
                 label: "orchestration progress",
                 trigger: "auto",
                 description: "after orchestration schedule wave",
                 state: &state,
+                tools: input.tools,
             })
             .await?;
             if !state.blockers.is_empty() {
@@ -3748,10 +3895,12 @@ impl AgentRuntime {
             run_id: input.run_id,
             session_id: input.session_id,
             sequencer: &sequencer,
+            plan: &plan,
             label: "orchestration completed",
             trigger: "auto",
             description: "orchestration reached final guard",
             state: &state,
+            tools: input.tools,
         })
         .await?;
         sequencer.sync_back(input.sequence).await;
@@ -3793,7 +3942,7 @@ impl AgentRuntime {
         };
 
         if worker.kind == WorkerKind::ValidationGate {
-            return Ok(self.run_orchestration_validation_gate(node, worker, state));
+            return Ok(self.run_orchestration_validation_gate(node, Some(worker), state));
         }
 
         let activity_id = format!("orchestration:worker:{}", worker.id);
@@ -3863,7 +4012,11 @@ impl AgentRuntime {
             Message {
                 role: MessageRole::System,
                 content: Some(orchestration_worker_prompt(
-                    ctx.worker, ctx.task, ctx.plan, state,
+                    ctx.worker,
+                    ctx.task,
+                    ctx.plan,
+                    state,
+                    &allowed_tools,
                 )),
                 reasoning_content: None,
                 attachments: Vec::new(),
@@ -4206,17 +4359,23 @@ impl AgentRuntime {
     fn run_orchestration_validation_gate(
         &self,
         node: &TaskNode,
-        worker: &WorkerSpec,
+        worker: Option<&WorkerSpec>,
         state: &OrchestrationState,
     ) -> WorkerExecution {
+        let worker_id = worker
+            .map(|worker| worker.id.clone())
+            .unwrap_or_else(|| node.id.clone());
+        let worker_kind = worker
+            .map(|worker| worker.kind)
+            .unwrap_or(WorkerKind::ValidationGate);
         if let Some(blocker) = state.blockers.first().cloned() {
-            return blocked_worker_execution(node, Some(worker), blocker);
+            return blocked_worker_execution(node, worker, blocker);
         }
-        let evidence_id = format!("orch-evidence-{}-validation", worker.id);
+        let evidence_id = format!("orch-evidence-{}-validation", worker_id);
         let evidence = orchestration_evidence_record(
             evidence_id.clone(),
             OrchestrationEvidenceKind::Verification,
-            worker.id.clone(),
+            worker_id.clone(),
             json!({
                 "worker_results": state.worker_results.len(),
                 "patch_proposals": state.patch_proposals.len(),
@@ -4225,8 +4384,8 @@ impl AgentRuntime {
         );
         WorkerExecution {
             worker_result: WorkerResult {
-                worker_id: worker.id.clone(),
-                kind: worker.kind,
+                worker_id,
+                kind: worker_kind,
                 status: WorkerResultStatus::Success,
                 summary: "orchestration evidence passed validation gate".to_owned(),
                 tool_results: Vec::new(),
@@ -4642,10 +4801,7 @@ impl AgentRuntime {
         let description = request.description;
         let state = request.state;
 
-        let runtime_state = json!({
-            "run_id": run_id.as_str(),
-            "orchestration": state,
-        });
+        let runtime_state = orchestration_runtime_state(run_id, request.plan, state, request.tools);
         let checkpoint_id = self
             .sessions
             .create_runtime_checkpoint(
@@ -6419,6 +6575,30 @@ mod tests {
         }
     }
 
+    struct FailingReadTools;
+
+    #[async_trait]
+    impl ToolRegistry for FailingReadTools {
+        fn list_tools(&self) -> Vec<EngineActionDefinition> {
+            vec![EngineActionDefinition {
+                name: "read_file".to_owned(),
+                description: "Read a file".to_owned(),
+                input_schema: json!({"type": "object"}),
+                permission_level: opend_protocol::PermissionLevel::Read,
+                output_schema: serde_json::json!({"type": "object"}),
+                visibility: opend_protocol::EngineActionVisibility::User,
+                side_effects: Vec::new(),
+                capability_tags: Vec::new(),
+                engine_id: None,
+            }]
+        }
+
+        async fn execute(&self, _ctx: EngineContext, call: EngineCall) -> EngineResult {
+            assert_eq!(call.name, "read_file");
+            EngineResult::fail("simulated read failure")
+        }
+    }
+
     struct WebSearchTools;
 
     #[async_trait]
@@ -7943,6 +8123,10 @@ mod tests {
             .unwrap();
         assert_eq!(persisted.messages.len(), 2);
         assert!(persisted.runtime_state.get("orchestration").is_some());
+        assert!(persisted
+            .runtime_state
+            .get("orchestration_worker_graph")
+            .is_some());
     }
 
     #[tokio::test]
@@ -12835,6 +13019,72 @@ mod tests {
         let event_types = non_activity_event_types(&events);
         assert!(event_types.contains(&RuntimeEventType::Error));
         assert_eq!(event_types.last(), Some(&RuntimeEventType::TaskRunFailed));
+    }
+
+    #[tokio::test]
+    async fn repeated_tool_failure_enters_recoverable_blocked_state() {
+        let tool_call = || ToolCallInfo {
+            id: ToolCallId::from("call-1"),
+            call_id: None,
+            name: "read_file".to_owned(),
+            arguments: r#"{"path":"missing.txt"}"#.to_owned(),
+        };
+        let transport = Arc::new(CapturingTransport::default());
+        let runtime = AgentRuntime::new(
+            Arc::new(RecordingGateway {
+                runs: Mutex::new(vec![
+                    vec![ModelEvent::Done(completion(
+                        "",
+                        "tool_calls",
+                        vec![tool_call()],
+                    ))],
+                    vec![ModelEvent::Done(completion(
+                        "",
+                        "tool_calls",
+                        vec![tool_call()],
+                    ))],
+                    vec![ModelEvent::Done(completion(
+                        "",
+                        "tool_calls",
+                        vec![tool_call()],
+                    ))],
+                ]),
+                contexts: Arc::new(Mutex::new(Vec::new())),
+            }),
+            Arc::new(MockSessionStore::default()),
+            Arc::new(FailingReadTools),
+            Arc::new(AllowPermissions),
+            transport.clone(),
+            RuntimeConfig::default(),
+        );
+
+        let outcome = runtime
+            .run_agent(run_request(), CancellationToken::new())
+            .await
+            .unwrap();
+
+        assert_eq!(
+            outcome.finish_reason.as_deref(),
+            Some("circuit_breaker_repeated_tool_failure")
+        );
+        let events = transport.events.lock().unwrap();
+        assert!(events.iter().any(|event| matches!(
+            &event.payload,
+            EventPayload::TaskRunStatusChanged(payload)
+                if payload.status == TaskRunStatus::Blocked
+        )));
+        let diagnostics = events
+            .iter()
+            .find_map(|event| match &event.payload {
+                EventPayload::RunActivity(payload) => payload.diagnostics.as_ref(),
+                _ => None,
+            })
+            .expect("run activity diagnostics");
+        assert_eq!(
+            diagnostics.circuit_breaker.as_deref(),
+            Some("identical_tool_failure")
+        );
+        assert_eq!(diagnostics.recoverable, Some(true));
     }
 
     #[tokio::test]

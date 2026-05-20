@@ -705,6 +705,59 @@ describe("App", () => {
     expect(composer).toHaveValue("");
   });
 
+  it("keeps session navigation available while message submission is in flight", async () => {
+    let resolveSend: () => void = () => undefined;
+    const sendMessage = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveSend = resolve;
+        }),
+    );
+    const api = createApi({
+      listSessions: vi.fn().mockResolvedValue([
+        {
+          id: "session-1",
+          updated_at: "2026-05-01T00:00:00Z",
+          project_path: "F:/workspace/home/doWill",
+          message_count: 1,
+          model_name: "gpt-test",
+          total_tokens: 10,
+          cost_usd: 0,
+          first_message: "front task",
+        },
+        {
+          id: "session-2",
+          updated_at: "2026-05-01T00:01:00Z",
+          project_path: "F:/workspace/home/doWill",
+          message_count: 1,
+          model_name: "gpt-test",
+          total_tokens: 12,
+          cost_usd: 0,
+          first_message: "background task",
+        },
+      ]),
+      sendMessage,
+    });
+    render(<App api={api} listenRuntimeEvent={async () => () => undefined} />);
+
+    const composer = await screen.findByRole("textbox", { name: /Ask DoWill/ });
+    fireEvent.change(composer, { target: { value: "implement tests" } });
+    fireEvent.click(screen.getByRole("button", { name: /Send/ }));
+
+    await waitFor(() =>
+      expect(sendMessage).toHaveBeenCalledWith("implement tests", [], "session-1"),
+    );
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: /background task/ }),
+      ).toBeEnabled(),
+    );
+
+    await act(async () => {
+      resolveSend();
+    });
+  });
+
   it("prevents duplicate messages while the current session has an active run", async () => {
     const api = createApi({
       getAppState: vi.fn().mockResolvedValue({
@@ -4565,6 +4618,130 @@ describe("App", () => {
     );
     expect(api.approveTaskPlan).not.toHaveBeenCalled();
     expect(api.resumeTaskPlan).not.toHaveBeenCalled();
+  });
+
+  it("keeps session navigation available while plan approval is submitting", async () => {
+    type SubmitTaskRunActionResult = Awaited<
+      ReturnType<ApiClient["submitTaskRunAction"]>
+    >;
+    let resolveApproval: (value: SubmitTaskRunActionResult) => void =
+      () => undefined;
+    const submitTaskRunAction = vi.fn(
+      () =>
+        new Promise<SubmitTaskRunActionResult>((resolve) => {
+          resolveApproval = resolve;
+        }),
+    );
+    const api = createApi({
+      listSessions: vi.fn().mockResolvedValue([
+        {
+          id: "session-1",
+          updated_at: "2026-05-01T00:00:00Z",
+          project_path: "F:/workspace/home/doWill",
+          message_count: 1,
+          model_name: "gpt-test",
+          total_tokens: 10,
+          cost_usd: 0,
+          first_message: "front task",
+        },
+        {
+          id: "session-2",
+          updated_at: "2026-05-01T00:01:00Z",
+          project_path: "F:/workspace/home/doWill",
+          message_count: 1,
+          model_name: "gpt-test",
+          total_tokens: 12,
+          cost_usd: 0,
+          first_message: "background task",
+        },
+      ]),
+      getSessionSnapshot: vi.fn().mockResolvedValue({
+        session_id: "session-1",
+        messages: [
+          {
+            role: "user",
+            content: "front task",
+            timestamp: "2026-05-01T00:00:00Z",
+            tool_calls: 0,
+          },
+        ],
+        checkpoints: [],
+        events: [
+          {
+            ...sequencedRuntimeEvent(1, "task_plan_created", {
+              plan: {
+                session_id: "session-1",
+                id: "plan-1",
+                run_id: "run-1",
+                revision: 1,
+                goal: "front task",
+                status: "awaiting_approval",
+                approval_required: true,
+                updated_at: "2026-05-01T00:00:00Z",
+                steps: [
+                  { id: 1, title: "Implement front task", status: "pending" },
+                ],
+              },
+            }),
+            id: "plan-event-1",
+            run_id: "run-1",
+            session_id: "session-1",
+            timestamp: "2026-05-01T00:00:00Z",
+          },
+        ],
+        plan: {
+          session_id: "session-1",
+          id: "plan-1",
+          run_id: "run-1",
+          revision: 1,
+          goal: "front task",
+          status: "awaiting_approval",
+          approval_required: true,
+          updated_at: "2026-05-01T00:00:00Z",
+          steps: [{ id: 1, title: "Implement front task", status: "pending" }],
+        },
+      }),
+      submitTaskRunAction,
+    });
+    render(<App api={api} listenRuntimeEvent={async () => () => undefined} />);
+
+    const planCard = await waitFor(() => {
+      const card = document.querySelector(".plan-approval-card");
+      expect(card).toBeTruthy();
+      return card as HTMLElement;
+    });
+    fireEvent.click(
+      within(planCard).getByRole("button", { name: /Start execution/ }),
+    );
+
+    await waitFor(() =>
+      expect(submitTaskRunAction).toHaveBeenCalledWith("session-1", "run-1", {
+        type: "approve_plan",
+        plan_id: "plan-1",
+        revision: 1,
+      }),
+    );
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: /background task/ }),
+      ).toBeEnabled(),
+    );
+
+    await act(async () => {
+      resolveApproval({
+        session_id: "session-1",
+        run_id: "run-1",
+        plan: {
+          session_id: "session-1",
+          id: "plan-1",
+          run_id: "run-1",
+          revision: 1,
+          goal: "front task",
+          updated_at: "2026-05-01T00:00:00Z",
+          steps: [],
+        },
+      });
+    });
   });
 
   it("shows a live task_plan_created event without waiting for a snapshot plan", async () => {

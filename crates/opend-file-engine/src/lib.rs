@@ -10,8 +10,8 @@ mod document;
 pub use document::{read_document_tool_schema, DocumentRuntimeConfig, DocumentTool};
 
 use opend_protocol::{
-    ArtifactRef, ChangeId, EngineArtifact, EngineResult, FileChange, MutationApplyRequest,
-    MutationApplyResult, MutationOperation, MutationPreview,
+    ArtifactRef, ChangeId, EngineArtifact, EngineResult, EngineResultStatus, FileChange,
+    MutationApplyRequest, MutationApplyResult, MutationOperation, MutationPreview,
 };
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -23,7 +23,8 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tempfile::NamedTempFile;
 use thiserror::Error;
@@ -65,6 +66,8 @@ const ALWAYS_SKIP_DIRS: &[&str] = &[
     ".opend",
     "target",
 ];
+
+const CODE_INDEX_FILE_CACHE_MAX_ENTRIES: usize = 4096;
 
 #[derive(Debug, Error)]
 pub enum FileEngineError {
@@ -320,16 +323,58 @@ struct PreparedMutation {
 }
 
 #[derive(Clone, Debug)]
+struct ProjectModuleSnapshot {
+    path: String,
+    module_type: Vec<String>,
+    build_files: Vec<String>,
+    source_roots: Vec<String>,
+    test_roots: Vec<String>,
+    dependencies: Vec<String>,
+    frameworks: Vec<String>,
+    recommended_commands: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CodeIndexMatch {
+    match_type: &'static str,
+    symbol_kind: Option<String>,
+    name: Option<String>,
+    path: String,
+    module_path: String,
+    language: String,
+    line: usize,
+    text: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CodeIndexCachedDefinition {
+    kind: String,
+    name: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CodeIndexFileSnapshot {
+    language: String,
+    lines: Vec<String>,
+    definitions_by_line: Vec<Vec<CodeIndexCachedDefinition>>,
+}
+
+#[derive(Clone, Debug)]
 pub struct FileEngine {
     policy: PathPolicy,
     config: FileEngineConfig,
+    code_index_file_cache: Arc<Mutex<BTreeMap<String, CodeIndexFileSnapshot>>>,
 }
 
 impl FileEngine {
     pub fn new(config: FileEngineConfig) -> FileEngineResult<Self> {
         let ignore = OpenDIgnore::find_and_load(&config.project_root);
         let policy = PathPolicy::new(&config.project_root, ignore)?;
-        Ok(Self { policy, config })
+        Ok(Self {
+            policy,
+            config,
+            code_index_file_cache: Arc::new(Mutex::new(BTreeMap::new())),
+        })
     }
 
     pub fn project_root(&self) -> &Path {
@@ -624,6 +669,9 @@ impl FileEngine {
         };
         let path_arg = optional_str(arguments, "path").unwrap_or(".");
         let max_results = optional_usize(arguments, "max_results").unwrap_or(100);
+        let max_depth = optional_usize(arguments, "max_depth");
+        let timeout_ms = optional_u64(arguments, "timeout_ms");
+        let deadline = timeout_ms.map(|ms| Instant::now() + Duration::from_millis(ms));
 
         let root = match self.policy.validate(path_arg, false) {
             Ok(path) => path,
@@ -635,7 +683,12 @@ impl FileEngine {
 
         let mut matches = Vec::new();
         let mut scanned = 0usize;
-        self.walk_files(&root, &root, &mut |file| {
+        let mut timed_out = false;
+        self.walk_files_with_max_depth(&root, &root, max_depth, &mut |file| {
+            if deadline_expired(deadline) {
+                timed_out = true;
+                return false;
+            }
             scanned += 1;
             let rel = file.strip_prefix(&root).unwrap_or(file);
             let rel_text = normalize_separators(rel);
@@ -652,9 +705,23 @@ impl FileEngine {
         matches.sort();
 
         if matches.is_empty() {
+            let summary = if timed_out {
+                format!(
+                    "find_files timed out after {} ms under {path_arg}",
+                    timeout_ms.unwrap_or(0)
+                )
+            } else {
+                format!("no files matched '{pattern}' under {path_arg}")
+            };
             return ok_with_metadata(
-                format!("no files matched '{pattern}' under {path_arg}"),
-                json!({"match_count": 0, "total_scanned": scanned}),
+                summary,
+                json!({
+                    "match_count": 0,
+                    "total_scanned": scanned,
+                    "max_depth": max_depth,
+                    "timeout_ms": timeout_ms,
+                    "timed_out": timed_out
+                }),
             );
         }
 
@@ -665,10 +732,23 @@ impl FileEngine {
         if matches.len() >= max_results {
             output.push_str(&format!("\n... reached max results ({max_results})"));
         }
+        if timed_out {
+            output.push_str(&format!(
+                "\n... timed out after {} ms",
+                timeout_ms.unwrap_or(0)
+            ));
+        }
 
         ok_with_metadata(
             output,
-            json!({"match_count": matches.len(), "total_scanned": scanned}),
+            json!({
+                "match_count": matches.len(),
+                "total_scanned": scanned,
+                "max_depth": max_depth,
+                "hit_limit": matches.len() >= max_results,
+                "timeout_ms": timeout_ms,
+                "timed_out": timed_out
+            }),
         )
     }
 
@@ -680,6 +760,10 @@ impl FileEngine {
         let path_arg = optional_str(arguments, "path").unwrap_or(".");
         let include = optional_str(arguments, "include");
         let max_results = optional_usize(arguments, "max_results").unwrap_or(50);
+        let max_depth = optional_usize(arguments, "max_depth");
+        let context_lines = optional_usize(arguments, "context_lines").unwrap_or(0);
+        let timeout_ms = optional_u64(arguments, "timeout_ms");
+        let deadline = timeout_ms.map(|ms| Instant::now() + Duration::from_millis(ms));
 
         let regex = match Regex::new(pattern) {
             Ok(regex) => regex,
@@ -690,32 +774,33 @@ impl FileEngine {
             Err(error) => return EngineResult::fail(format!("path safety check failed: {error}")),
         };
 
-        let mut files = Vec::new();
-        if root.is_file() {
-            files.push(root.clone());
-        } else if root.is_dir() {
-            self.walk_files(&root, &root, &mut |file| {
-                files.push(file.to_path_buf());
-                true
-            });
-        } else {
+        if !root.exists() {
             return EngineResult::fail(format!("path does not exist: {path_arg}"));
         }
 
         let mut matches = Vec::new();
+        let mut scanned = 0usize;
         let mut searched = 0usize;
         let mut files_with_match = 0usize;
-        for file in files {
+        let mut timed_out = false;
+        let mut search_file = |file: &Path| {
             if matches.len() >= max_results {
-                break;
+                return false;
             }
+            if deadline_expired(deadline) {
+                timed_out = true;
+                return false;
+            }
+            scanned += 1;
             if let Some(include) = include {
                 let name = file
                     .file_name()
                     .and_then(|name| name.to_str())
                     .unwrap_or("");
-                if !glob_match(include, name) {
-                    continue;
+                let relative = file.strip_prefix(&root).unwrap_or(file);
+                let relative_text = normalize_separators(relative);
+                if !glob_match(include, name) && !glob_match(include, &relative_text) {
+                    return true;
                 }
             }
             if file
@@ -724,26 +809,31 @@ impl FileEngine {
                 .unwrap_or(u64::MAX)
                 > self.config.max_file_size
             {
-                continue;
+                return true;
             }
 
-            let content = match fs::read_to_string(&file) {
+            let content = match fs::read_to_string(file) {
                 Ok(content) => content,
-                Err(_) => continue,
+                Err(_) => return true,
             };
             searched += 1;
             let mut had_match = false;
-            for (line_index, line) in content.lines().enumerate() {
+            let lines = content.lines().collect::<Vec<_>>();
+            for (line_index, line) in lines.iter().enumerate() {
                 if matches.len() >= max_results {
                     break;
                 }
+                if deadline_expired(deadline) {
+                    timed_out = true;
+                    break;
+                }
                 if regex.is_match(line) {
-                    let display_path = self.policy.display_path(&file);
-                    matches.push(format!(
-                        "{}:{}: {}",
-                        display_path,
-                        line_index + 1,
-                        line.trim()
+                    let display_path = self.policy.display_path(file);
+                    matches.push(format_search_match(
+                        &display_path,
+                        &lines,
+                        line_index,
+                        context_lines,
                     ));
                     had_match = true;
                 }
@@ -751,12 +841,34 @@ impl FileEngine {
             if had_match {
                 files_with_match += 1;
             }
+            !timed_out && matches.len() < max_results
+        };
+        if root.is_file() {
+            search_file(&root);
+        } else if root.is_dir() {
+            self.walk_files_with_max_depth(&root, &root, max_depth, &mut |file| search_file(file));
+        } else {
+            return EngineResult::fail(format!("path does not exist: {path_arg}"));
         }
 
         if matches.is_empty() {
+            let summary = if timed_out {
+                format!(
+                    "search timed out after {} ms; searched {searched} files under {path_arg}",
+                    timeout_ms.unwrap_or(0)
+                )
+            } else {
+                format!("no matches found; searched {searched} files under {path_arg}")
+            };
             return ok_with_metadata(
-                format!("no matches found; searched {searched} files under {path_arg}"),
-                json!({"match_count": 0, "files_searched": searched}),
+                summary,
+                json!({
+                    "match_count": 0,
+                    "files_scanned": scanned,
+                    "files_searched": searched,
+                    "timeout_ms": timeout_ms,
+                    "timed_out": timed_out
+                }),
             );
         }
 
@@ -770,11 +882,543 @@ impl FileEngine {
         if matches.len() >= max_results {
             output.push_str(&format!("\n... reached max results ({max_results})"));
         }
+        if timed_out {
+            output.push_str(&format!(
+                "\n... timed out after {} ms",
+                timeout_ms.unwrap_or(0)
+            ));
+        }
 
         ok_with_metadata(
             output,
-            json!({"match_count": matches.len(), "files_searched": searched}),
+            json!({
+                "match_count": matches.len(),
+                "files_scanned": scanned,
+                "files_searched": searched,
+                "context_lines": context_lines,
+                "max_depth": max_depth,
+                "hit_limit": matches.len() >= max_results,
+                "timeout_ms": timeout_ms,
+                "timed_out": timed_out
+            }),
         )
+    }
+
+    pub fn project_graph_tool(&self, arguments: &Value) -> EngineResult {
+        let path_arg = optional_str(arguments, "path").unwrap_or(".");
+        let max_depth = optional_usize(arguments, "max_depth").unwrap_or(4);
+        let max_modules = optional_usize(arguments, "max_modules").unwrap_or(100);
+        let root = match self.policy.validate(path_arg, false) {
+            Ok(path) => path,
+            Err(error) => return EngineResult::fail(format!("path safety check failed: {error}")),
+        };
+        if !root.is_dir() {
+            return EngineResult::fail(format!("path is not a directory: {path_arg}"));
+        }
+
+        let (modules, scanned_dirs) = self.collect_project_modules(&root, max_depth, max_modules);
+
+        let warnings = if modules.is_empty() {
+            vec![format!(
+                "No Cargo.toml, package.json, pom.xml, build.gradle, or settings.gradle marker was found under {path_arg}."
+            )]
+        } else if modules.len() >= max_modules {
+            vec![format!("reached max modules ({max_modules})")]
+        } else {
+            Vec::new()
+        };
+
+        let mut output = format!(
+            "project graph for {}: {} modules",
+            display_project_path(self.policy.display_path(&root)),
+            modules.len()
+        );
+        for module in &modules {
+            output.push_str(&format!(
+                "\n- {} [{}]",
+                module.path,
+                module.module_type.join(", ")
+            ));
+            if !module.build_files.is_empty() {
+                output.push_str(&format!("\n  build: {}", module.build_files.join(", ")));
+            }
+            if !module.source_roots.is_empty() {
+                output.push_str(&format!("\n  source: {}", module.source_roots.join(", ")));
+            }
+            if !module.test_roots.is_empty() {
+                output.push_str(&format!("\n  test: {}", module.test_roots.join(", ")));
+            }
+            if !module.dependencies.is_empty() {
+                output.push_str(&format!("\n  modules: {}", module.dependencies.join(", ")));
+            }
+            if !module.frameworks.is_empty() {
+                output.push_str(&format!("\n  frameworks: {}", module.frameworks.join(", ")));
+            }
+            if !module.recommended_commands.is_empty() {
+                output.push_str(&format!(
+                    "\n  commands: {}",
+                    module.recommended_commands.join("; ")
+                ));
+            }
+        }
+        for warning in &warnings {
+            output.push_str(&format!("\nwarning: {warning}"));
+        }
+
+        ok_with_metadata(
+            output,
+            json!({
+                "root": display_project_path(self.policy.display_path(&root)),
+                "module_count": modules.len(),
+                "scanned_dirs": scanned_dirs,
+                "max_depth": max_depth,
+                "modules": project_modules_json(&modules),
+                "warnings": warnings
+            }),
+        )
+    }
+
+    pub fn symbol_search_tool(&self, arguments: &Value) -> EngineResult {
+        self.symbol_search_tool_with_cancel(arguments, || false)
+    }
+
+    pub fn symbol_search_tool_with_cancel(
+        &self,
+        arguments: &Value,
+        mut is_cancelled: impl FnMut() -> bool,
+    ) -> EngineResult {
+        let query = match required_str(arguments, "query") {
+            Ok(value) => value.trim(),
+            Err(result) => return *result,
+        };
+        if query.is_empty() {
+            return EngineResult::fail("query must not be empty");
+        }
+        let path_arg = optional_str(arguments, "path").unwrap_or(".");
+        let include = optional_str(arguments, "include");
+        let max_results = optional_usize(arguments, "max_results").unwrap_or(50);
+        let max_depth = optional_usize(arguments, "max_depth");
+        let context_lines = optional_usize(arguments, "context_lines").unwrap_or(0);
+        let timeout_ms = optional_u64(arguments, "timeout_ms");
+        let deadline = timeout_ms.map(|ms| Instant::now() + Duration::from_millis(ms));
+        let project_graph_depth = optional_usize(arguments, "project_graph_depth").unwrap_or(4);
+
+        let root = match self.policy.validate(path_arg, true) {
+            Ok(path) => path,
+            Err(error) => return EngineResult::fail(format!("path safety check failed: {error}")),
+        };
+        if !root.exists() {
+            return EngineResult::fail(format!("path does not exist: {path_arg}"));
+        }
+
+        let modules = if root.is_dir() {
+            self.collect_project_modules(&root, project_graph_depth, 100)
+                .0
+        } else {
+            Vec::new()
+        };
+        let scan_roots = if root.is_file() {
+            vec![root.clone()]
+        } else if root.is_dir() {
+            self.code_index_scan_roots(&root, &modules)
+        } else {
+            return EngineResult::fail(format!("path does not exist: {path_arg}"));
+        };
+
+        let mut matches = Vec::new();
+        let mut files_scanned = 0usize;
+        let mut files_indexed = 0usize;
+        let mut timed_out = false;
+        let mut cancelled = false;
+        let mut cache_hits = 0usize;
+        let mut cache_misses = 0usize;
+        let query_lower = query.to_ascii_lowercase();
+        let mut visit_file = |file: &Path| {
+            if matches.len() >= max_results {
+                return false;
+            }
+            if is_cancelled() {
+                cancelled = true;
+                return false;
+            }
+            if deadline_expired(deadline) {
+                timed_out = true;
+                return false;
+            }
+            files_scanned += 1;
+            if let Some(include) = include {
+                let name = file
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("");
+                let relative = file.strip_prefix(&root).unwrap_or(file);
+                let relative_text = normalize_separators(relative);
+                if !glob_match(include, name) && !glob_match(include, &relative_text) {
+                    return true;
+                }
+            }
+            let Some(language) = code_language(file) else {
+                return true;
+            };
+            let metadata = match file.metadata() {
+                Ok(metadata) => metadata,
+                Err(_) => return true,
+            };
+            if metadata.len() > self.config.max_file_size {
+                return true;
+            }
+            let cache_key = self.code_index_file_cache_key(file, &metadata);
+            let snapshot = if let Some(snapshot) = self.code_index_cached_file(&cache_key) {
+                if snapshot.language == language {
+                    cache_hits += 1;
+                    snapshot
+                } else {
+                    cache_misses += 1;
+                    match build_code_index_file_snapshot(file, language) {
+                        Ok(snapshot) => {
+                            self.put_code_index_cached_file(cache_key, snapshot.clone());
+                            snapshot
+                        }
+                        Err(_) => return true,
+                    }
+                }
+            } else {
+                cache_misses += 1;
+                match build_code_index_file_snapshot(file, language) {
+                    Ok(snapshot) => {
+                        self.put_code_index_cached_file(cache_key, snapshot.clone());
+                        snapshot
+                    }
+                    Err(_) => return true,
+                }
+            };
+            files_indexed += 1;
+            let display_path = self.policy.display_path(file);
+            let module_path = module_for_display_path(&display_path, &modules);
+            for (line_index, line) in snapshot.lines.iter().enumerate() {
+                if matches.len() >= max_results {
+                    break;
+                }
+                if is_cancelled() {
+                    cancelled = true;
+                    break;
+                }
+                if deadline_expired(deadline) {
+                    timed_out = true;
+                    break;
+                }
+                let mut matched_definition = false;
+                for definition in snapshot
+                    .definitions_by_line
+                    .get(line_index)
+                    .into_iter()
+                    .flatten()
+                {
+                    if matches_symbol_query(&definition.name, &query_lower) {
+                        matches.push(CodeIndexMatch {
+                            match_type: "symbol",
+                            symbol_kind: Some(definition.kind.clone()),
+                            name: Some(definition.name.clone()),
+                            path: display_path.clone(),
+                            module_path: module_path.clone(),
+                            language: snapshot.language.clone(),
+                            line: line_index + 1,
+                            text: format_symbol_context(&snapshot.lines, line_index, context_lines),
+                        });
+                        matched_definition = true;
+                    }
+                    if matches.len() >= max_results {
+                        break;
+                    }
+                }
+                if !matched_definition
+                    && line.to_ascii_lowercase().contains(query_lower.as_str())
+                    && matches.len() < max_results
+                {
+                    matches.push(CodeIndexMatch {
+                        match_type: "reference",
+                        symbol_kind: None,
+                        name: None,
+                        path: display_path.clone(),
+                        module_path: module_path.clone(),
+                        language: snapshot.language.clone(),
+                        line: line_index + 1,
+                        text: format_symbol_context(&snapshot.lines, line_index, context_lines),
+                    });
+                }
+            }
+            !cancelled && !timed_out && matches.len() < max_results
+        };
+
+        for scan_root in &scan_roots {
+            let keep_going = if scan_root.is_file() {
+                visit_file(scan_root)
+            } else {
+                self.walk_files_with_max_depth(scan_root, scan_root, max_depth, &mut |file| {
+                    visit_file(file)
+                })
+            };
+            if !keep_going {
+                break;
+            }
+        }
+
+        let symbol_count = matches
+            .iter()
+            .filter(|item| item.match_type == "symbol")
+            .count();
+        let reference_count = matches.len().saturating_sub(symbol_count);
+        let scan_root_paths = scan_roots
+            .iter()
+            .map(|path| self.policy.display_path(path))
+            .map(display_project_path)
+            .collect::<Vec<_>>();
+        let partial = timed_out || cancelled || matches.len() >= max_results;
+        let diagnostics = json!({
+            "timeout_ms": timeout_ms,
+            "timed_out": timed_out,
+            "cancelled": cancelled,
+            "hit_limit": matches.len() >= max_results,
+            "files_scanned": files_scanned,
+            "files_indexed": files_indexed,
+            "cache_hits": cache_hits,
+            "cache_misses": cache_misses,
+            "cache_entries": self.code_index_cache_entry_count(),
+            "scan_roots": scan_root_paths,
+            "module_count": modules.len()
+        });
+
+        if matches.is_empty() {
+            let summary = if cancelled {
+                format!("symbol_search cancelled for '{query}'")
+            } else if timed_out {
+                format!(
+                    "symbol_search timed out after {} ms for '{query}'",
+                    timeout_ms.unwrap_or(0)
+                )
+            } else {
+                format!("no symbol or reference matches found for '{query}'")
+            };
+            let metadata = json!({
+                "query": query,
+                "match_count": 0,
+                "symbol_count": 0,
+                "reference_count": 0,
+                "files_scanned": files_scanned,
+                "files_indexed": files_indexed,
+                "cache_hits": cache_hits,
+                "cache_misses": cache_misses,
+                "scan_roots": scan_root_paths,
+                "module_count": modules.len(),
+                "max_depth": max_depth,
+                "timeout_ms": timeout_ms,
+                "timed_out": timed_out,
+                "cancelled": cancelled,
+                "partial": partial,
+                "diagnostics": diagnostics
+            });
+            return if cancelled {
+                EngineResult::cancelled(summary)
+            } else {
+                EngineResult::ok(summary)
+            }
+            .with_data(metadata);
+        }
+
+        let mut output = format!(
+            "symbol search for '{query}': {} matches ({symbol_count} symbols, {reference_count} references)",
+            matches.len()
+        );
+        for item in &matches {
+            let descriptor = match item.match_type {
+                "symbol" => format!(
+                    "{} {}",
+                    item.symbol_kind.as_deref().unwrap_or("symbol"),
+                    item.name.as_deref().unwrap_or("")
+                ),
+                _ => "reference".to_owned(),
+            };
+            output.push_str(&format!(
+                "\n- {} at {}:{} [{}]",
+                descriptor, item.path, item.line, item.module_path
+            ));
+            output.push_str(&format!("\n  {}", item.text));
+        }
+        if matches.len() >= max_results {
+            output.push_str(&format!("\n... reached max results ({max_results})"));
+        }
+        if timed_out {
+            output.push_str(&format!(
+                "\n... timed out after {} ms",
+                timeout_ms.unwrap_or(0)
+            ));
+        }
+        if cancelled {
+            output.push_str("\n... cancelled before indexing completed");
+        }
+
+        let metadata = json!({
+                "query": query,
+                "match_count": matches.len(),
+                "symbol_count": symbol_count,
+                "reference_count": reference_count,
+                "files_scanned": files_scanned,
+                "files_indexed": files_indexed,
+                "cache_hits": cache_hits,
+                "cache_misses": cache_misses,
+                "scan_roots": scan_root_paths,
+                "module_count": modules.len(),
+                "max_depth": max_depth,
+                "hit_limit": matches.len() >= max_results,
+                "timeout_ms": timeout_ms,
+                "timed_out": timed_out,
+                "cancelled": cancelled,
+                "partial": partial,
+                "diagnostics": diagnostics,
+                "matches": code_index_matches_json(&matches)
+        });
+        if cancelled {
+            EngineResult::cancelled(output)
+        } else {
+            EngineResult::ok(output)
+        }
+        .with_data(metadata)
+    }
+
+    pub fn code_index_tool(&self, arguments: &Value) -> EngineResult {
+        self.code_index_tool_with_cancel(arguments, || false)
+    }
+
+    pub fn code_index_tool_with_cancel(
+        &self,
+        arguments: &Value,
+        mut is_cancelled: impl FnMut() -> bool,
+    ) -> EngineResult {
+        let query = match required_str(arguments, "query") {
+            Ok(value) => value.trim(),
+            Err(result) => return *result,
+        };
+        let module_filter = optional_str(arguments, "module")
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        let kind_filter = optional_str(arguments, "kind")
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(|value| value.to_ascii_lowercase());
+        let path_arg = optional_str(arguments, "path").unwrap_or(".");
+        let project_graph_depth = optional_usize(arguments, "project_graph_depth").unwrap_or(4);
+        let root = match self.policy.validate(path_arg, true) {
+            Ok(path) => path,
+            Err(error) => return EngineResult::fail(format!("path safety check failed: {error}")),
+        };
+        let modules = if root.is_dir() {
+            self.collect_project_modules(&root, project_graph_depth, 100)
+                .0
+        } else {
+            Vec::new()
+        };
+
+        let search = self.symbol_search_tool_with_cancel(arguments, &mut is_cancelled);
+        if search.is_failure() && search.status != EngineResultStatus::Cancelled {
+            return search;
+        }
+
+        let raw_matches = search
+            .data
+            .get("matches")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let matches = raw_matches
+            .into_iter()
+            .filter(|item| code_index_match_module_matches(item, module_filter))
+            .filter(|item| {
+                kind_filter
+                    .as_deref()
+                    .map_or(true, |kind| code_index_match_kind_matches(item, kind))
+            })
+            .collect::<Vec<_>>();
+        let symbol_candidates = matches
+            .iter()
+            .filter(|item| item.get("match_type").and_then(Value::as_str) == Some("symbol"))
+            .cloned()
+            .collect::<Vec<_>>();
+        let reference_candidates = matches
+            .iter()
+            .filter(|item| item.get("match_type").and_then(Value::as_str) == Some("reference"))
+            .cloned()
+            .collect::<Vec<_>>();
+        let module_candidates =
+            code_index_module_candidates_json(&modules, &matches, module_filter);
+        let timed_out = search
+            .data
+            .get("timed_out")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let cancelled = search.status == EngineResultStatus::Cancelled
+            || search
+                .data
+                .get("cancelled")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+        let hit_limit = search
+            .data
+            .get("hit_limit")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let partial = timed_out || cancelled || hit_limit;
+        let diagnostics = json!({
+            "timeout_ms": search.data.get("timeout_ms").cloned().unwrap_or(Value::Null),
+            "timed_out": timed_out,
+            "cancelled": cancelled,
+            "hit_limit": hit_limit,
+            "filtered_out": search.data.get("match_count").and_then(Value::as_u64).unwrap_or(0).saturating_sub(matches.len() as u64),
+            "module_filter": module_filter,
+            "kind_filter": kind_filter.as_deref(),
+            "scan_roots": search.data.get("scan_roots").cloned().unwrap_or(Value::Array(Vec::new())),
+            "files_scanned": search.data.get("files_scanned").cloned().unwrap_or(Value::Null),
+            "files_indexed": search.data.get("files_indexed").cloned().unwrap_or(Value::Null),
+            "cache_hits": search.data.get("cache_hits").cloned().unwrap_or(Value::Null),
+            "cache_misses": search.data.get("cache_misses").cloned().unwrap_or(Value::Null)
+        });
+        let mut output = format!(
+            "code index for '{query}': {} candidates ({} symbols, {} references)",
+            matches.len(),
+            symbol_candidates.len(),
+            reference_candidates.len()
+        );
+        if let Some(module) = module_filter {
+            output.push_str(&format!("\nmodule filter: {module}"));
+        }
+        if let Some(kind) = kind_filter.as_deref() {
+            output.push_str(&format!("\nkind filter: {kind}"));
+        }
+        if partial {
+            output.push_str("\npartial: index/search did not exhaust all candidates");
+        }
+
+        let metadata = json!({
+            "tool": "code_index",
+            "query": query,
+            "match_count": matches.len(),
+            "symbol_count": symbol_candidates.len(),
+            "reference_count": reference_candidates.len(),
+            "timed_out": timed_out,
+            "cancelled": cancelled,
+            "partial": partial,
+            "diagnostics": diagnostics.clone(),
+            "module_candidates": module_candidates,
+            "symbol_candidates": symbol_candidates,
+            "reference_candidates": reference_candidates,
+            "matches": matches
+        });
+        if cancelled {
+            EngineResult::cancelled(output)
+        } else {
+            EngineResult::ok(output)
+        }
+        .with_diagnostics(diagnostics)
+        .with_data(metadata)
     }
 
     pub fn show_diff_tool(&self, arguments: &Value) -> EngineResult {
@@ -1537,6 +2181,27 @@ impl FileEngine {
     }
 
     fn walk_files(&self, dir: &Path, base: &Path, visit: &mut impl FnMut(&Path) -> bool) -> bool {
+        self.walk_files_with_max_depth(dir, base, None, visit)
+    }
+
+    fn walk_files_with_max_depth(
+        &self,
+        dir: &Path,
+        base: &Path,
+        max_depth: Option<usize>,
+        visit: &mut impl FnMut(&Path) -> bool,
+    ) -> bool {
+        self.walk_files_with_depth(dir, base, 0, max_depth, visit)
+    }
+
+    fn walk_files_with_depth(
+        &self,
+        dir: &Path,
+        base: &Path,
+        depth: usize,
+        max_depth: Option<usize>,
+        visit: &mut impl FnMut(&Path) -> bool,
+    ) -> bool {
         let items = match fs::read_dir(dir) {
             Ok(items) => items,
             Err(_) => return true,
@@ -1552,7 +2217,9 @@ impl FileEngine {
                 continue;
             }
             if path.is_dir() {
-                if !self.walk_files(&path, base, visit) {
+                if max_depth.map_or(true, |max_depth| depth < max_depth)
+                    && !self.walk_files_with_depth(&path, base, depth + 1, max_depth, visit)
+                {
                     return false;
                 }
             } else if path.is_file() && !visit(&path) {
@@ -1560,6 +2227,230 @@ impl FileEngine {
             }
         }
         true
+    }
+
+    fn walk_project_dirs(
+        &self,
+        dir: &Path,
+        base: &Path,
+        max_depth: usize,
+        visit: &mut impl FnMut(&Path) -> bool,
+    ) -> bool {
+        self.walk_project_dirs_with_depth(dir, base, 0, max_depth, visit)
+    }
+
+    fn walk_project_dirs_with_depth(
+        &self,
+        dir: &Path,
+        base: &Path,
+        depth: usize,
+        max_depth: usize,
+        visit: &mut impl FnMut(&Path) -> bool,
+    ) -> bool {
+        if !visit(dir) {
+            return false;
+        }
+        if depth >= max_depth {
+            return true;
+        }
+        let items = match fs::read_dir(dir) {
+            Ok(items) => items,
+            Err(_) => return true,
+        };
+        let mut paths = items
+            .filter_map(Result::ok)
+            .map(|item| item.path())
+            .filter(|path| path.is_dir())
+            .collect::<Vec<_>>();
+        paths.sort();
+
+        for path in paths {
+            if self.should_skip_path(&path, base) {
+                continue;
+            }
+            if !self.walk_project_dirs_with_depth(&path, base, depth + 1, max_depth, visit) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn collect_project_modules(
+        &self,
+        root: &Path,
+        max_depth: usize,
+        max_modules: usize,
+    ) -> (Vec<ProjectModuleSnapshot>, usize) {
+        let mut modules = Vec::new();
+        let mut scanned_dirs = 0usize;
+        self.walk_project_dirs(root, root, max_depth, &mut |dir| {
+            scanned_dirs += 1;
+            if let Some(module) = self.detect_project_module(dir) {
+                modules.push(module);
+            }
+            modules.len() < max_modules
+        });
+        modules.sort_by(|left, right| left.path.cmp(&right.path));
+        (modules, scanned_dirs)
+    }
+
+    fn code_index_scan_roots(
+        &self,
+        root: &Path,
+        modules: &[ProjectModuleSnapshot],
+    ) -> Vec<PathBuf> {
+        let mut roots = Vec::new();
+        for module in modules {
+            for source_root in module.source_roots.iter().chain(module.test_roots.iter()) {
+                let candidate = match self.policy.validate(source_root, true) {
+                    Ok(path) => path,
+                    Err(_) => continue,
+                };
+                if path_starts_with(&candidate, root) && candidate.is_dir() {
+                    roots.push(candidate);
+                }
+            }
+        }
+        if roots.is_empty() {
+            roots.push(root.to_path_buf());
+        }
+        dedupe_paths(roots)
+    }
+
+    fn code_index_file_cache_key(&self, file: &Path, metadata: &fs::Metadata) -> String {
+        let mut material = String::new();
+        material.push_str("code-index-file-v1\n");
+        material.push_str(&normalize_prefix_text(self.policy.project_root()));
+        material.push('\n');
+        material.push_str(&normalize_prefix_text(file));
+        material.push('\n');
+        material.push_str(&metadata.len().to_string());
+        material.push('\n');
+        material.push_str(&metadata_modified_millis(metadata).to_string());
+        sha256_hex(material.as_bytes())
+    }
+
+    fn code_index_cached_file(&self, key: &str) -> Option<CodeIndexFileSnapshot> {
+        self.code_index_file_cache
+            .lock()
+            .ok()
+            .and_then(|cache| cache.get(key).cloned())
+    }
+
+    fn put_code_index_cached_file(&self, key: String, snapshot: CodeIndexFileSnapshot) {
+        if let Ok(mut cache) = self.code_index_file_cache.lock() {
+            if cache.len() >= CODE_INDEX_FILE_CACHE_MAX_ENTRIES && !cache.contains_key(&key) {
+                cache.clear();
+            }
+            cache.insert(key, snapshot);
+        }
+    }
+
+    fn code_index_cache_entry_count(&self) -> usize {
+        self.code_index_file_cache
+            .lock()
+            .map(|cache| cache.len())
+            .unwrap_or(0)
+    }
+
+    fn detect_project_module(&self, dir: &Path) -> Option<ProjectModuleSnapshot> {
+        let mut module_type = Vec::new();
+        let mut build_files = Vec::new();
+        let mut dependencies = Vec::new();
+        let mut frameworks = Vec::new();
+        let relative = display_project_path(self.policy.display_path(dir));
+
+        let pom = dir.join("pom.xml");
+        if pom.is_file() {
+            module_type.push("maven".to_owned());
+            build_files.push("pom.xml".to_owned());
+            let text = read_small_text(&pom, self.config.max_file_size);
+            dependencies.extend(parse_maven_modules(text.as_deref()));
+            if text.as_deref().is_some_and(|text| {
+                text.contains("spring-boot") || text.contains("org.springframework.boot")
+            }) {
+                frameworks.push("spring-boot".to_owned());
+            }
+        }
+
+        for file_name in [
+            "settings.gradle",
+            "settings.gradle.kts",
+            "build.gradle",
+            "build.gradle.kts",
+        ] {
+            let path = dir.join(file_name);
+            if path.is_file() {
+                if !module_type.iter().any(|kind| kind == "gradle") {
+                    module_type.push("gradle".to_owned());
+                }
+                build_files.push(file_name.to_owned());
+                let text = read_small_text(&path, self.config.max_file_size);
+                if file_name.starts_with("settings.gradle") {
+                    dependencies.extend(parse_gradle_includes(text.as_deref()));
+                }
+                if text.as_deref().is_some_and(|text| {
+                    text.contains("org.springframework.boot") || text.contains("spring-boot")
+                }) && !frameworks.iter().any(|item| item == "spring-boot")
+                {
+                    frameworks.push("spring-boot".to_owned());
+                }
+            }
+        }
+
+        if dir.join("Cargo.toml").is_file() {
+            module_type.push("cargo".to_owned());
+            build_files.push("Cargo.toml".to_owned());
+        }
+
+        let package_json = dir.join("package.json");
+        if package_json.is_file() {
+            module_type.push("npm".to_owned());
+            build_files.push("package.json".to_owned());
+            let text = read_small_text(&package_json, self.config.max_file_size);
+            dependencies.extend(parse_npm_workspaces(text.as_deref()));
+        }
+
+        if module_type.is_empty() {
+            return None;
+        }
+
+        let source_roots = existing_child_dirs(
+            dir,
+            &relative,
+            &[
+                "src/main/java",
+                "src/main/kotlin",
+                "src/main/resources",
+                "src",
+            ],
+        );
+        let test_roots = existing_child_dirs(
+            dir,
+            &relative,
+            &[
+                "src/test/java",
+                "src/test/kotlin",
+                "src/test/resources",
+                "tests",
+            ],
+        );
+        let recommended_commands = recommended_project_commands(&relative, &module_type, dir);
+        dependencies.sort();
+        dependencies.dedup();
+        frameworks.sort();
+        frameworks.dedup();
+
+        Some(ProjectModuleSnapshot {
+            path: relative,
+            module_type,
+            build_files,
+            source_roots,
+            test_roots,
+            dependencies,
+            frameworks,
+            recommended_commands,
+        })
     }
 }
 
@@ -1605,6 +2496,19 @@ fn optional_u64(arguments: &Value, key: &str) -> Option<u64> {
 
 fn optional_usize(arguments: &Value, key: &str) -> Option<usize> {
     optional_u64(arguments, key).and_then(|value| usize::try_from(value).ok())
+}
+
+fn deadline_expired(deadline: Option<Instant>) -> bool {
+    deadline.is_some_and(|deadline| Instant::now() >= deadline)
+}
+
+fn metadata_modified_millis(metadata: &fs::Metadata) -> u128 {
+    metadata
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map(|duration| duration.as_millis())
+        .unwrap_or(0)
 }
 
 fn content_ref_uri(arguments: &Value, key: &str) -> Result<String, Box<EngineResult>> {
@@ -1658,6 +2562,532 @@ fn ok_with_metadata(output: String, metadata: Value) -> EngineResult {
 
 fn fail_with_kind(kind: &'static str, error: impl Into<String>) -> EngineResult {
     EngineResult::fail(error).with_data(json!({"error_kind": kind}))
+}
+
+fn format_search_match(
+    display_path: &str,
+    lines: &[&str],
+    line_index: usize,
+    context_lines: usize,
+) -> String {
+    let mut output = format!(
+        "{}:{}: {}",
+        display_path,
+        line_index + 1,
+        lines[line_index].trim()
+    );
+    if context_lines == 0 {
+        return output;
+    }
+
+    let start = line_index.saturating_sub(context_lines);
+    let end = (line_index + context_lines + 1).min(lines.len());
+    for (index, line) in lines.iter().enumerate().take(end).skip(start) {
+        if index == line_index {
+            continue;
+        }
+        output.push_str(&format!(
+            "\n  {}:{}: {}",
+            display_path,
+            index + 1,
+            line.trim()
+        ));
+    }
+    output
+}
+
+fn display_project_path(path: String) -> String {
+    if path.is_empty() {
+        ".".to_owned()
+    } else {
+        path
+    }
+}
+
+fn read_small_text(path: &Path, max_bytes: u64) -> Option<String> {
+    if path.metadata().ok()?.len() > max_bytes {
+        return None;
+    }
+    fs::read_to_string(path).ok()
+}
+
+fn parse_maven_modules(text: Option<&str>) -> Vec<String> {
+    let Some(text) = text else {
+        return Vec::new();
+    };
+    let mut modules = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find("<module>") {
+        rest = &rest[start + "<module>".len()..];
+        let Some(end) = rest.find("</module>") else {
+            break;
+        };
+        let module = rest[..end].trim();
+        if !module.is_empty() {
+            modules.push(module.to_owned());
+        }
+        rest = &rest[end + "</module>".len()..];
+    }
+    modules
+}
+
+fn parse_gradle_includes(text: Option<&str>) -> Vec<String> {
+    let Some(text) = text else {
+        return Vec::new();
+    };
+    let mut modules = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        let Some(values) = trimmed.strip_prefix("include") else {
+            continue;
+        };
+        for part in values.split(',') {
+            let module = part
+                .trim()
+                .trim_start_matches('(')
+                .trim_end_matches(')')
+                .trim_matches('"')
+                .trim_matches('\'')
+                .trim_start_matches(':')
+                .replace(':', "/");
+            if !module.is_empty() {
+                modules.push(module);
+            }
+        }
+    }
+    modules
+}
+
+fn parse_npm_workspaces(text: Option<&str>) -> Vec<String> {
+    let Some(text) = text else {
+        return Vec::new();
+    };
+    let Ok(value) = serde_json::from_str::<Value>(text) else {
+        return Vec::new();
+    };
+    let workspaces = value.get("workspaces").unwrap_or(&Value::Null);
+    if let Some(items) = workspaces.as_array() {
+        return items
+            .iter()
+            .filter_map(Value::as_str)
+            .map(ToOwned::to_owned)
+            .collect();
+    }
+    workspaces
+        .get("packages")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn existing_child_dirs(dir: &Path, module_path: &str, candidates: &[&str]) -> Vec<String> {
+    candidates
+        .iter()
+        .filter(|candidate| dir.join(candidate).is_dir())
+        .map(|candidate| {
+            if module_path == "." {
+                (*candidate).to_owned()
+            } else {
+                format!("{module_path}/{candidate}")
+            }
+        })
+        .collect()
+}
+
+fn recommended_project_commands(
+    module_path: &str,
+    module_type: &[String],
+    dir: &Path,
+) -> Vec<String> {
+    let mut commands = Vec::new();
+    if module_type.iter().any(|kind| kind == "maven") {
+        if module_path == "." {
+            commands.push("mvn test".to_owned());
+        } else {
+            commands.push(format!("mvn -pl {module_path} test"));
+        }
+    }
+    if module_type.iter().any(|kind| kind == "gradle") {
+        let gradle = if dir.join("gradlew.bat").is_file() {
+            "gradlew.bat"
+        } else if dir.join("gradlew").is_file() {
+            "./gradlew"
+        } else {
+            "gradle"
+        };
+        if module_path == "." {
+            commands.push(format!("{gradle} test"));
+        } else {
+            commands.push(format!("{gradle} -p {module_path} test"));
+        }
+    }
+    if module_type.iter().any(|kind| kind == "cargo") {
+        commands.push("cargo test".to_owned());
+    }
+    if module_type.iter().any(|kind| kind == "npm") {
+        if module_path == "." {
+            commands.push("npm test".to_owned());
+        } else {
+            commands.push(format!("npm test --prefix {module_path}"));
+        }
+    }
+    commands
+}
+
+fn project_modules_json(modules: &[ProjectModuleSnapshot]) -> Value {
+    Value::Array(
+        modules
+            .iter()
+            .map(|module| {
+                json!({
+                    "path": &module.path,
+                    "type": &module.module_type,
+                    "build_files": &module.build_files,
+                    "source_roots": &module.source_roots,
+                    "test_roots": &module.test_roots,
+                    "dependencies": &module.dependencies,
+                    "frameworks": &module.frameworks,
+                    "recommended_commands": &module.recommended_commands
+                })
+            })
+            .collect(),
+    )
+}
+
+fn code_index_matches_json(matches: &[CodeIndexMatch]) -> Value {
+    Value::Array(
+        matches
+            .iter()
+            .map(|item| {
+                json!({
+                    "match_type": item.match_type,
+                    "symbol_kind": item.symbol_kind,
+                    "name": item.name,
+                    "path": item.path,
+                    "module_path": item.module_path,
+                    "language": item.language,
+                    "line": item.line,
+                    "text": item.text
+                })
+            })
+            .collect(),
+    )
+}
+
+fn code_index_match_module_matches(item: &Value, module_filter: Option<&str>) -> bool {
+    let Some(module_filter) = module_filter else {
+        return true;
+    };
+    item.get("module_path")
+        .and_then(Value::as_str)
+        .is_some_and(|module| module == module_filter)
+}
+
+fn code_index_match_kind_matches(item: &Value, kind_filter: &str) -> bool {
+    item.get("match_type")
+        .and_then(Value::as_str)
+        .is_some_and(|kind| kind.eq_ignore_ascii_case(kind_filter))
+        || item
+            .get("symbol_kind")
+            .and_then(Value::as_str)
+            .is_some_and(|kind| kind.eq_ignore_ascii_case(kind_filter))
+}
+
+fn code_index_module_candidates_json(
+    modules: &[ProjectModuleSnapshot],
+    matches: &[Value],
+    module_filter: Option<&str>,
+) -> Value {
+    let mut match_counts = BTreeMap::<String, usize>::new();
+    for item in matches {
+        if let Some(module) = item.get("module_path").and_then(Value::as_str) {
+            *match_counts.entry(module.to_owned()).or_default() += 1;
+        }
+    }
+    let mut candidates = modules
+        .iter()
+        .filter(|module| module_filter.map_or(true, |filter| module.path == filter))
+        .map(|module| {
+            json!({
+                "path": &module.path,
+                "type": &module.module_type,
+                "build_files": &module.build_files,
+                "source_roots": &module.source_roots,
+                "test_roots": &module.test_roots,
+                "dependencies": &module.dependencies,
+                "frameworks": &module.frameworks,
+                "recommended_commands": &module.recommended_commands,
+                "match_count": match_counts.get(&module.path).copied().unwrap_or(0)
+            })
+        })
+        .collect::<Vec<_>>();
+    if candidates.is_empty() {
+        for (module, count) in match_counts {
+            if module_filter.map_or(true, |filter| module == filter) {
+                candidates.push(json!({
+                    "path": module,
+                    "type": [],
+                    "build_files": [],
+                    "source_roots": [],
+                    "test_roots": [],
+                    "dependencies": [],
+                    "frameworks": [],
+                    "recommended_commands": [],
+                    "match_count": count
+                }));
+            }
+        }
+    }
+    Value::Array(candidates)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SymbolDefinition {
+    kind: String,
+    name: String,
+}
+
+fn code_language(path: &Path) -> Option<&'static str> {
+    let file_name = path.file_name().and_then(|name| name.to_str())?;
+    if file_name == "pom.xml" {
+        return Some("maven");
+    }
+    match path.extension().and_then(|extension| extension.to_str())? {
+        "java" => Some("java"),
+        "kt" | "kts" => Some("kotlin"),
+        "rs" => Some("rust"),
+        "ts" | "tsx" => Some("typescript"),
+        "js" | "jsx" | "mjs" | "cjs" => Some("javascript"),
+        "py" => Some("python"),
+        "go" => Some("go"),
+        "cs" => Some("csharp"),
+        _ => None,
+    }
+}
+
+fn symbol_definitions_for_line(language: &str, line: &str) -> Vec<SymbolDefinition> {
+    let trimmed = line.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with("//")
+        || trimmed.starts_with('#')
+        || trimmed.starts_with('*')
+    {
+        return Vec::new();
+    }
+    let tokens = identifier_tokens(trimmed);
+    let mut definitions = Vec::new();
+    match language {
+        "java" | "kotlin" | "csharp" => {
+            push_after_keyword(&tokens, "class", "class", &mut definitions);
+            push_after_keyword(&tokens, "interface", "interface", &mut definitions);
+            push_after_keyword(&tokens, "enum", "enum", &mut definitions);
+            push_after_keyword(&tokens, "record", "record", &mut definitions);
+            if let Some(name) = method_name_before_open_paren(trimmed) {
+                definitions.push(SymbolDefinition {
+                    kind: "method".to_owned(),
+                    name,
+                });
+            }
+        }
+        "rust" => {
+            push_after_keyword(&tokens, "fn", "function", &mut definitions);
+            push_after_keyword(&tokens, "struct", "struct", &mut definitions);
+            push_after_keyword(&tokens, "enum", "enum", &mut definitions);
+            push_after_keyword(&tokens, "trait", "trait", &mut definitions);
+            push_after_keyword(&tokens, "mod", "module", &mut definitions);
+        }
+        "typescript" | "javascript" => {
+            push_after_keyword(&tokens, "function", "function", &mut definitions);
+            push_after_keyword(&tokens, "class", "class", &mut definitions);
+            push_after_keyword(&tokens, "interface", "interface", &mut definitions);
+            push_after_keyword(&tokens, "type", "type", &mut definitions);
+            push_after_keyword(&tokens, "const", "constant", &mut definitions);
+            push_after_keyword(&tokens, "let", "variable", &mut definitions);
+            push_after_keyword(&tokens, "var", "variable", &mut definitions);
+        }
+        "python" => {
+            push_after_keyword(&tokens, "def", "function", &mut definitions);
+            push_after_keyword(&tokens, "class", "class", &mut definitions);
+        }
+        "go" => {
+            if let Some(name) = go_function_name(trimmed) {
+                definitions.push(SymbolDefinition {
+                    kind: "function".to_owned(),
+                    name,
+                });
+            }
+            push_after_keyword(&tokens, "type", "type", &mut definitions);
+        }
+        _ => {}
+    }
+    definitions
+}
+
+fn build_code_index_file_snapshot(
+    file: &Path,
+    language: &str,
+) -> io::Result<CodeIndexFileSnapshot> {
+    let content = fs::read_to_string(file)?;
+    let lines = content.lines().map(ToOwned::to_owned).collect::<Vec<_>>();
+    let definitions_by_line = lines
+        .iter()
+        .map(|line| {
+            symbol_definitions_for_line(language, line)
+                .into_iter()
+                .map(|definition| CodeIndexCachedDefinition {
+                    kind: definition.kind,
+                    name: definition.name,
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+    Ok(CodeIndexFileSnapshot {
+        language: language.to_owned(),
+        lines,
+        definitions_by_line,
+    })
+}
+
+fn push_after_keyword(
+    tokens: &[String],
+    keyword: &str,
+    kind: &str,
+    definitions: &mut Vec<SymbolDefinition>,
+) {
+    for (index, token) in tokens.iter().enumerate() {
+        if token == keyword {
+            if let Some(name) = tokens.get(index + 1).filter(|name| is_symbol_name(name)) {
+                definitions.push(SymbolDefinition {
+                    kind: kind.to_owned(),
+                    name: name.clone(),
+                });
+            }
+        }
+    }
+}
+
+fn identifier_tokens(line: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    for ch in line.chars() {
+        if ch == '_' || ch.is_ascii_alphanumeric() {
+            current.push(ch);
+        } else if !current.is_empty() {
+            tokens.push(std::mem::take(&mut current));
+        }
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    tokens
+}
+
+fn method_name_before_open_paren(line: &str) -> Option<String> {
+    let paren_index = line.find('(')?;
+    if line[..paren_index].contains('=') || line[..paren_index].contains("->") {
+        return None;
+    }
+    let name = identifier_before(line, paren_index)?;
+    if matches!(
+        name.as_str(),
+        "if" | "for" | "while" | "switch" | "catch" | "return" | "new" | "super" | "this"
+    ) {
+        return None;
+    }
+    Some(name)
+}
+
+fn go_function_name(line: &str) -> Option<String> {
+    let trimmed = line.trim_start();
+    let rest = trimmed.strip_prefix("func")?.trim_start();
+    if rest.starts_with('(') {
+        let receiver_end = rest.find(')')?;
+        let after_receiver = rest[receiver_end + 1..].trim_start();
+        let paren = after_receiver.find('(')?;
+        return Some(after_receiver[..paren].trim().to_owned()).filter(|name| is_symbol_name(name));
+    }
+    let paren = rest.find('(')?;
+    Some(rest[..paren].trim().to_owned()).filter(|name| is_symbol_name(name))
+}
+
+fn identifier_before(line: &str, end: usize) -> Option<String> {
+    let prefix = &line[..end];
+    let mut chars = prefix.chars().rev().skip_while(|ch| ch.is_whitespace());
+    let mut name = String::new();
+    for ch in chars.by_ref() {
+        if ch == '_' || ch.is_ascii_alphanumeric() {
+            name.push(ch);
+        } else {
+            break;
+        }
+    }
+    if name.is_empty() {
+        return None;
+    }
+    Some(name.chars().rev().collect())
+}
+
+fn is_symbol_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first == '_' || first.is_ascii_alphabetic())
+        && chars.all(|ch| ch == '_' || ch.is_ascii_alphanumeric())
+}
+
+fn matches_symbol_query(name: &str, query_lower: &str) -> bool {
+    name.to_ascii_lowercase().contains(query_lower)
+}
+
+fn format_symbol_context(lines: &[String], line_index: usize, context_lines: usize) -> String {
+    if context_lines == 0 {
+        return lines[line_index].trim().to_owned();
+    }
+    let start = line_index.saturating_sub(context_lines);
+    let end = (line_index + context_lines + 1).min(lines.len());
+    lines
+        .iter()
+        .enumerate()
+        .take(end)
+        .skip(start)
+        .map(|(index, line)| format!("{}: {}", index + 1, line.trim()))
+        .collect::<Vec<_>>()
+        .join("\n  ")
+}
+
+fn module_for_display_path(path: &str, modules: &[ProjectModuleSnapshot]) -> String {
+    modules
+        .iter()
+        .filter(|module| {
+            module.path == "."
+                || path == module.path
+                || path.starts_with(&format!("{}/", module.path))
+        })
+        .max_by_key(|module| module.path.len())
+        .map(|module| module.path.clone())
+        .unwrap_or_else(|| ".".to_owned())
+}
+
+fn dedupe_paths(mut paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    paths.sort();
+    let mut out: Vec<PathBuf> = Vec::new();
+    for path in paths {
+        if out
+            .iter()
+            .any(|existing| path_starts_with(&path, existing.as_path()))
+        {
+            continue;
+        }
+        out.push(path);
+    }
+    out
 }
 
 fn artifact_result(summary: &str, reference: ArtifactRef) -> EngineResult {
@@ -2932,6 +4362,277 @@ mod tests {
         assert!(result.is_success());
         assert!(result.output_text().contains("two\nthree"));
         assert!(!result.output_text().contains("one\n"));
+    }
+
+    #[test]
+    fn project_graph_detects_multimodule_spring_project() {
+        let dir = tempdir().unwrap();
+        fs::write(
+            dir.path().join("pom.xml"),
+            r#"<project><modules><module>api</module><module>service</module></modules><parent><artifactId>spring-boot-starter-parent</artifactId></parent></project>"#,
+        )
+        .unwrap();
+        fs::create_dir_all(dir.path().join("api").join("src/main/java")).unwrap();
+        fs::write(dir.path().join("api").join("pom.xml"), "<project />").unwrap();
+        fs::create_dir_all(dir.path().join("service").join("src/test/java")).unwrap();
+        fs::write(dir.path().join("service").join("pom.xml"), "<project />").unwrap();
+        let engine = FileEngine::new(FileEngineConfig::new(dir.path())).unwrap();
+
+        let result = engine.project_graph_tool(&json!({"max_depth": 2}));
+
+        assert!(result.is_success(), "{result:?}");
+        assert!(result.output_text().contains("project graph"));
+        assert_eq!(result.data["module_count"], json!(3));
+        assert!(result.output_text().contains("modules: api, service"));
+        assert!(result.output_text().contains("frameworks: spring-boot"));
+    }
+
+    #[test]
+    fn search_files_respects_depth_include_and_context() {
+        let dir = tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("src").join("deep")).unwrap();
+        fs::write(
+            dir.path().join("src").join("main.rs"),
+            "before\nfn target() {}\nafter\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("src").join("deep").join("ignored.rs"),
+            "fn target() {}\n",
+        )
+        .unwrap();
+        fs::write(dir.path().join("src").join("main.txt"), "target\n").unwrap();
+        let engine = FileEngine::new(FileEngineConfig::new(dir.path())).unwrap();
+
+        let result = engine.search_files_tool(&json!({
+            "pattern": "target",
+            "path": "src",
+            "include": "*.rs",
+            "max_depth": 0,
+            "context_lines": 1
+        }));
+
+        assert!(result.is_success(), "{result:?}");
+        let output = result.output_text();
+        assert!(output.contains("src/main.rs:2"));
+        assert!(output.contains("src/main.rs:1"));
+        assert!(output.contains("src/main.rs:3"));
+        assert!(!output.contains("ignored.rs"));
+        assert!(!output.contains("main.txt"));
+    }
+
+    #[test]
+    fn search_files_stops_walk_after_max_results() {
+        let dir = tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("z_deep")).unwrap();
+        fs::write(dir.path().join("a.rs"), "target\n").unwrap();
+        fs::write(dir.path().join("z_deep").join("late.rs"), "target\n").unwrap();
+        let engine = FileEngine::new(FileEngineConfig::new(dir.path())).unwrap();
+
+        let result = engine.search_files_tool(&json!({
+            "pattern": "target",
+            "include": "*.rs",
+            "max_results": 1
+        }));
+
+        assert!(result.is_success(), "{result:?}");
+        assert!(result.output_text().contains("a.rs:1"));
+        assert!(!result.output_text().contains("late.rs"));
+        assert_eq!(result.data["files_scanned"], json!(1));
+        assert_eq!(result.data["hit_limit"], json!(true));
+    }
+
+    #[test]
+    fn find_files_reports_timeout_without_scanning_forever() {
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join("a.rs"), "target\n").unwrap();
+        let engine = FileEngine::new(FileEngineConfig::new(dir.path())).unwrap();
+
+        let result = engine.find_files_tool(&json!({
+            "pattern": "*.rs",
+            "timeout_ms": 0
+        }));
+
+        assert!(result.is_success(), "{result:?}");
+        assert!(result.output_text().contains("timed out"));
+        assert_eq!(result.data["match_count"], json!(0));
+        assert_eq!(result.data["timed_out"], json!(true));
+        assert_eq!(result.data["timeout_ms"], json!(0));
+    }
+
+    #[test]
+    fn search_files_reports_timeout_without_scanning_forever() {
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join("a.rs"), "target\n").unwrap();
+        let engine = FileEngine::new(FileEngineConfig::new(dir.path())).unwrap();
+
+        let result = engine.search_files_tool(&json!({
+            "pattern": "target",
+            "include": "*.rs",
+            "timeout_ms": 0
+        }));
+
+        assert!(result.is_success(), "{result:?}");
+        assert!(result.output_text().contains("timed out"));
+        assert_eq!(result.data["match_count"], json!(0));
+        assert_eq!(result.data["timed_out"], json!(true));
+        assert_eq!(result.data["timeout_ms"], json!(0));
+    }
+
+    #[test]
+    fn symbol_search_indexes_multimodule_java_symbols_and_references() {
+        let dir = tempdir().unwrap();
+        fs::write(
+            dir.path().join("pom.xml"),
+            r#"<project><modules><module>api</module><module>service</module></modules></project>"#,
+        )
+        .unwrap();
+        fs::create_dir_all(dir.path().join("api").join("src/main/java/demo")).unwrap();
+        fs::create_dir_all(dir.path().join("service").join("src/main/java/demo")).unwrap();
+        fs::write(dir.path().join("api").join("pom.xml"), "<project />").unwrap();
+        fs::write(
+            dir.path().join("api").join("src/main/java/demo/PatientRepository.java"),
+            "package demo;\npublic interface PatientRepository {\n  Patient findById(String id);\n}\n",
+        )
+        .unwrap();
+        fs::write(dir.path().join("service").join("pom.xml"), "<project />").unwrap();
+        fs::write(
+            dir.path()
+                .join("service")
+                .join("src/main/java/demo/PatientService.java"),
+            "package demo;\npublic class PatientService {\n  private final PatientRepository repository;\n}\n",
+        )
+        .unwrap();
+        let engine = FileEngine::new(FileEngineConfig::new(dir.path())).unwrap();
+
+        let result = engine.symbol_search_tool(&json!({
+            "query": "PatientRepository",
+            "max_depth": 4
+        }));
+
+        assert!(result.is_success(), "{result:?}");
+        assert!(result.output_text().contains("interface PatientRepository"));
+        assert_eq!(result.data["module_count"], json!(3));
+        assert_eq!(result.data["symbol_count"], json!(1));
+        assert_eq!(result.data["reference_count"], json!(1));
+        let matches = result.data["matches"].as_array().unwrap();
+        assert!(matches.iter().any(|item| {
+            item["match_type"] == json!("symbol")
+                && item["module_path"] == json!("api")
+                && item["path"]
+                    .as_str()
+                    .is_some_and(|path| path.ends_with("PatientRepository.java"))
+        }));
+        assert!(matches.iter().any(|item| {
+            item["match_type"] == json!("reference")
+                && item["module_path"] == json!("service")
+                && item["path"]
+                    .as_str()
+                    .is_some_and(|path| path.ends_with("PatientService.java"))
+        }));
+    }
+
+    #[test]
+    fn symbol_search_reuses_code_index_cache_until_file_changes() {
+        let dir = tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        let source = dir.path().join("src").join("lib.rs");
+        fs::write(&source, "pub fn target() {}\n").unwrap();
+        let engine = FileEngine::new(FileEngineConfig::new(dir.path())).unwrap();
+
+        let first = engine.symbol_search_tool(&json!({
+            "query": "target",
+            "max_depth": 2
+        }));
+        assert!(first.is_success(), "{first:?}");
+        assert_eq!(first.data["cache_hits"], json!(0));
+        assert_eq!(first.data["cache_misses"], json!(1));
+
+        let second = engine.symbol_search_tool(&json!({
+            "query": "target",
+            "max_depth": 2
+        }));
+        assert!(second.is_success(), "{second:?}");
+        assert_eq!(second.data["cache_hits"], json!(1));
+        assert_eq!(second.data["cache_misses"], json!(0));
+
+        fs::write(&source, "pub fn target_after_change() {}\n").unwrap();
+        let third = engine.symbol_search_tool(&json!({
+            "query": "target",
+            "max_depth": 2
+        }));
+        assert!(third.is_success(), "{third:?}");
+        assert_eq!(third.data["cache_hits"], json!(0));
+        assert_eq!(third.data["cache_misses"], json!(1));
+        assert!(third.output_text().contains("target_after_change"));
+    }
+
+    #[test]
+    fn code_index_returns_structured_candidates_with_module_and_kind_filters() {
+        let dir = tempdir().unwrap();
+        fs::write(
+            dir.path().join("pom.xml"),
+            r#"<project><modules><module>api</module><module>service</module></modules></project>"#,
+        )
+        .unwrap();
+        fs::create_dir_all(dir.path().join("api").join("src/main/java/demo")).unwrap();
+        fs::create_dir_all(dir.path().join("service").join("src/main/java/demo")).unwrap();
+        fs::write(dir.path().join("api").join("pom.xml"), "<project />").unwrap();
+        fs::write(
+            dir.path().join("api").join("src/main/java/demo/PatientRepository.java"),
+            "package demo;\npublic interface PatientRepository {\n  Patient findById(String id);\n}\n",
+        )
+        .unwrap();
+        fs::write(dir.path().join("service").join("pom.xml"), "<project />").unwrap();
+        fs::write(
+            dir.path()
+                .join("service")
+                .join("src/main/java/demo/PatientService.java"),
+            "package demo;\npublic class PatientService {\n  private final PatientRepository repository;\n}\n",
+        )
+        .unwrap();
+        let engine = FileEngine::new(FileEngineConfig::new(dir.path())).unwrap();
+
+        let result = engine.code_index_tool(&json!({
+            "query": "PatientRepository",
+            "module": "api",
+            "kind": "interface",
+            "max_depth": 4
+        }));
+
+        assert!(result.is_success(), "{result:?}");
+        assert_eq!(result.data["tool"], json!("code_index"));
+        assert_eq!(result.data["partial"], json!(false));
+        assert_eq!(result.data["symbol_count"], json!(1));
+        assert_eq!(result.data["reference_count"], json!(0));
+        assert_eq!(result.data["module_candidates"][0]["path"], json!("api"));
+        assert_eq!(
+            result.data["symbol_candidates"][0]["symbol_kind"],
+            json!("interface")
+        );
+    }
+
+    #[test]
+    fn symbol_search_reports_timeout_without_indexing_forever() {
+        let dir = tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        fs::write(
+            dir.path().join("src").join("lib.rs"),
+            "pub fn target() {}\n",
+        )
+        .unwrap();
+        let engine = FileEngine::new(FileEngineConfig::new(dir.path())).unwrap();
+
+        let result = engine.symbol_search_tool(&json!({
+            "query": "target",
+            "timeout_ms": 0
+        }));
+
+        assert!(result.is_success(), "{result:?}");
+        assert!(result.output_text().contains("timed out"));
+        assert_eq!(result.data["match_count"], json!(0));
+        assert_eq!(result.data["timed_out"], json!(true));
+        assert_eq!(result.data["timeout_ms"], json!(0));
     }
 
     #[test]

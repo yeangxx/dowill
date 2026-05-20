@@ -454,6 +454,71 @@ describe("runtime trace projection", () => {
     expect(view.steps[0].eventIds).toEqual(["event-2", "event-3", "event-5", "event-4"]);
   });
 
+  it("projects orchestration worker activity as worker rows", () => {
+    const view = trace([
+      event(1, "run_started", { input: "coordinate workers" }),
+      event(2, "run_activity", {
+        activity_id: "run:run-1:orchestration:worker:context",
+        kind: "thinking",
+        status: "running",
+        title: "Context Worker",
+        target: "context",
+        detail: "Collect repository evidence",
+        visibility: "summary",
+        diagnostics: { stage: "orchestration", status: "Running" },
+      }),
+      event(3, "run_activity", {
+        activity_id: "run:run-1:orchestration:worker:context",
+        kind: "thinking",
+        status: "succeeded",
+        title: "Context Worker",
+        target: "context",
+        detail: "Found service module",
+        visibility: "summary",
+        diagnostics: { stage: "orchestration", status: "Success" },
+      }),
+      event(4, "run_activity", {
+        activity_id: "run:run-1:orchestration:worker:verification",
+        kind: "thinking",
+        status: "blocked",
+        title: "Verification Worker",
+        target: "verification",
+        detail: "Tests require permission",
+        visibility: "summary",
+        diagnostics: {
+          stage: "orchestration",
+          status: "Blocked",
+          blocker_count: 1,
+        },
+      }),
+    ]);
+
+    expect(view.steps).toMatchObject([
+      {
+        id: "run:run-1:orchestration:worker:context",
+        kind: "worker",
+        status: "done",
+        title: "Context Worker",
+        target: "context",
+        detail: "Found service module",
+      },
+      {
+        id: "run:run-1:orchestration:worker:verification",
+        kind: "worker",
+        status: "blocked",
+        title: "Verification Worker",
+        target: "verification",
+        detail: "Tests require permission",
+      },
+    ]);
+    expect(view.steps[0].eventIds).toEqual(["event-2", "event-3"]);
+    expect(view.summary).toMatchObject({
+      status: "blocked",
+      title: "Verification Worker",
+      detail: "verification",
+    });
+  });
+
   it("projects file edit, file change, checkpoint, and final as stable rows", () => {
     const view = trace([
       event(1, "run_started", { input: "edit UI" }),

@@ -441,6 +441,7 @@ impl LocalSessionStore {
             EventPayload::TaskRunCreated(payload) => {
                 let mut run = payload.run.clone();
                 run.updated_at = event.timestamp;
+                run.last_event_at = Some(event.timestamp);
                 changed |= project_task_run(&mut session, run);
             }
             EventPayload::TaskRunStatusChanged(payload) => {
@@ -601,6 +602,18 @@ impl LocalSessionStore {
                     payload.status,
                     event.timestamp,
                 );
+                if matches!(payload.status, TaskRunStatus::Cancelled) {
+                    if let Some(run) = session.runs.iter_mut().find(|run| run.id == payload.run_id)
+                    {
+                        run.cancel_completed_at = Some(event.timestamp);
+                        if let Some(requested_at) = run.cancel_requested_at {
+                            let latency_ms =
+                                (event.timestamp - requested_at).num_milliseconds().max(0) as u64;
+                            run.cancel_latency_ms = Some(latency_ms);
+                        }
+                        changed = true;
+                    }
+                }
                 if let Some(plan) = session.plan.as_mut() {
                     if plan
                         .run_id
@@ -3057,6 +3070,7 @@ fn project_task_run_status(
     let run = ensure_task_run(session, run_id, timestamp);
     run.status = status;
     run.updated_at = timestamp;
+    run.last_event_at = Some(timestamp);
     update_active_run(session, run_id, status);
     true
 }
@@ -3104,6 +3118,12 @@ fn ensure_task_run<'a>(
         approvals: Vec::new(),
         created_at: timestamp,
         updated_at: timestamp,
+        last_event_at: Some(timestamp),
+        deadline_at: None,
+        budget_summary: None,
+        cancel_requested_at: None,
+        cancel_completed_at: None,
+        cancel_latency_ms: None,
     });
     session.runs.last_mut().expect("task run just inserted")
 }
@@ -3275,6 +3295,12 @@ fn materialize_legacy_task_run_projection(mut session: Session) -> Session {
         approvals: plan.approvals.clone(),
         created_at: session.created_at,
         updated_at: plan.updated_at,
+        last_event_at: Some(plan.updated_at),
+        deadline_at: None,
+        budget_summary: None,
+        cancel_requested_at: None,
+        cancel_completed_at: None,
+        cancel_latency_ms: None,
     };
     project_task_run(&mut session, run);
     session
@@ -5556,6 +5582,12 @@ mod tests {
             approvals: Vec::new(),
             created_at: Utc::now(),
             updated_at: Utc::now(),
+            last_event_at: None,
+            deadline_at: None,
+            budget_summary: None,
+            cancel_requested_at: None,
+            cancel_completed_at: None,
+            cancel_latency_ms: None,
         });
         store.save_session(&session).unwrap();
 

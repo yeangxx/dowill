@@ -758,7 +758,7 @@ function finalConclusionFromRun(
 function operationKind(kind: LiveRunActivity["kind"]): RunOperationItemKind {
   if (kind === "project_scan") return "project_scan";
   if (kind === "file_read") return "read_file";
-  if (kind === "code_search") return "search_code";
+  if (kind === "code_search") return "search_files";
   if (kind === "web_search") return "web_search";
   if (kind === "web_read") return "web_read";
   if (kind === "file_edit") return "edit_file";
@@ -1151,8 +1151,8 @@ function humanizeToolName(name: string): string {
   if (/^(read_file|read_files|get_file|view_file|cat)$/.test(n)) return t("toolReadFile");
   if (/^(write_file|create_file|save_file|write_to_file|overwrite_file)$/.test(n)) return t("toolWriteFile");
   if (/^(str_replace_in_file|str_replace|replace_in_file|patch_file|edit_file|apply_diff|apply_patch|insert_content|multi_replace|multi_replace_string_in_file)$/.test(n)) return t("toolEditFile");
-  if (/^(search_files|grep_search|file_search|find_files|search_in_file|search_file|semantic_search|ripgrep|rg)$/.test(n)) return t("toolSearchFiles");
-  if (/^(list_dir|list_directory|list_files|read_directory|read_directory_tree)$/.test(n)) return t("toolListDirectory");
+  if (/^(search_files|symbol_search|grep_search|file_search|find_files|search_in_file|search_file|semantic_search|ripgrep|rg)$/.test(n)) return t("toolSearchFiles");
+  if (/^(list_dir|list_directory|list_files|read_directory|read_directory_tree|project_graph)$/.test(n)) return t("toolListDirectory");
   if (/^(run_command|run_terminal_command|execute_command|bash|shell|run_in_terminal)$/.test(n)) return t("toolRunCommand");
   if (/^(search_research|search_provider_status|search_extract_structured|web_research|web_provider_status|web_search|search_web|search_internet|brave_search|search_query|web_search_query|browser_search|openai_search)$/.test(n)) return t("toolWebSearch");
   if (/^(search_open_source|search_crawl_site|web_open_page|web_source_open|web_extract_links|web_explore|web_extract_api_spec|fetch_url|fetch_webpage|read_url|read_webpage|get_url|open_url|open_page|browser_open)$/.test(n)) return t("toolFetchUrl");
@@ -1902,13 +1902,13 @@ function toolCategory(name: string, command?: string): EvidenceCategory {
   if (/^(search_open_source|search_crawl_site|web_open_page|web_source_open|web_extract_links|web_explore|web_extract_api_spec|fetch_url|fetch_webpage|read_url|read_webpage|get_url|open_url|open_page|browser_open)$/.test(normalized)) {
     return "web_page";
   }
-  if (/^(search_files|grep_search|file_search|search_in_file|search_file|semantic_search|ripgrep|rg)$/.test(normalized)) {
+  if (/^(search_files|symbol_search|grep_search|file_search|search_in_file|search_file|semantic_search|ripgrep|rg)$/.test(normalized)) {
     return "search";
   }
   if (/^(read_file|read_files|get_file|view_file|cat|show_diff|read_document)$/.test(normalized)) {
     return "read";
   }
-  if (/^(list_dir|list_directory|list_files|read_directory|read_directory_tree|find_files|project_tree|scan_project|quick_scan_project_map)$/.test(normalized)) {
+  if (/^(list_dir|list_directory|list_files|read_directory|read_directory_tree|find_files|project_graph|project_tree|scan_project|quick_scan_project_map)$/.test(normalized)) {
     return "project";
   }
   if (/^(write_file|create_file|save_file|write_to_file|overwrite_file|str_replace_in_file|str_replace|replace_in_file|patch_file|edit_file|apply_diff|apply_patch|insert_content|multi_replace|multi_replace_string_in_file|apply_mutation|preview_mutation)$/.test(normalized)) {

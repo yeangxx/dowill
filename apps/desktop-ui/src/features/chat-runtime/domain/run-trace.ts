@@ -2,6 +2,7 @@ import type { RuntimeEvent, RunActivityKind, RunActivityStatus } from "../../../
 
 export type RunTraceStepKind =
   | "thinking"
+  | "worker"
   | "plan"
   | "read"
   | "search"

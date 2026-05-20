@@ -3,9 +3,9 @@ use opend_credentials::redact_json;
 use opend_credentials::redact_text;
 use opend_protocol::{
     ArtifactRef, CommandOutput, EngineActionDefinition, EngineArtifact, EngineCall, EngineResult,
-    EventId, FileChange, Message, PermissionLevel, RunActivityKind, RunActivityPayload,
-    RunActivityStatus, RunActivityVisibility, RunId, SessionId, TaskPlanCheckpointPolicy,
-    ToolCallId,
+    EngineResultStatus, EventId, FileChange, Message, PermissionLevel, RunActivityKind,
+    RunActivityPayload, RunActivityStatus, RunActivityVisibility, RunId, SessionId,
+    TaskPlanCheckpointPolicy, ToolCallId,
 };
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, VecDeque};
@@ -476,11 +476,28 @@ pub(crate) fn attach_tool_trace_metrics(
         .iter()
         .map(artifact_trace_size_bytes)
         .sum::<u64>();
-    let trace = json!({
-        "duration_ms": duration_ms,
-        "artifact_count": artifact_count,
-        "artifact_size_bytes": artifact_size_bytes,
-    });
+    let observation_chars = result.model_observation().chars().count() as u64;
+    let mut trace = Map::new();
+    trace.insert("duration_ms".to_owned(), json!(duration_ms));
+    trace.insert(
+        "status".to_owned(),
+        json!(engine_result_status_name(&result)),
+    );
+    trace.insert("artifact_count".to_owned(), json!(artifact_count));
+    trace.insert("artifact_size_bytes".to_owned(), json!(artifact_size_bytes));
+    trace.insert("observation_chars".to_owned(), json!(observation_chars));
+    trace.insert(
+        "observation_limit_chars".to_owned(),
+        json!(ENGINE_RESULT_OBSERVATION_LIMIT),
+    );
+    trace.insert(
+        "observation_truncated".to_owned(),
+        json!(observation_chars > ENGINE_RESULT_OBSERVATION_LIMIT as u64),
+    );
+    if let Some(failure_kind) = trace_failure_kind(&result) {
+        trace.insert("failure_kind".to_owned(), json!(failure_kind));
+    }
+    let trace = Value::Object(trace);
     if let Some(diagnostics) = result.diagnostics.as_object_mut() {
         merge_trace_diagnostics(diagnostics, trace);
     } else if result.diagnostics.is_null() {
@@ -493,6 +510,59 @@ pub(crate) fn attach_tool_trace_metrics(
         });
     }
     result
+}
+
+fn engine_result_status_name(result: &EngineResult) -> &'static str {
+    match result.status {
+        EngineResultStatus::Ok => "ok",
+        EngineResultStatus::Error => "error",
+        EngineResultStatus::Blocked => "blocked",
+        EngineResultStatus::Cancelled => "cancelled",
+    }
+}
+
+fn trace_failure_kind(result: &EngineResult) -> Option<String> {
+    if result.is_success() {
+        return None;
+    }
+    match result.status {
+        EngineResultStatus::Cancelled => return Some("cancelled".to_owned()),
+        EngineResultStatus::Blocked => return Some("blocked".to_owned()),
+        EngineResultStatus::Ok | EngineResultStatus::Error => {}
+    }
+    if result
+        .command_output()
+        .is_some_and(|command| command.timed_out)
+    {
+        return Some("timeout".to_owned());
+    }
+    if let Some(kind) = result
+        .data
+        .get("error_kind")
+        .and_then(Value::as_str)
+        .filter(|kind| !kind.trim().is_empty())
+    {
+        return Some(kind.to_owned());
+    }
+    if let Some(code) = result
+        .error
+        .as_ref()
+        .and_then(|error| error.code.as_deref())
+        .filter(|code| !code.trim().is_empty())
+    {
+        return Some(code.to_owned());
+    }
+    let message = result
+        .error_message()
+        .unwrap_or(result.summary.as_str())
+        .to_ascii_lowercase();
+    if message.contains("timed out") || message.contains("timeout") {
+        return Some("timeout".to_owned());
+    }
+    if result.command_output().is_some() {
+        return Some("command_failed".to_owned());
+    }
+    Some("error".to_owned())
 }
 
 fn merge_trace_diagnostics(diagnostics: &mut Map<String, Value>, trace: Value) {
@@ -1093,10 +1163,48 @@ mod tests {
 
         assert_eq!(traced.diagnostics["engine"], json!("file"));
         assert_eq!(traced.diagnostics["trace"]["duration_ms"], json!(37));
+        assert_eq!(traced.diagnostics["trace"]["status"], json!("ok"));
         assert_eq!(traced.diagnostics["trace"]["artifact_count"], json!(2));
         assert_eq!(
             traced.diagnostics["trace"]["artifact_size_bytes"],
             json!(21)
+        );
+        assert_eq!(
+            traced.diagnostics["trace"]["observation_limit_chars"],
+            json!(ENGINE_RESULT_OBSERVATION_LIMIT)
+        );
+        assert_eq!(
+            traced.diagnostics["trace"]["observation_truncated"],
+            json!(false)
+        );
+    }
+
+    #[test]
+    fn attach_tool_trace_metrics_classifies_failures() {
+        let invalid_input = EngineResult::fail("invalid search")
+            .with_data(json!({ "error_kind": "invalid_input" }));
+        let traced = attach_tool_trace_metrics(invalid_input, 12);
+
+        assert_eq!(traced.diagnostics["trace"]["status"], json!("error"));
+        assert_eq!(
+            traced.diagnostics["trace"]["failure_kind"],
+            json!("invalid_input")
+        );
+
+        let timeout = EngineResult::fail("command timed out").with_command(CommandOutput {
+            stdout: String::new(),
+            stderr: "timeout".to_owned(),
+            stdout_ref: None,
+            stderr_ref: None,
+            exit_code: None,
+            timed_out: true,
+            truncated: false,
+        });
+        let traced = attach_tool_trace_metrics(timeout, 1_000);
+
+        assert_eq!(
+            traced.diagnostics["trace"]["failure_kind"],
+            json!("timeout")
         );
     }
 

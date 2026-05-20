@@ -1,5 +1,6 @@
 use crate::runtime::events::{code_step_activity_id, normalize_tool_name, trim_activity_detail};
 use crate::runtime::permissions::command_argument;
+use opend_protocol::RunBudgetSummary;
 use opend_protocol::{
     EngineCall, EngineResult, Message, MessageRole, RunActivityKind, RunActivityPayload,
     RunActivityStatus, RunActivityVisibility, RunDiagnostics, RunId, Session,
@@ -104,7 +105,12 @@ pub(crate) fn code_step_run_diagnostics(
         test_result_count: Some(state.test_results.len() as u64),
         blocker_count: Some(state.blockers.len() as u64),
         continuations_left: Some(state.remaining_budget.max_continuations_per_run as u64),
+        remaining_budget: Some(RunBudgetSummary {
+            continuations_remaining: Some(state.remaining_budget.max_continuations_per_run as u64),
+            ..RunBudgetSummary::default()
+        }),
         reasons: reasons.to_vec(),
+        ..RunDiagnostics::default()
     }
 }
 

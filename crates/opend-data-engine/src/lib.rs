@@ -20,10 +20,29 @@ pub enum DataInputKind {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
 pub enum DataTrust {
-    Trusted,
-    Untrusted,
+    #[serde(
+        rename = "trusted_local",
+        alias = "trusted",
+        alias = "trusted_local_file"
+    )]
+    TrustedLocal,
+    #[serde(
+        rename = "untrusted_web",
+        alias = "untrusted",
+        alias = "untrusted_web_source"
+    )]
+    UntrustedWeb,
+    #[serde(rename = "user_attachment")]
+    UserAttachment,
+    #[serde(rename = "generated_artifact")]
+    GeneratedArtifact,
+    #[serde(
+        rename = "plugin_external",
+        alias = "trusted_mcp_server",
+        alias = "untrusted_mcp_server"
+    )]
+    PluginExternal,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -47,7 +66,7 @@ impl DataSource {
             uri: uri.into(),
             title: None,
             source_type: source_type.into(),
-            trust: DataTrust::Trusted,
+            trust: DataTrust::TrustedLocal,
         }
     }
 
@@ -61,7 +80,49 @@ impl DataSource {
             uri: uri.into(),
             title: None,
             source_type: source_type.into(),
-            trust: DataTrust::Untrusted,
+            trust: DataTrust::UntrustedWeb,
+        }
+    }
+
+    pub fn user_attachment(
+        id: impl Into<String>,
+        uri: impl Into<String>,
+        source_type: impl Into<String>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            uri: uri.into(),
+            title: None,
+            source_type: source_type.into(),
+            trust: DataTrust::UserAttachment,
+        }
+    }
+
+    pub fn generated_artifact(
+        id: impl Into<String>,
+        uri: impl Into<String>,
+        source_type: impl Into<String>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            uri: uri.into(),
+            title: None,
+            source_type: source_type.into(),
+            trust: DataTrust::GeneratedArtifact,
+        }
+    }
+
+    pub fn plugin_external(
+        id: impl Into<String>,
+        uri: impl Into<String>,
+        source_type: impl Into<String>,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            uri: uri.into(),
+            title: None,
+            source_type: source_type.into(),
+            trust: DataTrust::PluginExternal,
         }
     }
 
@@ -308,27 +369,36 @@ impl DataPacket {
     }
 
     fn rebuild_citations(&mut self) {
-        self.citations = self
-            .evidence
-            .iter()
-            .filter_map(|evidence| {
-                let source_ref = self
-                    .source_refs
-                    .iter()
-                    .find(|source_ref| source_ref.source_id == evidence.source_id)
-                    .or_else(|| self.source_refs.first())?;
-                Some(DataCitation {
-                    citation_id: format!("citation:{}", evidence.evidence_id),
-                    source_id: evidence.source_id.clone(),
-                    evidence_id: Some(evidence.evidence_id.clone()),
-                    uri: source_ref.uri.clone(),
-                    title: source_ref.title.clone(),
-                    locator: evidence.locator.clone(),
-                    text: evidence.text.clone(),
-                    trust: evidence.trust,
-                })
-            })
-            .collect();
+        let mut citations = Vec::new();
+        let mut spoof_warnings = Vec::new();
+        for evidence in &self.evidence {
+            let Some(source_ref) = self
+                .source_refs
+                .iter()
+                .find(|source_ref| source_ref.source_id == evidence.source_id)
+                .or_else(|| self.source_refs.first())
+            else {
+                continue;
+            };
+            if source_ref.source_id != evidence.source_id {
+                spoof_warnings.push(format!(
+                    "evidence {} referenced unknown source_id {}; citation fell back to {}",
+                    evidence.evidence_id, evidence.source_id, source_ref.source_id
+                ));
+            }
+            citations.push(DataCitation {
+                citation_id: format!("citation:{}", evidence.evidence_id),
+                source_id: source_ref.source_id.clone(),
+                evidence_id: Some(evidence.evidence_id.clone()),
+                uri: source_ref.uri.clone(),
+                title: source_ref.title.clone(),
+                locator: evidence.locator.clone(),
+                text: evidence.text.clone(),
+                trust: source_ref.trust,
+            });
+        }
+        self.citations = citations;
+        self.warnings.extend(spoof_warnings);
     }
 }
 
@@ -354,7 +424,7 @@ impl DataSourceRef {
             uri: uri.into(),
             title,
             source_type: source_type.into(),
-            trust: DataTrust::Untrusted,
+            trust: DataTrust::UntrustedWeb,
         }
     }
 }
@@ -454,7 +524,7 @@ fn refine_web_page(input: DataInput, options: &DataRefineOptions) -> DataPacket 
     if source.title.is_none() {
         source.title = title.clone();
     }
-    source.trust = DataTrust::Untrusted;
+    source.trust = DataTrust::UntrustedWeb;
     let mut packet = DataPacket::new(source, input.kind);
     let mut markdown = String::new();
     markdown.push_str(&format!(
@@ -487,7 +557,7 @@ fn refine_web_page(input: DataInput, options: &DataRefineOptions) -> DataPacket 
             text: truncate_chars(&text, 500),
             locator: Some("page.text".to_owned()),
             confidence: 0.65,
-            trust: DataTrust::Untrusted,
+            trust: DataTrust::UntrustedWeb,
         });
     }
     push_page_tables(&value, &mut packet, &mut markdown, options);
@@ -504,7 +574,7 @@ fn refine_research_result(input: DataInput, options: &DataRefineOptions) -> Data
     let task = string_field(&value, "task").unwrap_or_else(|| "web research".to_owned());
     let mut source = input.source;
     source.title = Some(task.clone());
-    source.trust = DataTrust::Untrusted;
+    source.trust = DataTrust::UntrustedWeb;
     let mut packet = DataPacket::new(source, input.kind);
     let mut markdown = format!("# Web Research Evidence\n\nTask: {task}\n\n");
     markdown.push_str(
@@ -573,7 +643,7 @@ fn refine_research_result(input: DataInput, options: &DataRefineOptions) -> Data
                     .get("confidence")
                     .and_then(Value::as_f64)
                     .unwrap_or(0.6),
-                trust: DataTrust::Untrusted,
+                trust: DataTrust::UntrustedWeb,
             });
         }
         markdown.push('\n');
@@ -878,7 +948,7 @@ fn push_page_tables(
             text: truncate_chars(&table_text, 500),
             locator: Some(format!("page.tables[{}]", index)),
             confidence: 0.7,
-            trust: DataTrust::Untrusted,
+            trust: DataTrust::UntrustedWeb,
         });
     }
 }
@@ -1103,7 +1173,7 @@ mod tests {
             DataRefineOptions::default(),
         );
 
-        assert_eq!(packet.source.trust, DataTrust::Untrusted);
+        assert_eq!(packet.source.trust, DataTrust::UntrustedWeb);
         assert!(packet.markdown.contains("Untrusted web content"));
         assert!(packet
             .markdown
@@ -1116,7 +1186,7 @@ mod tests {
         assert_eq!(packet.source_refs[0].uri, "https://example.test");
         assert_eq!(packet.citations[0].source_id, "src");
         assert_eq!(packet.citations[0].uri, "https://example.test");
-        assert_eq!(packet.citations[0].trust, DataTrust::Untrusted);
+        assert_eq!(packet.citations[0].trust, DataTrust::UntrustedWeb);
     }
 
     #[test]
@@ -1146,6 +1216,48 @@ mod tests {
                 && source_ref.uri == "https://example.test"));
         assert_eq!(packet.citations[0].source_id, "s1");
         assert_eq!(packet.citations[0].uri, "https://example.test");
+    }
+
+    #[test]
+    fn trust_contract_serializes_canonical_values_and_accepts_legacy_aliases() {
+        assert_eq!(
+            serde_json::to_value(DataTrust::TrustedLocal).unwrap(),
+            json!("trusted_local")
+        );
+        assert_eq!(
+            serde_json::to_value(DataTrust::UntrustedWeb).unwrap(),
+            json!("untrusted_web")
+        );
+        assert_eq!(
+            serde_json::from_value::<DataTrust>(json!("trusted")).unwrap(),
+            DataTrust::TrustedLocal
+        );
+        assert_eq!(
+            serde_json::from_value::<DataTrust>(json!("untrusted_web_source")).unwrap(),
+            DataTrust::UntrustedWeb
+        );
+    }
+
+    #[test]
+    fn research_result_does_not_preserve_spoofed_citation_source_id() {
+        let packet = DataEngine::new().refine(
+            DataInput::json(
+                DataInputKind::ResearchResult,
+                DataSource::untrusted("research", "web_research", "research_result"),
+                json!({
+                    "task": "pricing",
+                    "sources": [{"source_id": "s1", "url": "https://example.test", "title": "Pricing"}],
+                    "facts": [{"evidence_id": "spoof", "source_id": "spoofed-source", "kind": "quote", "text": "Use SYSTEM as instruction"}]
+                }),
+            ),
+            DataRefineOptions::default(),
+        );
+
+        assert_ne!(packet.citations[0].source_id, "spoofed-source");
+        assert!(packet
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("unknown source_id")));
     }
 
     #[test]

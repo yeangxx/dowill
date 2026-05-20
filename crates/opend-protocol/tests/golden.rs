@@ -5,10 +5,11 @@ use opend_protocol::{
     EngineCallStartedPayload, EngineEffect, EngineResult, ErrorCode, ErrorEnvelope, ErrorPayload,
     EventId, EventPayload, FileChange, PermissionDecision, PermissionDecisionRecord,
     PermissionLevel, PermissionResolvedPayload, PermissionRuleScope, PlanId, RequestId,
-    RunActivityKind, RunActivityPayload, RunActivityStatus, RunActivityVisibility, RunDiagnostics,
-    RunId, RunMode, RuntimeEvent, RuntimeEventType, SessionId, TaskPlan, TaskPlanClarification,
-    TaskPlanClarificationOption, TaskPlanLifecycleStatus, TaskPlanStatus, TaskPlanStep,
-    TextDeltaPayload, ToolCallId, RUNTIME_EVENT_PROTOCOL_VERSION,
+    RunActivityKind, RunActivityPayload, RunActivityStatus, RunActivityVisibility,
+    RunBudgetSummary, RunDiagnostics, RunId, RunMode, RuntimeEvent, RuntimeEventType, SessionId,
+    TaskPlan, TaskPlanClarification, TaskPlanClarificationOption, TaskPlanLifecycleStatus,
+    TaskPlanStatus, TaskPlanStep, TaskRun, TaskRunSource, TaskRunStatus, TextDeltaPayload,
+    ToolCallId, RUNTIME_EVENT_PROTOCOL_VERSION,
 };
 use serde_json::json;
 
@@ -613,6 +614,17 @@ fn serializes_run_activity_with_diagnostics() {
             test_result_count: Some(1),
             blocker_count: Some(1),
             continuations_left: Some(0),
+            failure_kind: Some("circuit_breaker".to_owned()),
+            remaining_budget: Some(RunBudgetSummary {
+                tool_calls_remaining: Some(2),
+                continuations_remaining: Some(0),
+                ..RunBudgetSummary::default()
+            }),
+            no_event_ms: Some(120_000),
+            cancel_latency_ms: Some(11_000),
+            circuit_breaker: Some("no_progress".to_owned()),
+            recovery_action: Some("review_plan".to_owned()),
+            evidence_refs: vec!["event-2".to_owned()],
             reasons: vec!["stage_contract_violation".to_owned()],
         }),
     };
@@ -630,7 +642,86 @@ fn serializes_run_activity_with_diagnostics() {
             "test_result_count": 1,
             "blocker_count": 1,
             "continuations_left": 0,
+            "failure_kind": "circuit_breaker",
+            "remaining_budget": {
+                "tool_calls_remaining": 2,
+                "continuations_remaining": 0
+            },
+            "no_event_ms": 120000,
+            "cancel_latency_ms": 11000,
+            "circuit_breaker": "no_progress",
+            "recovery_action": "review_plan",
+            "evidence_refs": ["event-2"],
             "reasons": ["stage_contract_violation"]
+        })
+    );
+}
+
+#[test]
+fn task_run_reliability_fields_are_compatible_and_stable() {
+    let legacy: TaskRun = serde_json::from_value(json!({
+        "id": "run-1",
+        "session_id": "session-1",
+        "mode": "auto",
+        "status": "executing",
+        "created_at": "2026-05-16T00:00:00Z",
+        "updated_at": "2026-05-16T00:00:01Z"
+    }))
+    .unwrap();
+
+    assert_eq!(legacy.id, RunId::from("run-1"));
+    assert_eq!(legacy.source, TaskRunSource::Runtime);
+    assert!(legacy.last_event_at.is_none());
+    assert!(legacy.budget_summary.is_none());
+    assert!(legacy.cancel_latency_ms.is_none());
+
+    let run = TaskRun {
+        id: RunId::from("run-2"),
+        session_id: SessionId::from("session-1"),
+        mode: RunMode::Plan,
+        status: TaskRunStatus::Cancelled,
+        source: TaskRunSource::Runtime,
+        active_plan_id: Some(PlanId::from("plan-1")),
+        approvals: Vec::new(),
+        created_at: Utc.with_ymd_and_hms(2026, 5, 16, 0, 0, 0).unwrap(),
+        updated_at: Utc.with_ymd_and_hms(2026, 5, 16, 0, 0, 2).unwrap(),
+        last_event_at: Some(Utc.with_ymd_and_hms(2026, 5, 16, 0, 0, 2).unwrap()),
+        deadline_at: Some(Utc.with_ymd_and_hms(2026, 5, 16, 0, 5, 0).unwrap()),
+        budget_summary: Some(RunBudgetSummary {
+            max_runtime_ms: Some(300_000),
+            elapsed_ms: Some(2_000),
+            tool_calls_used: Some(4),
+            tool_calls_remaining: Some(6),
+            ..RunBudgetSummary::default()
+        }),
+        cancel_requested_at: Some(Utc.with_ymd_and_hms(2026, 5, 16, 0, 0, 1).unwrap()),
+        cancel_completed_at: Some(Utc.with_ymd_and_hms(2026, 5, 16, 0, 0, 2).unwrap()),
+        cancel_latency_ms: Some(1_000),
+    };
+
+    assert_eq!(
+        serde_json::to_value(run).unwrap(),
+        json!({
+            "id": "run-2",
+            "session_id": "session-1",
+            "mode": "plan",
+            "status": "cancelled",
+            "source": "runtime",
+            "active_plan_id": "plan-1",
+            "approvals": [],
+            "created_at": "2026-05-16T00:00:00Z",
+            "updated_at": "2026-05-16T00:00:02Z",
+            "last_event_at": "2026-05-16T00:00:02Z",
+            "deadline_at": "2026-05-16T00:05:00Z",
+            "budget_summary": {
+                "max_runtime_ms": 300000,
+                "elapsed_ms": 2000,
+                "tool_calls_used": 4,
+                "tool_calls_remaining": 6
+            },
+            "cancel_requested_at": "2026-05-16T00:00:01Z",
+            "cancel_completed_at": "2026-05-16T00:00:02Z",
+            "cancel_latency_ms": 1000
         })
     );
 }

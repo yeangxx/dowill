@@ -717,6 +717,12 @@ export interface TaskRun {
   approvals?: unknown[];
   created_at: string;
   updated_at: string;
+  last_event_at?: string;
+  deadline_at?: string;
+  budget_summary?: RunBudgetSummary;
+  cancel_requested_at?: string;
+  cancel_completed_at?: string;
+  cancel_latency_ms?: number;
 }
 
 export interface TaskPlanClarification {
@@ -886,7 +892,25 @@ export interface RunDiagnostics {
   test_result_count?: number;
   blocker_count?: number;
   continuations_left?: number;
+  failure_kind?: string;
+  remaining_budget?: RunBudgetSummary;
+  no_event_ms?: number;
+  cancel_latency_ms?: number;
+  circuit_breaker?: string;
+  recovery_action?: string;
+  evidence_refs?: string[];
   reasons?: string[];
+}
+
+export interface RunBudgetSummary {
+  max_runtime_ms?: number;
+  elapsed_ms?: number;
+  tool_calls_used?: number;
+  tool_calls_remaining?: number;
+  model_turns_used?: number;
+  model_turns_remaining?: number;
+  replans_remaining?: number;
+  continuations_remaining?: number;
 }
 
 export interface LiveRunActivity {
@@ -906,7 +930,7 @@ export interface LiveRunActivity {
 
 export type RunOperationItemKind =
   | "read_file"
-  | "search_code"
+  | "search_files"
   | "edit_file"
   | "run_command"
   | "verification"

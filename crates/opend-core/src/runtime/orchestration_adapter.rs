@@ -6,10 +6,11 @@ use opend_orchestration_engine::{
     WorkerResultStatus, WorkerSpec,
 };
 use opend_protocol::{
-    EngineActionDefinition, EventId, RunActivityKind, RunActivityPayload, RunActivityStatus,
-    RunActivityVisibility, RunDiagnostics, RunId,
+    EngineActionDefinition, EngineActionSideEffect, EventId, PermissionLevel, RunActivityKind,
+    RunActivityPayload, RunActivityStatus, RunActivityVisibility, RunDiagnostics, RunId,
 };
 use serde_json::json;
+use serde_json::Value;
 
 #[derive(Clone, Debug)]
 pub(crate) struct WorkerExecution {
@@ -39,6 +40,80 @@ pub(crate) fn apply_worker_execution(state: &mut OrchestrationState, execution: 
     state.record_node_result(execution.node_result);
 }
 
+pub(crate) fn orchestration_runtime_state(
+    run_id: &RunId,
+    plan: &OrchestrationPlan,
+    state: &OrchestrationState,
+    tools: &[EngineActionDefinition],
+) -> Value {
+    json!({
+        "run_id": run_id.as_str(),
+        "orchestration": state,
+        "orchestration_worker_graph": orchestration_worker_graph_projection(plan, state, tools),
+    })
+}
+
+fn orchestration_worker_graph_projection(
+    plan: &OrchestrationPlan,
+    state: &OrchestrationState,
+    tools: &[EngineActionDefinition],
+) -> Value {
+    json!({
+        "schema_version": plan.schema_version,
+        "plan_id": plan.plan_id,
+        "mode": plan.mode,
+        "workers": plan.workers.iter().map(|worker| {
+            let result = state
+                .worker_results
+                .iter()
+                .rev()
+                .find(|result| result.worker_id == worker.id);
+            let blockers = state
+                .blockers
+                .iter()
+                .filter(|blocker| blocker.source == worker.id)
+                .collect::<Vec<_>>();
+            json!({
+                "id": worker.id,
+                "kind": worker.kind,
+                "title": worker.title,
+                "goal": worker.goal,
+                "status": result
+                    .map(|result| json!(result.status))
+                    .unwrap_or_else(|| json!("pending")),
+                "summary": result.map(|result| result.summary.clone()).unwrap_or_default(),
+                "allowed_capability_tags": worker.allowed_capability_tags,
+                "forbidden_capability_tags": worker.forbidden_capability_tags,
+                "allowed_tools": worker.allowed_tools,
+                "forbidden_tools": worker.forbidden_tools,
+                "effective_tools": worker_allowed_tool_definitions(worker, tools)
+                    .iter()
+                    .map(orchestration_tool_projection)
+                    .collect::<Vec<_>>(),
+                "evidence_refs": result
+                    .map(|result| result.evidence_refs.clone())
+                    .unwrap_or_default(),
+                "blockers": blockers,
+                "max_iterations": worker.max_iterations,
+                "retry_budget": worker.retry_budget,
+            })
+        }).collect::<Vec<_>>(),
+        "nodes": plan.nodes,
+        "edges": plan.edges,
+        "schedules": plan.schedules,
+    })
+}
+
+fn orchestration_tool_projection(tool: &EngineActionDefinition) -> Value {
+    json!({
+        "name": tool.name,
+        "permission_level": tool.permission_level,
+        "side_effects": tool.side_effects,
+        "capability_tags": tool.capability_tags,
+        "engine_id": tool.engine_id,
+    })
+}
+
 pub(crate) fn worker_allowed_tool_definitions(
     worker: &WorkerSpec,
     tools: &[EngineActionDefinition],
@@ -48,11 +123,53 @@ pub(crate) fn worker_allowed_tool_definitions(
         .iter()
         .map(String::as_str)
         .collect::<std::collections::BTreeSet<_>>();
+    let forbidden = worker
+        .forbidden_tools
+        .iter()
+        .map(String::as_str)
+        .collect::<std::collections::BTreeSet<_>>();
     tools
         .iter()
         .filter(|tool| allowed.contains(tool.name.as_str()))
+        .filter(|tool| !forbidden.contains(tool.name.as_str()))
+        .filter(|tool| worker_tool_allowed_by_kind(worker.kind, tool))
         .cloned()
         .collect()
+}
+
+fn worker_tool_allowed_by_kind(kind: WorkerKind, tool: &EngineActionDefinition) -> bool {
+    match kind {
+        WorkerKind::ContextWorker | WorkerKind::ResearchWorker | WorkerKind::CodeAnalysisWorker => {
+            is_read_only_tool(tool)
+        }
+        WorkerKind::PatchProposalWorker => {
+            is_read_only_tool(tool) || is_mutation_preview_tool(tool)
+        }
+        WorkerKind::VerificationWorker => is_read_only_tool(tool) || is_command_execute_tool(tool),
+        WorkerKind::SynthesisWorker | WorkerKind::ValidationGate => false,
+    }
+}
+
+fn is_read_only_tool(tool: &EngineActionDefinition) -> bool {
+    tool.permission_level == PermissionLevel::Read
+        && !tool.side_effects.contains(&EngineActionSideEffect::Write)
+        && !tool.side_effects.contains(&EngineActionSideEffect::Execute)
+}
+
+fn is_mutation_preview_tool(tool: &EngineActionDefinition) -> bool {
+    has_capability_tag(tool, "project.write.preview")
+        || (tool.name == "preview_mutation" && tool.permission_level == PermissionLevel::Write)
+}
+
+fn is_command_execute_tool(tool: &EngineActionDefinition) -> bool {
+    has_capability_tag(tool, "command.execute")
+        || (tool.name == "run_command" && tool.permission_level == PermissionLevel::Execute)
+}
+
+fn has_capability_tag(tool: &EngineActionDefinition, tag: &str) -> bool {
+    tool.capability_tags
+        .iter()
+        .any(|candidate| candidate == tag)
 }
 
 pub(crate) fn orchestration_worker_prompt(
@@ -60,7 +177,13 @@ pub(crate) fn orchestration_worker_prompt(
     task: &crate::TaskCompilation,
     plan: &OrchestrationPlan,
     state: &OrchestrationState,
+    allowed_tools: &[EngineActionDefinition],
 ) -> String {
+    let allowed_tool_names = allowed_tools
+        .iter()
+        .map(|tool| tool.name.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
     let special = match worker.kind {
         WorkerKind::PatchProposalWorker => {
             "You may preview a mutation, but you must not directly apply or write it. Return a blocker if preview_mutation is unavailable."
@@ -82,6 +205,7 @@ pub(crate) fn orchestration_worker_prompt(
          Task goal: {:?}; target: {:?}.\n\
          Done when: {}\n\
          Allowed tools: {}\n\
+         Allowed capability tags: {}\n\
          Forbidden tools: {}\n\
          Plan id: {}; plan mode: {:?}.\n\
          Current orchestration state: {}\n\
@@ -91,7 +215,8 @@ pub(crate) fn orchestration_worker_prompt(
         task.primary_goal,
         task.target.kind,
         task.done_when.description,
-        worker.allowed_tools.join(", "),
+        allowed_tool_names,
+        worker.allowed_capability_tags.join(", "),
         worker.forbidden_tools.join(", "),
         plan.plan_id,
         plan.mode,
@@ -335,13 +460,321 @@ pub(crate) fn orchestration_diagnostics(
         ),
         blocker_count: Some(state.blockers.len() as u64),
         continuations_left: None,
+        failure_kind: state
+            .blockers
+            .last()
+            .map(|blocker| format!("{:?}", blocker.code)),
+        circuit_breaker: state.blockers.last().and_then(|blocker| {
+            if matches!(blocker.code, OrchestrationBlockerCode::ForbiddenTool) {
+                Some("worker_forbidden_tool".to_owned())
+            } else {
+                None
+            }
+        }),
+        recovery_action: state
+            .blockers
+            .last()
+            .map(|_| "review_worker_plan".to_owned()),
+        evidence_refs: state
+            .evidence
+            .iter()
+            .map(|evidence| evidence.id.clone())
+            .collect(),
         reasons: reasons.to_vec(),
+        ..RunDiagnostics::default()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_tool(
+        name: &str,
+        permission_level: PermissionLevel,
+        capability_tags: &[&str],
+        side_effects: Vec<EngineActionSideEffect>,
+    ) -> EngineActionDefinition {
+        EngineActionDefinition::new(
+            name,
+            format!("{name} test tool"),
+            json!({"type": "object"}),
+            permission_level,
+        )
+        .with_capability_tags(capability_tags.iter().copied())
+        .with_side_effects(side_effects)
+    }
+
+    fn test_worker(
+        kind: WorkerKind,
+        allowed_tools: &[&str],
+        forbidden_tools: &[&str],
+    ) -> WorkerSpec {
+        WorkerSpec {
+            id: "worker-1".to_owned(),
+            kind,
+            title: "Test Worker".to_owned(),
+            goal: "test worker policy".to_owned(),
+            allowed_capability_tags: Vec::new(),
+            forbidden_capability_tags: Vec::new(),
+            allowed_tools: allowed_tools
+                .iter()
+                .map(|tool| (*tool).to_owned())
+                .collect(),
+            forbidden_tools: forbidden_tools
+                .iter()
+                .map(|tool| (*tool).to_owned())
+                .collect(),
+            max_iterations: 1,
+            retry_budget: 0,
+        }
+    }
+
+    fn allowed_tool_names(worker: &WorkerSpec, tools: &[EngineActionDefinition]) -> Vec<String> {
+        worker_allowed_tool_definitions(worker, tools)
+            .into_iter()
+            .map(|tool| tool.name)
+            .collect()
+    }
+
+    #[test]
+    fn orchestration_runtime_state_includes_worker_graph_effective_tools() {
+        let tools = vec![
+            test_tool(
+                "read_file",
+                PermissionLevel::Read,
+                &["project.read"],
+                vec![EngineActionSideEffect::Read],
+            ),
+            test_tool(
+                "preview_mutation",
+                PermissionLevel::Write,
+                &["project.write.preview"],
+                vec![EngineActionSideEffect::Read],
+            ),
+            test_tool(
+                "apply_mutation",
+                PermissionLevel::Write,
+                &["project.write"],
+                vec![EngineActionSideEffect::Write],
+            ),
+        ];
+        let worker = test_worker(
+            WorkerKind::PatchProposalWorker,
+            &["read_file", "preview_mutation", "apply_mutation"],
+            &[],
+        );
+        let plan = OrchestrationPlan {
+            schema_version: 1,
+            plan_id: "plan-1".to_owned(),
+            mode: opend_orchestration_engine::OrchestrationMode::MultiWorker,
+            workers: vec![worker.clone()],
+            nodes: vec![TaskNode {
+                id: "patch_node".to_owned(),
+                kind: opend_orchestration_engine::TaskNodeKind::Worker,
+                worker_id: Some(worker.id.clone()),
+                requires_serial: true,
+            }],
+            edges: Vec::new(),
+            schedules: Vec::new(),
+            budgets: opend_orchestration_engine::OrchestrationBudgets::default(),
+            reasons: vec!["modify_task_requires_managed_write_flow".to_owned()],
+        };
+        let mut state =
+            opend_orchestration_engine::OrchestrationEngine::new().initial_state(&plan, "run-1");
+        state.status = OrchestrationStatus::Running;
+        state.record_worker_result(WorkerResult {
+            worker_id: worker.id.clone(),
+            kind: worker.kind,
+            status: WorkerResultStatus::Success,
+            summary: "preview ready".to_owned(),
+            tool_results: Vec::new(),
+            evidence_refs: vec!["evidence-1".to_owned()],
+            attempts: 1,
+        });
+
+        let value = orchestration_runtime_state(&RunId::from("run-1"), &plan, &state, &tools);
+
+        assert_eq!(value["run_id"], json!("run-1"));
+        assert_eq!(
+            value["orchestration_worker_graph"]["plan_id"],
+            json!("plan-1")
+        );
+        let workers = value["orchestration_worker_graph"]["workers"]
+            .as_array()
+            .expect("worker graph workers");
+        let projected = &workers[0];
+        assert_eq!(projected["status"], json!("success"));
+        assert_eq!(projected["summary"], json!("preview ready"));
+        let effective_tools = projected["effective_tools"]
+            .as_array()
+            .expect("effective tools");
+        let effective_names = effective_tools
+            .iter()
+            .filter_map(|tool| tool["name"].as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(effective_names, vec!["read_file", "preview_mutation"]);
+    }
+
+    #[test]
+    fn read_only_worker_receives_only_read_safe_tools() {
+        let tools = vec![
+            test_tool(
+                "read_file",
+                PermissionLevel::Read,
+                &["project.read"],
+                vec![EngineActionSideEffect::Read],
+            ),
+            test_tool(
+                "write_file",
+                PermissionLevel::Write,
+                &["project.write"],
+                vec![EngineActionSideEffect::Write],
+            ),
+            test_tool(
+                "run_command",
+                PermissionLevel::Execute,
+                &["command.execute"],
+                vec![
+                    EngineActionSideEffect::Read,
+                    EngineActionSideEffect::Write,
+                    EngineActionSideEffect::Execute,
+                ],
+            ),
+            test_tool(
+                "tool_registry_invoke",
+                PermissionLevel::Execute,
+                &["plugin.call"],
+                vec![EngineActionSideEffect::Execute],
+            ),
+        ];
+        let worker = test_worker(
+            WorkerKind::CodeAnalysisWorker,
+            &[
+                "read_file",
+                "write_file",
+                "run_command",
+                "tool_registry_invoke",
+            ],
+            &[],
+        );
+
+        assert_eq!(allowed_tool_names(&worker, &tools), vec!["read_file"]);
+    }
+
+    #[test]
+    fn patch_proposal_worker_receives_preview_but_not_direct_write_tools() {
+        let tools = vec![
+            test_tool(
+                "read_file",
+                PermissionLevel::Read,
+                &["project.read"],
+                vec![EngineActionSideEffect::Read],
+            ),
+            test_tool(
+                "preview_mutation",
+                PermissionLevel::Write,
+                &["project.write.preview"],
+                vec![EngineActionSideEffect::Read],
+            ),
+            test_tool(
+                "apply_mutation",
+                PermissionLevel::Write,
+                &["project.write"],
+                vec![EngineActionSideEffect::Write],
+            ),
+            test_tool(
+                "custom_writer",
+                PermissionLevel::Write,
+                &["project.write"],
+                vec![EngineActionSideEffect::Write],
+            ),
+        ];
+        let worker = test_worker(
+            WorkerKind::PatchProposalWorker,
+            &[
+                "read_file",
+                "preview_mutation",
+                "apply_mutation",
+                "custom_writer",
+            ],
+            &[],
+        );
+
+        assert_eq!(
+            allowed_tool_names(&worker, &tools),
+            vec!["read_file", "preview_mutation"]
+        );
+    }
+
+    #[test]
+    fn verification_worker_receives_read_and_command_execute_tools_only() {
+        let tools = vec![
+            test_tool(
+                "read_file",
+                PermissionLevel::Read,
+                &["project.read"],
+                vec![EngineActionSideEffect::Read],
+            ),
+            test_tool(
+                "run_command",
+                PermissionLevel::Execute,
+                &["command.execute"],
+                vec![
+                    EngineActionSideEffect::Read,
+                    EngineActionSideEffect::Write,
+                    EngineActionSideEffect::Execute,
+                ],
+            ),
+            test_tool(
+                "preview_mutation",
+                PermissionLevel::Write,
+                &["project.write.preview"],
+                vec![EngineActionSideEffect::Read],
+            ),
+            test_tool(
+                "apply_mutation",
+                PermissionLevel::Write,
+                &["project.write"],
+                vec![EngineActionSideEffect::Write],
+            ),
+            test_tool(
+                "tool_registry_invoke",
+                PermissionLevel::Execute,
+                &["plugin.call"],
+                vec![EngineActionSideEffect::Execute],
+            ),
+        ];
+        let worker = test_worker(
+            WorkerKind::VerificationWorker,
+            &[
+                "read_file",
+                "run_command",
+                "preview_mutation",
+                "apply_mutation",
+                "tool_registry_invoke",
+            ],
+            &[],
+        );
+
+        assert_eq!(
+            allowed_tool_names(&worker, &tools),
+            vec!["read_file", "run_command"]
+        );
+    }
+
+    #[test]
+    fn explicit_forbidden_tools_are_not_exposed_to_workers() {
+        let tools = vec![test_tool(
+            "read_file",
+            PermissionLevel::Read,
+            &["project.read"],
+            vec![EngineActionSideEffect::Read],
+        )];
+        let worker = test_worker(WorkerKind::ContextWorker, &["read_file"], &["read_file"]);
+
+        assert!(allowed_tool_names(&worker, &tools).is_empty());
+    }
 
     #[test]
     fn orchestration_activity_payload_keeps_summary_thinking_contract() {
@@ -364,6 +797,7 @@ mod tests {
                 blocker_count: Some(0),
                 continuations_left: None,
                 reasons: vec!["start".to_owned()],
+                ..RunDiagnostics::default()
             },
         });
 

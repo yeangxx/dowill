@@ -6606,6 +6606,12 @@ mod tests {
             approvals: Vec::new(),
             created_at: now,
             updated_at: now,
+            last_event_at: Some(now),
+            deadline_at: None,
+            budget_summary: None,
+            cancel_requested_at: None,
+            cancel_completed_at: None,
+            cancel_latency_ms: None,
         });
         session.plan = Some(TaskPlan {
             id: opend_protocol::PlanId::from("plan-stop"),
@@ -6666,6 +6672,12 @@ mod tests {
             approvals: Vec::new(),
             created_at: now,
             updated_at: now,
+            last_event_at: Some(now),
+            deadline_at: None,
+            budget_summary: None,
+            cancel_requested_at: None,
+            cancel_completed_at: None,
+            cancel_latency_ms: None,
         });
         session.plan = Some(TaskPlan {
             id: opend_protocol::PlanId::from("plan-1"),

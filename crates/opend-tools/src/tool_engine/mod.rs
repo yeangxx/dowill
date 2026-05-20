@@ -272,6 +272,19 @@ pub fn static_tool_definitions() -> Vec<EngineActionDefinition> {
             }),
         ),
         tool_definition(
+            "project_graph",
+            "Inspect workspace project modules, build files, source roots, and recommended verification commands.",
+            PermissionLevel::Read,
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "Workspace-relative project root path."},
+                    "max_depth": {"type": "integer", "minimum": 0},
+                    "max_modules": {"type": "integer", "minimum": 1}
+                }
+            }),
+        ),
+        tool_definition(
             "find_files",
             "Find files using a glob-like pattern.",
             PermissionLevel::Read,
@@ -279,7 +292,10 @@ pub fn static_tool_definitions() -> Vec<EngineActionDefinition> {
                 "type": "object",
                 "properties": {
                     "pattern": {"type": "string"},
-                    "path": {"type": "string"}
+                    "path": {"type": "string"},
+                    "max_results": {"type": "integer", "minimum": 1},
+                    "max_depth": {"type": "integer", "minimum": 0},
+                    "timeout_ms": {"type": "integer", "minimum": 1, "description": "Optional file walk deadline in milliseconds."}
                 },
                 "required": ["pattern"]
             }),
@@ -292,9 +308,54 @@ pub fn static_tool_definitions() -> Vec<EngineActionDefinition> {
                 "type": "object",
                 "properties": {
                     "pattern": {"type": "string"},
-                    "path": {"type": "string"}
+                    "path": {"type": "string"},
+                    "include": {"type": "string", "description": "Optional glob-like include filter matched against file names and relative paths."},
+                    "max_results": {"type": "integer", "minimum": 1},
+                    "max_depth": {"type": "integer", "minimum": 0},
+                    "context_lines": {"type": "integer", "minimum": 0},
+                    "timeout_ms": {"type": "integer", "minimum": 1, "description": "Optional search deadline in milliseconds."}
                 },
                 "required": ["pattern"]
+            }),
+        ),
+        tool_definition(
+            "symbol_search",
+            "Search code symbols and references using the project graph source roots.",
+            PermissionLevel::Read,
+            json!({
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Symbol name or identifier fragment."},
+                    "path": {"type": "string", "description": "Workspace-relative root path or source file."},
+                    "include": {"type": "string", "description": "Optional glob-like include filter matched against file names and relative paths."},
+                    "max_results": {"type": "integer", "minimum": 1},
+                    "max_depth": {"type": "integer", "minimum": 0},
+                    "context_lines": {"type": "integer", "minimum": 0},
+                    "timeout_ms": {"type": "integer", "minimum": 1, "description": "Optional index/search deadline in milliseconds."},
+                    "project_graph_depth": {"type": "integer", "minimum": 0}
+                },
+                "required": ["query"]
+            }),
+        ),
+        tool_definition(
+            "code_index",
+            "Return structured code index candidates for modules, symbols, and references using the project graph source roots.",
+            PermissionLevel::Read,
+            json!({
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "Symbol name or identifier fragment."},
+                    "path": {"type": "string", "description": "Workspace-relative root path or source file."},
+                    "include": {"type": "string", "description": "Optional glob-like include filter matched against file names and relative paths."},
+                    "module": {"type": "string", "description": "Optional project module path filter."},
+                    "kind": {"type": "string", "description": "Optional candidate kind such as symbol, reference, class, interface, function, method, struct, enum, or trait."},
+                    "max_results": {"type": "integer", "minimum": 1},
+                    "max_depth": {"type": "integer", "minimum": 0},
+                    "context_lines": {"type": "integer", "minimum": 0},
+                    "timeout_ms": {"type": "integer", "minimum": 1, "description": "Optional index/search deadline in milliseconds."},
+                    "project_graph_depth": {"type": "integer", "minimum": 0}
+                },
+                "required": ["query"]
             }),
         ),
         tool_definition(
@@ -983,8 +1044,11 @@ fn tool_side_effects(
     match name {
         "read_file"
         | "list_directory"
+        | "project_graph"
         | "find_files"
         | "search_files"
+        | "symbol_search"
+        | "code_index"
         | "show_diff"
         | "preview_mutation"
         | "read_document"
@@ -1046,9 +1110,9 @@ fn default_tool_side_effects(permission_level: &PermissionLevel) -> Vec<EngineAc
 
 fn tool_capability_tags(name: &str, permission_level: &PermissionLevel) -> Vec<&'static str> {
     match name {
-        "read_file" | "list_directory" | "find_files" | "search_files" | "show_diff" => {
-            vec!["project.read"]
-        }
+        "read_file" | "list_directory" | "project_graph" | "find_files" | "search_files"
+        | "show_diff" => vec!["project.read"],
+        "symbol_search" | "code_index" => vec!["project.read", "code.search", "code.symbols"],
         "preview_mutation" => vec!["project.write.preview"],
         "apply_mutation"
         | "write_file"
@@ -1195,6 +1259,31 @@ mod tests {
         let read_file = find_definition(&definitions, "read_file");
         assert_eq!(read_file.side_effects, vec![EngineActionSideEffect::Read]);
         assert_eq!(read_file.capability_tags, vec!["project.read".to_owned()]);
+
+        let symbol_search = find_definition(&definitions, "symbol_search");
+        assert_eq!(
+            symbol_search.side_effects,
+            vec![EngineActionSideEffect::Read]
+        );
+        assert_eq!(
+            symbol_search.capability_tags,
+            vec![
+                "project.read".to_owned(),
+                "code.search".to_owned(),
+                "code.symbols".to_owned()
+            ]
+        );
+
+        let code_index = find_definition(&definitions, "code_index");
+        assert_eq!(code_index.side_effects, vec![EngineActionSideEffect::Read]);
+        assert_eq!(
+            code_index.capability_tags,
+            vec![
+                "project.read".to_owned(),
+                "code.search".to_owned(),
+                "code.symbols".to_owned()
+            ]
+        );
 
         let preview_mutation = find_definition(&definitions, "preview_mutation");
         assert_eq!(

@@ -1573,6 +1573,9 @@ impl Default for PermissionConfig {
             auto_allow: vec![
                 "read_file".to_owned(),
                 "list_directory".to_owned(),
+                "project_graph".to_owned(),
+                "symbol_search".to_owned(),
+                "code_index".to_owned(),
                 "search_files".to_owned(),
                 "find_files".to_owned(),
             ],

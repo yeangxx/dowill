@@ -122,6 +122,12 @@ export interface RuntimeRunDiagnostics {
   errorCode?: string;
   errorMessage?: string;
   errorSource?: string;
+  failureKind?: string;
+  noEventMs?: number;
+  cancelLatencyMs?: number;
+  circuitBreaker?: string;
+  recoveryAction?: string;
+  evidenceRefs: string[];
   recoverable: boolean;
   lastFailure?: RuntimeDiagnosticEvidence;
   lastTool?: RuntimeDiagnosticTool;
@@ -270,6 +276,12 @@ export function selectRunDiagnostics(
     errorCode: errorInfo.code ?? fallbackErrorCode(failureForRunStatus ?? terminal),
     errorMessage: errorInfo.message,
     errorSource: errorInfo.source,
+    failureKind: protocolDiagnostics.failureKind,
+    noEventMs: protocolDiagnostics.noEventMs,
+    cancelLatencyMs: protocolDiagnostics.cancelLatencyMs,
+    circuitBreaker: protocolDiagnostics.circuitBreaker,
+    recoveryAction: protocolDiagnostics.recoveryAction,
+    evidenceRefs: protocolDiagnostics.evidenceRefs,
     recoverable: protocolDiagnostics.recoverable ?? isRecoverable(events, failureForRunStatus ?? terminal),
     lastFailure: failedEvent ? evidenceFromEvent(failedEvent) : undefined,
     lastTool: selectLastTool(events),
@@ -287,6 +299,12 @@ export function selectRunDiagnostics(
 function latestProtocolDiagnostics(events: RuntimeEvent[]): {
   stage?: string;
   recoverable?: boolean;
+  failureKind?: string;
+  noEventMs?: number;
+  cancelLatencyMs?: number;
+  circuitBreaker?: string;
+  recoveryAction?: string;
+  evidenceRefs: string[];
 } {
   for (const event of [...events].reverse()) {
     if (event.type !== "run_activity") continue;
@@ -298,9 +316,15 @@ function latestProtocolDiagnostics(events: RuntimeEvent[]): {
         stringAt(event.payload, "kind"),
       ),
       recoverable: booleanAt(diagnostics, "recoverable"),
+      failureKind: stringAt(diagnostics, "failure_kind"),
+      noEventMs: numberAt(diagnostics, "no_event_ms"),
+      cancelLatencyMs: numberAt(diagnostics, "cancel_latency_ms"),
+      circuitBreaker: stringAt(diagnostics, "circuit_breaker"),
+      recoveryAction: stringAt(diagnostics, "recovery_action"),
+      evidenceRefs: stringArrayAt(diagnostics, "evidence_refs"),
     };
   }
-  return {};
+  return { evidenceRefs: [] };
 }
 
 export function selectLatestRunEvents(
@@ -773,6 +797,13 @@ function objectAt(source: unknown, path: string): Record<string, unknown> | unde
   return typeof value === "object" && value !== null
     ? value as Record<string, unknown>
     : undefined;
+}
+
+function stringArrayAt(source: unknown, path: string): string[] {
+  const value = valueAt(source, path);
+  return Array.isArray(value)
+    ? value.filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+    : [];
 }
 
 function valueAt(source: unknown, path: string): unknown {

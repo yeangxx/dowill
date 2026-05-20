@@ -113,7 +113,9 @@ Field rules:
 - `effects`: auditable impacts such as path reads, file writes, command
   execution, and network access.
 - `diagnostics`: bounded runtime details such as timeout, truncation, provider,
-  retry, and validation information.
+  retry, validation information, and `trace` metrics. Runtime-attached
+  `trace` entries include duration, result status, failure kind, artifact
+  budget, and model-observation size/limit metadata.
 - `error`: structured error envelope with `message`, optional `code`, and
   optional `details`.
 
@@ -189,11 +191,24 @@ classification only for older plans or tools without tags.
 - File engine: text reads return text artifacts and read effects. Mutations
   return diff/file-change artifacts plus write effects with hashes and paths in
   structured fields.
+- Project graph/code search actions: module/build/source/test-root summaries,
+  search hits, and symbol/file candidates are structured evidence for inspect
+  stages; they must stay read-only and bounded. `find_files` and `search_files`
+  expose bounded traversal controls such as `max_results`, `max_depth`, and
+  `timeout_ms`; `search_files` also exposes `include` and `context_lines`.
+  `symbol_search` builds a temporary CodeIndex from project graph source roots
+  and returns symbol/reference matches with `project.read`, `code.search`, and
+  `code.symbols`. `code_index` is the structured CodeIndex surface: it returns
+  `module_candidates`, `symbol_candidates`, `reference_candidates`, `partial`,
+  and bounded diagnostics.
 - Command engine: stdout/stderr/exit code live in command artifacts; timeout and
   truncation live in diagnostics/effects.
 - Search, web, data, and document engines: sources, evidence, tables, code
   blocks, and document fragments live in artifacts. Raw page content is marked
-  untrusted and is not a user answer.
+  untrusted and is not a user answer. Data packets use canonical trust classes:
+  `trusted_local`, `untrusted_web`, `user_attachment`, `generated_artifact`, and
+  `plugin_external`; legacy source strings are accepted only as compatibility
+  aliases when refining existing tool output.
 - Code, decision, and orchestration engines: compute evidence, blockers,
   verification, and changed-file summaries from `EngineResult` helpers rather
   than raw strings.

@@ -4,9 +4,9 @@ use serde::{Deserialize, Deserializer, Serialize};
 use crate::{
     CheckpointId, ClarificationId, EngineCall, EngineResult, ErrorEnvelope, EventId, Message,
     MessageAttachment, PermissionDecision, PermissionDecisionRecord, PermissionRequest,
-    PlanClarificationResponseItem, PlanId, ProtocolError, ProtocolResult, RequestId, RunId,
-    SessionId, TaskPlan, TaskPlanApprovalRecord, TaskPlanClarification, TaskPlanStatus, TaskRun,
-    TaskRunStatus, TokenUsage, ToolCallId,
+    PlanClarificationResponseItem, PlanId, ProtocolError, ProtocolResult, RequestId,
+    RunBudgetSummary, RunId, SessionId, TaskPlan, TaskPlanApprovalRecord, TaskPlanClarification,
+    TaskPlanStatus, TaskRun, TaskRunStatus, TokenUsage, ToolCallId,
 };
 
 pub const RUNTIME_EVENT_PROTOCOL_VERSION: u16 = 3;
@@ -244,6 +244,7 @@ fn deserialize_event_payload(
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
+#[allow(clippy::large_enum_variant)]
 pub enum EventPayload {
     RunStarted(RunStartedPayload),
     TaskRunCreated(TaskRunPayload),
@@ -581,6 +582,20 @@ pub struct RunDiagnostics {
     pub blocker_count: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub continuations_left: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remaining_budget: Option<RunBudgetSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_event_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancel_latency_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub circuit_breaker: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_action: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evidence_refs: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reasons: Vec<String>,
 }

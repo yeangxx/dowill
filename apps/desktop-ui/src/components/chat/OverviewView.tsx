@@ -711,6 +711,11 @@ function RunDiagnosticsView({
     ["Error code", diagnostics.errorCode],
     ["Error source", diagnostics.errorSource],
     ["Message", diagnostics.errorMessage],
+    ["Failure kind", diagnostics.failureKind],
+    ["Circuit breaker", diagnostics.circuitBreaker],
+    ["Recovery", diagnostics.recoveryAction],
+    ["Cancel latency", formatMs(diagnostics.cancelLatencyMs)],
+    ["No event", formatMs(diagnostics.noEventMs)],
     ["Recoverable", diagnostics.recoverable ? "true" : "false"],
     ["Last tool", runtimeToolDetail(diagnostics.lastTool)],
     ["Permission", runtimePermissionDetail(diagnostics.lastPermission)],
@@ -749,6 +754,10 @@ function RunDiagnosticsView({
       ) : null}
     </div>
   );
+}
+
+function formatMs(value?: number): string | undefined {
+  return value === undefined ? undefined : `${value} ms`;
 }
 
 function runtimeToolDetail(

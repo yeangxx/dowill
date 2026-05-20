@@ -65,6 +65,7 @@ pub(crate) fn plan_verification_activity_payload(
             blocker_count: None,
             continuations_left: None,
             reasons: Vec::new(),
+            ..RunDiagnostics::default()
         }),
     }
 }

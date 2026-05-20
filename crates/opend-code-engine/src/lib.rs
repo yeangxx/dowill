@@ -431,11 +431,17 @@ pub fn stage_output_contract(stage: CodeRunStage) -> StageOutput {
         CodeRunStage::Inspect => StageOutput {
             stage,
             next_stage: CodeRunStage::PlanNextStep,
-            objective: "Locate target files, missing context, and the next stage.".to_owned(),
+            objective:
+                "Start with project_graph to understand modules, then use bounded symbol/search/find/read to locate target files, missing context, and the next stage."
+                    .to_owned(),
             allowed_tools: vec![
+                "project_graph".to_owned(),
+                "symbol_search".to_owned(),
+                "code_index".to_owned(),
                 "list_directory".to_owned(),
+                "find_files".to_owned(),
+                "search_files".to_owned(),
                 "read_file".to_owned(),
-                "search_code".to_owned(),
             ],
             output: json!({
                 "location_findings": [],
@@ -944,6 +950,21 @@ mod tests {
 
         assert!(commands.contains(&"cargo test -p <affected-crate>".to_owned()));
         assert!(commands.contains(&"npm run test --prefix apps/desktop-ui".to_owned()));
+    }
+
+    #[test]
+    fn inspect_stage_contract_starts_with_project_graph_without_search_code_alias() {
+        let output = stage_output_contract(CodeRunStage::Inspect);
+
+        assert!(output.objective.contains("Start with project_graph"));
+        assert_eq!(
+            output.allowed_tools.first().map(String::as_str),
+            Some("project_graph")
+        );
+        assert!(output.allowed_tools.contains(&"symbol_search".to_owned()));
+        assert!(output.allowed_tools.contains(&"code_index".to_owned()));
+        assert!(output.allowed_tools.contains(&"search_files".to_owned()));
+        assert!(!output.allowed_tools.contains(&"search_code".to_owned()));
     }
 
     #[test]

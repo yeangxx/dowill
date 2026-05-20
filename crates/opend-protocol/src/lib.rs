@@ -46,8 +46,8 @@ pub use plugin::{
 };
 pub use security::{is_sensitive_path, path_escapes_project_root, path_risk_reason};
 pub use session::{
-    CheckpointSummary, CreateSession, PlanClarificationResponseItem, RunMode, Session,
-    SessionMessage, SessionQuery, SessionSummary, TaskPlan, TaskPlanApprovalDecision,
+    CheckpointSummary, CreateSession, PlanClarificationResponseItem, RunBudgetSummary, RunMode,
+    Session, SessionMessage, SessionQuery, SessionSummary, TaskPlan, TaskPlanApprovalDecision,
     TaskPlanApprovalRecord, TaskPlanCheckpointPolicy, TaskPlanClarification,
     TaskPlanClarificationItem, TaskPlanClarificationKind, TaskPlanClarificationOption,
     TaskPlanClarificationSubmitMode, TaskPlanLifecycleStatus, TaskPlanReplanRecord, TaskPlanStatus,

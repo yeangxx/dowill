@@ -9,7 +9,7 @@ use opend_decision_engine::{
     DynamicToolPolicyInput, PrimaryGoal, RuntimeDecision, TaskCompilation, TaskTargetKind,
 };
 use opend_engine::{EngineDescriptor, RegisteredTool};
-use opend_protocol::{EngineActionDefinition, PermissionLevel};
+use opend_protocol::{EngineActionDefinition, EngineActionSideEffect, PermissionLevel};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -196,6 +196,10 @@ pub struct WorkerSpec {
     pub kind: WorkerKind,
     pub title: String,
     pub goal: String,
+    #[serde(default)]
+    pub allowed_capability_tags: Vec<String>,
+    #[serde(default)]
+    pub forbidden_capability_tags: Vec<String>,
     pub allowed_tools: Vec<String>,
     pub forbidden_tools: Vec<String>,
     pub max_iterations: u32,
@@ -397,6 +401,7 @@ impl OrchestrationEngine {
             }
         }
 
+        annotate_worker_capabilities(&mut workers, &tool_index);
         cap_workers(&mut workers, budgets.max_workers_per_run);
         OrchestrationPlan {
             schema_version: ORCHESTRATION_SCHEMA_VERSION,
@@ -770,15 +775,6 @@ fn push_understanding_graph(
     }
 
     assembly.workers.push(worker(
-        "validation",
-        WorkerKind::ValidationGate,
-        "Validation Gate",
-        "Validate whether the read-only worker evidence is enough to synthesize.",
-        Vec::new(),
-        tool_index.all_tool_names(),
-        budgets,
-    ));
-    assembly.workers.push(worker(
         "synthesis",
         WorkerKind::SynthesisWorker,
         "Synthesis Worker",
@@ -787,7 +783,7 @@ fn push_understanding_graph(
         tool_index.all_tool_names(),
         budgets,
     ));
-    push_worker_node(assembly.nodes, "validation_node", "validation", true);
+    push_validation_node(assembly.nodes, "validation_node");
     push_worker_node(assembly.nodes, "synthesis_node", "synthesis", true);
     for node_id in &first_wave {
         push_edge(assembly.edges, node_id, "validation_node");
@@ -846,15 +842,6 @@ fn push_modify_graph(
         budgets,
     ));
     assembly.workers.push(worker(
-        "validation",
-        WorkerKind::ValidationGate,
-        "Validation Gate",
-        "Validate applied patch and verification evidence before synthesis.",
-        Vec::new(),
-        tool_index.all_tool_names(),
-        budgets,
-    ));
-    assembly.workers.push(worker(
         "synthesis",
         WorkerKind::SynthesisWorker,
         "Synthesis Worker",
@@ -879,7 +866,7 @@ fn push_modify_graph(
         requires_serial: true,
     });
     push_worker_node(assembly.nodes, "verification_node", "verification", true);
-    push_worker_node(assembly.nodes, "validation_node", "validation", true);
+    push_validation_node(assembly.nodes, "validation_node");
     push_worker_node(assembly.nodes, "synthesis_node", "synthesis", true);
 
     push_edge(assembly.edges, "context_node", "patch_proposal_node");
@@ -947,15 +934,6 @@ fn push_research_graph(
         budgets,
     ));
     assembly.workers.push(worker(
-        "validation",
-        WorkerKind::ValidationGate,
-        "Validation Gate",
-        "Validate whether the capability gap has a real executable path or blocker.",
-        Vec::new(),
-        tool_index.all_tool_names(),
-        budgets,
-    ));
-    assembly.workers.push(worker(
         "synthesis",
         WorkerKind::SynthesisWorker,
         "Synthesis Worker",
@@ -967,7 +945,7 @@ fn push_research_graph(
 
     push_worker_node(assembly.nodes, "context_node", "context", false);
     push_worker_node(assembly.nodes, "research_node", "research", false);
-    push_worker_node(assembly.nodes, "validation_node", "validation", true);
+    push_validation_node(assembly.nodes, "validation_node");
     push_worker_node(assembly.nodes, "synthesis_node", "synthesis", true);
     push_edge(assembly.edges, "context_node", "validation_node");
     push_edge(assembly.edges, "research_node", "validation_node");
@@ -995,6 +973,8 @@ fn worker(
         kind,
         title: title.to_owned(),
         goal: goal.to_owned(),
+        allowed_capability_tags: Vec::new(),
+        forbidden_capability_tags: Vec::new(),
         allowed_tools,
         forbidden_tools,
         max_iterations: budgets.max_worker_iterations,
@@ -1008,6 +988,15 @@ fn push_worker_node(nodes: &mut Vec<TaskNode>, id: &str, worker_id: &str, requir
         kind: TaskNodeKind::Worker,
         worker_id: Some(worker_id.to_owned()),
         requires_serial,
+    });
+}
+
+fn push_validation_node(nodes: &mut Vec<TaskNode>, id: &str) {
+    nodes.push(TaskNode {
+        id: id.to_owned(),
+        kind: TaskNodeKind::ValidationGate,
+        worker_id: None,
+        requires_serial: true,
     });
 }
 
@@ -1032,6 +1021,15 @@ fn cap_workers(workers: &mut Vec<WorkerSpec>, max_workers: u32) {
         return;
     }
     workers.truncate(max_workers as usize);
+}
+
+fn annotate_worker_capabilities(workers: &mut [WorkerSpec], tool_index: &ToolIndex<'_>) {
+    for worker in workers {
+        worker.allowed_capability_tags =
+            tool_index.capability_tags_for_tools(&worker.allowed_tools);
+        worker.forbidden_capability_tags =
+            tool_index.capability_tags_for_tools(&worker.forbidden_tools);
+    }
 }
 
 fn validate_plan(
@@ -1160,7 +1158,7 @@ fn validate_worker_tool_policy(
             for tool in &worker.allowed_tools {
                 if tools_by_name
                     .get(tool.as_str())
-                    .is_some_and(|definition| definition.permission_level != PermissionLevel::Read)
+                    .is_some_and(|definition| !is_read_only_worker_tool(definition))
                 {
                     errors.push(validation_error(
                         OrchestrationBlockerCode::ForbiddenTool,
@@ -1171,18 +1169,24 @@ fn validate_worker_tool_policy(
             }
         }
         WorkerKind::PatchProposalWorker => {
-            if allowed.contains("apply_mutation")
-                || allowed.contains("write_file")
-                || allowed.contains("edit_file")
-                || allowed.contains("apply_patch")
-            {
-                errors.push(validation_error(
-                    OrchestrationBlockerCode::ForbiddenTool,
-                    None,
-                    "patch proposal worker cannot directly mutate the workspace",
-                ));
+            for tool in &worker.allowed_tools {
+                if tools_by_name
+                    .get(tool.as_str())
+                    .is_some_and(|definition| !is_patch_proposal_worker_tool(definition))
+                {
+                    errors.push(validation_error(
+                        OrchestrationBlockerCode::ForbiddenTool,
+                        None,
+                        format!("patch proposal worker cannot directly use '{tool}'"),
+                    ));
+                }
             }
-            if !allowed.contains("preview_mutation") {
+            let has_preview = worker.allowed_tools.iter().any(|tool| {
+                tools_by_name
+                    .get(tool.as_str())
+                    .is_some_and(|definition| is_mutation_preview_tool(definition))
+            });
+            if !has_preview {
                 errors.push(validation_error(
                     OrchestrationBlockerCode::UnknownTool,
                     None,
@@ -1190,7 +1194,20 @@ fn validate_worker_tool_policy(
                 ));
             }
         }
-        WorkerKind::VerificationWorker => {}
+        WorkerKind::VerificationWorker => {
+            for tool in &worker.allowed_tools {
+                if tools_by_name
+                    .get(tool.as_str())
+                    .is_some_and(|definition| !is_verification_worker_tool(definition))
+                {
+                    errors.push(validation_error(
+                        OrchestrationBlockerCode::ForbiddenTool,
+                        None,
+                        format!("verification worker '{}' cannot use '{tool}'", worker.id),
+                    ));
+                }
+            }
+        }
         WorkerKind::SynthesisWorker | WorkerKind::ValidationGate => {
             if !worker.allowed_tools.is_empty() {
                 errors.push(validation_error(
@@ -1201,6 +1218,36 @@ fn validate_worker_tool_policy(
             }
         }
     }
+}
+
+fn is_read_only_worker_tool(tool: &EngineActionDefinition) -> bool {
+    tool.permission_level == PermissionLevel::Read
+        && !tool.side_effects.contains(&EngineActionSideEffect::Write)
+        && !tool.side_effects.contains(&EngineActionSideEffect::Execute)
+}
+
+fn is_patch_proposal_worker_tool(tool: &EngineActionDefinition) -> bool {
+    is_read_only_worker_tool(tool) || is_mutation_preview_tool(tool)
+}
+
+fn is_verification_worker_tool(tool: &EngineActionDefinition) -> bool {
+    is_read_only_worker_tool(tool) || is_command_execute_tool(tool)
+}
+
+fn is_mutation_preview_tool(tool: &EngineActionDefinition) -> bool {
+    has_capability_tag(tool, "project.write.preview")
+        || (tool.name == "preview_mutation" && tool.permission_level == PermissionLevel::Write)
+}
+
+fn is_command_execute_tool(tool: &EngineActionDefinition) -> bool {
+    has_capability_tag(tool, "command.execute")
+        || (tool.name == "run_command" && tool.permission_level == PermissionLevel::Execute)
+}
+
+fn has_capability_tag(tool: &EngineActionDefinition, tag: &str) -> bool {
+    tool.capability_tags
+        .iter()
+        .any(|candidate| candidate == tag)
 }
 
 fn validate_acyclic(plan: &OrchestrationPlan, errors: &mut Vec<OrchestrationValidationError>) {
@@ -1292,9 +1339,9 @@ fn validate_schedule(
                     continue;
                 };
                 let has_write_or_execute = worker.allowed_tools.iter().any(|tool| {
-                    tools_by_name.get(tool.as_str()).is_some_and(|definition| {
-                        definition.permission_level != PermissionLevel::Read
-                    })
+                    tools_by_name
+                        .get(tool.as_str())
+                        .is_some_and(|definition| !is_read_only_worker_tool(definition))
                 });
                 if has_write_or_execute {
                     errors.push(validation_error(
@@ -1335,6 +1382,17 @@ impl<'a> ToolIndex<'a> {
 
     fn all_tool_names(&self) -> Vec<String> {
         self.tools.iter().map(|tool| tool.name.clone()).collect()
+    }
+
+    fn capability_tags_for_tools(&self, names: &[String]) -> Vec<String> {
+        let requested = names.iter().map(String::as_str).collect::<BTreeSet<_>>();
+        self.tools
+            .iter()
+            .filter(|tool| requested.contains(tool.name.as_str()))
+            .flat_map(|tool| tool.capability_tags.iter().cloned())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
     }
 
     fn read_tools(&self) -> Vec<String> {
@@ -1494,6 +1552,15 @@ mod tests {
     use serde_json::json;
 
     fn tool(name: &str, permission_level: PermissionLevel) -> EngineActionDefinition {
+        tool_with_metadata(name, permission_level, &[], Vec::new())
+    }
+
+    fn tool_with_metadata(
+        name: &str,
+        permission_level: PermissionLevel,
+        capability_tags: &[&str],
+        side_effects: Vec<EngineActionSideEffect>,
+    ) -> EngineActionDefinition {
         EngineActionDefinition {
             name: name.to_owned(),
             description: String::new(),
@@ -1501,9 +1568,49 @@ mod tests {
             permission_level,
             output_schema: serde_json::json!({"type": "object"}),
             visibility: opend_protocol::EngineActionVisibility::User,
-            side_effects: Vec::new(),
-            capability_tags: Vec::new(),
+            side_effects,
+            capability_tags: capability_tags
+                .iter()
+                .map(|tag| (*tag).to_owned())
+                .collect(),
             engine_id: None,
+        }
+    }
+
+    fn plan_with_worker(worker: WorkerSpec) -> OrchestrationPlan {
+        OrchestrationPlan {
+            schema_version: ORCHESTRATION_SCHEMA_VERSION,
+            plan_id: "p".to_owned(),
+            mode: OrchestrationMode::MultiWorker,
+            workers: vec![worker],
+            nodes: vec![TaskNode {
+                id: "n".to_owned(),
+                kind: TaskNodeKind::Worker,
+                worker_id: Some("worker".to_owned()),
+                requires_serial: true,
+            }],
+            edges: Vec::new(),
+            schedules: vec![serial_wave(1, "n")],
+            budgets: OrchestrationBudgets::default(),
+            reasons: Vec::new(),
+        }
+    }
+
+    fn worker(kind: WorkerKind, allowed_tools: &[&str]) -> WorkerSpec {
+        WorkerSpec {
+            id: "worker".to_owned(),
+            kind,
+            title: "Worker".to_owned(),
+            goal: "test".to_owned(),
+            allowed_capability_tags: Vec::new(),
+            forbidden_capability_tags: Vec::new(),
+            allowed_tools: allowed_tools
+                .iter()
+                .map(|tool| (*tool).to_owned())
+                .collect(),
+            forbidden_tools: Vec::new(),
+            max_iterations: 1,
+            retry_budget: 0,
         }
     }
 
@@ -1580,11 +1687,40 @@ mod tests {
         task.primary_goal = PrimaryGoal::Modify;
         task.target.kind = TaskTargetKind::Code;
         let tools = vec![
-            tool("read_file", PermissionLevel::Read),
-            tool("search_files", PermissionLevel::Read),
-            tool("preview_mutation", PermissionLevel::Write),
-            tool("apply_mutation", PermissionLevel::Write),
-            tool("run_command", PermissionLevel::Execute),
+            tool_with_metadata(
+                "read_file",
+                PermissionLevel::Read,
+                &["project.read"],
+                vec![EngineActionSideEffect::Read],
+            ),
+            tool_with_metadata(
+                "search_files",
+                PermissionLevel::Read,
+                &["project.read", "code.search"],
+                vec![EngineActionSideEffect::Read],
+            ),
+            tool_with_metadata(
+                "preview_mutation",
+                PermissionLevel::Write,
+                &["project.write.preview"],
+                vec![EngineActionSideEffect::Read],
+            ),
+            tool_with_metadata(
+                "apply_mutation",
+                PermissionLevel::Write,
+                &["project.write"],
+                vec![EngineActionSideEffect::Write],
+            ),
+            tool_with_metadata(
+                "run_command",
+                PermissionLevel::Execute,
+                &["command.execute"],
+                vec![
+                    EngineActionSideEffect::Read,
+                    EngineActionSideEffect::Write,
+                    EngineActionSideEffect::Execute,
+                ],
+            ),
         ];
         let policy = DynamicToolPolicyInput::default();
         let runtime_decision = RuntimeDecision {
@@ -1625,6 +1761,17 @@ mod tests {
                 "synthesis_node"
             ]
         );
+        assert_eq!(
+            plan.nodes
+                .iter()
+                .find(|node| node.id == "validation_node")
+                .map(|node| node.kind),
+            Some(TaskNodeKind::ValidationGate)
+        );
+        assert!(plan
+            .workers
+            .iter()
+            .all(|worker| worker.kind != WorkerKind::ValidationGate));
         let patch_worker = plan
             .workers
             .iter()
@@ -1633,6 +1780,9 @@ mod tests {
         assert!(patch_worker
             .allowed_tools
             .contains(&"preview_mutation".to_owned()));
+        assert!(patch_worker
+            .allowed_capability_tags
+            .contains(&"project.write.preview".to_owned()));
         assert!(!patch_worker
             .allowed_tools
             .contains(&"apply_mutation".to_owned()));
@@ -1654,6 +1804,8 @@ mod tests {
                 kind: WorkerKind::PatchProposalWorker,
                 title: "Patch".to_owned(),
                 goal: "bad".to_owned(),
+                allowed_capability_tags: Vec::new(),
+                forbidden_capability_tags: Vec::new(),
                 allowed_tools: vec!["preview_mutation".to_owned(), "apply_mutation".to_owned()],
                 forbidden_tools: Vec::new(),
                 max_iterations: 1,
@@ -1681,6 +1833,109 @@ mod tests {
     }
 
     #[test]
+    fn validation_rejects_patch_worker_custom_write_capability() {
+        let tools = vec![
+            tool_with_metadata(
+                "preview_mutation",
+                PermissionLevel::Write,
+                &["project.write.preview"],
+                vec![EngineActionSideEffect::Read],
+            ),
+            tool_with_metadata(
+                "custom_writer",
+                PermissionLevel::Write,
+                &["project.write"],
+                vec![EngineActionSideEffect::Write],
+            ),
+        ];
+        let plan = plan_with_worker(worker(
+            WorkerKind::PatchProposalWorker,
+            &["preview_mutation", "custom_writer"],
+        ));
+
+        let validation = OrchestrationEngine::new().validate(&plan, &tools);
+
+        assert!(!validation.valid);
+        assert!(validation
+            .errors
+            .iter()
+            .any(|error| error.message.contains("custom_writer")));
+    }
+
+    #[test]
+    fn validation_rejects_verification_worker_write_tools() {
+        let tools = vec![
+            tool_with_metadata(
+                "read_file",
+                PermissionLevel::Read,
+                &["project.read"],
+                vec![EngineActionSideEffect::Read],
+            ),
+            tool_with_metadata(
+                "run_command",
+                PermissionLevel::Execute,
+                &["command.execute"],
+                vec![
+                    EngineActionSideEffect::Read,
+                    EngineActionSideEffect::Write,
+                    EngineActionSideEffect::Execute,
+                ],
+            ),
+            tool_with_metadata(
+                "preview_mutation",
+                PermissionLevel::Write,
+                &["project.write.preview"],
+                vec![EngineActionSideEffect::Read],
+            ),
+            tool_with_metadata(
+                "apply_mutation",
+                PermissionLevel::Write,
+                &["project.write"],
+                vec![EngineActionSideEffect::Write],
+            ),
+        ];
+        let plan = plan_with_worker(worker(
+            WorkerKind::VerificationWorker,
+            &[
+                "read_file",
+                "run_command",
+                "preview_mutation",
+                "apply_mutation",
+            ],
+        ));
+
+        let validation = OrchestrationEngine::new().validate(&plan, &tools);
+
+        assert!(!validation.valid);
+        assert!(validation
+            .errors
+            .iter()
+            .any(|error| error.message.contains("preview_mutation")));
+        assert!(validation
+            .errors
+            .iter()
+            .any(|error| error.message.contains("apply_mutation")));
+    }
+
+    #[test]
+    fn validation_allows_read_only_discovery_for_research_worker() {
+        let tools = vec![tool_with_metadata(
+            "tool_discovery_analysis",
+            PermissionLevel::Read,
+            &["plugin.call"],
+            vec![EngineActionSideEffect::Read],
+        )];
+        let plan = plan_with_worker(worker(
+            WorkerKind::ResearchWorker,
+            &["tool_discovery_analysis"],
+        ));
+
+        let validation = OrchestrationEngine::new().validate(&plan, &tools);
+
+        assert!(validation.valid);
+    }
+
+    #[test]
     fn validation_rejects_unknown_tools_duplicate_nodes_cycles_and_parallel_writes() {
         let tools = vec![
             tool("read_file", PermissionLevel::Read),
@@ -1695,6 +1950,8 @@ mod tests {
                 kind: WorkerKind::VerificationWorker,
                 title: "Verify".to_owned(),
                 goal: "run".to_owned(),
+                allowed_capability_tags: Vec::new(),
+                forbidden_capability_tags: Vec::new(),
                 allowed_tools: vec!["run_command".to_owned(), "missing".to_owned()],
                 forbidden_tools: Vec::new(),
                 max_iterations: 1,

@@ -420,8 +420,11 @@ impl EngineRuntime for ProjectToolRegistry {
 const FILE_TOOL_NAMES: &[&str] = &[
     "read_file",
     "list_directory",
+    "project_graph",
     "find_files",
     "search_files",
+    "symbol_search",
+    "code_index",
     "show_diff",
     "preview_mutation",
     "apply_mutation",
@@ -495,8 +498,11 @@ impl WorkEngine for FileWorkEngine {
         let result = match call.name.as_str() {
             "read_file" => self.built_in.read_file(&call.arguments),
             "list_directory" => self.built_in.list_directory(&call.arguments),
+            "project_graph" => self.built_in.project_graph(&call.arguments),
             "find_files" => self.built_in.find_files(&call.arguments),
             "search_files" => self.built_in.search_files(&call.arguments),
+            "symbol_search" => self.built_in.symbol_search(&call.arguments, None),
+            "code_index" => self.built_in.code_index(&call.arguments, None),
             "show_diff" => self.built_in.show_diff(&call.arguments),
             "preview_mutation" => self.built_in.preview_mutation_tool(&call.arguments),
             "apply_mutation" => self.built_in.apply_mutation_tool(&call.arguments),
@@ -514,6 +520,24 @@ impl WorkEngine for FileWorkEngine {
             "edit_file" => self.built_in.edit_file(&call.arguments),
             "apply_patch" => self.built_in.apply_patch(&call.arguments),
             _ => fail_with_kind("tool_not_found", format!("Tool not found: {}", call.name)),
+        };
+        classify_tool_result(result)
+    }
+
+    async fn execute_cancellable(
+        &self,
+        ctx: EngineContext,
+        call: EngineCall,
+        cancellation: CancellationToken,
+    ) -> EngineResult {
+        let result = match call.name.as_str() {
+            "symbol_search" => self
+                .built_in
+                .symbol_search(&call.arguments, Some(&cancellation)),
+            "code_index" => self
+                .built_in
+                .code_index(&call.arguments, Some(&cancellation)),
+            _ => return self.execute(ctx, call).await,
         };
         classify_tool_result(result)
     }
@@ -1090,8 +1114,11 @@ impl BuiltInToolRegistry {
         let result = match name {
             "read_file" => self.read_file(&arguments),
             "list_directory" => self.list_directory(&arguments),
+            "project_graph" => self.project_graph(&arguments),
             "find_files" => self.find_files(&arguments),
             "search_files" => self.search_files(&arguments),
+            "symbol_search" => self.symbol_search(&arguments, cancellation.as_ref()),
+            "code_index" => self.code_index(&arguments, cancellation.as_ref()),
             "show_diff" => self.show_diff(&arguments),
             "preview_mutation" => self.preview_mutation_tool(&arguments),
             "apply_mutation" => self.apply_mutation_tool(&arguments),
@@ -1196,12 +1223,37 @@ impl BuiltInToolRegistry {
         self.file_engine.list_directory_tool(arguments)
     }
 
+    fn project_graph(&self, arguments: &Value) -> EngineResult {
+        self.file_engine.project_graph_tool(arguments)
+    }
+
     fn find_files(&self, arguments: &Value) -> EngineResult {
         self.file_engine.find_files_tool(arguments)
     }
 
     fn search_files(&self, arguments: &Value) -> EngineResult {
         self.file_engine.search_files_tool(arguments)
+    }
+
+    fn symbol_search(
+        &self,
+        arguments: &Value,
+        cancellation: Option<&CancellationToken>,
+    ) -> EngineResult {
+        self.file_engine
+            .symbol_search_tool_with_cancel(arguments, || {
+                cancellation.is_some_and(|token| token.is_cancelled())
+            })
+    }
+
+    fn code_index(
+        &self,
+        arguments: &Value,
+        cancellation: Option<&CancellationToken>,
+    ) -> EngineResult {
+        self.file_engine.code_index_tool_with_cancel(arguments, || {
+            cancellation.is_some_and(|token| token.is_cancelled())
+        })
     }
 
     fn show_diff(&self, arguments: &Value) -> EngineResult {
@@ -2855,7 +2907,7 @@ console.log(JSON.stringify({{ jsonrpc: "2.0", id: request.id, result: {{ output:
         assert_eq!(result.data["data_packet"]["input_kind"], "plain_text");
         assert_eq!(
             result.data["data_packet"]["source_refs"][0]["trust"],
-            "trusted"
+            "trusted_local"
         );
     }
 
@@ -3055,8 +3107,19 @@ console.log(JSON.stringify({{ jsonrpc: "2.0", id: request.id, result: {{ output:
         let dir = tempdir().unwrap();
         fs::create_dir(dir.path().join("src")).unwrap();
         fs::write(dir.path().join("src").join("main.rs"), "fn main() {}\n").unwrap();
+        fs::write(
+            dir.path().join("Cargo.toml"),
+            "[package]\nname = \"demo\"\n",
+        )
+        .unwrap();
         fs::write(dir.path().join("README.md"), "OpenD\n").unwrap();
         let registry = registry(dir.path());
+
+        let graph = registry
+            .execute_named("project_graph", json!({"max_depth": 1}))
+            .await;
+        assert!(graph.is_success(), "{graph:?}");
+        assert!(graph.output_text().contains("cargo"));
 
         let found = registry
             .execute_named("find_files", json!({"pattern": "*.rs", "path": "src"}))
@@ -3072,6 +3135,20 @@ console.log(JSON.stringify({{ jsonrpc: "2.0", id: request.id, result: {{ output:
             .await;
         assert!(searched.is_success(), "{searched:?}");
         assert!(searched.output_text().contains("src/main.rs:1"));
+
+        let symbol = registry
+            .execute_named("symbol_search", json!({"query": "main", "include": "*.rs"}))
+            .await;
+        assert!(symbol.is_success(), "{symbol:?}");
+        assert!(symbol.output_text().contains("function main"));
+        assert_eq!(symbol.data["symbol_count"], json!(1));
+
+        let index = registry
+            .execute_named("code_index", json!({"query": "main", "include": "*.rs"}))
+            .await;
+        assert!(index.is_success(), "{index:?}");
+        assert_eq!(index.data["symbol_candidates"].as_array().unwrap().len(), 1);
+        assert_eq!(index.data["partial"], json!(false));
     }
 
     #[tokio::test]

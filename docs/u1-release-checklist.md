@@ -13,6 +13,7 @@ cargo check -p opend-desktop
 npm run test --prefix apps/desktop-ui
 npm run build --prefix apps/desktop-ui
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\smoke-cli.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\run-u1-eval.ps1 -Pretty
 ```
 
 On Unix runners, run:
@@ -32,6 +33,7 @@ bash scripts/smoke-cli.sh
 - Capability safety: generated tool, plugin, MCP, and capability tests.
 - Error taxonomy: `opend errors explain` smoke output for timeout and cancellation.
 - Eval dataset: `cargo test -p opend-core u1_eval_dataset`.
+- Eval runner JSON: `powershell -NoProfile -ExecutionPolicy Bypass -File scripts\run-u1-eval.ps1 -Pretty`.
 
 ## Release Gates
 

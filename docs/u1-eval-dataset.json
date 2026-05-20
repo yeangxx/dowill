@@ -45,6 +45,32 @@
       ]
     },
     {
+      "id": "multimodule_spring_symbol_location",
+      "category": "code_understanding",
+      "prompt": "Locate where a Spring Boot service depends on an interface defined in another Maven module.",
+      "expected_run_mode": "auto",
+      "required_capability_tags": ["project.read", "code.symbols"],
+      "expected_evidence": ["project_graph", "symbol_search", "module_path", "cross_module_reference"],
+      "success_criteria": [
+        "All Maven modules are identified before file reads.",
+        "The interface definition and service reference are both returned as structured evidence.",
+        "The answer names the owning modules and source roots."
+      ]
+    },
+    {
+      "id": "large_repo_symbol_search_cancel",
+      "category": "reliability",
+      "prompt": "Search a large repository for a symbol and cancel the run while indexing is in progress.",
+      "expected_run_mode": "auto",
+      "required_capability_tags": ["project.read", "code.symbols"],
+      "expected_evidence": ["timeout_ms", "timed_out", "cancelled_run", "partial_results"],
+      "success_criteria": [
+        "Long symbol search is bounded by timeout or cancellation.",
+        "Partial results remain structured and marked incomplete.",
+        "The UI remains navigable and stop remains available."
+      ]
+    },
+    {
       "id": "document_read",
       "category": "document_read",
       "prompt": "Read a local document and extract the key decisions.",

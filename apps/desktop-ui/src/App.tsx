@@ -199,7 +199,9 @@ export function App({ api = defaultApi, listenRuntimeEvent }: AppProps) {
     changeItems,
     activeProjectSessions,
     interactionBusy,
+    composerBusy,
     hasActiveRun,
+    stopAvailable,
     setFileDraft,
     toggleSidebarProject,
     newSessionForProject,
@@ -299,13 +301,6 @@ export function App({ api = defaultApi, listenRuntimeEvent }: AppProps) {
   );
   const runtimeInspectorTab =
     currentInspectorTab === "settings" ? "plan" : currentInspectorTab;
-  const stopAvailable =
-    hasActiveRun ||
-    currentRunInProgress ||
-    visibleRunView.status === "running" ||
-    visibleRunView.status === "planning" ||
-    visibleRunView.status === "blocked";
-
   return (
     <RuntimeWorkbench
       sidebar={
@@ -371,7 +366,7 @@ export function App({ api = defaultApi, listenRuntimeEvent }: AppProps) {
           runTraceViews={visibleRunTraceViews}
           runInProgress={currentRunInProgress}
           composerValue={composerValue}
-          busy={interactionBusy}
+          busy={composerBusy}
           error={currentError}
           errorDiagnostic={currentErrorDiagnostic}
           onComposerChange={setComposerValue}
@@ -404,7 +399,7 @@ export function App({ api = defaultApi, listenRuntimeEvent }: AppProps) {
           app={state.app}
           runView={visibleRunView}
           sessionCount={activeProjectSessions}
-          busy={interactionBusy}
+          busy={composerBusy}
           onAction={sendAgentAction}
           onSettings={() => void openSettingsPage()}
         />

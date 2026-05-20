@@ -100,6 +100,11 @@ const BUILT_IN_TOOL_FALLBACKS: Omit<
     permission_level: "read",
   },
   {
+    name: "project_graph",
+    description: "Inspect workspace project modules, build files, source roots, and recommended verification commands.",
+    permission_level: "read",
+  },
+  {
     name: "find_files",
     description: "Find files using a glob-like pattern.",
     permission_level: "read",
@@ -107,6 +112,11 @@ const BUILT_IN_TOOL_FALLBACKS: Omit<
   {
     name: "search_files",
     description: "Search file contents using a regular expression.",
+    permission_level: "read",
+  },
+  {
+    name: "symbol_search",
+    description: "Search code symbols and references using the project graph source roots.",
     permission_level: "read",
   },
   {
@@ -532,8 +542,9 @@ export function useWorkbenchController({
     runActive: currentWorkspace.runActive,
     pendingPermission: currentWorkspace.pendingPermission,
   });
-  const interactionBusy =
-    state.busy || submittingMessage || sessionHasActiveRun;
+  const interactionBusy = state.busy || submittingMessage;
+  const runConflictBusy = submittingMessage || sessionHasActiveRun;
+  const composerBusy = state.busy || runConflictBusy;
   const runtimeProjection = useMemo(
     () => buildRuntimeProjection(currentWorkspace.timeline),
     [currentWorkspace.timeline],
@@ -614,6 +625,12 @@ export function useWorkbenchController({
   const visibleRunView = draftTask
     ? emptyRuntimeProjectionView.agentRunView
     : runtimeProjectionView.agentRunView;
+  const stopAvailable =
+    sessionHasActiveRun ||
+    currentRunInProgress ||
+    visibleRunView.status === "running" ||
+    visibleRunView.status === "planning" ||
+    visibleRunView.status === "blocked";
   const visiblePlan = draftTask ? undefined : currentWorkspace.plan;
   const visiblePlanCards = useMemo(
     () =>
@@ -2432,7 +2449,6 @@ export function useWorkbenchController({
       return;
     }
     if (submittingMessage || sessionHasActiveRun) return;
-    dispatch({ type: "set_busy", busy: true });
     dispatch({ type: "clear_error" });
     setSubmittingMessage(true);
     scheduleRunConfirmationReconcile(sessionId);
@@ -2474,7 +2490,6 @@ export function useWorkbenchController({
       await explainError(error);
     } finally {
       setSubmittingMessage(false);
-      dispatch({ type: "set_busy", busy: false });
     }
   }
 
@@ -2512,7 +2527,6 @@ export function useWorkbenchController({
       return;
     }
     chatStickToBottomRef.current = true;
-    dispatch({ type: "set_busy", busy: true });
     dispatch({ type: "clear_error" });
     setSubmittingMessage(true);
     try {
@@ -2548,7 +2562,6 @@ export function useWorkbenchController({
       await explainError(error);
     } finally {
       setSubmittingMessage(false);
-      dispatch({ type: "set_busy", busy: false });
     }
   }
 
@@ -2853,6 +2866,9 @@ export function useWorkbenchController({
     activeProjectSessions,
     showChat,
     interactionBusy,
+    composerBusy,
+    runConflictBusy,
+    stopAvailable,
     hasActiveRun: sessionHasActiveRun,
     setFileDraft,
     toggleSidebarProject,

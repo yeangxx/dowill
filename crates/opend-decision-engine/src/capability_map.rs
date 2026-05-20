@@ -254,7 +254,7 @@ fn classify_capability_tags(tags: &[String]) -> Vec<CapabilityGroup> {
     let mut groups = BTreeSet::new();
     for tag in tags {
         match tag.as_str() {
-            "project.read" | "project.write.preview" => {
+            "project.read" | "project.write.preview" | "code.search" | "code.symbols" => {
                 groups.insert(CapabilityGroup::CodeUnderstand);
             }
             "project.write" => {
@@ -380,18 +380,31 @@ fn project_capability_snapshot(root: Option<&Path>) -> ProjectCapabilitySnapshot
     };
 
     let mut languages = Vec::new();
-    if root.join("Cargo.toml").is_file() {
+    if project_contains_marker(root, &["Cargo.toml"], 4) {
         languages.push("Rust".to_owned());
     }
-    if root.join("package.json").is_file() {
+    if project_contains_marker(root, &["package.json"], 4) {
         languages.push("Node".to_owned());
     }
-    if root.join("pom.xml").is_file() {
+    if project_contains_marker(
+        root,
+        &[
+            "pom.xml",
+            "build.gradle",
+            "build.gradle.kts",
+            "settings.gradle",
+            "settings.gradle.kts",
+        ],
+        4,
+    ) {
         languages.push("Java".to_owned());
     }
 
     let unknowns = if languages.is_empty() {
-        vec!["No top-level Cargo.toml, package.json, or pom.xml marker was found.".to_owned()]
+        vec![
+            "No Cargo.toml, package.json, pom.xml, or Gradle marker was found within the project scan depth."
+                .to_owned(),
+        ]
     } else {
         Vec::new()
     };
@@ -401,6 +414,61 @@ fn project_capability_snapshot(root: Option<&Path>) -> ProjectCapabilitySnapshot
         languages,
         unknowns,
     }
+}
+
+fn project_contains_marker(root: &Path, markers: &[&str], max_depth: usize) -> bool {
+    project_contains_marker_at_depth(root, root, markers, 0, max_depth)
+}
+
+fn project_contains_marker_at_depth(
+    root: &Path,
+    dir: &Path,
+    markers: &[&str],
+    depth: usize,
+    max_depth: usize,
+) -> bool {
+    if markers.iter().any(|marker| dir.join(marker).is_file()) {
+        return true;
+    }
+    if depth >= max_depth {
+        return false;
+    }
+    let Ok(items) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    let mut paths = items
+        .filter_map(Result::ok)
+        .map(|item| item.path())
+        .filter(|path| path.is_dir())
+        .collect::<Vec<_>>();
+    paths.sort();
+    for path in paths {
+        if should_skip_project_dir(root, &path) {
+            continue;
+        }
+        if project_contains_marker_at_depth(root, &path, markers, depth + 1, max_depth) {
+            return true;
+        }
+    }
+    false
+}
+
+fn should_skip_project_dir(root: &Path, path: &Path) -> bool {
+    let relative = path.strip_prefix(root).unwrap_or(path);
+    relative.components().any(|component| {
+        matches!(
+            component.as_os_str().to_string_lossy().as_ref(),
+            ".git"
+                | "node_modules"
+                | "target"
+                | ".opend"
+                | "build"
+                | "dist"
+                | "__pycache__"
+                | ".venv"
+                | "venv"
+        )
+    })
 }
 
 #[cfg(test)]
@@ -480,11 +548,12 @@ mod tests {
     fn capability_map_groups_read_and_search_tools_as_code_understand() {
         let tools = vec![
             tool("read_file", PermissionLevel::Read),
-            tool("search_code", PermissionLevel::Read),
+            tool("symbol_search", PermissionLevel::Read).with_capability_tags(["code.symbols"]),
         ];
         let map = map_for_tools(&tools);
 
         assert_has_group(&map, CapabilityGroup::CodeUnderstand);
+        assert!(map.unknowns.is_empty(), "{map:#?}");
     }
 
     #[test]
@@ -662,10 +731,37 @@ mod tests {
     }
 
     #[test]
-    fn capability_map_project_markers_report_unknown_when_absent() {
+    fn capability_map_project_markers_detect_nested_languages() {
         let root = tempdir().unwrap();
         fs::create_dir_all(root.path().join("nested")).unwrap();
         fs::write(root.path().join("nested").join("Cargo.toml"), "").unwrap();
+        fs::create_dir_all(root.path().join("services").join("api")).unwrap();
+        fs::write(
+            root.path()
+                .join("services")
+                .join("api")
+                .join("build.gradle"),
+            "plugins { id 'java' }",
+        )
+        .unwrap();
+        let task = compile_task("explain the project");
+        let policy = DynamicToolPolicyInput::default();
+
+        let map = build_capability_map(CapabilityMapInput {
+            tools: &[],
+            dynamic_policy: &policy,
+            project_root: Some(root.path()),
+            task: &task,
+        });
+
+        assert_eq!(map.project.languages, vec!["Rust", "Java"]);
+        assert!(map.project.unknowns.is_empty());
+    }
+
+    #[test]
+    fn capability_map_project_markers_report_unknown_when_absent() {
+        let root = tempdir().unwrap();
+        fs::create_dir_all(root.path().join("src")).unwrap();
         let task = compile_task("explain the project");
         let policy = DynamicToolPolicyInput::default();
 
@@ -681,7 +777,7 @@ mod tests {
             .project
             .unknowns
             .iter()
-            .any(|unknown| unknown.contains("No top-level")));
+            .any(|unknown| unknown.contains("project scan depth")));
     }
 
     fn modify_task() -> TaskCompilation {

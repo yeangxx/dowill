@@ -93,6 +93,12 @@ pub(crate) fn task_run_created_payload(input: TaskRunCreatedPayloadInput) -> Tas
             approvals: input.approvals,
             created_at: now,
             updated_at: now,
+            last_event_at: Some(now),
+            deadline_at: None,
+            budget_summary: None,
+            cancel_requested_at: None,
+            cancel_completed_at: None,
+            cancel_latency_ms: None,
         },
     }
 }
@@ -319,6 +325,19 @@ pub(crate) fn terminal_activity(
     }
 }
 
+pub(crate) fn terminal_activity_with_diagnostics(
+    run_id: &RunId,
+    status: RunActivityStatus,
+    title: &str,
+    detail: &str,
+    evidence_event_ids: Vec<EventId>,
+    diagnostics: RunDiagnostics,
+) -> RunActivityPayload {
+    let mut payload = terminal_activity(run_id, status, title, detail, evidence_event_ids);
+    payload.diagnostics = Some(diagnostics);
+    payload
+}
+
 pub(crate) fn tool_activity_payload(
     call: &EngineCall,
     status: RunActivityStatus,
@@ -395,6 +414,7 @@ fn tool_activity_kind(call: &EngineCall) -> RunActivityKind {
     if matches!(
         normalized.as_str(),
         "search_files"
+            | "symbol_search"
             | "grep_search"
             | "file_search"
             | "search_in_file"
@@ -425,6 +445,7 @@ fn tool_activity_kind(call: &EngineCall) -> RunActivityKind {
             | "read_directory"
             | "read_directory_tree"
             | "find_files"
+            | "project_graph"
             | "project_tree"
             | "scan_project"
             | "quick_scan_project_map"
