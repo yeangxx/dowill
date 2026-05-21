@@ -850,6 +850,8 @@ async fn web_search_delegates_to_web_research_engine() {
     );
     assert_eq!(result.data["results"][0]["trust"], "untrusted_web_source");
     assert_eq!(result.data["results"][0]["fetch_status"], "fetched");
+    assert_eq!(result.data["results"][0]["source_state"], "fetched");
+    assert_eq!(result.data["results"][0]["needs_verification"], false);
     assert!(result.data["results"][0]["retrieved_at"].is_string());
     assert!(result.data["results"][0]["evidence"].is_array());
     assert_eq!(
@@ -1000,9 +1002,10 @@ async fn web_research_returns_candidate_only_sources_when_fetches_fail() {
         true
     );
     assert!(result.output_text().contains("candidate_only=1"));
+    assert!(result.output_text().contains("stale=0"));
     assert!(result
         .output_text()
-        .contains("candidate-only sources must be opened before citation"));
+        .contains("candidate-only, stale, and failed sources must be opened or refreshed successfully before citation"));
 }
 
 #[tokio::test]

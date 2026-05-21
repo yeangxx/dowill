@@ -256,6 +256,8 @@ pub struct DataSourceRef {
     pub source_state: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub needs_verification: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub signals: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -275,6 +277,8 @@ pub struct DataCitation {
     pub source_state: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub needs_verification: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub signals: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -407,6 +411,7 @@ impl DataPacket {
                 trust: source_ref.trust,
                 source_state: source_ref.source_state.clone(),
                 needs_verification: source_ref.needs_verification,
+                signals: source_ref.signals.clone(),
             });
         }
         self.citations = citations;
@@ -424,6 +429,7 @@ impl DataSourceRef {
             trust: source.trust,
             source_state: None,
             needs_verification: None,
+            signals: Vec::new(),
         }
     }
 
@@ -434,6 +440,11 @@ impl DataSourceRef {
     ) -> Self {
         self.source_state = source_state;
         self.needs_verification = needs_verification;
+        self
+    }
+
+    fn with_signals(mut self, signals: Vec<String>) -> Self {
+        self.signals = signals;
         self
     }
 }
@@ -628,8 +639,10 @@ fn refine_research_result(input: DataInput, options: &DataRefineOptions) -> Data
                             trust: source_trust,
                             source_state: None,
                             needs_verification: None,
+                            signals: Vec::new(),
                         }
-                        .with_source_state(source_state, Some(needs_verification)),
+                        .with_source_state(source_state, Some(needs_verification))
+                        .with_signals(string_array_field(source, "signals")),
                     );
                 }
             }
@@ -672,7 +685,7 @@ fn refine_research_result(input: DataInput, options: &DataRefineOptions) -> Data
             if needs_verification {
                 lead_markdown.push_str(&line);
                 packet.warnings.push(format!(
-                    "candidate-only evidence from {source_id} requires opening the source before citation"
+                    "unverified source evidence from {source_id} requires opening or refreshing the source before citation"
                 ));
                 continue;
             }
@@ -702,7 +715,9 @@ fn refine_research_result(input: DataInput, options: &DataRefineOptions) -> Data
         }
         if !lead_markdown.is_empty() {
             markdown.push_str("## Candidate Leads\n\n");
-            markdown.push_str("> Candidate-only sources must be opened before citation.\n\n");
+            markdown.push_str(
+                "> Candidate-only, stale, and failed sources must be opened or refreshed before citation.\n\n",
+            );
             markdown.push_str(&lead_markdown);
             markdown.push('\n');
         }
@@ -1112,6 +1127,22 @@ fn research_source_trust(source: &Value) -> Option<DataTrust> {
         .and_then(|value| serde_json::from_value(value).ok())
 }
 
+fn string_array_field(value: &Value, key: &str) -> Vec<String> {
+    value
+        .get(key)
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn research_source_needs_verification(source: &Value, source_state: Option<&str>) -> bool {
     source
         .get("needs_verification")
@@ -1296,7 +1327,8 @@ mod tests {
                         "url": "https://example.test",
                         "title": "Pricing",
                         "source_state": "fetched",
-                        "needs_verification": false
+                        "needs_verification": false,
+                        "signals": ["freshness_unverified", "requires_freshness_disclosure"]
                     }],
                     "facts": [{"evidence_id": "e1", "source_id": "s1", "kind": "quote", "text": "$1 per unit"}],
                     "failures": [{"error_kind": "partial_success", "message": "one page failed"}]
@@ -1322,6 +1354,20 @@ mod tests {
         );
         assert_eq!(packet.citations[0].source_state.as_deref(), Some("fetched"));
         assert_eq!(packet.citations[0].needs_verification, Some(false));
+        assert_eq!(
+            packet.source_refs[1].signals,
+            vec![
+                "freshness_unverified".to_owned(),
+                "requires_freshness_disclosure".to_owned()
+            ]
+        );
+        assert_eq!(
+            packet.citations[0].signals,
+            vec![
+                "freshness_unverified".to_owned(),
+                "requires_freshness_disclosure".to_owned()
+            ]
+        );
     }
 
     #[test]
@@ -1351,7 +1397,9 @@ mod tests {
         );
 
         assert!(packet.markdown.contains("## Candidate Leads"));
-        assert!(packet.markdown.contains("opened before citation"));
+        assert!(packet
+            .markdown
+            .contains("opened or refreshed before citation"));
         assert_eq!(
             packet
                 .source_refs
@@ -1365,7 +1413,80 @@ mod tests {
         assert!(packet
             .warnings
             .iter()
-            .any(|warning| warning.contains("requires opening the source")));
+            .any(|warning| warning.contains("requires opening or refreshing the source")));
+    }
+
+    #[test]
+    fn research_result_keeps_stale_and_failed_as_uncited_leads() {
+        let packet = DataEngine::new().refine(
+            DataInput::json(
+                DataInputKind::ResearchResult,
+                DataSource::untrusted("research", "web_research", "research_result"),
+                json!({
+                    "task": "current pricing",
+                    "sources": [
+                        {
+                            "source_id": "stale-1",
+                            "url": "https://example.test/stale",
+                            "title": "Stale cached result",
+                            "source_state": "stale"
+                        },
+                        {
+                            "source_id": "failed-1",
+                            "url": "https://example.test/failed",
+                            "title": "Failed fetch",
+                            "source_state": "failed"
+                        }
+                    ],
+                    "facts": [
+                        {
+                            "evidence_id": "stale-e1",
+                            "source_id": "stale-1",
+                            "kind": "metadata",
+                            "text": "Cached pricing snippet"
+                        },
+                        {
+                            "evidence_id": "failed-e1",
+                            "source_id": "failed-1",
+                            "kind": "metadata",
+                            "text": "Failed fetch snippet"
+                        }
+                    ]
+                }),
+            ),
+            DataRefineOptions::default(),
+        );
+
+        assert!(packet.markdown.contains("## Candidate Leads"));
+        assert!(packet.markdown.contains(
+            "Candidate-only, stale, and failed sources must be opened or refreshed before citation"
+        ));
+        assert_eq!(
+            packet
+                .source_refs
+                .iter()
+                .find(|source_ref| source_ref.source_id == "stale-1")
+                .and_then(|source_ref| source_ref.source_state.as_deref()),
+            Some("stale")
+        );
+        assert_eq!(
+            packet
+                .source_refs
+                .iter()
+                .find(|source_ref| source_ref.source_id == "failed-1")
+                .and_then(|source_ref| source_ref.source_state.as_deref()),
+            Some("failed")
+        );
+        assert!(packet.evidence.is_empty());
+        assert!(packet.citations.is_empty());
+        assert_eq!(
+            packet
+                .warnings
+                .iter()
+                .filter(|warning| warning.contains("requires opening or refreshing the source"))
+                .count(),
+            2
+        );
     }
 
     #[test]

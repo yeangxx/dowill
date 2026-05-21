@@ -7,10 +7,14 @@ rust-version.workspace = true
 authors.workspace = true
 
 [dependencies]
+opend-config = { path = "../opend-config" }
 opend-search = { path = "../opend-search" }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 tokio.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true

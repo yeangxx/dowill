@@ -508,6 +508,7 @@ impl WebSearchEngine {
         let candidates = merge_candidates(provider_candidates, &request);
         telemetry.deduped_candidates = candidates.len();
         let mut sources = Vec::new();
+        let mut page_cache = BTreeMap::new();
         let mut client = match WebClient::new(self.config.clone()) {
             Ok(client) => client,
             Err(error) => {
@@ -559,7 +560,15 @@ impl WebSearchEngine {
                 ));
                 continue;
             }
-            match fetch_page_for_research(&mut client, &canonical_url, &self.config).await {
+            match fetch_page_for_research_cached(
+                &mut client,
+                &canonical_url,
+                &self.config,
+                &mut page_cache,
+                &mut telemetry,
+            )
+            .await
+            {
                 Ok(page) => {
                     telemetry.opened_pages += 1;
                     if page.text.trim().is_empty()
@@ -574,11 +583,12 @@ impl WebSearchEngine {
                         ));
                         continue;
                     }
-                    if page_looks_js_required(&page) {
+                    let js_required = page_looks_js_required(&page);
+                    if js_required {
                         failures.push(WebFailure::url(
                             page.final_url.clone(),
                             WebErrorKind::JsRenderRequired,
-                            "page appears to require JavaScript rendering; browser fallback is disabled",
+                            js_required_failure_message(&self.config),
                         ));
                     }
                     let source_id = source_id_from_url(&page.final_url);
@@ -602,14 +612,22 @@ impl WebSearchEngine {
                         provider_ids: vec![candidate.provider_id],
                         source_type: source_type(&page),
                         trust: SourceTrust::UntrustedWebSource,
-                        fetch_status: SourceFetchStatus::Fetched,
-                        source_state: SourceState::Fetched,
-                        needs_verification: false,
+                        fetch_status: if js_required {
+                            SourceFetchStatus::CandidateOnly
+                        } else {
+                            SourceFetchStatus::Fetched
+                        },
+                        source_state: if js_required {
+                            SourceState::Failed
+                        } else {
+                            SourceState::Fetched
+                        },
+                        needs_verification: js_required,
                         fetched_at: Some(page.fetched_at.clone()),
                         retrieved_at: Some(page.fetched_at.clone()),
                         published_at: None,
                         score,
-                        signals: source_signals(&page),
+                        signals: source_signals_with_fetch_gate(&page, js_required, &self.config),
                         evidence,
                         raw_content: if request.include_raw_content {
                             Some(truncate(page.text.clone(), 4_000))
@@ -627,6 +645,18 @@ impl WebSearchEngine {
 
         if sources.is_empty() && !candidates.is_empty() {
             sources.extend(candidate_fallback_sources(&candidates, &request));
+        }
+
+        if let Some(freshness) = requested_freshness(&query_plan) {
+            if !freshness_verified(&telemetry) {
+                failures.push(WebFailure::new(
+                    WebErrorKind::FreshnessUnverified,
+                    format!(
+                        "freshness hint '{freshness}' was requested but no successful freshness-capable provider returned candidates; disclose this limitation before making current or latest claims"
+                    ),
+                ));
+                mark_freshness_unverified(&mut sources, freshness);
+            }
         }
 
         if sources.is_empty()
@@ -2521,6 +2551,70 @@ async fn fetch_page_for_research(
     }
 }
 
+#[derive(Clone, Debug)]
+struct PageCacheEntry {
+    page: WebPage,
+    cached_at: Instant,
+}
+
+async fn fetch_page_for_research_cached(
+    client: &mut WebClient,
+    url: &str,
+    config: &SearchRuntimeConfig,
+    cache: &mut BTreeMap<String, PageCacheEntry>,
+    telemetry: &mut WebSearchTelemetry,
+) -> Result<WebPage, WebFailure> {
+    if !config.cache_ttl.is_zero() {
+        if let Some(entry) = cache.get(url) {
+            if entry.cached_at.elapsed() <= config.cache_ttl {
+                telemetry.cache_hits += 1;
+                return Ok(entry.page.clone());
+            }
+        }
+    }
+
+    telemetry.cache_misses += 1;
+    let page = fetch_page_for_research(client, url, config).await?;
+    if !config.cache_ttl.is_zero() {
+        let entry = PageCacheEntry {
+            page: page.clone(),
+            cached_at: Instant::now(),
+        };
+        cache.insert(url.to_owned(), entry.clone());
+        if let Some(final_url) = canonicalize_http_url(&page.final_url) {
+            cache.insert(final_url, entry);
+        }
+    }
+    Ok(page)
+}
+
+fn requested_freshness(query_plan: &[SearchQuerySpec]) -> Option<&str> {
+    query_plan
+        .iter()
+        .filter_map(|query| query.freshness.as_deref())
+        .map(str::trim)
+        .find(|value| !value.is_empty())
+}
+
+fn freshness_verified(telemetry: &WebSearchTelemetry) -> bool {
+    telemetry
+        .provider_attempts
+        .iter()
+        .any(|attempt| attempt.success && attempt.returned > 0 && attempt.capabilities.freshness)
+}
+
+fn mark_freshness_unverified(sources: &mut [ResearchSourceRecord], freshness: &str) {
+    for source in sources {
+        source.signals.extend([
+            format!("freshness_required:{freshness}"),
+            "freshness_unverified".to_owned(),
+            "requires_freshness_disclosure".to_owned(),
+        ]);
+        source.signals.sort();
+        source.signals.dedup();
+    }
+}
+
 fn build_evidence_records(
     source_id: &str,
     page: &WebPage,
@@ -2707,6 +2801,33 @@ fn source_signals(page: &WebPage) -> Vec<String> {
     signals.sort();
     signals.dedup();
     signals
+}
+
+fn source_signals_with_fetch_gate(
+    page: &WebPage,
+    js_required: bool,
+    config: &SearchRuntimeConfig,
+) -> Vec<String> {
+    let mut signals = source_signals(page);
+    if js_required {
+        signals.push("requires_browser_fetch".to_owned());
+        signals.push(if config.browser_fallback_enabled {
+            "browser_fallback_available".to_owned()
+        } else {
+            "browser_fallback_disabled".to_owned()
+        });
+        signals.sort();
+        signals.dedup();
+    }
+    signals
+}
+
+fn js_required_failure_message(config: &SearchRuntimeConfig) -> &'static str {
+    if config.browser_fallback_enabled {
+        "page appears to require JavaScript rendering; open with web.fetch.browser before citing"
+    } else {
+        "page appears to require JavaScript rendering; browser fallback is disabled"
+    }
 }
 
 fn source_type(page: &WebPage) -> String {

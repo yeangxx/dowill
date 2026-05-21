@@ -425,6 +425,11 @@ async fn orchestrator_returns_candidate_only_when_fetch_is_blocked() {
         .await;
 
     assert_eq!(result.request_id, "req-catalog");
+    assert!(result
+        .failures
+        .iter()
+        .any(|failure| failure.error_kind == WebErrorKind::FreshnessUnverified.as_str()));
+    assert_eq!(result.telemetry.stop_reason, "partial_success");
     assert!(!result.sources.is_empty(), "{result:?}");
     assert_eq!(
         result.sources[0].source_state,
@@ -447,6 +452,125 @@ async fn orchestrator_returns_candidate_only_when_fetch_is_blocked() {
         .signals
         .iter()
         .any(|signal| signal == "requires_open_before_citation"));
+    assert!(result.sources[0]
+        .signals
+        .iter()
+        .any(|signal| signal == "freshness_unverified"));
+    assert!(result.sources[0]
+        .signals
+        .iter()
+        .any(|signal| signal == "requires_freshness_disclosure"));
+}
+
+#[tokio::test]
+async fn research_marks_js_required_static_fetch_as_failed_lead() {
+    let server = TestWebServer::start().await;
+    let mut providers = BTreeMap::new();
+    providers.insert(
+        "searxng".to_owned(),
+        SearchProviderConfig {
+            enabled: true,
+            base_url: Some(server.url("/searxng-js")),
+            weight: 0.7,
+            timeout: Some(Duration::from_secs(2)),
+            ..SearchProviderConfig::default()
+        },
+    );
+    let config = SearchRuntimeConfig {
+        providers,
+        allow_private_network: true,
+        max_fetch_time: Duration::from_secs(2),
+        max_provider_time: Duration::from_secs(2),
+        rate_limit: Duration::from_millis(0),
+        ..SearchRuntimeConfig::default()
+    };
+    let engine = WebSearchEngine::new(config);
+
+    let result = engine
+        .research(WebResearchRequest {
+            task: "Rendered docs browser evidence".to_owned(),
+            query: Some("Rendered docs browser evidence".to_owned()),
+            mode: SearchMode::Research,
+            language: None,
+            region: None,
+            freshness: None,
+            allowed_domains: Vec::new(),
+            blocked_domains: Vec::new(),
+            max_sources: 1,
+            max_pages: 1,
+            search_depth: "standard".to_owned(),
+            include_raw_content: false,
+        })
+        .await;
+
+    assert_eq!(result.sources.len(), 1, "{result:?}");
+    assert!(result
+        .failures
+        .iter()
+        .any(|failure| failure.error_kind == WebErrorKind::JsRenderRequired.as_str()));
+    let source = &result.sources[0];
+    assert_eq!(source.source_state, crate::SourceState::Failed);
+    assert_eq!(source.fetch_status, crate::SourceFetchStatus::CandidateOnly);
+    assert!(source.needs_verification);
+    assert!(source.signals.iter().any(|signal| signal == "js_required"));
+    assert!(source
+        .signals
+        .iter()
+        .any(|signal| signal == "requires_browser_fetch"));
+    assert!(source
+        .signals
+        .iter()
+        .any(|signal| signal == "browser_fallback_disabled"));
+}
+
+#[tokio::test]
+async fn research_reports_page_cache_hits_for_redirected_final_urls() {
+    let server = TestWebServer::start().await;
+    let mut providers = BTreeMap::new();
+    providers.insert(
+        "searxng".to_owned(),
+        SearchProviderConfig {
+            enabled: true,
+            base_url: Some(server.url("/searxng-redirect-cache")),
+            weight: 0.7,
+            timeout: Some(Duration::from_secs(2)),
+            ..SearchProviderConfig::default()
+        },
+    );
+    let config = SearchRuntimeConfig {
+        providers,
+        allow_private_network: true,
+        max_fetch_time: Duration::from_secs(2),
+        max_provider_time: Duration::from_secs(2),
+        rate_limit: Duration::from_millis(0),
+        ..SearchRuntimeConfig::default()
+    };
+    let engine = WebSearchEngine::new(config);
+
+    let result = engine
+        .research(WebResearchRequest {
+            task: "GLM Coding Plan pricing".to_owned(),
+            query: Some("GLM Coding Plan pricing".to_owned()),
+            mode: SearchMode::Research,
+            language: None,
+            region: None,
+            freshness: None,
+            allowed_domains: Vec::new(),
+            blocked_domains: Vec::new(),
+            max_sources: 2,
+            max_pages: 2,
+            search_depth: "standard".to_owned(),
+            include_raw_content: false,
+        })
+        .await;
+
+    assert_eq!(result.telemetry.cache_misses, 1, "{result:?}");
+    assert_eq!(result.telemetry.cache_hits, 1, "{result:?}");
+    assert_eq!(result.sources.len(), 2, "{result:?}");
+    assert!(result
+        .sources
+        .iter()
+        .all(|source| source.canonical_url.ends_with("/pricing")));
 }
 
 #[test]
@@ -496,6 +620,13 @@ impl TestWebServer {
                         .next()
                         .and_then(|line| line.split_whitespace().nth(1))
                         .unwrap_or("/");
+                    if path.starts_with("/redirect-pricing") {
+                        let response = format!(
+                            "HTTP/1.1 302 Found\r\nLocation: http://{addr}/pricing\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = stream.write_all(response.as_bytes()).await;
+                        return;
+                    }
                     let (status, content_type, body) = if path.starts_with("/sitemap.xml") {
                         (
                             "200 OK",
@@ -533,6 +664,34 @@ impl TestWebServer {
                             "503 Service Unavailable",
                             "application/json",
                             r#"{"error":"unavailable"}"#.to_owned(),
+                        )
+                    } else if path.starts_with("/searxng-js") {
+                        (
+                            "200 OK",
+                            "application/json",
+                            format!(
+                                r#"{{"results":[{{"title":"Rendered docs","url":"http://{addr}/js-required","content":"Browser-rendered evidence."}}]}}"#
+                            ),
+                        )
+                    } else if path.starts_with("/searxng-redirect-cache") {
+                        (
+                            "200 OK",
+                            "application/json",
+                            format!(
+                                r#"{{"results":[{{"title":"GLM Coding Plan pricing redirect","url":"http://{addr}/redirect-pricing","content":"Pricing page redirect."}},{{"title":"GLM Coding Plan pricing direct","url":"http://{addr}/pricing","content":"Pricing page direct."}}]}}"#
+                            ),
+                        )
+                    } else if path.starts_with("/js-required") {
+                        (
+                            "200 OK",
+                            "text/html",
+                            r#"
+                            <html><head><title>Just a moment</title></head>
+                            <body><main>Please enable JavaScript to view this page.</main>
+                            <script>document.body.innerHTML = '<main><h1>Rendered docs</h1><p>Browser-rendered evidence.</p></main>';</script>
+                            </body></html>
+                            "#
+                            .to_owned(),
                         )
                     } else {
                         (

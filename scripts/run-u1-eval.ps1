@@ -31,6 +31,13 @@ function Numeric-Average($Values) {
     return [math]::Round(($numbers | Measure-Object -Average).Average, 3)
 }
 
+function Object-Properties($Value) {
+    if ($null -eq $Value) {
+        return @()
+    }
+    return @($Value.PSObject.Properties)
+}
+
 $dataset = Read-JsonFile $DatasetPath
 $cases = As-Array $dataset.cases
 $defaultRequiredMetricNames = @(
@@ -78,6 +85,18 @@ foreach ($case in $cases) {
     foreach ($metricName in $requiredMetricNames) {
         if ($null -eq $result.metrics -or $null -eq $result.metrics.$metricName) {
             $reasons += "missing metric: $metricName"
+        }
+    }
+    foreach ($threshold in Object-Properties $case.required_metric_thresholds) {
+        $metricName = [string]$threshold.Name
+        $expected = [double]$threshold.Value
+        if ($null -eq $result.metrics -or $null -eq $result.metrics.$metricName) {
+            $reasons += "missing threshold metric: $metricName"
+            continue
+        }
+        $actual = [double]$result.metrics.$metricName
+        if ($actual -lt $expected) {
+            $reasons += "metric below threshold: $metricName actual=$actual expected>=$expected"
         }
     }
     if (-not $passed) {

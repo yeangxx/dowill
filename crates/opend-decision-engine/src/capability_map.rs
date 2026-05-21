@@ -263,7 +263,7 @@ fn classify_capability_tags(tags: &[String]) -> Vec<CapabilityGroup> {
             "command.execute" => {
                 groups.insert(CapabilityGroup::CommandExecution);
             }
-            "web.search" | "web.fetch" => {
+            "web.search" | "web.fetch" | "web.fetch.browser" => {
                 groups.insert(CapabilityGroup::WebRead);
             }
             "data.refine" => {
@@ -605,6 +605,8 @@ mod tests {
             tool("generate_doc", PermissionLevel::Write)
                 .with_capability_tags(["document.generate"]),
             tool("generate_image", PermissionLevel::Write).with_capability_tags(["image.generate"]),
+            tool("browser_fetch", PermissionLevel::Read)
+                .with_capability_tags(["web.fetch.browser"]),
             tool("plugin_call", PermissionLevel::Execute).with_capability_tags(["plugin.call"]),
             tool("session_summary", PermissionLevel::Read).with_capability_tags(["session.memory"]),
         ];

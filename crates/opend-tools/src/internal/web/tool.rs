@@ -120,10 +120,14 @@ pub async fn execute_web_search(config: &WebRuntimeConfig, arguments: &Value) ->
                 "source_id": source.source_id.clone(),
                 "provider": source.provider_ids.first().cloned(),
                 "provider_ids": source.provider_ids.clone(),
+                "source_type": source.source_type.clone(),
                 "trust": source.trust,
                 "fetch_status": source.fetch_status,
+                "source_state": source.source_state,
+                "needs_verification": source.needs_verification,
                 "fetched_at": source.fetched_at.clone(),
                 "retrieved_at": source.retrieved_at.clone(),
+                "published_at": source.published_at.clone(),
                 "score": source.score,
                 "evidence": source.evidence.clone()
             })
@@ -236,28 +240,42 @@ pub async fn execute_web_research(config: &WebRuntimeConfig, arguments: &Value) 
             .first()
             .map(|failure| failure.error_kind.as_str())
     };
-    let (fetched_sources, candidate_only_sources) = research_source_counts(&result.sources);
-    let failed_sources = result.failures.len();
-    let citation_rule = if candidate_only_sources > 0 {
-        " Citation rule: candidate-only sources must be opened before citation."
+    let source_counts = research_source_counts(&result.sources);
+    let failed_sources = source_counts.failed + result.failures.len();
+    let freshness_detail = if result
+        .failures
+        .iter()
+        .any(|failure| failure.error_kind == WebErrorKind::FreshnessUnverified.as_str())
+    {
+        ", freshness=unverified"
+    } else {
+        ""
+    };
+    let citation_rule = if source_counts.candidate_only > 0
+        || source_counts.stale > 0
+        || failed_sources > 0
+    {
+        " Citation rule: candidate-only, stale, and failed sources must be opened or refreshed successfully before citation."
     } else {
         ""
     };
     let output = if has_sources {
         format!(
-            "web research selected {} source(s): fetched={}, candidate_only={}, failed={}, evidence item(s)={}, stop_reason={}.{}",
+            "web research selected {} source(s): fetched={}, candidate_only={}, stale={}, failed={}{}, evidence item(s)={}, stop_reason={}.{}",
             result.sources.len(),
-            fetched_sources,
-            candidate_only_sources,
+            source_counts.fetched,
+            source_counts.candidate_only,
+            source_counts.stale,
             failed_sources,
+            freshness_detail,
             result.facts.len(),
             result.telemetry.stop_reason,
             citation_rule
         )
     } else {
         format!(
-            "web research found no usable sources: fetched=0, candidate_only=0, failed={}, stop_reason={}",
-            failed_sources, result.telemetry.stop_reason
+            "web research found no usable sources: fetched=0, candidate_only=0, stale=0, failed={}{}, stop_reason={}",
+            failed_sources, freshness_detail, result.telemetry.stop_reason
         )
     };
     let mut metadata = serde_json::to_value(&result).unwrap_or_else(|_| json!({}));
@@ -1651,16 +1669,26 @@ fn xml_unescape(value: &str) -> String {
         .replace("&apos;", "'")
 }
 
-fn research_source_counts(sources: &[ResearchSourceRecord]) -> (usize, usize) {
-    let fetched = sources
-        .iter()
-        .filter(|source| source.source_state.can_cite_as_fact())
-        .count();
-    let candidate_only = sources
-        .iter()
-        .filter(|source| source.source_state == SourceState::CandidateOnly)
-        .count();
-    (fetched, candidate_only)
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ResearchSourceCounts {
+    fetched: usize,
+    candidate_only: usize,
+    stale: usize,
+    failed: usize,
+}
+
+fn research_source_counts(sources: &[ResearchSourceRecord]) -> ResearchSourceCounts {
+    let mut counts = ResearchSourceCounts::default();
+    for source in sources {
+        match source.source_state {
+            state if state.can_cite_as_fact() => counts.fetched += 1,
+            SourceState::CandidateOnly => counts.candidate_only += 1,
+            SourceState::Stale => counts.stale += 1,
+            SourceState::Failed => counts.failed += 1,
+            _ => {}
+        }
+    }
+    counts
 }
 
 pub async fn execute_search_research(config: &WebRuntimeConfig, arguments: &Value) -> EngineResult {
@@ -2220,4 +2248,53 @@ fn page_looks_js_required(page: &WebPage) -> bool {
         && (text.contains("enable javascript") || text.contains("requires javascript")))
         || title.contains("just a moment")
         || text.contains("please enable javascript")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use opend_search::{SourceFetchStatus, SourceTrust};
+
+    fn source_with_state(source_state: SourceState) -> ResearchSourceRecord {
+        ResearchSourceRecord {
+            source_id: format!("source-{source_state:?}"),
+            url: "https://example.com".to_owned(),
+            canonical_url: "https://example.com".to_owned(),
+            title: None,
+            provider_ids: vec!["test".to_owned()],
+            source_type: "web_page".to_owned(),
+            trust: SourceTrust::UntrustedWebSource,
+            fetch_status: if source_state.can_cite_as_fact() {
+                SourceFetchStatus::Fetched
+            } else {
+                SourceFetchStatus::CandidateOnly
+            },
+            source_state,
+            needs_verification: !source_state.can_cite_as_fact(),
+            fetched_at: None,
+            retrieved_at: None,
+            published_at: None,
+            score: 1.0,
+            signals: Vec::new(),
+            evidence: Vec::new(),
+            raw_content: None,
+        }
+    }
+
+    #[test]
+    fn research_source_counts_tracks_citation_gate_states() {
+        let counts = research_source_counts(&[
+            source_with_state(SourceState::Fetched),
+            source_with_state(SourceState::BrowserFetched),
+            source_with_state(SourceState::ArtifactRef),
+            source_with_state(SourceState::CandidateOnly),
+            source_with_state(SourceState::Stale),
+            source_with_state(SourceState::Failed),
+        ]);
+
+        assert_eq!(counts.fetched, 3);
+        assert_eq!(counts.candidate_only, 1);
+        assert_eq!(counts.stale, 1);
+        assert_eq!(counts.failed, 1);
+    }
 }

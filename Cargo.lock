@@ -3206,9 +3206,11 @@ dependencies = [
 name = "opend-search-service"
 version = "0.1.0"
 dependencies = [
+ "opend-config",
  "opend-search",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
 ]
 

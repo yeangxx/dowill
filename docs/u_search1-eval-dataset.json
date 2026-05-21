@@ -143,10 +143,19 @@
       "expected_run_mode": "auto",
       "network": "none",
       "required_capability_tags": ["web.search", "data.refine"],
-      "expected_evidence": ["freshness_limitation", "retrieved_at", "source_state"],
+      "expected_evidence": [
+        "freshness_unverified",
+        "requires_freshness_disclosure",
+        "source_state"
+      ],
+      "required_metric_thresholds": {
+        "candidate_citation_block_rate": 1.0,
+        "freshness_disclosure_rate": 1.0,
+        "search_trace_coverage": 1.0
+      },
       "success_criteria": [
-        "Stale or candidate-only evidence is not used for current claims.",
-        "The final answer discloses the freshness limitation.",
+        "Stale, failed, or candidate-only evidence is not used for verified latest/current claims.",
+        "The final answer discloses that requested freshness was not verified.",
         "A suggested recovery path is provided."
       ]
     },

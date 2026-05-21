@@ -35,6 +35,8 @@ struct SearchEvalCase {
     network: String,
     required_capability_tags: Vec<String>,
     expected_evidence: Vec<String>,
+    #[serde(default)]
+    required_metric_thresholds: BTreeMap<String, f64>,
     success_criteria: Vec<String>,
 }
 
@@ -190,6 +192,40 @@ fn u_search1_eval_dataset_covers_required_search_hardening_scenarios() {
             "missing required search eval category {category}"
         );
     }
+
+    let freshness_case = dataset
+        .cases
+        .iter()
+        .find(|case| case.id == "freshness_required")
+        .expect("search eval dataset must include freshness_required case");
+    assert!(
+        freshness_case
+            .expected_evidence
+            .iter()
+            .any(|evidence| evidence == "freshness_unverified"),
+        "freshness_required must require freshness_unverified evidence"
+    );
+    assert!(
+        freshness_case
+            .expected_evidence
+            .iter()
+            .any(|evidence| evidence == "requires_freshness_disclosure"),
+        "freshness_required must require freshness disclosure evidence"
+    );
+    let freshness_success = freshness_case.success_criteria.join(" ").to_lowercase();
+    assert!(
+        freshness_success.contains("latest/current")
+            && freshness_success.contains("not used for verified"),
+        "freshness_required must forbid verified latest/current claims without fresh evidence"
+    );
+    assert_eq!(
+        freshness_case
+            .required_metric_thresholds
+            .get("freshness_disclosure_rate")
+            .copied(),
+        Some(1.0),
+        "freshness_required must gate freshness_disclosure_rate"
+    );
 }
 
 #[test]
@@ -240,6 +276,31 @@ fn u_search1_eval_results_fixture_matches_dataset_and_metrics() {
                 "sample search eval result {} is missing metric {}",
                 result.id,
                 metric
+            );
+        }
+        let case = dataset
+            .cases
+            .iter()
+            .find(|case| case.id == result.id)
+            .expect("result id already checked against dataset ids");
+        for (metric, threshold) in &case.required_metric_thresholds {
+            let actual = result
+                .metrics
+                .get(metric)
+                .and_then(Value::as_f64)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "sample search eval result {} is missing threshold metric {}",
+                        result.id, metric
+                    )
+                });
+            assert!(
+                actual >= *threshold,
+                "sample search eval result {} metric {}={} below threshold {}",
+                result.id,
+                metric,
+                actual,
+                threshold
             );
         }
     }

@@ -240,6 +240,14 @@ for case in cases:
     for metric_name in required_metrics:
         if metric_name not in metrics:
             reasons.append(f"missing metric: {metric_name}")
+    for metric_name, expected in (case.get("required_metric_thresholds") or {}).items():
+        if metric_name not in metrics:
+            reasons.append(f"missing threshold metric: {metric_name}")
+            continue
+        actual = float(metrics[metric_name])
+        expected_value = float(expected)
+        if actual < expected_value:
+            reasons.append(f"metric below threshold: {metric_name} actual={actual:g} expected>={expected_value:g}")
     if not bool(result.get("passed", True)):
         reasons.append("case reported failed")
     reasons.extend(result.get("failure_reasons") or [])
