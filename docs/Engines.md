@@ -180,11 +180,46 @@ action may run. Changing run mode must not bypass permission checks.
 future background modes can resume the same workflow without inferring approval
 from natural-language text alone.
 
+`TaskRun.worker_graph` is the U1-compatible DTO for controlled worker runs. It
+is optional for legacy sessions and records the parent run id, worker run ids,
+worker role, status, allowed capability tags, and artifact handoffs. This DTO is
+a projection and audit contract only: workers do not gain execution authority
+from it, and all mutation, checkpoint, permission, and redaction decisions stay
+with the parent runtime.
+
 Plan steps may include legacy `allowed_tool_groups` / `forbidden_tool_groups`
 for compatibility and typed `allowed_capability_tags` /
 `forbidden_capability_tags` for durable capability routing. Runtime filtering
 prefers action metadata tags when present and falls back to the legacy group
 classification only for older plans or tools without tags.
+
+## Evidence And Acceptance Contracts
+
+The protocol layer provides structured contracts for the later
+evidence/acceptance/synthesis loop:
+
+- `AcceptanceCriterion` describes a user-visible completion criterion, whether
+  it is required, the evidence kinds expected, and the verification mode.
+- `EvidenceRef` points to event ids, engine call ids, or artifact URIs without
+  embedding large content in the control plane.
+- `EvidencePacket` groups structured evidence for a run, optional plan/step,
+  engine owner, action name, status, summary, references, diagnostics, and
+  optional confidence.
+- `RunActivity` diagnostics may carry the same optional plan/step identity and
+  evidence packet references so UI projections can attach evidence without
+  parsing large or nested engine output.
+- `VerificationResult` records satisfied and unmet criteria plus the evidence
+  packets used during verification.
+- `FinalResultContract` ties the final run outcome to evidence packets,
+  acceptance criteria, optional verification, and diagnostics.
+- Final verification diagnostics record whether freshness disclosure was
+  required, satisfied, or unmet so `freshness_unverified` source signals remain
+  auditable after synthesis.
+
+These structs are stable DTOs only. They do not grant runtime authority and do
+not replace `EngineResult`; engines still return `EngineResult`, and the runtime
+decides how engine results become evidence packets and final user-facing
+synthesis.
 
 ## Engine Responsibilities
 
@@ -214,7 +249,11 @@ classification only for older plans or tools without tags.
   than raw strings.
 - MCP and generated tools: external calls may use JSON-RPC and JSON Schema at
   their own boundary, but they must be converted to `EngineResult` before
-  entering runtime events or session logs.
+  entering runtime events or session logs. Generated-tool runtime validates that
+  the tool directory and entrypoint remain under the generated tools root before
+  invoking Node, and stderr/error text is redacted before surfacing. Plugin
+  manifests must declare a non-empty entrypoint before their tools can be
+  accepted.
 
 ## Search Source Contract
 
@@ -225,6 +264,9 @@ structured `data`, not only in summary text.
   `artifact_ref` may be cited as factual evidence when the source record also
   carries evidence. `candidate_only`, `failed`, and `stale` are leads only and
   must be opened or refreshed before citation.
+- Page fetch cache telemetry records cache hits and misses. A cache hit is
+  usable only while it is within the configured TTL; stale cache material is
+  exploratory and cannot satisfy current/latest claims.
 - `search_local_index` is the local-first read path for workspace files,
   configured docs/source packs, and session text artifacts. Workspace reads must
   stay path-safe and ignore-aware; session artifacts must be read through the
@@ -237,6 +279,9 @@ structured `data`, not only in summary text.
   search provider and not proof of freshness. Catalog-only results remain
   `candidate_only`, carry `requires_open_before_citation`, and must not be used
   as factual citations until the target source is fetched.
+- `freshness_unverified` or `requires_freshness_disclosure` signals mean a
+  freshness-capable provider did not verify the requested recency. Final answers
+  must disclose this limitation before making current or latest claims.
 - DataEngine refinement may keep candidate-only sources as leads or warnings,
   but it must not turn candidate-only, failed, stale, or
   `needs_verification=true` records into factual citations.
@@ -263,6 +308,11 @@ tier, readiness diagnosis, and SearXNG health probe. If the endpoint is down or
 returns a server error, search reports `provider_unhealthy` so users can fix or
 restart the self-hosted service instead of treating it as a generic search
 failure.
+
+`opend-search-service` loads the merged app config from the current workspace
+when a project/global web config or web env override is present. `--config
+<path>` or `OPEND_SEARCH_CONFIG_PATH` forces a single custom config file, and
+service status reports `default_config`, `app_config`, or `custom_config`.
 
 CLI users can inspect this path with `opend search status` or
 `opend search doctor`; JSON mode returns the same provider readiness, health,

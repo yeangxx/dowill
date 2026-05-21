@@ -35,11 +35,16 @@ bash scripts/run-u-search1-smoke.sh --pretty
   `checkpoint_created`, `engine_call_finished`, and file-change artifact events.
 - Frontend projection: runtime projection tests and desktop UI build.
 - Capability safety: generated tool, plugin, MCP, and capability tests.
+- Worker graph: protocol/session compatibility, core orchestration worker
+  guardrails, and UI worker projection tests. On Windows developer machines,
+  record when focused orchestration tests require `RUST_MIN_STACK=16777216`.
 - Error taxonomy: `opend errors explain` smoke output for timeout and cancellation.
 - Eval dataset: `cargo test -p opend-core u1_eval_dataset`.
 - Eval runner JSON: `powershell -NoProfile -ExecutionPolicy Bypass -File scripts\run-u1-eval.ps1 -Pretty`.
 - Search eval runner JSON: `powershell -NoProfile -ExecutionPolicy Bypass -File scripts\run-u1-eval.ps1 -DatasetPath docs\u_search1-eval-dataset.json -Pretty`.
 - Search eval fixture validation: `powershell -NoProfile -ExecutionPolicy Bypass -File scripts\run-u1-eval.ps1 -DatasetPath docs\u_search1-eval-dataset.json -ResultsPath docs\u_search1-eval-results.sample.json -Pretty`.
+- Search eval thresholds: record any `required_metric_thresholds` failures,
+  especially `freshness_required` freshness disclosure and citation blocking.
 - Search smoke eval: `powershell -NoProfile -ExecutionPolicy Bypass -File scripts\run-u-search1-smoke.ps1 -Pretty`.
 
 ## Release Gates
@@ -50,3 +55,7 @@ bash scripts/run-u-search1-smoke.sh --pretty
 - File mutation paths remain hash-aware, diff-aware, and checkpoint-aware.
 - Command execution remains permission-aware, cancellable, timeout-bound, and cwd-bound.
 - Dynamic tools, plugins, and MCP tools remain disabled unless explicitly validated and allowed.
+- Worker graph DTOs remain projections only; worker output cannot bypass parent
+  runtime permission, checkpoint, redaction, or mutation apply paths.
+- Search eval case-level thresholds pass; current/latest answers must disclose
+  `freshness_unverified` before making recency claims.
