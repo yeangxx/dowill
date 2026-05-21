@@ -29,7 +29,7 @@ use opend_search::{
 };
 use serde_json::{json, Value};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     fs,
     io::{self},
     path::{Path, PathBuf},
@@ -1822,45 +1822,55 @@ impl BuiltInToolRegistry {
         command.stdout(std::process::Stdio::piped());
         command.stderr(std::process::Stdio::piped());
 
-        let child = match command.spawn() {
+        let mut child = match command.spawn() {
             Ok(child) => child,
             Err(error) => return EngineResult::fail(format!("failed to execute command: {error}")),
         };
         let child_id = child.id();
-        let output_task = tokio::spawn(async move { child.wait_with_output().await });
+        let Some(stdout) = child.stdout.take() else {
+            return EngineResult::fail("failed to capture command stdout");
+        };
+        let Some(stderr) = child.stderr.take() else {
+            return EngineResult::fail("failed to capture command stderr");
+        };
+        let output_limit = self.config.max_command_output_bytes;
+        let stdout_task = tokio::spawn(read_bounded_command_output(stdout, output_limit));
+        let stderr_task = tokio::spawn(read_bounded_command_output(stderr, output_limit));
+        let mut wait_task = tokio::spawn(async move { child.wait().await });
 
         enum CommandWait {
-            Output(io::Result<std::process::Output>),
+            Status(io::Result<std::process::ExitStatus>),
             Timeout,
             Cancelled,
         }
 
         let wait = if let Some(cancellation) = cancellation {
             tokio::select! {
-                output = output_task => CommandWait::Output(join_command_output(output)),
+                status = &mut wait_task => CommandWait::Status(join_command_status(status)),
                 _ = time::sleep(Duration::from_secs(timeout_secs)) => CommandWait::Timeout,
                 _ = cancellation.cancelled() => CommandWait::Cancelled,
             }
         } else {
             tokio::select! {
-                output = output_task => CommandWait::Output(join_command_output(output)),
+                status = &mut wait_task => CommandWait::Status(join_command_status(status)),
                 _ = time::sleep(Duration::from_secs(timeout_secs)) => CommandWait::Timeout,
             }
         };
 
         let result = match wait {
-            CommandWait::Output(Ok(output)) => {
-                let stdout_raw = String::from_utf8_lossy(&output.stdout).to_string();
-                let stderr_raw = String::from_utf8_lossy(&output.stderr).to_string();
-                let (stdout, stdout_truncated) = truncate_text(
-                    &redact_text(&stdout_raw),
-                    self.config.max_command_output_bytes,
-                );
-                let (stderr, stderr_truncated) = truncate_text(
-                    &redact_text(&stderr_raw),
-                    self.config.max_command_output_bytes,
-                );
-                let exit_code = output.status.code();
+            CommandWait::Status(Ok(status)) => {
+                let (stdout_raw, stdout_truncated, stderr_raw, stderr_truncated) =
+                    match collect_command_outputs(stdout_task, stderr_task).await {
+                        Ok(output) => output,
+                        Err(error) => {
+                            return EngineResult::fail(format!(
+                                "failed to read command output: {error}"
+                            ));
+                        }
+                    };
+                let stdout = redact_text(&stdout_raw);
+                let stderr = redact_text(&stderr_raw);
+                let exit_code = status.code();
                 let command_output = CommandOutput {
                     stdout: stdout.clone(),
                     stderr: stderr.clone(),
@@ -1881,10 +1891,8 @@ impl BuiltInToolRegistry {
                     text.push_str("(no output)\n");
                 }
                 text.push_str(&format!("[exit code: {}]", exit_code.unwrap_or(-1)));
-                let success = output.status.success();
-                let error_hint = if !success
-                    && (stdout_raw.contains("?") || stderr_raw.contains("?"))
-                {
+                let success = status.success();
+                let error_hint = if !success && (stdout.contains("?") || stderr.contains("?")) {
                     Some("Hint: This command may require interactive input. Use non-interactive flags (e.g., --yes, -y, --template) or provide answers via stdin.".to_owned())
                 } else if !success {
                     Some(command_failure_hint(exit_code, &stdout, &stderr))
@@ -1893,7 +1901,7 @@ impl BuiltInToolRegistry {
                 };
                 (success, text, error_hint, command_output)
             }
-            CommandWait::Output(Err(error)) => {
+            CommandWait::Status(Err(error)) => {
                 return EngineResult::fail(format!("failed to execute command: {error}"));
             }
             CommandWait::Timeout => {
@@ -1905,6 +1913,8 @@ impl BuiltInToolRegistry {
                     Some(pid) => wait_for_process_exit(pid, Duration::from_secs(5)).await,
                     None => Err("process id unavailable".to_owned()),
                 };
+                let _ = time::timeout(Duration::from_secs(5), &mut wait_task).await;
+                let _ = drain_command_output_tasks(stdout_task, stderr_task).await;
                 let stderr = format_process_termination_stderr(kill_status, cleanup);
                 let command_output = CommandOutput {
                     stdout: String::new(),
@@ -1933,6 +1943,8 @@ impl BuiltInToolRegistry {
                     Some(pid) => wait_for_process_exit(pid, Duration::from_secs(5)).await,
                     None => Err("process id unavailable".to_owned()),
                 };
+                let _ = time::timeout(Duration::from_secs(5), &mut wait_task).await;
+                let _ = drain_command_output_tasks(stdout_task, stderr_task).await;
                 let stderr = format_process_termination_stderr(kill_status, cleanup);
                 let command_output = CommandOutput {
                     stdout: String::new(),
@@ -3046,22 +3058,6 @@ fn classify_tool_error(error: &str) -> &'static str {
     }
 }
 
-fn truncate_text(text: &str, max_bytes: usize) -> (String, bool) {
-    if text.len() <= max_bytes {
-        return (text.to_owned(), false);
-    }
-    let half = max_bytes / 2;
-    (
-        format!(
-            "{}\n... omitted {} bytes ...\n{}",
-            &text[..half],
-            text.len() - max_bytes,
-            &text[text.len() - half..]
-        ),
-        true,
-    )
-}
-
 fn command_display(arguments: &Value) -> String {
     if let Some(command) = arguments.get("command") {
         if let Some(text) = command.as_str() {
@@ -3160,13 +3156,131 @@ fn apply_command_env(command: &mut Command, arguments: &Value) -> Result<(), Str
     Ok(())
 }
 
-fn join_command_output(
-    output: Result<io::Result<std::process::Output>, tokio::task::JoinError>,
-) -> io::Result<std::process::Output> {
-    match output {
-        Ok(output) => output,
+fn join_command_status(
+    status: Result<io::Result<std::process::ExitStatus>, tokio::task::JoinError>,
+) -> io::Result<std::process::ExitStatus> {
+    match status {
+        Ok(status) => status,
         Err(error) => Err(io::Error::other(format!(
             "command wait task failed: {error}"
+        ))),
+    }
+}
+
+#[derive(Debug)]
+struct BoundedCommandOutput {
+    total_bytes: usize,
+    head: Vec<u8>,
+    tail: VecDeque<u8>,
+    head_capacity: usize,
+    tail_capacity: usize,
+}
+
+impl BoundedCommandOutput {
+    fn new(max_bytes: usize) -> Self {
+        let head_capacity = max_bytes / 2;
+        Self {
+            total_bytes: 0,
+            head: Vec::with_capacity(head_capacity),
+            tail: VecDeque::with_capacity(max_bytes.saturating_sub(head_capacity)),
+            head_capacity,
+            tail_capacity: max_bytes.saturating_sub(head_capacity),
+        }
+    }
+
+    fn push(&mut self, mut chunk: &[u8]) {
+        self.total_bytes = self.total_bytes.saturating_add(chunk.len());
+        if self.head.len() < self.head_capacity {
+            let take = (self.head_capacity - self.head.len()).min(chunk.len());
+            self.head.extend_from_slice(&chunk[..take]);
+            chunk = &chunk[take..];
+        }
+        if chunk.is_empty() || self.tail_capacity == 0 {
+            return;
+        }
+        if chunk.len() >= self.tail_capacity {
+            self.tail.clear();
+            self.tail
+                .extend(chunk[chunk.len() - self.tail_capacity..].iter().copied());
+            return;
+        }
+        while self.tail.len().saturating_add(chunk.len()) > self.tail_capacity {
+            self.tail.pop_front();
+        }
+        self.tail.extend(chunk.iter().copied());
+    }
+
+    fn into_text(self) -> (String, bool) {
+        let retained = self.head.len().saturating_add(self.tail.len());
+        let truncated = self.total_bytes > retained;
+        if !truncated {
+            let mut bytes = self.head;
+            bytes.extend(self.tail);
+            return (String::from_utf8_lossy(&bytes).to_string(), false);
+        }
+        let head = String::from_utf8_lossy(&self.head);
+        let tail = self.tail.into_iter().collect::<Vec<_>>();
+        let tail = String::from_utf8_lossy(&tail);
+        (
+            format!(
+                "{head}\n... omitted {} bytes ...\n{tail}",
+                self.total_bytes.saturating_sub(retained)
+            ),
+            true,
+        )
+    }
+}
+
+async fn read_bounded_command_output<R>(
+    mut reader: R,
+    max_bytes: usize,
+) -> io::Result<BoundedCommandOutput>
+where
+    R: AsyncRead + Unpin,
+{
+    let mut output = BoundedCommandOutput::new(max_bytes);
+    let mut buffer = [0_u8; 8192];
+    loop {
+        let read = reader.read(&mut buffer).await?;
+        if read == 0 {
+            break;
+        }
+        output.push(&buffer[..read]);
+    }
+    Ok(output)
+}
+
+async fn collect_command_outputs(
+    stdout_task: tokio::task::JoinHandle<io::Result<BoundedCommandOutput>>,
+    stderr_task: tokio::task::JoinHandle<io::Result<BoundedCommandOutput>>,
+) -> io::Result<(String, bool, String, bool)> {
+    let stdout = join_bounded_command_output(stdout_task, "stdout").await?;
+    let stderr = join_bounded_command_output(stderr_task, "stderr").await?;
+    let (stdout, stdout_truncated) = stdout.into_text();
+    let (stderr, stderr_truncated) = stderr.into_text();
+    Ok((stdout, stdout_truncated, stderr, stderr_truncated))
+}
+
+async fn drain_command_output_tasks(
+    stdout_task: tokio::task::JoinHandle<io::Result<BoundedCommandOutput>>,
+    stderr_task: tokio::task::JoinHandle<io::Result<BoundedCommandOutput>>,
+) -> io::Result<()> {
+    let _ = time::timeout(
+        Duration::from_secs(5),
+        collect_command_outputs(stdout_task, stderr_task),
+    )
+    .await;
+    Ok(())
+}
+
+async fn join_bounded_command_output(
+    task: tokio::task::JoinHandle<io::Result<BoundedCommandOutput>>,
+    stream_name: &str,
+) -> io::Result<BoundedCommandOutput> {
+    match task.await {
+        Ok(output) => output,
+        Err(error) => Err(io::Error::other(format!(
+            "{stream_name} reader task failed: {error}"
         ))),
     }
 }
@@ -4570,6 +4684,40 @@ console.log(JSON.stringify({{ jsonrpc: "2.0", id: request.id, result: {{ output:
 
         assert!(result.is_success(), "{result:?}");
         assert!(result.output_text().contains("from-hook-env"));
+    }
+
+    #[tokio::test]
+    async fn run_command_bounds_large_stdout_and_stderr() {
+        let dir = tempdir().unwrap();
+        let mut config = ToolRuntimeConfig::new(dir.path());
+        config.max_command_output_bytes = 64;
+        let registry = BuiltInToolRegistry::new(config).unwrap();
+
+        let command = if cfg!(windows) {
+            json!([
+                "powershell",
+                "-NoProfile",
+                "-Command",
+                "[Console]::Out.Write(('a' * 2048)); [Console]::Error.Write(('b' * 2048))"
+            ])
+        } else {
+            json!([
+                "sh",
+                "-c",
+                "printf '%2048s' '' | tr ' ' a; printf '%2048s' '' | tr ' ' b >&2"
+            ])
+        };
+        let result = registry
+            .execute_named("run_command", json!({"command": command, "timeout": 5}))
+            .await;
+
+        assert!(result.is_success(), "{result:?}");
+        let output = result.command_output().unwrap();
+        assert!(output.truncated);
+        assert!(output.stdout.contains("omitted"));
+        assert!(output.stderr.contains("omitted"));
+        assert!(output.stdout.len() < 160);
+        assert!(output.stderr.len() < 160);
     }
 
     #[tokio::test]

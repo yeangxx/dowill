@@ -111,7 +111,7 @@ use futures_util::{future::join_all, StreamExt};
 use opend_context::ContextAssemblerOptions;
 use opend_model::{
     ModelCallContext, ModelCallPurpose, ModelCompletion, ModelError, ModelEvent, ModelGateway,
-    ModelRequest, ToolChoice,
+    ModelRequest, ModelResult, ToolChoice,
 };
 use opend_orchestration_engine::{
     blocker as orchestration_blocker, evidence_record as orchestration_evidence_record,
@@ -651,6 +651,11 @@ struct FinishBlockedControlRunInput<'a> {
     sequence: &'a mut u64,
     finish_reason: &'a str,
     activity_title: &'a str,
+}
+
+enum ControlModelResult<T> {
+    Value(T),
+    RunFinished(Box<RunOutcome>),
 }
 
 impl AgentRuntime {
@@ -2554,12 +2559,26 @@ impl AgentRuntime {
                         input.cancellation.clone(),
                     )
                     .await
-                    .unwrap_or_else(|| {
-                        crate::runtime::run_controller::build_clarification(
-                            &subject.request,
-                            &subject.task,
-                        )
+                    .map(|clarification| {
+                        clarification.unwrap_or_else(|| {
+                            crate::runtime::run_controller::build_clarification(
+                                &subject.request,
+                                &subject.task,
+                            )
+                        })
                     });
+                let clarification = match self
+                    .resolve_control_model_result(
+                        input.run_id,
+                        input.session_id,
+                        input.sequence,
+                        clarification,
+                    )
+                    .await?
+                {
+                    ControlModelResult::Value(clarification) => clarification,
+                    ControlModelResult::RunFinished(outcome) => return Ok(Some(*outcome)),
+                };
                 let plan = build_task_plan(
                     &subject.request,
                     &subject.task,
@@ -2687,6 +2706,18 @@ impl AgentRuntime {
                         input.cancellation.clone(),
                     )
                     .await;
+                let plan = match self
+                    .resolve_control_model_result(
+                        input.run_id,
+                        input.session_id,
+                        input.sequence,
+                        plan,
+                    )
+                    .await?
+                {
+                    ControlModelResult::Value(plan) => plan,
+                    ControlModelResult::RunFinished(outcome) => return Ok(Some(*outcome)),
+                };
                 let mut plan = plan;
                 if let Some(reason) = replan_reason {
                     if let Some(payload) = controller.prepare_replan_revision(
@@ -2741,6 +2772,26 @@ impl AgentRuntime {
         }
     }
 
+    async fn resolve_control_model_result<T>(
+        &self,
+        run_id: &RunId,
+        session_id: &SessionId,
+        sequence: &mut u64,
+        result: ModelResult<T>,
+    ) -> CoreResult<ControlModelResult<T>> {
+        match result {
+            Ok(value) => Ok(ControlModelResult::Value(value)),
+            Err(ModelError::Cancelled) => self
+                .cancelled(run_id, session_id, sequence)
+                .await
+                .map(|outcome| ControlModelResult::RunFinished(Box::new(outcome))),
+            Err(error) => self
+                .interrupt_for_model_error(run_id, session_id, sequence, error)
+                .await
+                .map(|outcome| ControlModelResult::RunFinished(Box::new(outcome))),
+        }
+    }
+
     async fn finish_blocked_control_run(
         &self,
         input: FinishBlockedControlRunInput<'_>,
@@ -2784,7 +2835,7 @@ impl AgentRuntime {
         runtime_decision: &crate::RuntimeDecision,
         options: PlanBuildOptions,
         cancellation: CancellationToken,
-    ) -> TaskPlan {
+    ) -> ModelResult<TaskPlan> {
         let fallback = build_task_plan(user_request, task, runtime_decision, options.clone());
         let Some(model_plan) = self
             .generate_task_plan_with_model(
@@ -2795,9 +2846,9 @@ impl AgentRuntime {
                 runtime_decision,
                 cancellation,
             )
-            .await
+            .await?
         else {
-            return fallback;
+            return Ok(fallback);
         };
         let steps = model_plan
             .steps
@@ -2831,18 +2882,18 @@ impl AgentRuntime {
             .collect::<Vec<_>>();
         let steps = plan_steps_for_lifecycle(steps, options.status, user_request);
         if steps.is_empty() {
-            return fallback;
+            return Ok(fallback);
         }
         let goal = model_plan
             .goal
             .filter(|goal| !goal.trim().is_empty())
             .unwrap_or_else(|| fallback.goal.clone());
-        TaskPlan {
+        Ok(TaskPlan {
             goal,
             summary: Some(model_plan.summary),
             steps,
             ..fallback
-        }
+        })
     }
 
     async fn generate_task_plan_with_model(
@@ -2853,7 +2904,7 @@ impl AgentRuntime {
         task: &crate::TaskCompilation,
         runtime_decision: &crate::RuntimeDecision,
         cancellation: CancellationToken,
-    ) -> Option<TaskPlanModelOutput> {
+    ) -> ModelResult<Option<TaskPlanModelOutput>> {
         let request =
             task_plan_model_request(user_request, planning_context, task, runtime_decision);
         let context = ModelCallContext::new(
@@ -2862,27 +2913,10 @@ impl AgentRuntime {
             "opend-core::task_plan",
             ModelCallPurpose::Summarization,
         );
-        let mut stream = self
-            .model
-            .stream_model(context, request, cancellation)
-            .await
-            .ok()?;
-        let mut text = String::new();
-        while let Some(event) = stream.next().await {
-            match event.ok()? {
-                ModelEvent::TextDelta(delta) => text.push_str(&delta),
-                ModelEvent::Done(done) => {
-                    if let Some(content) = done.message.content {
-                        text.push_str(&content);
-                    }
-                    break;
-                }
-                ModelEvent::Usage(_)
-                | ModelEvent::ToolCallDelta(_)
-                | ModelEvent::ToolCallCompleted(_) => {}
-            }
-        }
-        parse_task_plan_model_output(&text)
+        let text = self
+            .collect_model_text_completion(context, request, cancellation)
+            .await?;
+        Ok(parse_task_plan_model_output(&text))
     }
 
     async fn generate_task_clarification_with_model(
@@ -2893,7 +2927,7 @@ impl AgentRuntime {
         task: &crate::TaskCompilation,
         runtime_decision: &crate::RuntimeDecision,
         cancellation: CancellationToken,
-    ) -> Option<TaskPlanClarification> {
+    ) -> ModelResult<Option<TaskPlanClarification>> {
         let request = task_clarification_model_request(
             user_request,
             planning_context,
@@ -2906,27 +2940,10 @@ impl AgentRuntime {
             "opend-core::task_clarification",
             ModelCallPurpose::Summarization,
         );
-        let mut stream = self
-            .model
-            .stream_model(context, request, cancellation)
-            .await
-            .ok()?;
-        let mut text = String::new();
-        while let Some(event) = stream.next().await {
-            match event.ok()? {
-                ModelEvent::TextDelta(delta) => text.push_str(&delta),
-                ModelEvent::Done(done) => {
-                    if let Some(content) = done.message.content {
-                        text.push_str(&content);
-                    }
-                    break;
-                }
-                ModelEvent::Usage(_)
-                | ModelEvent::ToolCallDelta(_)
-                | ModelEvent::ToolCallCompleted(_) => {}
-            }
-        }
-        parse_task_clarification_model_output(&text).map(task_clarification_from_model_output)
+        let text = self
+            .collect_model_text_completion(context, request, cancellation)
+            .await?;
+        Ok(parse_task_clarification_model_output(&text).map(task_clarification_from_model_output))
     }
 
     async fn generate_plan_step_clarification_with_model(
@@ -2935,7 +2952,7 @@ impl AgentRuntime {
         session_id: &SessionId,
         context: &crate::runtime::run_controller::CurrentPlanStepContext,
         cancellation: CancellationToken,
-    ) -> Option<TaskPlanClarification> {
+    ) -> ModelResult<Option<TaskPlanClarification>> {
         let request = plan_step_clarification_model_request(context);
         let model_context = ModelCallContext::new(
             session_id.clone(),
@@ -2943,34 +2960,49 @@ impl AgentRuntime {
             "opend-core::plan_step_clarification",
             ModelCallPurpose::Summarization,
         );
-        let mut stream = self
-            .model
-            .stream_model(model_context, request, cancellation)
-            .await
-            .ok()?;
-        let mut text = String::new();
-        while let Some(event) = stream.next().await {
-            match event.ok()? {
-                ModelEvent::TextDelta(delta) => text.push_str(&delta),
-                ModelEvent::Done(done) => {
-                    if let Some(content) = done.message.content {
-                        text.push_str(&content);
-                    }
-                    break;
-                }
-                ModelEvent::Usage(_)
-                | ModelEvent::ToolCallDelta(_)
-                | ModelEvent::ToolCallCompleted(_) => {}
-            }
-        }
-        let output = parse_task_clarification_model_output(&text)?;
+        let text = self
+            .collect_model_text_completion(model_context, request, cancellation)
+            .await?;
+        let Some(output) = parse_task_clarification_model_output(&text) else {
+            return Ok(None);
+        };
         let mut clarification = task_clarification_from_model_output(output);
         clarification.items.truncate(4);
         clarification.allow_free_text = true;
         for item in &mut clarification.items {
             item.allow_free_text = true;
         }
-        plan_step_clarification_is_usable(&clarification).then_some(clarification)
+        Ok(plan_step_clarification_is_usable(&clarification).then_some(clarification))
+    }
+
+    async fn collect_model_text_completion(
+        &self,
+        context: ModelCallContext,
+        request: ModelRequest,
+        cancellation: CancellationToken,
+    ) -> ModelResult<String> {
+        let mut stream = self
+            .model
+            .stream_model(context, request, cancellation)
+            .await?;
+        let mut text = String::new();
+        while let Some(event) = stream.next().await {
+            match event? {
+                ModelEvent::TextDelta(delta) => text.push_str(&delta),
+                ModelEvent::Done(done) => {
+                    if let Some(content) = done.message.content {
+                        text.push_str(&content);
+                    }
+                    return Ok(text);
+                }
+                ModelEvent::Usage(_)
+                | ModelEvent::ToolCallDelta(_)
+                | ModelEvent::ToolCallCompleted(_) => {}
+            }
+        }
+        Err(ModelError::Provider(
+            "model stream ended without a completion".to_owned(),
+        ))
     }
 
     async fn block_plan_clarification_response_if_needed(
@@ -3033,7 +3065,16 @@ impl AgentRuntime {
         let clarification = self
             .generate_plan_step_clarification_with_model(run_id, session_id, context, cancellation)
             .await
-            .unwrap_or_else(|| clarification_for_plan_step(context, None));
+            .map(|clarification| {
+                clarification.unwrap_or_else(|| clarification_for_plan_step(context, None))
+            });
+        let clarification = match self
+            .resolve_control_model_result(run_id, session_id, sequence, clarification)
+            .await?
+        {
+            ControlModelResult::Value(clarification) => clarification,
+            ControlModelResult::RunFinished(outcome) => return Ok(Some(*outcome)),
+        };
         let controller = crate::runtime::run_controller::RunController::default();
         for payload in controller.clarification_block_payloads(run_id, context, clarification) {
             self.emit(run_id, session_id, sequence, payload).await?;
@@ -5466,9 +5507,12 @@ impl AgentRuntime {
             return Ok(());
         }
         let (summary, stage) = if matches!(error, ModelError::Timeout) {
-            ("unicode trigger", "model_timeout")
+            ("Model request timed out", "model_timeout")
         } else {
-            ("unicode trigger", "model_transient_error")
+            (
+                "Model provider temporarily unavailable",
+                "model_transient_error",
+            )
         };
         self.emit(
             run_id,
@@ -5527,6 +5571,25 @@ impl AgentRuntime {
             cancelled: true,
             interrupted: false,
         })
+    }
+
+    async fn interrupt_for_model_error(
+        &self,
+        run_id: &RunId,
+        session_id: &SessionId,
+        sequence: &mut u64,
+        error: ModelError,
+    ) -> CoreResult<RunOutcome> {
+        self.emit_recoverable_status_for_model_error(run_id, session_id, sequence, &error)
+            .await?;
+        let recoverable = error.is_transient();
+        let message = error.to_string();
+        let outcome = self
+            .interrupted(run_id, session_id, sequence, message.clone(), recoverable)
+            .await?;
+        self.fail_task_run_if_active(run_id, session_id, sequence, message)
+            .await?;
+        Ok(outcome)
     }
 
     async fn interrupted(
@@ -7306,16 +7369,19 @@ mod tests {
         let session_store = Arc::new(MockSessionStore::default());
         seed_cancelled_document_history(&session_store);
         let transport = Arc::new(CapturingTransport::default());
-        let runtime = AgentRuntime::new(
-            Arc::new(TimeoutModel),
+        let runtime = runtime_with_tools(
+            vec![vec![ModelEvent::Done(completion(
+                "not a parseable task plan",
+                "stop",
+                Vec::new(),
+            ))]],
             session_store.clone(),
-            Arc::new(CodeWorkflowTools),
-            Arc::new(AllowPermissions),
             transport,
             RuntimeConfig {
                 run_mode: RunMode::Plan,
                 ..RuntimeConfig::default()
             },
+            Arc::new(CodeWorkflowTools),
         );
 
         let outcome = runtime
@@ -9114,11 +9180,13 @@ mod tests {
             *guard = Some(session);
         }
         let transport = Arc::new(CapturingTransport::default());
-        let runtime = AgentRuntime::new(
-            Arc::new(TimeoutModel),
+        let runtime = runtime_with_model(
+            vec![vec![ModelEvent::Done(completion(
+                "not a parseable task plan",
+                "stop",
+                Vec::new(),
+            ))]],
             session_store.clone(),
-            Arc::new(MockTools),
-            Arc::new(AllowPermissions),
             transport.clone(),
             RuntimeConfig {
                 run_mode: RunMode::Plan,
@@ -9185,11 +9253,13 @@ mod tests {
     async fn plan_run_mode_clarifies_unknown_modify_target_before_plan() {
         let session_store = Arc::new(MockSessionStore::default());
         let transport = Arc::new(CapturingTransport::default());
-        let runtime = AgentRuntime::new(
-            Arc::new(TimeoutModel),
+        let runtime = runtime_with_model(
+            vec![vec![ModelEvent::Done(completion(
+                "not a parseable clarification",
+                "stop",
+                Vec::new(),
+            ))]],
             session_store.clone(),
-            Arc::new(MockTools),
-            Arc::new(AllowPermissions),
             transport,
             RuntimeConfig {
                 run_mode: RunMode::Plan,
@@ -9285,11 +9355,13 @@ mod tests {
     async fn plan_run_mode_uses_safe_fallback_when_model_plan_fails() {
         let session_store = Arc::new(MockSessionStore::default());
         let transport = Arc::new(CapturingTransport::default());
-        let runtime = AgentRuntime::new(
-            Arc::new(TimeoutModel),
+        let runtime = runtime_with_model(
+            vec![vec![ModelEvent::Done(completion(
+                "not a parseable task plan",
+                "stop",
+                Vec::new(),
+            ))]],
             session_store.clone(),
-            Arc::new(MockTools),
-            Arc::new(AllowPermissions),
             transport,
             RuntimeConfig {
                 run_mode: RunMode::Plan,
@@ -9359,6 +9431,48 @@ mod tests {
             .summary
             .as_deref()
             .is_some_and(|summary| summary.contains("Detected goal")));
+    }
+
+    #[tokio::test]
+    async fn plan_run_mode_fails_without_plan_when_model_request_fails() {
+        let session_store = Arc::new(MockSessionStore::default());
+        let transport = Arc::new(CapturingTransport::default());
+        let runtime = AgentRuntime::new(
+            Arc::new(TimeoutModel),
+            session_store.clone(),
+            Arc::new(MockTools),
+            Arc::new(AllowPermissions),
+            transport.clone(),
+            RuntimeConfig {
+                run_mode: RunMode::Plan,
+                ..RuntimeConfig::default()
+            },
+        );
+
+        let outcome = runtime
+            .run_agent(
+                RunAgentRequest {
+                    input: "Create an editable security guide document".to_owned(),
+                    ..run_request()
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        assert!(outcome.interrupted);
+        assert!(outcome.message.is_none());
+        let persisted = session_store
+            .load_session(SessionId::from("session-1"))
+            .await
+            .unwrap();
+        assert!(persisted.plan.is_none());
+        let events = transport.events.lock().unwrap();
+        let event_types = non_activity_event_types(&events);
+        assert!(event_types.contains(&RuntimeEventType::Interrupted));
+        assert!(event_types.contains(&RuntimeEventType::TaskRunFailed));
+        assert!(!event_types.contains(&RuntimeEventType::TaskPlanCreated));
+        assert!(!event_types.contains(&RuntimeEventType::PlanApprovalRequested));
     }
 
     #[tokio::test]
@@ -10780,11 +10894,13 @@ mod tests {
     async fn auto_run_mode_clarifies_unknown_modify_target() {
         let session_store = Arc::new(MockSessionStore::default());
         let transport = Arc::new(CapturingTransport::default());
-        let runtime = AgentRuntime::new(
-            Arc::new(TimeoutModel),
+        let runtime = runtime_with_model(
+            vec![vec![ModelEvent::Done(completion(
+                "not a parseable clarification",
+                "stop",
+                Vec::new(),
+            ))]],
             session_store.clone(),
-            Arc::new(MockTools),
-            Arc::new(AllowPermissions),
             transport.clone(),
             RuntimeConfig::default(),
         );
@@ -10859,11 +10975,13 @@ mod tests {
     async fn auto_run_mode_awaits_approval_for_document_task() {
         let session_store = Arc::new(MockSessionStore::default());
         let transport = Arc::new(CapturingTransport::default());
-        let runtime = AgentRuntime::new(
-            Arc::new(TimeoutModel),
+        let runtime = runtime_with_model(
+            vec![vec![ModelEvent::Done(completion(
+                "not a parseable task plan",
+                "stop",
+                Vec::new(),
+            ))]],
             session_store.clone(),
-            Arc::new(MockTools),
-            Arc::new(AllowPermissions),
             transport.clone(),
             RuntimeConfig::default(),
         );

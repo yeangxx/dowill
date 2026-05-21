@@ -1911,12 +1911,16 @@ impl ResponsesStreamState {
                 let name = value
                     .get("name")
                     .and_then(Value::as_str)
+                    .filter(|name| !name.is_empty())
                     .map(|s| s.to_owned());
                 let arguments_delta = value
                     .get("arguments_delta")
                     .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned();
+                    .filter(|arguments| !arguments.is_empty())
+                    .map(|arguments| arguments.to_owned());
+                if name.is_none() && arguments_delta.is_none() {
+                    return Ok(Vec::new());
+                }
 
                 let entry = self.tool_calls.entry(call_id.clone()).or_insert_with(|| {
                     PartialResponsesToolCall {
@@ -1929,12 +1933,14 @@ impl ResponsesStreamState {
                 if let Some(ref n) = name {
                     entry.name = n.clone();
                 }
-                entry.arguments.push_str(&arguments_delta);
+                if let Some(arguments_delta) = arguments_delta.as_deref() {
+                    entry.arguments.push_str(arguments_delta);
+                }
                 Ok(vec![ModelEvent::ToolCallDelta(ToolCallDelta {
                     index: 0,
                     id: Some(call_id),
                     name_delta: name,
-                    arguments_delta: Some(arguments_delta),
+                    arguments_delta,
                 })])
             }
             "response.output_item.done" => {
@@ -4820,6 +4826,46 @@ mod tests {
         let body =
             provider.build_request_body_with_compatibility(&request, false, with_instructions);
         assert_eq!(body["instructions"], "System rules");
+    }
+
+    #[test]
+    fn responses_stream_skips_empty_function_argument_delta() {
+        let mut state = ResponsesStreamState::default();
+
+        let events = state
+            .apply_event(
+                "response.function_call_arguments.delta",
+                r#"{"type":"response.function_call_arguments.delta"}"#,
+            )
+            .unwrap();
+        assert!(events.is_empty());
+
+        let events = state
+            .apply_event(
+                "response.function_call_arguments.delta",
+                r#"{"type":"response.function_call_arguments.delta","call_id":"call-1","name":"write_file"}"#,
+            )
+            .unwrap();
+        assert!(matches!(
+            &events[0],
+            ModelEvent::ToolCallDelta(delta)
+                if delta.id.as_deref() == Some("call-1")
+                    && delta.name_delta.as_deref() == Some("write_file")
+                    && delta.arguments_delta.is_none()
+        ));
+
+        let events = state
+            .apply_event(
+                "response.function_call_arguments.delta",
+                r#"{"type":"response.function_call_arguments.delta","call_id":"call-1","arguments_delta":"{\"path\":"}"#,
+            )
+            .unwrap();
+        assert!(matches!(
+            &events[0],
+            ModelEvent::ToolCallDelta(delta)
+                if delta.id.as_deref() == Some("call-1")
+                    && delta.arguments_delta.as_deref() == Some("{\"path\":")
+        ));
     }
 
     #[test]

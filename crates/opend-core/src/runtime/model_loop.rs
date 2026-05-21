@@ -197,10 +197,17 @@ impl ModelStreamRound {
                 Some(ModelStreamEventAction::Done)
             }
             ModelEvent::ToolCallDelta(delta) => {
+                let name_delta = delta.name_delta.filter(|value| !value.is_empty());
+                let arguments_delta =
+                    self.filter_tool_arguments_delta(delta.index, delta.arguments_delta);
+                if name_delta.is_none() && arguments_delta.is_none() {
+                    return None;
+                }
                 Some(ModelStreamEventAction::ToolCallDelta(ToolCallDelta {
-                    arguments_delta: self
-                        .filter_tool_arguments_delta(delta.index, delta.arguments_delta),
-                    ..delta
+                    index: delta.index,
+                    id: delta.id,
+                    name_delta,
+                    arguments_delta,
                 }))
             }
             ModelEvent::ToolCallCompleted(tool_call) => {
@@ -236,6 +243,9 @@ impl ModelStreamRound {
         index: u64,
         delta: Option<String>,
     ) -> Option<String> {
+        if delta.as_deref().is_some_and(str::is_empty) {
+            return None;
+        }
         self.tool_argument_delta_budget.filter(index, delta)
     }
 }
@@ -713,6 +723,15 @@ mod tests {
             round.usage_for_completion(&usage_fallback_completion),
             Some(usage.clone())
         );
+
+        assert!(round
+            .record_event(ModelEvent::ToolCallDelta(ToolCallDelta {
+                index: 0,
+                id: Some("pending".to_owned()),
+                name_delta: None,
+                arguments_delta: Some(String::new()),
+            }))
+            .is_none());
 
         let delta_action = round
             .record_event(ModelEvent::ToolCallDelta(ToolCallDelta {
