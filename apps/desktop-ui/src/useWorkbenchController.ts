@@ -29,13 +29,15 @@ import {
   isBackendRuntimeEventForActiveRun,
   mergeAssistantTurns,
   runtimeEventRunId,
-  selectPlanCardViews,
   selectPendingPermission,
   selectPermissionReview,
+  selectRunTraceMessageViewState,
   selectRuntimeProjectionView,
   selectRuntimeEventCompletionState,
   selectSessionRunStatus,
   selectWorkspaceRunActivityState,
+  streamingTextLooksLikeFinalAnswer,
+  streamingTextLooksLikeRunProgress,
   visibleConversationMessages,
 } from "./features/chat-runtime";
 import { formatError } from "./views";
@@ -561,6 +563,8 @@ export function useWorkbenchController({
       selectRuntimeProjectionView(runtimeProjection, {
         messages: currentWorkspace.messages,
         plan: currentWorkspace.plan,
+        plans: currentWorkspace.plans,
+        fallbackSessionId: selectedSessionId ?? state.app?.current_session_id,
         authorizationLevel: state.app?.authorization_level ?? authorizationDraft,
         pendingPermission: workspaceRunTerminated
           ? undefined
@@ -573,11 +577,14 @@ export function useWorkbenchController({
       runtimeProjection,
       currentWorkspace.messages,
       currentWorkspace.plan,
+      currentWorkspace.plans,
       currentWorkspace.pendingPermission,
       workspaceRunTerminated,
       currentWorkspace.liveRuns,
       projectionActiveRunId,
       currentRunInProgress,
+      selectedSessionId,
+      state.app?.current_session_id,
       state.app?.authorization_level,
       authorizationDraft,
       locale,
@@ -634,26 +641,24 @@ export function useWorkbenchController({
     visibleRunView.status === "planning" ||
     visibleRunView.status === "blocked";
   const visiblePlan = draftTask ? undefined : currentWorkspace.plan;
-  const visiblePlanCards = useMemo(
-    () =>
-      draftTask
-        ? []
-        : selectPlanCardViews(
-            currentWorkspace.timeline,
-            currentWorkspace.plan,
-            selectedSessionId ?? state.app?.current_session_id,
-          ),
-    [
-      draftTask,
-      currentWorkspace.timeline,
-      currentWorkspace.plan,
-      selectedSessionId,
-      state.app?.current_session_id,
-    ],
-  );
+  const visiblePlanCards = draftTask
+    ? emptyRuntimeProjectionView.planCards
+    : runtimeProjectionView.planCards;
+  const visiblePlanCardsByUserIndex = draftTask
+    ? emptyRuntimeProjectionView.planCardsByUserIndex
+    : runtimeProjectionView.planCardsByUserIndex;
+  const visibleRunPlanViewState = draftTask
+    ? emptyRuntimeProjectionView.runPlanViewState
+    : runtimeProjectionView.runPlanViewState;
+  const visibleRunSummaryViewState = draftTask
+    ? emptyRuntimeProjectionView.runSummaryViewState
+    : runtimeProjectionView.runSummaryViewState;
   const activeClarificationPlanCard = useMemo(
-    () => visiblePlanCards.find(planCardCanSubmitClarification),
-    [visiblePlanCards],
+    () =>
+      planCardCanSubmitClarification(visibleRunPlanViewState.actionablePlanCard)
+        ? visibleRunPlanViewState.actionablePlanCard
+        : undefined,
+    [visibleRunPlanViewState.actionablePlanCard],
   );
   const visibleTimelineItems = draftTask
     ? []
@@ -670,6 +675,30 @@ export function useWorkbenchController({
   const visibleRunTraceViews = draftTask
     ? emptyRuntimeProjectionView.runTraceViews
     : runtimeProjectionView.runTraceViews;
+  const visibleProgressStreamingText =
+    visibleRunTraceView.active && streamingTextLooksLikeRunProgress(streamingText)
+      ? streamingText
+      : "";
+  const visibleAnswerStreamingText = streamingTextLooksLikeFinalAnswer(streamingText)
+    ? streamingText
+    : "";
+  const visibleRunTraceMessageViewState = useMemo(
+    () =>
+      selectRunTraceMessageViewState({
+        messages: visibleMessages,
+        runTraceView: visibleRunTraceView,
+        runTraceViews: visibleRunTraceViews,
+        runInProgress: currentRunInProgress,
+        hasAnswerStreamingText: Boolean(visibleAnswerStreamingText),
+      }),
+    [
+      visibleMessages,
+      visibleRunTraceView,
+      visibleRunTraceViews,
+      currentRunInProgress,
+      visibleAnswerStreamingText,
+    ],
+  );
   const visiblePendingPermission = draftTask
     ? undefined
     : runtimeProjectionView.pendingPermission;
@@ -2867,11 +2896,17 @@ export function useWorkbenchController({
     visibleRunView,
     visiblePlan,
     visiblePlanCards,
+    visiblePlanCardsByUserIndex,
+    visibleRunPlanViewState,
+    visibleRunSummaryViewState,
     visibleTimelineItems,
     visibleUserActivityView,
     visibleLiveRunView,
     visibleRunTraceView,
     visibleRunTraceViews,
+    visibleRunTraceMessageViewState,
+    visibleProgressStreamingText,
+    visibleAnswerStreamingText,
     runtimeProjection,
     visibleRuntimeDiagnostics,
     currentRunInProgress,

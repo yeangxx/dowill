@@ -57,6 +57,16 @@ export interface RunTraceMessageViewState {
   showSeparateStreamingAnswer: boolean;
 }
 
+interface ToolTraceMetadata {
+  engine?: string;
+  action?: string;
+  effects: string[];
+  artifacts: string[];
+  diagnostics: string[];
+  eventIds: string[];
+  durationMs?: number;
+}
+
 export function selectRunTraceView(
   state: RuntimeProjectionState,
   input: RunTraceViewInput = {},
@@ -166,6 +176,7 @@ function buildRunTraceView(
   const stepIndex = new Map<string, number>();
   const debugEvents: RuntimeEvent[] = [];
   const permissionRequests = new Map<string, RuntimeEvent>();
+  const toolMetadata = new Map<string, ToolTraceMetadata>();
   const generatedNarrationIds = new Set<string>();
   let pendingModelNarration = false;
 
@@ -204,8 +215,20 @@ function buildRunTraceView(
       }
       continue;
     }
+    if (isEngineCallEvent(event)) {
+      const toolCallId = engineCallEventId(event);
+      if (toolCallId) {
+        const metadata = mergeToolTraceMetadata(
+          toolMetadata.get(toolCallId),
+          toolTraceMetadataFromEvent(event),
+        );
+        toolMetadata.set(toolCallId, metadata);
+        mergeToolMetadataIntoExistingStep(steps, toolCallId, metadata);
+      }
+      continue;
+    }
     if (event.type === "run_activity") {
-      const step = stepFromRunActivity(event);
+      const step = stepFromRunActivity(event, toolMetadata);
       if (step && shouldShowActivityStep(step)) {
         const narration = activityNarrationStepFromRunActivity(
           event,
@@ -297,15 +320,26 @@ function upsertStep(
     ...step,
     eventIds: uniqueStrings([...previous.eventIds, ...step.eventIds]),
     actions: step.actions.length > 0 ? step.actions : previous.actions,
+    engine: step.engine ?? previous.engine,
+    action: step.action ?? previous.action,
+    effects: mergeTraceStrings(previous.effects, step.effects),
+    artifacts: mergeTraceStrings(previous.artifacts, step.artifacts),
+    diagnostics: mergeTraceStrings(previous.diagnostics, step.diagnostics),
   };
 }
 
-function stepFromRunActivity(event: RuntimeEvent): RunTraceStep | undefined {
+function stepFromRunActivity(
+  event: RuntimeEvent,
+  toolMetadata: Map<string, ToolTraceMetadata>,
+): RunTraceStep | undefined {
   const payload = event.payload as Partial<RunActivityPayload>;
   const kind = runTraceKindForActivity(payload);
   if (!payload.activity_id || !kind || payload.visibility === "debug") {
     return undefined;
   }
+  const metadata = payload.engine_call_id
+    ? toolMetadata.get(payload.engine_call_id)
+    : undefined;
   return {
     id: payload.activity_id,
     runId: eventRunId(event),
@@ -315,16 +349,212 @@ function stepFromRunActivity(event: RuntimeEvent): RunTraceStep | undefined {
       ? finalRunActivityTitle(payload)
       : titleForStep(kind, payload.title, payload.status, payload.kind),
     target: normalizeText(payload.target),
-    detail: normalizeText(payload.detail),
+    detail: runActivityDetail(payload),
     timestamp: event.timestamp,
     durationMs: payload.duration_ms,
-    eventIds: evidenceIds(event, payload.evidence_event_ids),
+    eventIds: evidenceIds(event, [
+      ...(payload.evidence_event_ids ?? []),
+      ...(metadata?.eventIds ?? []),
+    ]),
     toolCallId: payload.engine_call_id,
+    engine: metadata?.engine,
+    action: firstNonEmptyString(metadata?.action, payload.kind),
+    effects: mergeTraceStrings(metadata?.effects),
+    artifacts: mergeTraceStrings(metadata?.artifacts),
+    diagnostics: mergeTraceStrings(
+      metadata?.diagnostics,
+      diagnosticsForActivity(payload),
+    ),
     permissionRequestId: payload.permission_request_id,
     canAct: false,
     actions: actionsForStep(kind, payload.permission_request_id),
     debugPayload: event.payload,
   };
+}
+
+function isEngineCallEvent(event: RuntimeEvent): boolean {
+  return event.type === "engine_call_started" || event.type === "engine_call_finished";
+}
+
+function engineCallEventId(event: RuntimeEvent): string | undefined {
+  return firstNonEmptyString(
+    stringAt(event.payload, "engine_call_id"),
+    stringAt(event.payload, "engine_call.id"),
+    stringAt(event.payload, "engine_call.call_id"),
+  );
+}
+
+function toolTraceMetadataFromEvent(event: RuntimeEvent): ToolTraceMetadata {
+  return {
+    engine: firstNonEmptyString(
+      stringAt(event.payload, "engine_call.engine_id"),
+      stringAt(event.payload, "engine_call.engine"),
+      stringAt(event.payload, "result.diagnostics.engine"),
+      stringAt(event.payload, "result.diagnostics.trace.engine_id"),
+    ),
+    action: firstNonEmptyString(
+      stringAt(event.payload, "engine_call.name"),
+      stringAt(event.payload, "result.action_name"),
+      stringAt(event.payload, "action"),
+    ),
+    effects: effectSummaries(event),
+    artifacts: artifactSummaries(event),
+    diagnostics: diagnosticsForEngineEvent(event),
+    eventIds: event.id ? [event.id] : [],
+    durationMs:
+      numberAt(event.payload, "result.diagnostics.trace.duration_ms") ??
+      numberAt(event.payload, "result.duration_ms"),
+  };
+}
+
+function mergeToolTraceMetadata(
+  previous: ToolTraceMetadata | undefined,
+  next: ToolTraceMetadata,
+): ToolTraceMetadata {
+  return {
+    engine: next.engine ?? previous?.engine,
+    action: next.action ?? previous?.action,
+    effects: mergeTraceStrings(previous?.effects, next.effects) ?? [],
+    artifacts: mergeTraceStrings(previous?.artifacts, next.artifacts) ?? [],
+    diagnostics: mergeTraceStrings(previous?.diagnostics, next.diagnostics) ?? [],
+    eventIds: uniqueStrings([...(previous?.eventIds ?? []), ...next.eventIds]),
+    durationMs: next.durationMs ?? previous?.durationMs,
+  };
+}
+
+function mergeToolMetadataIntoExistingStep(
+  steps: RunTraceStep[],
+  toolCallId: string,
+  metadata: ToolTraceMetadata,
+) {
+  const index = steps.findIndex((step) => step.toolCallId === toolCallId);
+  if (index < 0) {
+    return;
+  }
+  const previous = steps[index];
+  steps[index] = {
+    ...previous,
+    engine: previous.engine ?? metadata.engine,
+    action: previous.action ?? metadata.action,
+    effects: mergeTraceStrings(previous.effects, metadata.effects),
+    artifacts: mergeTraceStrings(previous.artifacts, metadata.artifacts),
+    diagnostics: mergeTraceStrings(previous.diagnostics, metadata.diagnostics),
+    durationMs: previous.durationMs ?? metadata.durationMs,
+  };
+}
+
+function runActivityDetail(payload: Partial<RunActivityPayload>): string {
+  return [
+    normalizeText(payload.detail),
+    evidenceSummaryForActivity(payload),
+  ].filter(Boolean).join(" - ");
+}
+
+function evidenceSummaryForActivity(payload: Partial<RunActivityPayload>): string {
+  const refs = activityEvidenceRefs(payload);
+  const count = activityEvidenceCount(payload, refs.length);
+  if (refs.length > 0) {
+    const visible = refs.slice(0, 3).join(", ");
+    const suffix = refs.length > 3 ? ` +${refs.length - 3}` : "";
+    return `${t("evidence")}: ${visible}${suffix}`;
+  }
+  return count > 0 ? `${t("evidence")}: ${count}` : "";
+}
+
+function diagnosticsForActivity(payload: Partial<RunActivityPayload>): string[] {
+  const diagnostics = payload.diagnostics;
+  if (!diagnostics) {
+    return [];
+  }
+  const parts = [
+    labeledValue("stage", diagnostics.stage),
+    labeledValue("status", diagnostics.status),
+    labeledValue("failure", diagnostics.failure_kind),
+    labeledNumber("evidence", diagnostics.evidence_count),
+    labeledNumber("files", diagnostics.file_change_count),
+    labeledNumber("tests", diagnostics.test_result_count),
+    labeledNumber("blockers", diagnostics.blocker_count),
+    labeledNumber("continuations", diagnostics.continuations_left),
+    ...(diagnostics.reasons ?? []).map((reason) => labeledValue("reason", reason)),
+  ].filter((part): part is string => Boolean(part));
+  return uniqueStrings(parts);
+}
+
+function diagnosticsForEngineEvent(event: RuntimeEvent): string[] {
+  const diagnostics = objectAt(event.payload, "result.diagnostics");
+  const trace = objectAt(event.payload, "result.diagnostics.trace");
+  const parts = [
+    labeledValue("engine", stringAt(diagnostics, "engine")),
+    labeledValue("status", stringAt(trace, "status")),
+    labeledValue("failure", stringAt(trace, "failure_kind")),
+    labeledNumber("duration", numberAt(trace, "duration_ms"), "ms"),
+    labeledNumber("artifacts", numberAt(trace, "artifact_count")),
+    labeledNumber("bytes", numberAt(trace, "artifact_size_bytes")),
+    booleanAt(trace, "observation_truncated") === true ? "observation_truncated" : undefined,
+  ].filter((part): part is string => Boolean(part));
+  return uniqueStrings(parts);
+}
+
+function effectSummaries(event: RuntimeEvent): string[] {
+  return arrayAt(event.payload, "result.effects")
+    .map(effectSummary)
+    .filter((effect): effect is string => Boolean(effect));
+}
+
+function effectSummary(effect: unknown): string | undefined {
+  const item = objectValue(effect);
+  if (!item) return undefined;
+  const kind = stringAt(item, "kind");
+  if (!kind) return undefined;
+  const target = firstNonEmptyString(
+    stringAt(item, "command"),
+    stringAt(item, "path"),
+    stringAt(item, "change.path"),
+  );
+  const exitCode = numberAt(item, "exit_code");
+  const suffix = firstNonEmptyString(
+    target,
+    exitCode !== undefined ? `exit ${exitCode}` : undefined,
+  );
+  return suffix ? `${kind}: ${suffix}` : kind;
+}
+
+function artifactSummaries(event: RuntimeEvent): string[] {
+  return arrayAt(event.payload, "result.artifacts")
+    .map(artifactSummary)
+    .filter((artifact): artifact is string => Boolean(artifact));
+}
+
+function artifactSummary(artifact: unknown): string | undefined {
+  const item = objectValue(artifact);
+  if (!item) return undefined;
+  const kind = stringAt(item, "kind");
+  if (!kind) return undefined;
+  const output = objectAt(item, "output");
+  const target = firstNonEmptyString(
+    stringAt(item, "change.path"),
+    stringAt(item, "path"),
+    stringAt(item, "label"),
+    stringAt(item, "ref.id"),
+    stringAt(item, "artifact_ref.id"),
+    numberAt(output, "exit_code") !== undefined ? `exit ${numberAt(output, "exit_code")}` : undefined,
+  );
+  return target ? `${kind}: ${target}` : kind;
+}
+
+function activityEvidenceRefs(payload: Partial<RunActivityPayload>): string[] {
+  const refs = payload.diagnostics?.evidence_refs;
+  return Array.isArray(refs)
+    ? refs.filter((ref): ref is string => typeof ref === "string" && ref.trim().length > 0)
+    : [];
+}
+
+function activityEvidenceCount(
+  payload: Partial<RunActivityPayload>,
+  fallback: number,
+): number {
+  const count = payload.diagnostics?.evidence_count;
+  return typeof count === "number" && Number.isFinite(count) ? count : fallback;
 }
 
 function runTraceKindForActivity(
@@ -1546,9 +1776,52 @@ function objectAt(source: unknown, path: string): Record<string, unknown> | unde
     : undefined;
 }
 
+function objectValue(value: unknown): Record<string, unknown> | undefined {
+  return typeof value === "object" && value !== null
+    ? value as Record<string, unknown>
+    : undefined;
+}
+
+function arrayAt(source: unknown, path: string): unknown[] {
+  const value = valueAt(source, path);
+  return Array.isArray(value) ? value : [];
+}
+
 function stringAt(source: unknown, path: string): string | undefined {
   const value = valueAt(source, path);
   return typeof value === "string" && value.trim() ? value : undefined;
+}
+
+function numberAt(source: unknown, path: string): number | undefined {
+  const value = valueAt(source, path);
+  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
+
+function booleanAt(source: unknown, path: string): boolean | undefined {
+  const value = valueAt(source, path);
+  return typeof value === "boolean" ? value : undefined;
+}
+
+function labeledValue(label: string, value: string | undefined): string | undefined {
+  return value ? `${label}=${value}` : undefined;
+}
+
+function labeledNumber(
+  label: string,
+  value: number | undefined,
+  suffix = "",
+): string | undefined {
+  return value === undefined ? undefined : `${label}=${value}${suffix}`;
+}
+
+function mergeTraceStrings(
+  ...values: Array<string[] | undefined>
+): string[] | undefined {
+  const merged = uniqueStrings(
+    values.flatMap((items) => items ?? [])
+      .filter((item) => item.trim().length > 0),
+  );
+  return merged.length > 0 ? merged : undefined;
 }
 
 function valueAt(source: unknown, path: string): unknown {

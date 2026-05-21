@@ -220,6 +220,7 @@ export interface SessionSnapshot {
   checkpoints: Checkpoint[];
   events: RuntimeEvent[];
   plan?: TaskPlan;
+  plans?: TaskPlan[];
   active_run_id?: string;
   runs?: TaskRun[];
   event_log_diagnostics?: SessionEventDiagnostic[];
@@ -758,6 +759,31 @@ export interface PlanSubmittedClarification {
   clarification?: TaskPlanClarification;
 }
 
+export interface WorkerArtifactHandoff {
+  artifact_uri: string;
+  kind: string;
+  from_worker_run_id?: string;
+  to_worker_run_id?: string;
+  status?: string;
+}
+
+export interface WorkerRun {
+  worker_run_id: string;
+  parent_run_id: string;
+  worker_role: string;
+  status?: "pending" | "running" | "succeeded" | "failed" | "blocked" | "cancelled";
+  allowed_capability_tags?: string[];
+  artifact_handoffs?: WorkerArtifactHandoff[];
+  summary?: string;
+}
+
+export interface WorkerGraph {
+  parent_run_id: string;
+  status?: "pending" | "running" | "completed" | "blocked" | "failed" | "cancelled";
+  workers?: WorkerRun[];
+  artifact_handoffs?: WorkerArtifactHandoff[];
+}
+
 export interface TaskRun {
   id: string;
   session_id: string;
@@ -785,6 +811,7 @@ export interface TaskRun {
   last_event_at?: string;
   deadline_at?: string;
   budget_summary?: RunBudgetSummary;
+  worker_graph?: WorkerGraph;
   cancel_requested_at?: string;
   cancel_completed_at?: string;
   cancel_latency_ms?: number;
@@ -949,6 +976,8 @@ export interface RunActivityPayload {
 export interface RunDiagnostics {
   stage?: string;
   status?: string;
+  plan_id?: string;
+  step_id?: string;
   final_outcome?: string;
   recoverable?: boolean;
   completed_steps?: number;
@@ -1251,7 +1280,25 @@ export interface PermissionReview {
   reason: string;
   affected: string;
   dangerous: boolean;
+  toolName?: string;
+  engine?: string;
+  capabilities: string[];
+  sideEffects: string[];
+  planStep?: PermissionPlanStepReview;
   payload: Record<string, unknown>;
+}
+
+export interface PermissionPlanStepReview {
+  planId?: string;
+  stepId?: string;
+  title?: string;
+  kind?: string;
+  risk?: string;
+  targetRefs: string[];
+  expectedEffects: string[];
+  doneWhen: string[];
+  allowedToolGroups: string[];
+  allowedCapabilityTags: string[];
 }
 
 export interface GlobalPermissionNotice {

@@ -10,7 +10,9 @@ export function reduceRuntimeEvent(
   event: RuntimeEvent,
 ): RuntimeProjectionState {
   const existing = new Set(state.orderedEvents.map(eventKey));
-  const orderedEvents = existing.has(eventKey(event))
+  const orderedEvents = event.type === "text_delta"
+    ? state.orderedEvents
+    : existing.has(eventKey(event))
     ? state.orderedEvents
     : [...state.orderedEvents, event];
 

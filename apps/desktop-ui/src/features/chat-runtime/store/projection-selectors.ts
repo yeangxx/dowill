@@ -2,6 +2,7 @@ import type {
   AgentRunView,
   AuthorizationLevel,
   LiveRunView,
+  PlanCardView,
   PermissionReview,
   RunActivityPayload,
   RunActivityStatus,
@@ -37,16 +38,28 @@ import {
 } from "./run-trace-selectors";
 import { latestRunActivityEvents } from "./run-event-selectors";
 import {
+  bindPlanCardsToUserMessages,
+  selectPlanCardViews,
+  selectRunPlanViewState,
+  type RunPlanViewState,
+} from "./plan-card-selectors";
+import {
   deriveAgentRunView,
   deriveDebugTimeline,
   deriveLiveRunView,
   derivePermissionReview,
   deriveUserActivityView,
 } from "./run-view-selectors";
+import {
+  selectRunSummaryViewState,
+  type RunSummaryViewState,
+} from "./run-summary-selectors";
 
 export interface RuntimeProjectionViewInput {
   messages: SessionMessage[];
   plan?: TaskPlan;
+  plans?: TaskPlan[];
+  fallbackSessionId?: string;
   authorizationLevel?: AuthorizationLevel;
   pendingPermission?: RuntimeEvent;
   liveRuns?: Record<string, LiveRunView>;
@@ -61,6 +74,10 @@ export interface RuntimeProjectionView {
   debugTimeline: RunTimelineItem[];
   userActivityView: UserActivityView;
   liveRunView: LiveRunView;
+  planCards: PlanCardView[];
+  planCardsByUserIndex: Map<number, PlanCardView[]>;
+  runPlanViewState: RunPlanViewState;
+  runSummaryViewState: RunSummaryViewState;
   runTraceView: RunTraceView;
   runTraceViews: RunTraceViewEntry[];
   diagnostics?: RuntimeRunDiagnostics;
@@ -118,6 +135,8 @@ export interface RuntimeRunDiagnostics {
   runId?: string;
   sessionId?: string;
   status: RuntimeDiagnosticStatus;
+  finalStatus?: string;
+  verificationStatus?: string;
   failureStage?: string;
   errorCode?: string;
   errorMessage?: string;
@@ -128,6 +147,7 @@ export interface RuntimeRunDiagnostics {
   circuitBreaker?: string;
   recoveryAction?: string;
   evidenceRefs: string[];
+  unmetCriteria: string[];
   recoverable: boolean;
   lastFailure?: RuntimeDiagnosticEvidence;
   lastTool?: RuntimeDiagnosticTool;
@@ -149,12 +169,13 @@ export function selectRuntimeProjectionView(
   const events = state.orderedEvents;
   const debugTimeline = deriveDebugTimeline(events);
   const userActivityView = deriveUserActivityView(events);
+  const runInProgress = input.runActive ?? state.draft.streaming;
   const liveRunView = deriveLiveRunView({
     events,
     messages: input.messages,
     liveRuns: input.liveRuns,
     activeRunId: input.activeRunId ?? state.draft.activeRunId,
-    runActive: input.runActive ?? state.draft.streaming,
+    runActive: runInProgress,
   });
   const agentRunView = deriveAgentRunView({
     messages: input.messages,
@@ -165,13 +186,34 @@ export function selectRuntimeProjectionView(
   const runTraceView = selectRunTraceView(state, {
     authorizationLevel: input.authorizationLevel,
     activeRunId: input.activeRunId ?? state.draft.activeRunId,
-    runActive: input.runActive ?? state.draft.streaming,
+    runActive: runInProgress,
   });
   const runTraceViews = selectRunTraceViews(state, {
     authorizationLevel: input.authorizationLevel,
     activeRunId: input.activeRunId ?? state.draft.activeRunId,
-    runActive: input.runActive ?? state.draft.streaming,
+    runActive: runInProgress,
   });
+  const planCards = selectPlanCardViews(
+    events,
+    input.plan,
+    input.fallbackSessionId,
+    input.plans,
+  );
+  const runPlanViewState = selectRunPlanViewState(
+    planCards,
+    agentRunView.status,
+    runInProgress,
+    runTraceView.runId,
+  );
+  const runSummaryViewState = selectRunSummaryViewState(
+    agentRunView,
+    input.plan,
+  );
+  const planCardsByUserIndex = bindPlanCardsToUserMessages(
+    input.messages,
+    planCards,
+    runTraceViews,
+  );
 
   return {
     pendingPermission,
@@ -180,6 +222,10 @@ export function selectRuntimeProjectionView(
     debugTimeline,
     userActivityView,
     liveRunView,
+    planCards,
+    planCardsByUserIndex,
+    runPlanViewState,
+    runSummaryViewState,
     runTraceView,
     runTraceViews,
     diagnostics: selectRunDiagnostics(state, {
@@ -249,6 +295,7 @@ export function selectRunDiagnostics(
   const failedEvent = [...events].reverse().find(isFailureEvidence);
   const failureForRunStatus = terminalSucceeded(terminal) ? undefined : failedEvent;
   const protocolDiagnostics = latestProtocolDiagnostics(events);
+  const finalResultDiagnostics = latestFinalResultDiagnostics(events);
   const errorInfo = extractErrorInfo(failureForRunStatus ?? terminal);
   const runId = [...events].reverse().map(eventRunId).find(Boolean);
   const sessionId = [...events].reverse().map((event) => event.session_id).find(Boolean);
@@ -266,22 +313,28 @@ export function selectRunDiagnostics(
     liveRunView: input.liveRunView,
     events,
   });
+  const fallbackFailureKind = latestRuntimeFailureKind(events, failureForRunStatus ?? terminal);
 
   return {
     traceId,
     runId,
     sessionId,
     status,
+    finalStatus: finalResultDiagnostics.finalStatus,
+    verificationStatus: finalResultDiagnostics.verificationStatus,
     failureStage: protocolDiagnostics.stage ?? failureStage(failureForRunStatus ?? terminal),
     errorCode: errorInfo.code ?? fallbackErrorCode(failureForRunStatus ?? terminal),
     errorMessage: errorInfo.message,
     errorSource: errorInfo.source,
-    failureKind: protocolDiagnostics.failureKind,
+    failureKind: protocolDiagnostics.failureKind ?? fallbackFailureKind,
     noEventMs: protocolDiagnostics.noEventMs,
     cancelLatencyMs: protocolDiagnostics.cancelLatencyMs,
     circuitBreaker: protocolDiagnostics.circuitBreaker,
     recoveryAction: protocolDiagnostics.recoveryAction,
-    evidenceRefs: protocolDiagnostics.evidenceRefs,
+    evidenceRefs: protocolDiagnostics.evidenceRefs.length > 0
+      ? protocolDiagnostics.evidenceRefs
+      : finalResultDiagnostics.evidenceRefs,
+    unmetCriteria: finalResultDiagnostics.unmetCriteria,
     recoverable: protocolDiagnostics.recoverable ?? isRecoverable(events, failureForRunStatus ?? terminal),
     lastFailure: failedEvent ? evidenceFromEvent(failedEvent) : undefined,
     lastTool: selectLastTool(events),
@@ -325,6 +378,154 @@ function latestProtocolDiagnostics(events: RuntimeEvent[]): {
     };
   }
   return { evidenceRefs: [] };
+}
+
+function latestFinalResultDiagnostics(events: RuntimeEvent[]): {
+  finalStatus?: string;
+  verificationStatus?: string;
+  evidenceRefs: string[];
+  unmetCriteria: string[];
+} {
+  for (const event of [...events].reverse()) {
+    if (event.type !== "done") continue;
+    const finalResult = objectAt(event.payload, "final_result");
+    if (!finalResult) continue;
+    return {
+      finalStatus: stringAt(finalResult, "status"),
+      verificationStatus: stringAt(finalResult, "verification.status"),
+      evidenceRefs: stringArrayAt(finalResult, "evidence_packet_ids"),
+      unmetCriteria: stringArrayAt(finalResult, "verification.unmet_criteria"),
+    };
+  }
+  return { evidenceRefs: [], unmetCriteria: [] };
+}
+
+function latestRuntimeFailureKind(
+  events: RuntimeEvent[],
+  failure?: RuntimeEvent,
+): string | undefined {
+  const traceFailureKind = latestEngineTraceFailureKind(events);
+  if (traceFailureKind) {
+    return traceFailureKind;
+  }
+
+  const seen = new Set<string>();
+  for (const event of [failure, ...[...events].reverse()]) {
+    if (!event) continue;
+    const key = event.id ?? `${event.type}:${event.sequence ?? ""}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const classified = classifyDiagnosticFailureKind(event);
+    if (classified) {
+      return classified;
+    }
+  }
+  return undefined;
+}
+
+function latestEngineTraceFailureKind(events: RuntimeEvent[]): string | undefined {
+  for (const event of [...events].reverse()) {
+    const failureKind = firstNonEmptyString(
+      stringAt(event.payload, "result.diagnostics.trace.failure_kind"),
+      stringAt(event.payload, "result.diagnostics.failure_kind"),
+    );
+    if (failureKind) {
+      return normalizeFailureKind(failureKind);
+    }
+  }
+  return undefined;
+}
+
+function classifyDiagnosticFailureKind(event: RuntimeEvent): string | undefined {
+  const text = diagnosticClassificationText(event);
+  const decision = firstNonEmptyString(
+    stringAt(event.payload, "decision"),
+    stringAt(event.payload, "record.decision"),
+  )?.toLowerCase();
+
+  if (
+    event.type === "permission_resolved" &&
+    (decision === "deny" || decision === "denied" || decision === "reject" || decision === "rejected")
+  ) {
+    return "permission_denied";
+  }
+  if (text.includes("permission_denied") || text.includes("permission denied")) {
+    return "permission_denied";
+  }
+  if (
+    text.includes("hash_mismatch") ||
+    text.includes("hash conflict") ||
+    text.includes("hash_conflict") ||
+    text.includes("hash mismatch") ||
+    text.includes("hash check failed")
+  ) {
+    return "hash_conflict";
+  }
+  if (
+    hasEnabledDiagnosticFlag(text, /\btimed[-_ ]out\b(?:\s*[=:]\s*([a-z0-9_-]+))?/) ||
+    hasEnabledDiagnosticFlag(text, /\btime[-_ ]out\b(?:\s*[=:]\s*([a-z0-9_-]+))?/) ||
+    hasEnabledDiagnosticFlag(text, /\btimeout\b(?:\s*[=:]\s*([a-z0-9_-]+))?/)
+  ) {
+    return "timeout";
+  }
+  if (isSearchRelatedDiagnostic(text) && hasFreshnessUnverifiedSignal(text)) {
+    return "search_freshness_unverified";
+  }
+  if (hasEnabledDiagnosticFlag(text, /\bcandidate[-_ ]only\b(?:\s*[=:]\s*([a-z0-9_-]+))?/)) {
+    return "search_candidate_only";
+  }
+  if (isSearchRelatedDiagnostic(text) && hasEnabledDiagnosticFlag(text, /\bstale\b(?:\s*[=:]\s*([a-z0-9_-]+))?/)) {
+    return "search_stale";
+  }
+  return undefined;
+}
+
+function diagnosticClassificationText(event: RuntimeEvent): string {
+  return [
+    event.type,
+    stringAt(event.payload, "kind"),
+    stringAt(event.payload, "title"),
+    stringAt(event.payload, "detail"),
+    stringAt(event.payload, "status"),
+    stringAt(event.payload, "diagnostics.failure_kind"),
+    stringAt(event.payload, "diagnostics.trace.failure_kind"),
+    stringAt(event.payload, "result.diagnostics.trace.failure_kind"),
+    stringAt(event.payload, "result.summary"),
+    stringAt(event.payload, "error"),
+    stringAt(event.payload, "message.content"),
+    engineResultError(event),
+    engineResultOutput(event),
+    engineCallName(event),
+    engineCallTarget(event),
+    engineCallCommand(event),
+  ]
+    .filter(Boolean)
+    .join(" ")
+    .toLowerCase();
+}
+
+function normalizeFailureKind(value: string): string {
+  return value.trim().toLowerCase().replace(/[\s-]+/g, "_");
+}
+
+function hasEnabledDiagnosticFlag(text: string, pattern: RegExp): boolean {
+  const match = text.match(pattern);
+  if (!match) return false;
+  const value = match[1]?.toLowerCase();
+  return value === undefined || !["0", "false", "no", "none"].includes(value);
+}
+
+function hasFreshnessUnverifiedSignal(text: string): boolean {
+  return (
+    text.includes("freshness_unverified") ||
+    text.includes("freshness unverified") ||
+    text.includes("requires_freshness_disclosure") ||
+    /\bfreshness\s*[=:]\s*unverified\b/.test(text)
+  );
+}
+
+function isSearchRelatedDiagnostic(text: string): boolean {
+  return /\b(web[-_ ]?search|code[-_ ]?search|search|source|citation|candidate)\b/.test(text);
 }
 
 export function selectLatestRunEvents(

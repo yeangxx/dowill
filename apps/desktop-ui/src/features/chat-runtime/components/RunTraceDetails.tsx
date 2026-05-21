@@ -1,35 +1,17 @@
 import { useLayoutEffect, useMemo, useRef } from "react";
-import type React from "react";
 import { t } from "../../../i18n";
 import { StreamingText } from "../../../components/chat/StreamingText";
-import { Button } from "../../../components/ui";
 import type {
   RunTraceStep,
-  RunTraceStepStatus,
   RunTraceView,
 } from "../domain/run-trace";
+import type { RunTracePermissionActionHandler } from "./RunTracePermissionActions";
+import { RunTraceGroup, RunTraceRow } from "./RunTraceRow";
 
 export interface RunTraceDetailsProps {
   trace: RunTraceView;
   progressStreamingText?: string;
-  onPermissionAction?: (
-    requestId: string,
-    allow: boolean,
-    alwaysAllowSession: boolean,
-  ) => void;
-}
-
-function traceStatusLabel(status: RunTraceStepStatus) {
-  if (status === "running") return t("running");
-  if (status === "queued") return t("activityQueued");
-  if (status === "done") return t("done");
-  if (status === "blocked") return t("blocked");
-  if (status === "cancelled") return t("agentStopped");
-  return t("failed");
-}
-
-function traceStepEvidenceLabel(step: RunTraceStep) {
-  return step.eventIds.length > 0 ? step.eventIds.join(", ") : step.id;
+  onPermissionAction?: RunTracePermissionActionHandler;
 }
 
 export function RunTraceDetails({
@@ -132,89 +114,4 @@ function scrollTraceToBottom(element: HTMLElement) {
 function prefersReducedMotion() {
   return typeof window !== "undefined" &&
     window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
-}
-
-function RunTraceGroup({
-  label,
-  children,
-}: {
-  label: string;
-  children: React.ReactNode;
-}) {
-  return (
-    <section className="running-presentation-group">
-      <div className="running-presentation-group-label">{label}</div>
-      <div className="running-operation-list">{children}</div>
-    </section>
-  );
-}
-
-function RunTraceRow({
-  step,
-  onPermissionAction,
-}: {
-  step: RunTraceStep;
-  onPermissionAction?: RunTraceDetailsProps["onPermissionAction"];
-}) {
-  const statusClass = step.status === "done" ? "done" : step.status;
-  const permissionActionTarget = step.target || step.title;
-  const showStatusBadge = step.kind !== "thinking";
-  return (
-    <div className={`running-operation-row ${statusClass}`}>
-      <span
-        className="running-operation-dot"
-        data-kind={step.kind}
-        aria-hidden="true"
-      />
-      <span className="running-operation-text">
-        <strong>{step.title}</strong>
-        {step.target || step.detail || step.durationMs !== undefined ? (
-          <small title={traceStepEvidenceLabel(step)}>
-            {[step.target, step.detail, formatDuration(step.durationMs)]
-              .filter(Boolean)
-              .join(" - ")}
-          </small>
-        ) : null}
-      </span>
-      {step.canAct && step.permissionRequestId && onPermissionAction ? (
-        <span className="run-trace-actions">
-          <Button
-            type="button"
-            size="sm"
-            variant="secondary"
-            aria-label={`${t("runTraceApproveStep")} ${permissionActionTarget}`}
-            onClick={() => onPermissionAction(step.permissionRequestId!, true, false)}
-          >
-            {t("allow")}
-          </Button>
-          <Button
-            type="button"
-            size="sm"
-            variant="secondary"
-            aria-label={`${t("runTraceApproveStepForSession")} ${permissionActionTarget}`}
-            onClick={() => onPermissionAction(step.permissionRequestId!, true, true)}
-          >
-            {t("sessionAllow")}
-          </Button>
-          <Button
-            type="button"
-            size="sm"
-            variant="danger"
-            aria-label={`${t("runTraceRejectStep")} ${permissionActionTarget}`}
-            onClick={() => onPermissionAction(step.permissionRequestId!, false, false)}
-          >
-            {t("deny")}
-          </Button>
-        </span>
-      ) : showStatusBadge ? (
-        <span className={`running-operation-badge ${statusClass}`}>
-          {traceStatusLabel(step.status)}
-        </span>
-      ) : null}
-    </div>
-  );
-}
-
-function formatDuration(durationMs?: number) {
-  return durationMs === undefined ? "" : `${durationMs} ms`;
 }

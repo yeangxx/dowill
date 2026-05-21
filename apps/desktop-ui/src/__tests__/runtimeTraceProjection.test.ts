@@ -440,6 +440,10 @@ describe("runtime trace projection", () => {
         evidence_event_ids: ["event-4"],
         engine_call_id: "read-1",
         duration_ms: 42,
+        diagnostics: {
+          evidence_count: 1,
+          evidence_refs: ["evidence:run-1:read-1"],
+        },
       }),
     ]);
 
@@ -451,6 +455,7 @@ describe("runtime trace projection", () => {
       toolCallId: "read-1",
       durationMs: 42,
     });
+    expect(view.steps[0].detail).toContain("evidence:run-1:read-1");
     expect(view.steps[0].eventIds).toEqual(["event-2", "event-3", "event-5", "event-4"]);
   });
 
@@ -565,6 +570,77 @@ describe("runtime trace projection", () => {
     expect(view.finalStep?.kind).toBe("final");
   });
 
+  it("projects engine action, effects, artifacts, and diagnostics onto run trace rows", () => {
+    const view = trace([
+      event(1, "run_started", { input: "edit file" }),
+      event(2, "run_activity", {
+        activity_id: "tool:edit-1",
+        kind: "file_edit",
+        status: "running",
+        title: "Editing file",
+        target: "src/main.rs",
+        visibility: "user",
+        engine_call_id: "edit-1",
+      }),
+      event(3, "engine_call_started", {
+        engine_call: {
+          id: "edit-1",
+          name: "write_file",
+          engine_id: "file",
+          arguments: { path: "src/main.rs" },
+        },
+      }),
+      event(4, "engine_call_finished", {
+        engine_call_id: "edit-1",
+        result: {
+          ...engineFileChangeResult("src/main.rs"),
+          diagnostics: {
+            engine: "file",
+            trace: {
+              status: "ok",
+              duration_ms: 37,
+              artifact_count: 1,
+            },
+          },
+        },
+      }),
+      event(5, "run_activity", {
+        activity_id: "tool:edit-1",
+        kind: "file_edit",
+        status: "succeeded",
+        title: "Edited file",
+        target: "src/main.rs",
+        detail: "1 file changed",
+        visibility: "user",
+        engine_call_id: "edit-1",
+        diagnostics: {
+          stage: "tool",
+          status: "succeeded",
+          file_change_count: 1,
+          evidence_refs: ["evidence:run-1:edit-1"],
+        },
+      }),
+    ]);
+
+    expect(view.steps[0]).toMatchObject({
+      kind: "edit",
+      status: "done",
+      engine: "file",
+      action: "write_file",
+      effects: ["write_file: src/main.rs"],
+      artifacts: ["file_change: src/main.rs"],
+    });
+    expect(view.steps[0].diagnostics).toEqual(expect.arrayContaining([
+      "engine=file",
+      "status=ok",
+      "duration=37ms",
+      "artifacts=1",
+      "stage=tool",
+      "files=1",
+    ]));
+    expect(view.steps[0].detail).toContain("evidence:run-1:edit-1");
+  });
+
   it("does not project blocked final responses as tool permissions", () => {
     const view = trace([
       event(1, "run_started", { input: "compare model vendors" }),
@@ -647,7 +723,7 @@ describe("runtime trace projection", () => {
         title: "Searched web",
         target: "search provider readiness",
         detail:
-          "query_plan=2, fetched=1, candidate_only=1, failed=0, open before citing, provider_failures=1, stop_reason=partial_success",
+          "query_plan=2, fetched=1, candidate_only=1, failed=0, freshness=unverified, open before citing, provider_failures=1, stop_reason=partial_success",
         visibility: "user",
         evidence_event_ids: ["event-3"],
         engine_call_id: "web-search-1",
@@ -660,7 +736,7 @@ describe("runtime trace projection", () => {
       status: "done",
       target: "search provider readiness",
       detail:
-        "query_plan=2, fetched=1, candidate_only=1, failed=0, open before citing, provider_failures=1, stop_reason=partial_success",
+        "query_plan=2, fetched=1, candidate_only=1, failed=0, freshness=unverified, open before citing, provider_failures=1, stop_reason=partial_success",
     });
   });
 

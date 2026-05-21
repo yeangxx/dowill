@@ -143,6 +143,7 @@ const catalog = {
     editor: "编辑器",
     empty: "空",
     events: "事件",
+    evidence: "证据",
     executionDetails: "执行详情",
     executionSummary: "执行摘要",
     externalChange: "文件已被外部修改，草稿已保留。",
@@ -696,6 +697,7 @@ const catalog = {
     editor: "Editor",
     empty: "Empty",
     events: "events",
+    evidence: "Evidence",
     executionDetails: "Execution details",
     executionSummary: "Execution summary",
     externalChange:

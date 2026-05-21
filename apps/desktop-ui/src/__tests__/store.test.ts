@@ -8,7 +8,7 @@ import {
   workbenchReducer,
 } from "../store";
 import { getInitialLocale, persistLocale, t } from "../i18n";
-import type { DesktopAppState, RuntimeEvent } from "../types";
+import type { DesktopAppState, RuntimeEvent, TaskPlan } from "../types";
 
 describe("workbench state", () => {
   beforeEach(() => {
@@ -847,6 +847,59 @@ describe("workbench state", () => {
     expect(timeline).toHaveLength(events.length);
     expect(timeline.some((event) => event.id === "run-1-start")).toBe(true);
     expect(timeline.some((event) => event.id === "run-180-final")).toBe(true);
+  });
+
+  it("stores snapshot plan history alongside the current plan", () => {
+    const firstPlan: TaskPlan = {
+      id: "plan-1",
+      run_id: "run-1",
+      goal: "Inspect project",
+      status: "done",
+      revision: 1,
+      updated_at: "2026-05-01T00:00:01Z",
+      steps: [{ id: 1, step_id: "inspect", title: "Inspect", status: "done" }],
+    };
+    const secondPlan: TaskPlan = {
+      id: "plan-2",
+      run_id: "run-2",
+      goal: "Apply change",
+      status: "running",
+      revision: 1,
+      updated_at: "2026-05-01T00:01:01Z",
+      steps: [
+        { id: 1, step_id: "apply", title: "Apply", status: "running" },
+      ],
+    };
+
+    const withHistory = workbenchReducer(createInitialState("light"), {
+      type: "set_snapshot",
+      snapshot: {
+        session_id: "session-1",
+        messages: [],
+        checkpoints: [],
+        events: [],
+        plan: secondPlan,
+        plans: [firstPlan, secondPlan],
+      },
+    });
+    const legacy = workbenchReducer(createInitialState("light"), {
+      type: "set_snapshot",
+      snapshot: {
+        session_id: "session-legacy",
+        messages: [],
+        checkpoints: [],
+        events: [],
+        plan: firstPlan,
+      },
+    });
+
+    expect(withHistory.sessionWorkspaces["session-1"]?.plan?.id).toBe("plan-2");
+    expect(
+      withHistory.sessionWorkspaces["session-1"]?.plans.map((plan) => plan.id),
+    ).toEqual(["plan-1", "plan-2"]);
+    expect(
+      legacy.sessionWorkspaces["session-legacy"]?.plans.map((plan) => plan.id),
+    ).toEqual(["plan-1"]);
   });
 
   it("does not restore stale permission prompts when authorization_level is full", () => {

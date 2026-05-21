@@ -48,6 +48,11 @@ export interface RunTraceStep {
   durationMs?: number;
   eventIds: string[];
   toolCallId?: string;
+  engine?: string;
+  action?: string;
+  effects?: string[];
+  artifacts?: string[];
+  diagnostics?: string[];
   permissionRequestId?: string;
   canAct: boolean;
   actions: RunTraceAction[];

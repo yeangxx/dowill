@@ -1,6 +1,6 @@
 import { selectPermissionReview } from "../../features/chat-runtime";
 import { t } from "../../i18n";
-import type { RuntimeEvent } from "../../types";
+import type { PermissionReview, RuntimeEvent } from "../../types";
 import { Button } from "../ui";
 
 export function PermissionDialog({
@@ -42,6 +42,7 @@ export function PermissionDialog({
           {review.dangerous ? t("riskDangerous") : review.risk}
         </span>
       </div>
+      <PermissionMetadata review={review} />
       <details className="permission-payload">
         <summary>{t("showTechnicalDetails")}</summary>
         <pre className="json">{JSON.stringify(review.payload, null, 2)}</pre>
@@ -71,4 +72,76 @@ export function PermissionDialog({
       </div>
     </div>
   );
+}
+
+function PermissionMetadata({ review }: { review: PermissionReview }) {
+  const rows = [
+    review.engine ? [t("engines"), review.engine] : undefined,
+    review.toolName ? [t("tools"), review.toolName] : undefined,
+    review.capabilities.length
+      ? [t("capabilities"), review.capabilities.join(", ")]
+      : undefined,
+    review.sideEffects.length
+      ? [t("sideEffects"), review.sideEffects.join(", ")]
+      : undefined,
+  ].filter(Boolean) as [string, string][];
+  const stepRows = permissionPlanStepRows(review);
+  if (rows.length === 0 && stepRows.length === 0) return null;
+  return (
+    <>
+      {rows.length > 0 ? <PermissionGrid rows={rows} /> : null}
+      {stepRows.length > 0 ? <PermissionGrid rows={stepRows} /> : null}
+    </>
+  );
+}
+
+function PermissionGrid({ rows }: { rows: [string, string][] }) {
+  return (
+    <dl className="permission-grid">
+      {rows.map(([label, value]) => (
+        <FragmentPair key={label} label={label} value={value} />
+      ))}
+    </dl>
+  );
+}
+
+function FragmentPair({
+  label,
+  value,
+}: {
+  label: string;
+  value: string;
+}) {
+  return (
+    <>
+      <dt>{label}</dt>
+      <dd>
+        <strong>{value}</strong>
+      </dd>
+    </>
+  );
+}
+
+function permissionPlanStepRows(review: PermissionReview): [string, string][] {
+  const step = review.planStep;
+  if (!step) return [];
+  return [
+    step.title ? [t("plan"), step.title] : undefined,
+    step.targetRefs.length
+      ? [t("planStepTarget"), step.targetRefs.join(", ")]
+      : undefined,
+    step.allowedToolGroups.length
+      ? [t("planStepTools"), step.allowedToolGroups.join(", ")]
+      : undefined,
+    step.allowedCapabilityTags.length
+      ? [t("capabilities"), step.allowedCapabilityTags.join(", ")]
+      : undefined,
+    step.expectedEffects.length
+      ? [t("planStepExpected"), step.expectedEffects.join("; ")]
+      : undefined,
+    step.doneWhen.length
+      ? [t("planStepDoneWhen"), step.doneWhen.join("; ")]
+      : undefined,
+    step.risk ? [t("risk"), step.risk] : undefined,
+  ].filter(Boolean) as [string, string][];
 }

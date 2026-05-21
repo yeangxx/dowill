@@ -182,10 +182,16 @@ export function App({ api = defaultApi, listenRuntimeEvent }: AppProps) {
     visibleRunView,
     visiblePlan,
     visiblePlanCards,
+    visiblePlanCardsByUserIndex,
+    visibleRunPlanViewState,
+    visibleRunSummaryViewState,
     visibleTimelineItems,
     visibleUserActivityView,
     visibleRunTraceView,
     visibleRunTraceViews,
+    visibleRunTraceMessageViewState,
+    visibleProgressStreamingText,
+    visibleAnswerStreamingText,
     visibleRuntimeDiagnostics,
     currentRunInProgress,
     visiblePendingPermission,
@@ -362,11 +368,17 @@ export function App({ api = defaultApi, listenRuntimeEvent }: AppProps) {
           runView={visibleRunView}
           plan={visiblePlan}
           planCards={visiblePlanCards}
+          planCardsByUserIndex={visiblePlanCardsByUserIndex}
+          runPlanViewState={visibleRunPlanViewState}
+          runSummaryViewState={visibleRunSummaryViewState}
           verification={visibleRunView.verification}
           timelineItems={visibleTimelineItems}
           userActivityView={visibleUserActivityView}
           runTraceView={visibleRunTraceView}
           runTraceViews={visibleRunTraceViews}
+          runTraceMessageViewState={visibleRunTraceMessageViewState}
+          progressStreamingText={visibleProgressStreamingText}
+          answerStreamingText={visibleAnswerStreamingText}
           runInProgress={currentRunInProgress}
           composerValue={composerValue}
           busy={composerBusy}

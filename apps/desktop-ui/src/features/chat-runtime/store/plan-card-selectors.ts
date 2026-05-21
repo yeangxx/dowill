@@ -27,12 +27,14 @@ export function selectPlanCardViews(
   events: RuntimeEvent[],
   snapshotPlan: TaskPlan | undefined,
   fallbackSessionId: string | undefined,
+  snapshotPlans: TaskPlan[] = [],
 ): PlanCardView[] {
   const cards = new Map<string, PlanCardView & { order: number }>();
   const stepOverlays = new Map<
     string,
     Pick<PlanCardView["steps"][number], "status" | "evidence">
   >();
+  const stepEvidence = new Map<string, string[]>();
   const runStarts = new Map<
     string,
     { startedAt?: string; turnOrdinal: number; input?: string }
@@ -135,11 +137,14 @@ export function selectPlanCardViews(
         planId && revision != null
           ? stepOverlays.get(planStepOverlayKey(planId, revision, stepId))
           : undefined;
-      return overlay
+      const evidence = planId
+        ? stepEvidence.get(planStepEvidenceKey(planId, stepId))
+        : undefined;
+      return overlay || evidence
         ? {
             ...step,
-            status: overlay.status,
-            evidence: overlay.evidence ?? step.evidence,
+            status: overlay?.status ?? step.status,
+            evidence: mergeEvidence(overlay?.evidence ?? step.evidence, evidence),
           }
         : step;
     });
@@ -250,6 +255,63 @@ export function selectPlanCardViews(
     }
   }
 
+  function applyEvidencePacketEvent(event: RuntimeEvent) {
+    const payload = event.payload as Record<string, unknown>;
+    const result = objectValue(payload.result);
+    const diagnostics = objectValue(result?.diagnostics);
+    const packet = objectValue(diagnostics?.evidence_packet);
+    const planId = stringValue(packet?.plan_id);
+    const stepId = stringValue(packet?.step_id);
+    const evidenceId = stringValue(packet?.id);
+    applyStepEvidence(
+      planId,
+      stepId,
+      evidenceId ? [evidenceId] : undefined,
+      event,
+    );
+  }
+
+  function applyRunActivityEvidenceEvent(event: RuntimeEvent) {
+    const payload = event.payload as Record<string, unknown>;
+    const diagnostics = objectValue(payload.diagnostics);
+    applyStepEvidence(
+      stringValue(diagnostics?.plan_id),
+      stringValue(diagnostics?.step_id),
+      stringArrayValue(diagnostics?.evidence_refs),
+      event,
+    );
+  }
+
+  function applyStepEvidence(
+    planId: string | undefined,
+    stepId: string | undefined,
+    evidenceIds: string[] | undefined,
+    event: RuntimeEvent,
+  ) {
+    if (!planId || !stepId || !evidenceIds?.length) return;
+    const key = planStepEvidenceKey(planId, stepId);
+    const mergedEvidence = mergeEvidence(stepEvidence.get(key), evidenceIds);
+    if (!mergedEvidence) return;
+    stepEvidence.set(key, mergedEvidence);
+    for (const [cardKey, previous] of cards) {
+      if (previous.planId !== planId) continue;
+      const steps = previous.steps.map((step) => {
+        const currentStepId = step.step_id ?? `step-${step.id}`;
+        return currentStepId === stepId
+          ? {
+              ...step,
+              evidence: mergeEvidence(step.evidence, evidenceIds),
+            }
+          : step;
+      });
+      cards.set(cardKey, {
+        ...previous,
+        steps,
+        updatedAt: event.timestamp ?? previous.updatedAt,
+      });
+    }
+  }
+
   function convergeRunPlanSteps(
     runId: string | undefined,
     status: Extract<PlanCardView["status"], "done" | "failed" | "cancelled">,
@@ -305,6 +367,10 @@ export function selectPlanCardViews(
       event.type === "plan_step_failed"
     ) {
       applyPlanStepEvent(event);
+    } else if (event.type === "run_activity") {
+      applyRunActivityEvidenceEvent(event);
+    } else if (event.type === "engine_call_finished") {
+      applyEvidencePacketEvent(event);
     } else if (event.type === "plan_approval_requested") {
       updatePlanIdentity(event, {
         runId: stringValue(payload.run_id),
@@ -374,6 +440,10 @@ export function selectPlanCardViews(
       });
       convergeRunPlanSteps(runId, "cancelled", event);
     }
+  }
+
+  for (const plan of snapshotPlans) {
+    upsertPlan(plan);
   }
 
   if (snapshotPlan) {
@@ -608,6 +678,20 @@ function planFromRuntimeEvent(event: RuntimeEvent): TaskPlan | undefined {
 
 function planStepOverlayKey(planId: string, revision: number, stepId: string) {
   return `${planId}:${revision}:${stepId}`;
+}
+
+function planStepEvidenceKey(planId: string, stepId: string) {
+  return `${planId}:${stepId}`;
+}
+
+function mergeEvidence(
+  ...sources: Array<string[] | undefined>
+): string[] | undefined {
+  const values = sources
+    .flatMap((source) => source ?? [])
+    .filter((item) => item.trim().length > 0);
+  const unique = [...new Set(values)];
+  return unique.length > 0 ? unique : undefined;
 }
 
 function planStepStatusValue(

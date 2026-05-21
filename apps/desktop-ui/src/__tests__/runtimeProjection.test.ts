@@ -6,6 +6,7 @@ import {
   isBlockedFinalResponseRunActivity,
   selectPendingPermission,
   runtimeEventPreservesStreamingText,
+  selectPlanCardViews,
   selectRunDiagnostics,
   selectRunPlanViewState,
   selectRunSummaryViewState,
@@ -230,6 +231,36 @@ describe("runtime projection selectors", () => {
     }))).toBe(false);
   });
 
+  it("keeps text deltas out of replayed projection events while preserving streaming draft", () => {
+    const streaming = buildRuntimeProjection([
+      event(1, "run_started", { input: "answer" }),
+      event(2, "text_delta", { text: "hello " }),
+      event(3, "text_delta", { text: "world" }),
+    ]);
+
+    expect(streaming.orderedEvents.map((item) => item.type)).toEqual([
+      "run_started",
+    ]);
+    expect(streaming.draft.streaming).toBe(true);
+    expect(streaming.draft.assistantDraft).toBe("hello world");
+    expect(streaming.draft.activeRunId).toBe("run-1");
+    expect(selectTimelineRows(streaming).map((row) => row.type)).not.toContain("text_delta");
+
+    const completed = buildRuntimeProjection([
+      event(1, "run_started", { input: "answer" }),
+      event(2, "text_delta", { text: "hello " }),
+      event(3, "text_delta", { text: "world" }),
+      event(4, "done", { message: { content: "hello world" } }),
+    ]);
+
+    expect(completed.orderedEvents.map((item) => item.type)).toEqual([
+      "run_started",
+      "done",
+    ]);
+    expect(completed.draft.streaming).toBe(false);
+    expect(completed.draft.assistantDraft).toBe("");
+  });
+
   it("projects shared terminal run events as runtime timeline rows", () => {
     const completedRows = selectTimelineRows(buildRuntimeProjection([
       event(1, "run_started", { input: "finish task" }),
@@ -314,6 +345,176 @@ describe("runtime projection selectors", () => {
     expect(state.currentStepId).toBe("write");
     expect(state.progressPanelVisible).toBe(true);
     expect(state.terminalReason).toBeUndefined();
+  });
+
+  it("projects evidence packets onto matching plan card steps", () => {
+    const projection = buildRuntimeProjection([
+      event(1, "task_plan_created", {
+        plan: {
+          id: "plan-1",
+          run_id: "run-1",
+          revision: 1,
+          goal: "Inspect project",
+          status: "running",
+          approval_required: false,
+          updated_at: "2026-05-01T00:00:01Z",
+          steps: [{
+            id: 1,
+            step_id: "inspect",
+            title: "Inspect files",
+            status: "running",
+          }],
+        },
+      }),
+      event(2, "engine_call_finished", {
+        engine_call_id: "call-1",
+        result: {
+          status: "ok",
+          summary: "Read files",
+          diagnostics: {
+            evidence_packet: {
+              id: "evidence:run-1:call-1",
+              run_id: "run-1",
+              plan_id: "plan-1",
+              step_id: "inspect",
+            },
+          },
+        },
+      }),
+    ]);
+
+    const cards = selectPlanCardViews(projection.orderedEvents, undefined, "session-1");
+
+    expect(cards[0].steps[0].evidence).toEqual(["evidence:run-1:call-1"]);
+  });
+
+  it("projects run activity evidence diagnostics onto matching plan card steps", () => {
+    const projection = buildRuntimeProjection([
+      event(1, "task_plan_created", {
+        plan: {
+          id: "plan-1",
+          run_id: "run-1",
+          revision: 1,
+          goal: "Inspect project",
+          status: "running",
+          updated_at: "2026-05-01T00:00:00Z",
+          steps: [
+            { id: 1, step_id: "inspect", title: "Inspect files", status: "running" },
+          ],
+        },
+      }),
+      event(2, "run_activity", {
+        activity_id: "activity-1",
+        kind: "file_read",
+        status: "succeeded",
+        title: "Read files",
+        visibility: "user",
+        diagnostics: {
+          plan_id: "plan-1",
+          step_id: "inspect",
+          evidence_refs: ["evidence:run-1:call-1"],
+        },
+      }),
+    ]);
+
+    const cards = selectPlanCardViews(projection.orderedEvents, undefined, "session-1");
+
+    expect(cards[0].steps[0].evidence).toEqual(["evidence:run-1:call-1"]);
+  });
+
+  it("projects snapshot plan history into multiple plan cards", () => {
+    const projection = buildRuntimeProjection([]);
+    const plans: TaskPlan[] = [
+      {
+        id: "plan-1",
+        run_id: "run-1",
+        goal: "First plan",
+        status: "done",
+        updated_at: "2026-05-01T00:00:01Z",
+        revision: 1,
+        steps: [{ id: 1, step_id: "step-1", title: "First step", status: "done" }],
+      },
+      {
+        id: "plan-2",
+        run_id: "run-2",
+        goal: "Second plan",
+        status: "running",
+        updated_at: "2026-05-01T00:00:02Z",
+        revision: 1,
+        steps: [
+          { id: 1, step_id: "step-1", title: "Second step", status: "running" },
+        ],
+      },
+    ];
+
+    const cards = selectPlanCardViews(
+      projection.orderedEvents,
+      plans[1],
+      "session-1",
+      plans,
+    );
+
+    expect(cards.map((card) => card.planId)).toEqual(["plan-1", "plan-2"]);
+    expect(cards[0].steps[0].title).toBe("First step");
+    expect(cards[1].steps[0].title).toBe("Second step");
+  });
+
+  it("includes plan cards in the runtime projection view", () => {
+    const projection = buildRuntimeProjection([]);
+    const plans: TaskPlan[] = [
+      {
+        id: "plan-1",
+        run_id: "run-1",
+        goal: "First plan",
+        status: "done",
+        updated_at: "2026-05-01T00:00:01Z",
+        revision: 1,
+        steps: [{ id: 1, step_id: "step-1", title: "First step", status: "done" }],
+      },
+      {
+        id: "plan-2",
+        run_id: "run-2",
+        goal: "Second plan",
+        status: "awaiting_approval",
+        approval_required: true,
+        updated_at: "2026-05-01T00:00:02Z",
+        revision: 1,
+        steps: [
+          { id: 1, step_id: "step-1", title: "Second step", status: "pending" },
+        ],
+      },
+    ];
+
+    const view = selectRuntimeProjectionView(projection, {
+      messages: [
+        userMessage("First plan", "2026-05-01T00:00:01Z"),
+        userMessage("Second plan", "2026-05-01T00:00:02Z"),
+      ],
+      plan: plans[1],
+      plans,
+      fallbackSessionId: "session-1",
+    });
+
+    expect(view.planCards.map((card) => card.planId)).toEqual([
+      "plan-1",
+      "plan-2",
+    ]);
+    expect(view.planCards[1].actionRef).toMatchObject({
+      sessionId: "session-1",
+      runId: "run-2",
+      planId: "plan-2",
+      revision: 1,
+    });
+    expect(view.runPlanViewState.actionablePlanCard?.planId).toBe("plan-2");
+    expect(view.runPlanViewState.progressPlanCard?.planId).toBe("plan-2");
+    expect(view.runSummaryViewState.title).toBe("Second plan");
+    expect(view.runSummaryViewState.detail).toBe("Second plan");
+    expect(view.planCardsByUserIndex.get(0)?.map((card) => card.planId)).toEqual([
+      "plan-1",
+    ]);
+    expect(view.planCardsByUserIndex.get(1)?.map((card) => card.planId)).toEqual([
+      "plan-2",
+    ]);
   });
 
   it("selects run summary view state outside the overview component", () => {
@@ -490,6 +691,129 @@ describe("runtime projection selectors", () => {
       .toBe("88 ms, 1 artifacts, 11 bytes");
   });
 
+  it("projects engine trace failure kind into run diagnostics", () => {
+    const projection = buildRuntimeProjection([
+      event(1, "run_started", { input: "run tests" }),
+      event(2, "engine_call_started", {
+        engine_call: {
+          id: "tool-timeout",
+          name: "run_command",
+          arguments: { command: "cargo test" },
+        },
+      }),
+      event(3, "engine_call_finished", {
+        engine_call_id: "tool-timeout",
+        result: {
+          ...failedCommandResult("cargo test", 124, "command timed out"),
+          diagnostics: {
+            trace: {
+              failure_kind: "timeout",
+              duration_ms: 30000,
+            },
+          },
+        },
+      }),
+    ]);
+
+    const diagnostics = selectRunDiagnostics(projection)!;
+
+    expect(diagnostics.failureKind).toBe("timeout");
+    expect(diagnostics.lastTool?.durationMs).toBe(30000);
+  });
+
+  it("classifies hash conflicts from failed file activity", () => {
+    const projection = buildRuntimeProjection([
+      event(1, "run_started", { input: "edit file" }),
+      event(2, "run_activity", {
+        activity_id: "tool:edit-failed",
+        kind: "file_edit",
+        status: "failed",
+        title: "File edit failed",
+        target: "src/main.rs",
+        detail: "hash mismatch",
+        visibility: "user",
+      }),
+    ]);
+
+    const diagnostics = selectRunDiagnostics(projection)!;
+
+    expect(diagnostics.failureKind).toBe("hash_conflict");
+  });
+
+  it("classifies search source-state and freshness diagnostics from event detail", () => {
+    const candidateOnly = buildRuntimeProjection([
+      event(1, "run_started", { input: "research provider readiness" }),
+      event(2, "run_activity", {
+        activity_id: "tool:web-search-1",
+        kind: "web_search",
+        status: "succeeded",
+        title: "Searched web",
+        detail: "query_plan=2, fetched=1, candidate_only=1, failed=0",
+        visibility: "user",
+      }),
+    ]);
+    const stale = buildRuntimeProjection([
+      event(1, "run_started", { input: "research provider readiness" }),
+      event(2, "run_activity", {
+        activity_id: "tool:web-search-2",
+        kind: "web_search",
+        status: "succeeded",
+        title: "Searched web",
+        detail: "source_state=stale, fetched=0",
+        visibility: "user",
+      }),
+    ]);
+    const freshness = buildRuntimeProjection([
+      event(1, "run_started", { input: "research latest provider readiness" }),
+      event(2, "run_activity", {
+        activity_id: "tool:web-search-3",
+        kind: "web_search",
+        status: "succeeded",
+        title: "Searched web",
+        detail: "fetched=1, candidate_only=0, failed=1, freshness=unverified, stop_reason=partial_success",
+        visibility: "user",
+      }),
+    ]);
+    const mixedFreshness = buildRuntimeProjection([
+      event(1, "run_started", { input: "research latest provider readiness" }),
+      event(2, "run_activity", {
+        activity_id: "tool:web-search-4",
+        kind: "web_search",
+        status: "succeeded",
+        title: "Searched web",
+        detail: "query_plan=2, fetched=1, candidate_only=1, failed=0, freshness=unverified, provider_failures=1, stop_reason=partial_success",
+        visibility: "user",
+      }),
+    ]);
+
+    expect(selectRunDiagnostics(candidateOnly)?.failureKind).toBe("search_candidate_only");
+    expect(selectRunDiagnostics(stale)?.failureKind).toBe("search_stale");
+    expect(selectRunDiagnostics(freshness)?.failureKind).toBe("search_freshness_unverified");
+    expect(selectRunDiagnostics(mixedFreshness)?.failureKind).toBe("search_freshness_unverified");
+  });
+
+  it("classifies denied permissions in run diagnostics", () => {
+    const projection = buildRuntimeProjection([
+      event(1, "run_started", { input: "run command" }),
+      event(2, "permission_request", {
+        id: "perm-denied",
+        action: { kind: "command", command: ["cargo", "test"] },
+        risk: "execute",
+        reason: "Run verification",
+      }),
+      event(3, "permission_resolved", {
+        request_id: "perm-denied",
+        decision: "deny",
+        record: { reason: "User declined" },
+      }),
+    ]);
+
+    const diagnostics = selectRunDiagnostics(projection)!;
+
+    expect(diagnostics.failureKind).toBe("permission_denied");
+    expect(diagnostics.lastPermission?.status).toBe("denied");
+  });
+
   it("lets a later successful terminal event settle diagnostics after recovered errors", () => {
     const projection = buildRuntimeProjection([
       event(1, "run_started", { input: "recover and finish" }),
@@ -515,5 +839,34 @@ describe("runtime projection selectors", () => {
 
     expect(diagnostics.status).toBe("succeeded");
     expect(diagnostics.lastFailure?.title).toBe("Recoverable interruption");
+  });
+
+  it("projects final result contract diagnostics from done payload", () => {
+    const projection = buildRuntimeProjection([
+      event(1, "run_started", { input: "implement feature" }),
+      event(2, "done", {
+        message: { content: "Implemented the feature." },
+        final_result: {
+          run_id: "run-1",
+          status: "completed",
+          summary: "Implemented the feature.",
+          evidence_packet_ids: ["evidence:run-1:call-1"],
+          verification: {
+            status: "failed",
+            satisfied_criteria: ["run_answer_grounded"],
+            unmet_criteria: ["run_mutation_evidence_traceable"],
+            evidence_packet_ids: ["evidence:run-1:call-1"],
+          },
+        },
+      }),
+    ]);
+
+    const diagnostics = selectRunDiagnostics(projection)!;
+
+    expect(diagnostics.status).toBe("succeeded");
+    expect(diagnostics.finalStatus).toBe("completed");
+    expect(diagnostics.verificationStatus).toBe("failed");
+    expect(diagnostics.evidenceRefs).toEqual(["evidence:run-1:call-1"]);
+    expect(diagnostics.unmetCriteria).toEqual(["run_mutation_evidence_traceable"]);
   });
 });

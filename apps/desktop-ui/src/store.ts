@@ -44,6 +44,7 @@ export interface SessionWorkspaceState {
   timeline: RuntimeEvent[];
   errorDiagnostic?: ErrorDiagnostic;
   plan?: TaskPlan;
+  plans: TaskPlan[];
   pendingPermission?: RuntimeEvent;
   composerDraft: string;
   pendingAttachments: PendingAttachment[];
@@ -171,6 +172,7 @@ export function createEmptyWorkspace(): SessionWorkspaceState {
     activeRunId: undefined,
     pendingAssistantDraft: "",
     runActive: false,
+    plans: [],
     submittedMessage: undefined,
     currentDirectory: ".",
     currentFile: "",
@@ -285,6 +287,7 @@ function workspaceFromSnapshot(
     timeline,
     activeRunId,
     plan: snapshot.plan,
+    plans: snapshot.plans ?? (snapshot.plan ? [snapshot.plan] : []),
     pendingPermission: findUnresolvedPermission(
       timeline,
       authorizationLevel,

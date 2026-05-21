@@ -1084,6 +1084,7 @@ export function derivePermissionReview(event: RuntimeEvent | undefined): Permiss
   if (!event) return undefined;
   const payload = event.payload;
   const humanized = humanizePermissionAction(payload);
+  const planStep = permissionPlanStepReview(valueAt(payload, "context.task_run_step"));
   return {
     request_id: firstString(payload, ["id", "request_id", "requestId"]),
     action: humanized.title,
@@ -1091,8 +1092,59 @@ export function derivePermissionReview(event: RuntimeEvent | undefined): Permiss
     reason: firstText(valueAt(payload, "reason"), valueAt(payload, "context.reason"), ""),
     affected: humanized.detail || firstText(valueAt(payload, "context.summary"), valueAt(payload, "path"), ""),
     dangerous: Boolean(valueAt(payload, "dangerous")),
+    toolName: firstOptionalText(
+      valueAt(payload, "context.tool_name"),
+      valueAt(payload, "tool_name"),
+      valueAt(payload, "action.call.name"),
+    ),
+    engine: firstOptionalText(
+      valueAt(payload, "context.engine_id"),
+      valueAt(payload, "context.engine"),
+      valueAt(payload, "context.owner"),
+      valueAt(payload, "context.tool.engine_id"),
+    ),
+    capabilities: stringList(
+      valueAt(payload, "context.capability_tags"),
+      valueAt(payload, "context.tool.capability_tags"),
+      valueAt(payload, "capability_tags"),
+    ),
+    sideEffects: stringList(
+      valueAt(payload, "context.side_effects"),
+      valueAt(payload, "context.tool.side_effects"),
+      valueAt(payload, "side_effects"),
+    ),
+    planStep,
     payload,
   };
+}
+
+function permissionPlanStepReview(value: unknown): PermissionReview["planStep"] {
+  if (typeof value !== "object" || value === null) return undefined;
+  const step = value as Record<string, unknown>;
+  const review = {
+    planId: firstOptionalText(step.plan_id),
+    stepId: firstOptionalText(step.step_id),
+    title: firstOptionalText(step.title),
+    kind: firstOptionalText(step.kind),
+    risk: firstOptionalText(step.risk),
+    targetRefs: stringList(step.target_refs),
+    expectedEffects: stringList(step.expected_effects),
+    doneWhen: stringList(step.done_when),
+    allowedToolGroups: stringList(step.allowed_tool_groups),
+    allowedCapabilityTags: stringList(step.allowed_capability_tags),
+  };
+  return review.planId ||
+      review.stepId ||
+      review.title ||
+      review.kind ||
+      review.risk ||
+      review.targetRefs.length ||
+      review.expectedEffects.length ||
+      review.doneWhen.length ||
+      review.allowedToolGroups.length ||
+      review.allowedCapabilityTags.length
+    ? review
+    : undefined;
 }
 
 /** Convert a structured Action payload to a human-readable title + detail pair. */
@@ -2321,6 +2373,32 @@ function firstText(...values: unknown[]) {
     if (typeof value === "number" || typeof value === "boolean") return String(value);
   }
   return t("empty");
+}
+
+function firstOptionalText(...values: unknown[]) {
+  for (const value of values) {
+    if (typeof value === "string" && value.trim().length > 0) return value.trim();
+  }
+  for (const value of values) {
+    if (typeof value === "number" || typeof value === "boolean") return String(value);
+  }
+  return undefined;
+}
+
+function stringList(...values: unknown[]) {
+  const items: string[] = [];
+  for (const value of values) {
+    if (Array.isArray(value)) {
+      for (const item of value) {
+        const text = firstOptionalText(item);
+        if (text && !items.includes(text)) items.push(text);
+      }
+      continue;
+    }
+    const text = firstOptionalText(value);
+    if (text && !items.includes(text)) items.push(text);
+  }
+  return items;
 }
 
 function valueToJson(value: unknown) {
