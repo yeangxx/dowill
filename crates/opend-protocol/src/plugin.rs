@@ -48,6 +48,29 @@ impl PluginManifest {
                 "plugin version is required".to_owned(),
             ));
         }
+        match &self.entrypoint {
+            PluginEntrypoint::Command { command, .. } => {
+                if command.is_empty() || command.iter().any(|item| item.trim().is_empty()) {
+                    return Err(ProtocolError::InvalidJson(
+                        "plugin command entrypoint must not be empty".to_owned(),
+                    ));
+                }
+            }
+            PluginEntrypoint::Http { url } => {
+                if url.trim().is_empty() {
+                    return Err(ProtocolError::InvalidJson(
+                        "plugin http entrypoint url is required".to_owned(),
+                    ));
+                }
+            }
+            PluginEntrypoint::Wasm { module } => {
+                if module.trim().is_empty() {
+                    return Err(ProtocolError::InvalidJson(
+                        "plugin wasm entrypoint module is required".to_owned(),
+                    ));
+                }
+            }
+        }
         for tool in &self.tools {
             if tool.name.trim().is_empty() {
                 return Err(ProtocolError::InvalidJson(
@@ -233,5 +256,58 @@ mod tests {
         };
 
         assert!(manifest.validate().is_err());
+    }
+
+    #[test]
+    fn plugin_manifest_rejects_empty_entrypoints() {
+        let manifests = vec![
+            PluginManifest {
+                schema_version: PLUGIN_SCHEMA_VERSION.to_owned(),
+                id: "example.command".to_owned(),
+                name: "Example".to_owned(),
+                version: "0.1.0".to_owned(),
+                description: None,
+                author: None,
+                entrypoint: PluginEntrypoint::Command {
+                    command: vec![" ".to_owned()],
+                    env: BTreeMap::new(),
+                },
+                tools: Vec::new(),
+                permissions: Vec::new(),
+                metadata: Value::Null,
+            },
+            PluginManifest {
+                schema_version: PLUGIN_SCHEMA_VERSION.to_owned(),
+                id: "example.http".to_owned(),
+                name: "Example".to_owned(),
+                version: "0.1.0".to_owned(),
+                description: None,
+                author: None,
+                entrypoint: PluginEntrypoint::Http {
+                    url: " ".to_owned(),
+                },
+                tools: Vec::new(),
+                permissions: Vec::new(),
+                metadata: Value::Null,
+            },
+            PluginManifest {
+                schema_version: PLUGIN_SCHEMA_VERSION.to_owned(),
+                id: "example.wasm".to_owned(),
+                name: "Example".to_owned(),
+                version: "0.1.0".to_owned(),
+                description: None,
+                author: None,
+                entrypoint: PluginEntrypoint::Wasm {
+                    module: " ".to_owned(),
+                },
+                tools: Vec::new(),
+                permissions: Vec::new(),
+                metadata: Value::Null,
+            },
+        ];
+
+        for manifest in manifests {
+            assert!(manifest.validate().is_err());
+        }
     }
 }

@@ -29,12 +29,32 @@ pub(crate) struct PermissionRequestInput<'a> {
 pub(crate) fn build_permission_request(input: PermissionRequestInput<'_>) -> PermissionRequest {
     let classification =
         classify_tool_call_with_patterns(input.call, input.tools, input.denied_command_patterns);
+    let tool_definition = input.tools.iter().find(|tool| tool.name == input.call.name);
     let mut context = serde_json::json!({
         "tool_name": &input.call.name,
         "summary": classification.summary,
         "permission_key": classification.permission_key,
         "arguments": &input.call.arguments,
     });
+    if let Some(tool) = tool_definition {
+        context["tool"] = serde_json::json!({
+            "name": &tool.name,
+            "engine_id": &tool.engine_id,
+            "permission_level": &tool.permission_level,
+            "side_effects": &tool.side_effects,
+            "capability_tags": &tool.capability_tags,
+        });
+        if let Some(engine_id) = &tool.engine_id {
+            context["engine_id"] = serde_json::json!(engine_id);
+        }
+        context["permission_level"] = serde_json::json!(&tool.permission_level);
+        if !tool.side_effects.is_empty() {
+            context["side_effects"] = serde_json::json!(&tool.side_effects);
+        }
+        if !tool.capability_tags.is_empty() {
+            context["capability_tags"] = serde_json::json!(&tool.capability_tags);
+        }
+    }
     if let Some(step) = input.plan_step_context {
         context["task_run_step"] = serde_json::json!({
             "plan_id": step.plan_id.as_str(),
@@ -453,8 +473,8 @@ fn command_matches_pattern(command: &str, pattern: &str) -> bool {
 mod tests {
     use super::*;
     use opend_protocol::{
-        EngineActionVisibility, PermissionRuleScope, PlanId, TaskPlanCheckpointPolicy,
-        TaskPlanStepKind, TaskPlanStepRisk, ToolCallId,
+        EngineActionSideEffect, EngineActionVisibility, PermissionRuleScope, PlanId,
+        TaskPlanCheckpointPolicy, TaskPlanStepKind, TaskPlanStepRisk, ToolCallId,
     };
     use serde_json::json;
 
@@ -502,7 +522,10 @@ mod tests {
 
     #[test]
     fn build_permission_request_preserves_classification_and_context() {
-        let tools = vec![tool("write_file", PermissionLevel::Write)];
+        let tools = vec![tool("write_file", PermissionLevel::Write)
+            .with_engine_id("file")
+            .with_side_effects(vec![EngineActionSideEffect::Write])
+            .with_capability_tags(["project.write"])];
         let call = call(
             "write_file",
             json!({"path": "src/lib.rs", "content": "updated"}),
@@ -522,6 +545,11 @@ mod tests {
         assert_eq!(request.risk, PermissionRisk::Write);
         assert!(!request.dangerous);
         assert_eq!(request.context["tool_name"], json!("write_file"));
+        assert_eq!(request.context["engine_id"], json!("file"));
+        assert_eq!(request.context["permission_level"], json!("write"));
+        assert_eq!(request.context["side_effects"], json!(["write"]));
+        assert_eq!(request.context["capability_tags"], json!(["project.write"]));
+        assert_eq!(request.context["tool"]["engine_id"], json!("file"));
         assert_eq!(request.context["task_run_step"]["plan_id"], json!("plan-1"));
         assert_eq!(request.context["task_run_step"]["step_id"], json!("step-2"));
         assert_eq!(

@@ -1,3 +1,4 @@
+use super::{normalize_writable, path_starts_with};
 use crate::ToolsResult;
 use opend_credentials::redact_text;
 use opend_protocol::{EngineContext, EngineResult, GeneratedToolManifest};
@@ -38,12 +39,26 @@ impl DynamicToolRuntime {
         ctx: EngineContext,
         input: Value,
     ) -> ToolsResult<EngineResult> {
-        if !tool_dir.starts_with(&self.root) {
+        let root = normalize_writable(&self.root)?;
+        let tool_dir = normalize_writable(tool_dir)?;
+        if !path_starts_with(&tool_dir, &root) {
             return Ok(EngineResult::fail(
                 "dynamic tool directory escapes generated tools root",
             ));
         }
-        let entrypoint = tool_dir.join(&manifest.entrypoint);
+        let entrypoint = match normalize_writable(tool_dir.join(&manifest.entrypoint)) {
+            Ok(entrypoint) => entrypoint,
+            Err(_) => {
+                return Ok(EngineResult::fail(
+                    "dynamic tool entrypoint must be a safe relative path",
+                ));
+            }
+        };
+        if !path_starts_with(&entrypoint, &tool_dir) || !path_starts_with(&entrypoint, &root) {
+            return Ok(EngineResult::fail(
+                "dynamic tool entrypoint escapes generated tool directory",
+            ));
+        }
         if !entrypoint.exists() {
             return Ok(EngineResult::fail(format!(
                 "dynamic tool entrypoint missing: {}",

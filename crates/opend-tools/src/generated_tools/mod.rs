@@ -366,8 +366,69 @@ mod tests {
                 json!({"value": 1}),
             )
             .await;
-        assert!(result.is_success());
+        assert!(result.is_success(), "{result:?}");
         assert_eq!(result.output_text(), "ok");
+    }
+
+    #[tokio::test]
+    async fn node_runtime_rejects_unsafe_entrypoint_at_execution_boundary() {
+        let project = tempdir().unwrap();
+        let root = tempdir().unwrap();
+        fs::create_dir_all(root.path().join("temporary")).unwrap();
+        fs::create_dir_all(root.path().join("persistent")).unwrap();
+        let tool_dir = write_persistent_tool(root.path(), GeneratedToolRiskLevel::Low);
+        let mut manifest = read_manifest(&tool_dir).unwrap();
+        manifest.entrypoint = "../outside.js".to_owned();
+
+        let result = DynamicToolRuntime::new(root.path().to_path_buf())
+            .invoke(
+                tool_dir,
+                manifest,
+                EngineContext {
+                    session_id: opend_protocol::SessionId::from("s1"),
+                    project_root: project.path().display().to_string(),
+                },
+                json!({"value": 1}),
+            )
+            .await;
+
+        assert!(!result.is_success());
+        assert!(result
+            .error_message()
+            .unwrap_or_default()
+            .contains("safe relative path"));
+    }
+
+    #[tokio::test]
+    async fn node_runtime_redacts_stderr_on_failure() {
+        let project = tempdir().unwrap();
+        let root = tempdir().unwrap();
+        fs::create_dir_all(root.path().join("temporary")).unwrap();
+        fs::create_dir_all(root.path().join("persistent")).unwrap();
+        let tool_dir = write_persistent_tool(root.path(), GeneratedToolRiskLevel::Low);
+        write_entrypoint(
+            &tool_dir,
+            "index.js",
+            "console.error('sk-secret123456789'); process.exit(1);",
+        )
+        .unwrap();
+        let manifest = read_manifest(&tool_dir).unwrap();
+
+        let result = DynamicToolRuntime::new(root.path().to_path_buf())
+            .invoke(
+                tool_dir,
+                manifest,
+                EngineContext {
+                    session_id: opend_protocol::SessionId::from("s1"),
+                    project_root: project.path().display().to_string(),
+                },
+                json!({"value": 1}),
+            )
+            .await;
+
+        let error = result.error_message().unwrap_or_default();
+        assert!(!error.contains("sk-secret123456789"));
+        assert!(error.contains("[REDACTED]"));
     }
 
     #[test]
