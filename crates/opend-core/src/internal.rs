@@ -1,5 +1,8 @@
 //! Runtime boundary traits and the first Rust agent loop.
 
+use crate::runtime::acceptance::{
+    attach_acceptance_verification_diagnostics, verify_engine_result_acceptance,
+};
 use crate::runtime::code_task::{
     advance_code_step_state_after_tool, code_stage_for_tool_call_with_definition,
     code_step_activity_payload, code_step_followup_message, code_step_restore_context_message,
@@ -19,13 +22,18 @@ use crate::runtime::event_budget::{
 };
 use crate::runtime::events::{
     agent_status_payload, assistant_message_completed_payload, checkpoint_activity_payload,
-    checkpoint_created_payload, done_payload, engine_call_delta_payload,
-    engine_call_finished_payload, engine_call_started_payload, redacted_event, redacted_message,
-    request_activity_payload, run_started_payload, session_message, task_run_created_payload,
-    task_run_status_changed_payload, task_run_terminal_payload, terminal_activity,
-    terminal_activity_with_diagnostics, text_delta_payload, tool_activity_payload,
-    trim_activity_detail, usage_updated_payload, AgentStatusPayloadInput,
-    CheckpointActivityPayloadInput, RunEventSequencer, TaskRunCreatedPayloadInput,
+    checkpoint_created_payload, done_payload, done_payload_with_final_result,
+    engine_call_delta_payload, engine_call_finished_payload, engine_call_started_payload,
+    redacted_event, redacted_message, request_activity_payload, run_started_payload,
+    session_message, task_run_created_payload, task_run_status_changed_payload,
+    task_run_terminal_payload, terminal_activity, terminal_activity_with_diagnostics,
+    text_delta_payload, tool_activity_payload, trim_activity_detail, usage_updated_payload,
+    AgentStatusPayloadInput, CheckpointActivityPayloadInput, RunEventSequencer,
+    TaskRunCreatedPayloadInput,
+};
+use crate::runtime::evidence::{
+    annotate_activity_with_evidence, attach_evidence_packet_diagnostics,
+    engine_result_evidence_packet, EngineResultEvidenceInput,
 };
 use crate::runtime::finalization::{
     extend_cold_path_answer, final_response_activity_payload, plan_verification_activity_payload,
@@ -65,19 +73,23 @@ use crate::runtime::planning::{
     parse_task_clarification_model_output, parse_task_plan_model_output,
     plan_approval_requested_payload, plan_clarification_requested_payload,
     plan_step_clarification_is_usable, plan_step_clarification_model_request,
-    plan_step_status_payload, plan_steps_for_lifecycle, task_clarification_from_model_output,
+    plan_steps_for_lifecycle, task_clarification_from_model_output,
     task_clarification_model_request, task_plan_is_current_for_run, task_plan_model_request,
     task_plan_payload, PlanBuildOptions, PlanModelContext, TaskPlanModelOutput,
 };
 use crate::runtime::run_gate::{dynamic_factory_execution_allowed, plan_execution_exposed_tools};
+use crate::runtime::synthesis::{
+    final_result_diagnostics, synthesize_final_result, ResultSynthesisInput,
+};
 use crate::runtime::tool_dispatch::{
     attach_tool_trace_metrics, code_step_checkpoint_reason_after_tool, engine_result_for_model,
     hook_command_call, hook_result_summary_entry, hook_run_activity_payload, hook_run_summary,
-    merge_hook_metadata, permission_level_for_tool_call, pre_tool_hook_block_result,
-    requires_plan_step_checkpoint_before_tool, response_hook_call, tool_result_message_for_model,
-    validate_tool_call_for_dispatch, HookPhase, HookRunSummary, ResponseHookRequest,
-    ToolCallHistory, ToolCallValidation, ToolCallValidationInput, ToolExecutionRequest,
-    ToolHookRequest, IDENTICAL_CONSECUTIVE_THRESHOLD, IDENTICAL_TOOL_CALL_THRESHOLD,
+    hooks_for_phase, invalid_tool_call_dispatch, merge_hook_metadata,
+    permission_level_for_tool_call, pre_response_hook_block_message, pre_tool_hook_block_result,
+    requires_plan_step_checkpoint_before_tool, response_hook_call, tool_circuit_breaker_decision,
+    tool_result_message_for_model, validate_tool_call_for_dispatch, HookPhase, HookRunSummary,
+    ResponseHookRequest, ToolCallHistory, ToolCallValidation, ToolCallValidationInput,
+    ToolExecutionRequest, ToolHookRequest,
 };
 use crate::{
     compile_task, completion_decision, deterministic_compiled_intent, evidence_record,
@@ -773,6 +785,8 @@ impl AgentRuntime {
         let engine_descriptors = self.tools.engine_descriptors();
         let registered_tools = self.tools.registered_tools();
         let mut completion_evidence = CompletionEvidence::default();
+        let mut evidence_packet_ids = Vec::<String>::new();
+        let mut verification_results = Vec::new();
         let runtime_decision = DecisionEngine::new().decide_runtime(DecisionInput {
             user_request: task_request,
             task: &task_compilation,
@@ -1740,29 +1754,64 @@ impl AgentRuntime {
                     self.run_response_hooks(HookPhase::PostResponse, &mut hook_request)
                         .await?;
                 }
+                let final_status =
+                    if matches!(completion_decision, CompletionDecision::ExplicitBlocker) {
+                        "blocked"
+                    } else {
+                        "completed"
+                    };
+                let final_result = synthesize_final_result(ResultSynthesisInput {
+                    run_id: &run_id,
+                    plan_id: plan_step_context.as_ref().map(|context| &context.plan_id),
+                    task: Some(&task_compilation),
+                    status: final_status,
+                    final_answer: final_message.content.as_deref(),
+                    evidence_packet_ids: &evidence_packet_ids,
+                    verifications: &verification_results,
+                    finish_reason: completion.finish_reason.as_deref(),
+                });
                 let done_event = self
                     .emit(
                         &run_id,
                         &request.session_id,
                         &mut sequence,
-                        EventPayload::Done(done_payload(
+                        EventPayload::Done(done_payload_with_final_result(
                             Some(final_message.clone()),
                             completion.usage.clone(),
                             completion.finish_reason.clone(),
+                            Some(final_result.clone()),
                         )),
                     )
                     .await?;
+                let final_verification = final_result.verification.as_ref();
+                let final_verification_passed =
+                    final_verification.is_some_and(|verification| verification.status == "passed");
+                let final_activity_status =
+                    if matches!(completion_decision, CompletionDecision::ExplicitBlocker) {
+                        RunActivityStatus::Blocked
+                    } else if final_verification_passed {
+                        RunActivityStatus::Succeeded
+                    } else {
+                        RunActivityStatus::Failed
+                    };
+                let has_verified_mutation_evidence =
+                    final_verification.is_some_and(|verification| {
+                        verification
+                            .satisfied_criteria
+                            .iter()
+                            .any(|id| id == "run_mutation_evidence_traceable")
+                    });
                 self.emit_run_activity(
                     &run_id,
                     &request.session_id,
                     &mut sequence,
                     final_response_activity_payload(
                         &run_id,
-                        RunActivityStatus::Succeeded,
+                        final_activity_status,
                         "Final response ready",
                         completion.finish_reason.clone(),
                         vec![done_event.id.clone()],
-                        None,
+                        Some(final_result_diagnostics(&final_result)),
                     ),
                 )
                 .await?;
@@ -1772,7 +1821,7 @@ impl AgentRuntime {
                     &mut sequence,
                     crate::runtime::run_controller::PlanVerificationEvidence {
                         has_tool_evidence: completion_evidence.successful_tool_calls > 0,
-                        has_mutation_evidence: completion_evidence.has_modify_evidence(),
+                        has_mutation_evidence: has_verified_mutation_evidence,
                         final_response: final_message.content.clone(),
                         notes: vec!["final_response_ready".to_owned()],
                     },
@@ -1842,7 +1891,7 @@ impl AgentRuntime {
                 }) {
                     ToolCallValidation::Valid => validated_calls.push(call),
                     ToolCallValidation::Invalid(failure) => {
-                        let error_msg = failure.message;
+                        let dispatch = invalid_tool_call_dispatch(&call, failure);
                         let start_event = self
                             .emit(
                                 &run_id,
@@ -1865,7 +1914,6 @@ impl AgentRuntime {
                             ),
                         )
                         .await?;
-                        let result = EngineResult::fail(&error_msg);
                         let result_event = self
                             .emit(
                                 &run_id,
@@ -1873,7 +1921,7 @@ impl AgentRuntime {
                                 &mut sequence,
                                 EventPayload::EngineCallFinished(engine_call_finished_payload(
                                     call.id.clone(),
-                                    result.clone(),
+                                    dispatch.result.clone(),
                                 )),
                             )
                             .await?;
@@ -1884,7 +1932,7 @@ impl AgentRuntime {
                             tool_activity_payload(
                                 &call,
                                 RunActivityStatus::Failed,
-                                Some(&result),
+                                Some(&dispatch.result),
                                 vec![result_event.id.clone()],
                             ),
                         )
@@ -1893,16 +1941,9 @@ impl AgentRuntime {
                             call.name.clone(),
                             call.arguments.clone(),
                             false,
-                            failure.history_permission_level,
+                            dispatch.history_permission_level,
                         );
-                        let tool_message = Message {
-                            role: MessageRole::Tool,
-                            content: Some(error_msg),
-                            reasoning_content: None,
-                            attachments: Vec::new(),
-                            tool_calls: Vec::new(),
-                            engine_call_id: Some(call.id.clone()),
-                        };
+                        let tool_message = dispatch.tool_message;
                         messages.push(tool_message.clone());
                         self.sessions
                             .append_message(
@@ -1910,7 +1951,7 @@ impl AgentRuntime {
                                 session_message(redacted_message(tool_message)),
                             )
                             .await?;
-                        if let Some(message) = failure.plan_step_failure_message {
+                        if let Some(message) = dispatch.plan_step_failure_message {
                             self.fail_task_run_if_active(
                                 &run_id,
                                 &request.session_id,
@@ -2187,6 +2228,23 @@ impl AgentRuntime {
                         .cancelled(&run_id, &request.session_id, &mut sequence)
                         .await;
                 }
+                let evidence_packet = engine_result_evidence_packet(EngineResultEvidenceInput {
+                    run_id: &run_id,
+                    plan_id: plan_step_context.as_ref().map(|context| &context.plan_id),
+                    step_id: plan_step_context
+                        .as_ref()
+                        .map(|context| context.step_id.as_str()),
+                    engine_id: tool_definition.and_then(|tool| tool.engine_id.as_deref()),
+                    call: &call,
+                    result: &result,
+                    event_id: None,
+                });
+                let result = attach_evidence_packet_diagnostics(result, &evidence_packet);
+                let verification =
+                    verify_engine_result_acceptance(&evidence_packet, &call_permission_level);
+                let result = attach_acceptance_verification_diagnostics(result, &verification);
+                evidence_packet_ids.push(evidence_packet.id.clone());
+                verification_results.push(verification);
                 let result_event = self
                     .emit(
                         &run_id,
@@ -2198,20 +2256,25 @@ impl AgentRuntime {
                         )),
                     )
                     .await?;
+                let tool_activity = tool_activity_payload(
+                    &call,
+                    if result.is_success() {
+                        RunActivityStatus::Succeeded
+                    } else {
+                        RunActivityStatus::Failed
+                    },
+                    Some(&result),
+                    vec![result_event.id.clone()],
+                );
                 self.emit_run_activity(
                     &run_id,
                     &request.session_id,
                     &mut sequence,
-                    tool_activity_payload(
-                        &call,
-                        if result.is_success() {
-                            RunActivityStatus::Succeeded
-                        } else {
-                            RunActivityStatus::Failed
-                        },
-                        Some(&result),
-                        vec![result_event.id.clone()],
-                    ),
+                    if result.is_success() {
+                        annotate_activity_with_evidence(tool_activity, &evidence_packet)
+                    } else {
+                        tool_activity
+                    },
                 )
                 .await?;
                 if let Some(state) = code_step_state.as_mut() {
@@ -2265,20 +2328,18 @@ impl AgentRuntime {
                     .await?;
                 }
 
-                // Check for identical repeated failed calls - hard stop after threshold
-                let identical_failures =
-                    tool_call_history.count_identical_failures(&call.name, &call.arguments);
-                if identical_failures >= IDENTICAL_TOOL_CALL_THRESHOLD {
-                    let message = format!(
-                        "tool '{}' failed {} times with identical arguments",
-                        call.name, identical_failures
-                    );
+                if let Some(circuit_breaker) =
+                    tool_circuit_breaker_decision(&tool_call_history, &call, &call_permission_level)
+                {
                     let error_event = self
                         .emit(
                             &run_id,
                             &request.session_id,
                             &mut sequence,
-                            EventPayload::Error(error_payload(ErrorCode::Tool, message.clone())),
+                            EventPayload::Error(error_payload(
+                                circuit_breaker.error_code,
+                                circuit_breaker.message.clone(),
+                            )),
                         )
                         .await?;
                     self.emit_run_activity(
@@ -2289,19 +2350,9 @@ impl AgentRuntime {
                             &run_id,
                             RunActivityStatus::Blocked,
                             "Run blocked",
-                            &message,
+                            &circuit_breaker.message,
                             vec![error_event.id.clone()],
-                            RunDiagnostics {
-                                stage: Some("tool_dispatch".to_owned()),
-                                status: Some("blocked".to_owned()),
-                                final_outcome: Some("CircuitBreaker".to_owned()),
-                                recoverable: Some(true),
-                                failure_kind: Some("repeated_tool_failure".to_owned()),
-                                circuit_breaker: Some("identical_tool_failure".to_owned()),
-                                recovery_action: Some("revise_tool_arguments".to_owned()),
-                                reasons: vec![format!("identical_failures:{identical_failures}")],
-                                ..RunDiagnostics::default()
-                            },
+                            circuit_breaker.diagnostics,
                         ),
                     )
                     .await?;
@@ -2311,68 +2362,7 @@ impl AgentRuntime {
                         run_id,
                         session_id: request.session_id,
                         message: None,
-                        finish_reason: Some("circuit_breaker_repeated_tool_failure".to_owned()),
-                        cancelled: false,
-                        interrupted: false,
-                    });
-                }
-
-                // Check for repeated Write/Execute calls with identical args - Read tools
-                // (list_directory, read_file, etc.) are exempt because re-reading after
-                // a mutation is normal verification behaviour, not a loop.
-                let consecutive_identical = tool_call_history
-                    .count_consecutive_identical_mutations(
-                        &call.name,
-                        &call.arguments,
-                        &call_permission_level,
-                    );
-                if consecutive_identical >= IDENTICAL_CONSECUTIVE_THRESHOLD {
-                    let message = format!(
-                        "tool '{}' (write/execute) was called {} consecutive times with identical \
-                         arguments; the agent appears to be looping. Stopping run.",
-                        call.name, consecutive_identical
-                    );
-                    let error_event = self
-                        .emit(
-                            &run_id,
-                            &request.session_id,
-                            &mut sequence,
-                            EventPayload::Error(error_payload(ErrorCode::Runtime, message.clone())),
-                        )
-                        .await?;
-                    self.emit_run_activity(
-                        &run_id,
-                        &request.session_id,
-                        &mut sequence,
-                        terminal_activity_with_diagnostics(
-                            &run_id,
-                            RunActivityStatus::Blocked,
-                            "Run blocked",
-                            &message,
-                            vec![error_event.id.clone()],
-                            RunDiagnostics {
-                                stage: Some("tool_dispatch".to_owned()),
-                                status: Some("blocked".to_owned()),
-                                final_outcome: Some("CircuitBreaker".to_owned()),
-                                recoverable: Some(true),
-                                failure_kind: Some("mutation_loop".to_owned()),
-                                circuit_breaker: Some("identical_mutation_loop".to_owned()),
-                                recovery_action: Some("review_mutation_strategy".to_owned()),
-                                reasons: vec![format!(
-                                    "consecutive_identical:{consecutive_identical}"
-                                )],
-                                ..RunDiagnostics::default()
-                            },
-                        ),
-                    )
-                    .await?;
-                    self.block_task_run_if_active(&run_id, &request.session_id, &mut sequence)
-                        .await?;
-                    return Ok(RunOutcome {
-                        run_id,
-                        session_id: request.session_id,
-                        message: None,
-                        finish_reason: Some("circuit_breaker_mutation_loop".to_owned()),
+                        finish_reason: Some(circuit_breaker.finish_reason.to_owned()),
                         cancelled: false,
                         interrupted: false,
                     });
@@ -3011,30 +3001,10 @@ impl AgentRuntime {
             return Ok(None);
         };
         let clarification = clarification_for_plan_step(context, Some(question));
-        self.emit(
-            run_id,
-            session_id,
-            sequence,
-            EventPayload::TaskRunStatusChanged(task_run_status_changed_payload(
-                run_id,
-                TaskRunStatus::Executing,
-                TaskRunStatus::BlockedOnClarification,
-                Some("clarification_required".to_owned()),
-            )),
-        )
-        .await?;
-        self.emit(
-            run_id,
-            session_id,
-            sequence,
-            EventPayload::PlanClarificationRequested(plan_clarification_requested_payload(
-                run_id,
-                context.plan_id.clone(),
-                context.plan_revision,
-                clarification,
-            )),
-        )
-        .await?;
+        let controller = crate::runtime::run_controller::RunController::default();
+        for payload in controller.clarification_block_payloads(run_id, context, clarification) {
+            self.emit(run_id, session_id, sequence, payload).await?;
+        }
         self.finish_blocked_control_run(FinishBlockedControlRunInput {
             run_id,
             session_id,
@@ -3064,30 +3034,10 @@ impl AgentRuntime {
             .generate_plan_step_clarification_with_model(run_id, session_id, context, cancellation)
             .await
             .unwrap_or_else(|| clarification_for_plan_step(context, None));
-        self.emit(
-            run_id,
-            session_id,
-            sequence,
-            EventPayload::TaskRunStatusChanged(task_run_status_changed_payload(
-                run_id,
-                TaskRunStatus::Executing,
-                TaskRunStatus::BlockedOnClarification,
-                Some("clarification_required".to_owned()),
-            )),
-        )
-        .await?;
-        self.emit(
-            run_id,
-            session_id,
-            sequence,
-            EventPayload::PlanClarificationRequested(plan_clarification_requested_payload(
-                run_id,
-                context.plan_id.clone(),
-                context.plan_revision,
-                clarification,
-            )),
-        )
-        .await?;
+        let controller = crate::runtime::run_controller::RunController::default();
+        for payload in controller.clarification_block_payloads(run_id, context, clarification) {
+            self.emit(run_id, session_id, sequence, payload).await?;
+        }
         self.finish_blocked_control_run(FinishBlockedControlRunInput {
             run_id,
             session_id,
@@ -3195,47 +3145,10 @@ impl AgentRuntime {
         let Some(plan) = session.plan else {
             return Ok(());
         };
-        if let Some(step) = plan
-            .steps
-            .iter()
-            .find(|step| {
-                matches!(step.status, TaskPlanStatus::Running)
-                    && matches!(
-                        step.kind,
-                        TaskPlanStepKind::Verify | TaskPlanStepKind::Report
-                    )
-            })
-            .or_else(|| {
-                plan.steps.iter().find(|step| {
-                    matches!(step.status, TaskPlanStatus::Pending)
-                        && matches!(
-                            step.kind,
-                            TaskPlanStepKind::Verify | TaskPlanStepKind::Report
-                        )
-                })
-            })
+        for payload in
+            controller.verified_completion_step_payloads(run_id, &plan, verification_evidence)
         {
-            if matches!(step.status, TaskPlanStatus::Pending) {
-                self.emit(
-                    run_id,
-                    session_id,
-                    sequence,
-                    controller.step_started_payload(
-                        run_id,
-                        &plan,
-                        step,
-                        vec!["verification_step_started".to_owned()],
-                    ),
-                )
-                .await?;
-            }
-            self.emit(
-                run_id,
-                session_id,
-                sequence,
-                controller.step_completed_payload(run_id, &plan, step, verification_evidence),
-            )
-            .await?;
+            self.emit(run_id, session_id, sequence, payload).await?;
         }
         self.emit_run_activity(
             run_id,
@@ -3284,78 +3197,11 @@ impl AgentRuntime {
         result: &EngineResult,
     ) -> CoreResult<()> {
         let session = self.sessions.load_session(session_id.clone()).await?;
-        let Some(plan) = session.plan.as_ref() else {
-            return Ok(());
-        };
-        if plan.status != TaskPlanLifecycleStatus::Running
-            || !plan
-                .run_id
-                .as_ref()
-                .is_some_and(|plan_run_id| plan_run_id == run_id)
-        {
-            return Ok(());
-        }
-        let Some(step) = plan
-            .steps
-            .iter()
-            .find(|step| matches!(step.status, TaskPlanStatus::Running))
-            .or_else(|| {
-                plan.steps
-                    .iter()
-                    .find(|step| matches!(step.status, TaskPlanStatus::Pending))
-            })
-            .cloned()
-        else {
-            return Ok(());
-        };
         let controller = crate::runtime::run_controller::RunController::default();
-        let transition =
-            controller.step_transition_after_tool(&step, call, permission_level, result);
-        if matches!(step.status, TaskPlanStatus::Pending) {
-            self.emit(
-                run_id,
-                session_id,
-                sequence,
-                controller.step_started_payload(
-                    run_id,
-                    plan,
-                    &step,
-                    vec![format!("tool:{}:step_started", call.name)],
-                ),
-            )
-            .await?;
-        }
-        if let crate::runtime::run_controller::PlanStepTransition::Complete { evidence } =
-            transition
+        for payload in
+            controller.step_payloads_after_tool(&session, run_id, call, permission_level, result)
         {
-            self.emit(
-                run_id,
-                session_id,
-                sequence,
-                controller.step_completed_payload(run_id, plan, &step, evidence),
-            )
-            .await?;
-            if let Some(next_step) = plan
-                .steps
-                .iter()
-                .find(|candidate| {
-                    candidate.id > step.id && matches!(candidate.status, TaskPlanStatus::Pending)
-                })
-                .cloned()
-            {
-                self.emit(
-                    run_id,
-                    session_id,
-                    sequence,
-                    controller.step_started_payload(
-                        run_id,
-                        plan,
-                        &next_step,
-                        vec![format!("previous_step_completed:{}", step.step_id)],
-                    ),
-                )
-                .await?;
-            }
+            self.emit(run_id, session_id, sequence, payload).await?;
         }
         Ok(())
     }
@@ -3368,45 +3214,10 @@ impl AgentRuntime {
         message: impl Into<String>,
     ) -> CoreResult<()> {
         let session = self.sessions.load_session(session_id.clone()).await?;
-        if let Some(plan) = session.plan.as_ref() {
-            if plan
-                .run_id
-                .as_ref()
-                .is_some_and(|plan_run_id| plan_run_id == run_id)
-                && matches!(plan.status, TaskPlanLifecycleStatus::Running)
-            {
-                for step in plan
-                    .steps
-                    .iter()
-                    .filter(|step| matches!(step.status, TaskPlanStatus::Running))
-                {
-                    self.emit(
-                        run_id,
-                        session_id,
-                        sequence,
-                        EventPayload::PlanStepFailed(plan_step_status_payload(
-                            run_id,
-                            plan,
-                            step,
-                            TaskPlanStatus::Failed,
-                            vec!["task_run_failed".to_owned()],
-                        )),
-                    )
-                    .await?;
-                }
-            }
+        let controller = crate::runtime::run_controller::RunController::default();
+        for payload in controller.fail_task_run_payloads(&session, run_id, message.into()) {
+            self.emit(run_id, session_id, sequence, payload).await?;
         }
-        self.emit(
-            run_id,
-            session_id,
-            sequence,
-            EventPayload::TaskRunFailed(task_run_terminal_payload(
-                run_id,
-                TaskRunStatus::Failed,
-                Some(message.into()),
-            )),
-        )
-        .await?;
         Ok(())
     }
 
@@ -3417,36 +3228,10 @@ impl AgentRuntime {
         sequence: &mut u64,
     ) -> CoreResult<()> {
         let session = self.sessions.load_session(session_id.clone()).await?;
-        let Some(previous_status) = session
-            .runs
-            .iter()
-            .find(|run| &run.id == run_id)
-            .map(|run| run.status)
-        else {
-            return Ok(());
-        };
-        if matches!(
-            previous_status,
-            TaskRunStatus::Completed
-                | TaskRunStatus::Rejected
-                | TaskRunStatus::Cancelled
-                | TaskRunStatus::Failed
-                | TaskRunStatus::Blocked
-        ) {
-            return Ok(());
+        let controller = crate::runtime::run_controller::RunController::default();
+        if let Some(payload) = controller.block_task_run_payload(&session, run_id) {
+            self.emit(run_id, session_id, sequence, payload).await?;
         }
-        self.emit(
-            run_id,
-            session_id,
-            sequence,
-            EventPayload::TaskRunStatusChanged(task_run_status_changed_payload(
-                run_id,
-                previous_status,
-                TaskRunStatus::Blocked,
-                Some("circuit_breaker".to_owned()),
-            )),
-        )
-        .await?;
         Ok(())
     }
 
@@ -3458,41 +3243,10 @@ impl AgentRuntime {
         message: impl Into<String>,
     ) -> CoreResult<()> {
         let session = self.sessions.load_session(session_id.clone()).await?;
-        let run_is_active = session
-            .active_run_id
-            .as_ref()
-            .is_some_and(|active_run_id| active_run_id == run_id);
-        let run_is_non_terminal = session.runs.iter().any(|run| {
-            &run.id == run_id
-                && !matches!(
-                    run.status,
-                    TaskRunStatus::Completed
-                        | TaskRunStatus::Rejected
-                        | TaskRunStatus::Cancelled
-                        | TaskRunStatus::Failed
-                )
-        });
-        let plan_is_active = session.plan.as_ref().is_some_and(|plan| {
-            plan.run_id
-                .as_ref()
-                .is_some_and(|plan_run_id| plan_run_id == run_id)
-                && matches!(
-                    plan.status,
-                    TaskPlanLifecycleStatus::Approved | TaskPlanLifecycleStatus::Running
-                )
-        });
-        if run_is_active || run_is_non_terminal || plan_is_active {
-            self.emit(
-                run_id,
-                session_id,
-                sequence,
-                EventPayload::TaskRunCancelled(task_run_terminal_payload(
-                    run_id,
-                    TaskRunStatus::Cancelled,
-                    Some(message.into()),
-                )),
-            )
-            .await?;
+        let controller = crate::runtime::run_controller::RunController::default();
+        if let Some(payload) = controller.cancel_task_run_payload(&session, run_id, message.into())
+        {
+            self.emit(run_id, session_id, sequence, payload).await?;
         }
         Ok(())
     }
@@ -5559,11 +5313,7 @@ impl AgentRuntime {
         let summary = self
             .run_response_hooks(HookPhase::PreResponse, &mut request)
             .await?;
-        if let Some(summary) = summary.filter(|summary| summary.failed > 0) {
-            let message = format!(
-                "pre_response hook blocked final response: {}",
-                summary.summary
-            );
+        if let Some(message) = pre_response_hook_block_message(summary.as_ref()) {
             let error_event = self
                 .emit(
                     request.run_id,
@@ -5613,12 +5363,13 @@ impl AgentRuntime {
         &self,
         request: ToolHookRequest<'_>,
     ) -> CoreResult<Option<HookRunSummary>> {
-        let hooks = match request.phase {
-            HookPhase::PreToolCall => &self.config.hooks.pre_engine_call,
-            HookPhase::PostToolCall => &self.config.hooks.post_engine_call,
-            HookPhase::PreResponse => &self.config.hooks.pre_response,
-            HookPhase::PostResponse => &self.config.hooks.post_response,
-        };
+        let hooks = hooks_for_phase(
+            request.phase,
+            &self.config.hooks.pre_engine_call,
+            &self.config.hooks.post_engine_call,
+            &self.config.hooks.pre_response,
+            &self.config.hooks.post_response,
+        );
         if hooks.is_empty() {
             return Ok(None);
         }
@@ -8058,6 +7809,15 @@ mod tests {
                     detail.contains("file_changes=1") && detail.contains("tests=1")
                 })
         }));
+        assert!(activities.iter().any(|activity| {
+            activity.kind == RunActivityKind::FinalResponse
+                && activity.status == RunActivityStatus::Succeeded
+                && activity.diagnostics.as_ref().is_some_and(|diagnostics| {
+                    diagnostics
+                        .reasons
+                        .contains(&"verification:passed".to_owned())
+                })
+        }));
     }
 
     #[tokio::test]
@@ -8177,7 +7937,7 @@ mod tests {
             .is_some());
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
     async fn run_agent_orchestration_applies_patch_proposal_through_main_runtime() {
         let session_store = Arc::new(MockSessionStore::default());
         let transport = Arc::new(CapturingTransport::default());
@@ -9786,6 +9546,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(outcome.finish_reason.as_deref(), Some("stop"));
+        assert_eq!(outcome.run_id, RunId::from("run-1"));
         let persisted = session_store
             .load_session(SessionId::from("session-1"))
             .await
@@ -9794,9 +9555,22 @@ mod tests {
             persisted.plan.as_ref().map(|plan| plan.status),
             Some(TaskPlanLifecycleStatus::Done)
         );
+        assert!(persisted.runs.iter().any(|run| {
+            run.id == RunId::from("run-1") && run.status == TaskRunStatus::Completed
+        }));
         let events = transport.events.lock().unwrap();
         let event_types = non_activity_event_types(&events);
         assert!(event_types.contains(&RuntimeEventType::Done));
+        assert!(events.iter().any(|event| matches!(
+            &event.payload,
+            EventPayload::TaskRunStatusChanged(payload)
+                if payload.run_id == RunId::from("run-1")
+                    && payload.status == TaskRunStatus::Executing
+        )));
+        assert!(events.iter().any(|event| matches!(
+            &event.payload,
+            EventPayload::TaskRunCompleted(payload) if payload.run_id == RunId::from("run-1")
+        )));
     }
 
     #[tokio::test]
@@ -10697,6 +10471,75 @@ mod tests {
         assert_eq!(plan.status, TaskPlanLifecycleStatus::Cancelled);
         assert_eq!(plan.steps[0].status, TaskPlanStatus::Cancelled);
         assert_eq!(persisted.active_run_id, None);
+    }
+
+    #[tokio::test]
+    async fn cancel_after_terminal_run_does_not_emit_cancelled_event() {
+        let session_store = Arc::new(MockSessionStore::default());
+        let transport = Arc::new(CapturingTransport::default());
+        let run_id = RunId::from("run-1");
+        let now = Utc::now();
+        {
+            let mut guard = session_store.session.lock().unwrap();
+            let mut session = session("session-1", ".", "gpt-test");
+            session.active_run_id = Some(run_id.clone());
+            session.runs.push(opend_protocol::TaskRun {
+                id: run_id.clone(),
+                session_id: SessionId::from("session-1"),
+                mode: RunMode::Plan,
+                status: TaskRunStatus::Completed,
+                source: TaskRunSource::Runtime,
+                active_plan_id: None,
+                approvals: Vec::new(),
+                created_at: now,
+                updated_at: now,
+                last_event_at: Some(now),
+                deadline_at: None,
+                budget_summary: None,
+                worker_graph: None,
+                cancel_requested_at: None,
+                cancel_completed_at: None,
+                cancel_latency_ms: None,
+            });
+            *guard = Some(session);
+        }
+        let runtime = runtime_with_model(
+            Vec::new(),
+            session_store.clone(),
+            transport.clone(),
+            RuntimeConfig::default(),
+        );
+        let mut sequence = 1;
+
+        runtime
+            .cancel_task_run_if_active(
+                &run_id,
+                &SessionId::from("session-1"),
+                &mut sequence,
+                "late cancel",
+            )
+            .await
+            .unwrap();
+
+        let emitted_cancelled = {
+            let events = transport.events.lock().unwrap();
+            events
+                .iter()
+                .any(|event| matches!(event.payload, EventPayload::TaskRunCancelled(_)))
+        };
+        assert!(!emitted_cancelled);
+        let persisted = session_store
+            .load_session(SessionId::from("session-1"))
+            .await
+            .unwrap();
+        assert_eq!(
+            persisted
+                .runs
+                .iter()
+                .find(|run| run.id == run_id)
+                .map(|run| run.status),
+            Some(TaskRunStatus::Completed)
+        );
     }
 
     #[tokio::test]
@@ -11904,6 +11747,8 @@ mod tests {
             assert!(!event_types.contains(&RuntimeEventType::PermissionRequest));
             assert!(event_types.contains(&RuntimeEventType::PermissionResolved));
             assert!(event_types.contains(&RuntimeEventType::EngineCallFinished));
+            assert!(!event_types.contains(&RuntimeEventType::TaskPlanCreated));
+            assert!(!event_types.contains(&RuntimeEventType::PlanApprovalRequested));
             assert_eq!(event_types.last(), Some(&RuntimeEventType::Done));
         }
 
@@ -11911,6 +11756,7 @@ mod tests {
             .load_session(SessionId::from("session-1"))
             .await
             .unwrap();
+        assert!(persisted.plan.is_none());
         assert_eq!(persisted.messages.len(), 4);
         assert_eq!(persisted.messages[0].message.role, MessageRole::User);
         assert_eq!(persisted.messages[1].message.role, MessageRole::Assistant);
@@ -11942,6 +11788,15 @@ mod tests {
         );
         assert!(read_activity.duration_ms.is_some());
         assert!(!read_activity.evidence_event_ids.is_empty());
+        let diagnostics = read_activity
+            .diagnostics
+            .as_ref()
+            .expect("activity diagnostics");
+        assert_eq!(diagnostics.evidence_count, Some(1));
+        assert_eq!(
+            diagnostics.evidence_refs,
+            vec!["evidence:approved-run:call-1".to_owned()]
+        );
         let read_result = persisted_events
             .iter()
             .find_map(|event| match &event.payload {
@@ -11956,6 +11811,72 @@ mod tests {
         assert!(read_result.diagnostics["trace"]["duration_ms"].is_u64());
         assert_eq!(read_result.diagnostics["trace"]["artifact_count"], json!(1));
         assert!(read_result.diagnostics["trace"]["artifact_size_bytes"].is_u64());
+        assert_eq!(
+            read_result.diagnostics["evidence_packet"]["id"],
+            json!("evidence:approved-run:call-1")
+        );
+        assert_eq!(
+            read_result.diagnostics["evidence_packet"]["action_name"],
+            json!("read_file")
+        );
+        assert_eq!(
+            read_result.diagnostics["evidence_packet"]["refs"][0]["engine_call_id"],
+            json!("call-1")
+        );
+        assert_eq!(
+            read_result.diagnostics["acceptance_verification"]["status"],
+            json!("passed")
+        );
+        assert_eq!(
+            read_result.diagnostics["acceptance_verification"]["evidence_packet_ids"],
+            json!(["evidence:approved-run:call-1"])
+        );
+        let final_activity = persisted_events
+            .iter()
+            .find_map(|event| match &event.payload {
+                EventPayload::RunActivity(payload)
+                    if payload.kind == RunActivityKind::FinalResponse =>
+                {
+                    Some(payload)
+                }
+                _ => None,
+            })
+            .expect("final response activity");
+        let final_diagnostics = final_activity
+            .diagnostics
+            .as_ref()
+            .expect("final response diagnostics");
+        assert_eq!(final_diagnostics.stage.as_deref(), Some("result_synthesis"));
+        assert_eq!(final_diagnostics.status.as_deref(), Some("completed"));
+        assert_eq!(final_diagnostics.evidence_count, Some(1));
+        assert_eq!(
+            final_diagnostics.evidence_refs,
+            vec!["evidence:approved-run:call-1".to_owned()]
+        );
+        assert!(final_diagnostics
+            .reasons
+            .contains(&"verification:passed".to_owned()));
+        assert!(final_diagnostics
+            .reasons
+            .iter()
+            .any(|reason| reason.starts_with("acceptance_criteria:")));
+        let done_final_result = persisted_events
+            .iter()
+            .find_map(|event| match &event.payload {
+                EventPayload::Done(payload) => payload.final_result.as_ref(),
+                _ => None,
+            })
+            .expect("done final result");
+        assert_eq!(done_final_result.run_id, outcome.run_id);
+        assert_eq!(done_final_result.status, "completed");
+        assert_eq!(
+            done_final_result.evidence_packet_ids,
+            vec!["evidence:approved-run:call-1".to_owned()]
+        );
+        assert!(done_final_result
+            .verification
+            .as_ref()
+            .is_some_and(|verification| verification.status == "passed"));
         assert!(!persisted_events.iter().any(|event| matches!(
             &event.payload,
             EventPayload::RunActivity(payload)

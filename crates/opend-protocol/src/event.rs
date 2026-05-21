@@ -2,11 +2,11 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::{
-    CheckpointId, ClarificationId, EngineCall, EngineResult, ErrorEnvelope, EventId, Message,
-    MessageAttachment, PermissionDecision, PermissionDecisionRecord, PermissionRequest,
-    PlanClarificationResponseItem, PlanId, ProtocolError, ProtocolResult, RequestId,
-    RunBudgetSummary, RunId, SessionId, TaskPlan, TaskPlanApprovalRecord, TaskPlanClarification,
-    TaskPlanStatus, TaskRun, TaskRunStatus, TokenUsage, ToolCallId,
+    CheckpointId, ClarificationId, EngineCall, EngineResult, ErrorEnvelope, EventId,
+    FinalResultContract, Message, MessageAttachment, PermissionDecision, PermissionDecisionRecord,
+    PermissionRequest, PlanClarificationResponseItem, PlanId, ProtocolError, ProtocolResult,
+    RequestId, RunBudgetSummary, RunId, SessionId, TaskPlan, TaskPlanApprovalRecord,
+    TaskPlanClarification, TaskPlanStatus, TaskRun, TaskRunStatus, TokenUsage, ToolCallId,
 };
 
 pub const RUNTIME_EVENT_PROTOCOL_VERSION: u16 = 3;
@@ -567,6 +567,10 @@ pub struct RunDiagnostics {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_id: Option<PlanId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub final_outcome: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recoverable: Option<bool>,
@@ -691,6 +695,8 @@ pub struct DonePayload {
     pub usage: Option<TokenUsage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finish_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_result: Option<FinalResultContract>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

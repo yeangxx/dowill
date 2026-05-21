@@ -46,12 +46,15 @@ pub use plugin::{
 };
 pub use security::{is_sensitive_path, path_escapes_project_root, path_risk_reason};
 pub use session::{
-    CheckpointSummary, CreateSession, PlanClarificationResponseItem, RunBudgetSummary, RunMode,
+    AcceptanceCriterion, AcceptanceVerification, CheckpointSummary, CreateSession, EvidencePacket,
+    EvidenceRef, FinalResultContract, PlanClarificationResponseItem, RunBudgetSummary, RunMode,
     Session, SessionMessage, SessionQuery, SessionSummary, TaskPlan, TaskPlanApprovalDecision,
     TaskPlanApprovalRecord, TaskPlanCheckpointPolicy, TaskPlanClarification,
     TaskPlanClarificationItem, TaskPlanClarificationKind, TaskPlanClarificationOption,
     TaskPlanClarificationSubmitMode, TaskPlanLifecycleStatus, TaskPlanReplanRecord, TaskPlanStatus,
     TaskPlanStep, TaskPlanStepKind, TaskPlanStepRisk, TaskRun, TaskRunSource, TaskRunStatus,
+    VerificationResult, WorkerArtifactHandoff, WorkerGraph, WorkerGraphStatus, WorkerRun,
+    WorkerRunStatus,
 };
 pub use tool::{
     ArtifactRef, CapabilityGapReport, CleanupReport, CommandOutput, EngineActionDefinition,

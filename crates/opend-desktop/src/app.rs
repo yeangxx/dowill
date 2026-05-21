@@ -527,6 +527,8 @@ pub struct SessionSnapshotDto {
     pub checkpoints: Vec<CheckpointDto>,
     pub events: Vec<RuntimeEvent>,
     pub plan: Option<TaskPlanDto>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plans: Vec<TaskPlanDto>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_run_id: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -2383,6 +2385,7 @@ impl DesktopState {
                 checkpoints: Vec::new(),
                 events: Vec::new(),
                 plan: None,
+                plans: Vec::new(),
                 active_run_id: None,
                 runs: Vec::new(),
                 event_log_diagnostics: Vec::new(),
@@ -2418,6 +2421,7 @@ impl DesktopState {
                 checkpoints: Vec::new(),
                 events: Vec::new(),
                 plan: None,
+                plans: Vec::new(),
                 active_run_id: None,
                 runs: Vec::new(),
                 event_log_diagnostics: Vec::new(),
@@ -2427,18 +2431,13 @@ impl DesktopState {
         if let Some(trace) = trace.as_deref_mut() {
             trace.stage("resolve_session");
         }
-        let session = binding.session_store.load(&session_id)?;
-        if let Some(trace) = trace.as_deref_mut() {
-            trace.stage("load_session");
-        }
-        let checkpoints = binding.session_store.list_checkpoints(&session_id)?;
-        if let Some(trace) = trace.as_mut() {
-            trace.stage("list_checkpoints");
-        }
-        let event_page = binding.session_store.session_events(SessionEventQuery {
-            session_id: session_id.clone(),
-            tail: event_tail,
-        })?;
+        let history =
+            binding
+                .session_store
+                .session_history(opend_session::SessionHistoryQuery {
+                    session_id: session_id.clone(),
+                    event_tail,
+                })?;
         if let Some(trace) = trace.as_mut() {
             if event_tail.is_some() {
                 trace.stage("read_event_tail");
@@ -2446,10 +2445,16 @@ impl DesktopState {
                 trace.stage("read_events");
             }
         }
+        let session = history.session;
         let plan = session
             .plan
             .as_ref()
             .map(|plan| task_plan_dto(&session_id, plan));
+        let plans = history
+            .plans
+            .iter()
+            .map(|plan| task_plan_dto(&session_id, plan))
+            .collect();
         let snapshot = SessionSnapshotDto {
             session_id: Some(session.id.as_str().to_owned()),
             messages: session
@@ -2467,15 +2472,20 @@ impl DesktopState {
                         .map(|id| id.as_str().to_owned()),
                 })
                 .collect(),
-            checkpoints: checkpoints.into_iter().map(checkpoint_dto).collect(),
-            events: event_page.events.into_iter().map(redacted_event).collect(),
+            checkpoints: history
+                .checkpoints
+                .into_iter()
+                .map(checkpoint_dto)
+                .collect(),
+            events: history.events.into_iter().map(redacted_event).collect(),
             plan,
+            plans,
             active_run_id: session
                 .active_run_id
                 .map(|run_id| run_id.as_str().to_owned()),
             runs: session.runs,
-            event_log_diagnostics: event_page.diagnostics,
-            event_log_repair: event_page.repair,
+            event_log_diagnostics: history.event_log_diagnostics,
+            event_log_repair: history.event_log_repair,
         };
         if let Some(trace) = trace.as_mut() {
             trace.stage("dto_redaction");
@@ -6626,6 +6636,7 @@ mod tests {
             last_event_at: Some(now),
             deadline_at: None,
             budget_summary: None,
+            worker_graph: None,
             cancel_requested_at: None,
             cancel_completed_at: None,
             cancel_latency_ms: None,
@@ -6692,6 +6703,7 @@ mod tests {
             last_event_at: Some(now),
             deadline_at: None,
             budget_summary: None,
+            worker_graph: None,
             cancel_requested_at: None,
             cancel_completed_at: None,
             cancel_latency_ms: None,
@@ -8083,6 +8095,7 @@ mod tests {
                     message: None,
                     usage: None,
                     finish_reason: Some("stop".to_owned()),
+                    final_result: None,
                 }),
             ))
             .await
@@ -8873,6 +8886,116 @@ model:
         assert_eq!(
             state.inner.project_path.lock().unwrap().as_path(),
             project_one.path().canonicalize().unwrap().as_path()
+        );
+    }
+
+    #[tokio::test]
+    async fn session_history_snapshot_includes_plan_history() {
+        let project = tempdir().unwrap();
+        let sessions = tempdir().unwrap();
+        let runtime = tempdir().unwrap();
+        let mut config = AppConfig::default();
+        config.session.save_dir = sessions.path().display().to_string();
+        let store = ConfiguredSessionStore::json(sessions.path()).unwrap();
+        let state = test_state(
+            config,
+            project.path().canonicalize().unwrap(),
+            store.clone(),
+            None,
+            runtime.path(),
+        );
+        let session = store
+            .create_session(CreateSession {
+                project_path: project.path().canonicalize().unwrap().display().to_string(),
+                model_name: "gpt-test".to_owned(),
+            })
+            .await
+            .unwrap();
+        let run_one = RunId::from("run-1");
+        let run_two = RunId::from("run-2");
+        let plan_one = TaskPlan {
+            id: opend_protocol::PlanId::from("plan-1"),
+            run_id: Some(run_one.clone()),
+            mode: RunMode::Plan,
+            status: TaskPlanLifecycleStatus::Running,
+            goal: "First plan".to_owned(),
+            summary: None,
+            steps: vec![opend_protocol::TaskPlanStep::new(
+                1,
+                "Inspect",
+                TaskPlanStatus::Running,
+            )],
+            approval_required: false,
+            parent_revision: None,
+            revision_reason: None,
+            requires_reapproval: false,
+            replans: Vec::new(),
+            approved_at: None,
+            approved_by_user: true,
+            approvals: Vec::new(),
+            revision: 1,
+            clarification: None,
+            updated_at: Utc::now(),
+        };
+        let plan_two = TaskPlan {
+            id: opend_protocol::PlanId::from("plan-2"),
+            run_id: Some(run_two.clone()),
+            mode: RunMode::Plan,
+            status: TaskPlanLifecycleStatus::Running,
+            goal: "Second plan".to_owned(),
+            summary: None,
+            steps: vec![opend_protocol::TaskPlanStep::new(
+                1,
+                "Apply",
+                TaskPlanStatus::Running,
+            )],
+            approval_required: false,
+            parent_revision: None,
+            revision_reason: None,
+            requires_reapproval: false,
+            replans: Vec::new(),
+            approved_at: None,
+            approved_by_user: true,
+            approvals: Vec::new(),
+            revision: 1,
+            clarification: None,
+            updated_at: Utc::now(),
+        };
+
+        store
+            .append_event(RuntimeEvent::new(
+                run_one,
+                session.id.clone(),
+                1,
+                EventPayload::TaskPlanCreated(opend_protocol::TaskPlanPayload { plan: plan_one }),
+            ))
+            .await
+            .unwrap();
+        store
+            .append_event(RuntimeEvent::new(
+                run_two,
+                session.id.clone(),
+                2,
+                EventPayload::TaskPlanCreated(opend_protocol::TaskPlanPayload { plan: plan_two }),
+            ))
+            .await
+            .unwrap();
+
+        let snapshot = state
+            .session_history_with_trace(Some(session.id.as_str()), None, None)
+            .unwrap();
+
+        assert_eq!(
+            snapshot.plan.as_ref().map(|plan| plan.id.as_str()),
+            Some("plan-2")
+        );
+        assert_eq!(
+            snapshot
+                .plans
+                .iter()
+                .map(|plan| plan.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["plan-1", "plan-2"]
         );
     }
 

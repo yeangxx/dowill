@@ -1,13 +1,14 @@
 use crate::PrimaryGoal;
 use chrono::Utc;
 use opend_model::{ModelRequest, ToolChoice};
+#[cfg(test)]
+use opend_protocol::PlanStepStatusPayload;
 use opend_protocol::{
     ClarificationId, ClarificationItemId, Message, MessageRole, PlanApprovalRequestedPayload,
-    PlanClarificationRequestedPayload, PlanId, PlanStepStatusPayload, RunId, RunMode, TaskPlan,
-    TaskPlanCheckpointPolicy, TaskPlanClarification, TaskPlanClarificationItem,
-    TaskPlanClarificationKind, TaskPlanClarificationOption, TaskPlanClarificationSubmitMode,
-    TaskPlanLifecycleStatus, TaskPlanPayload, TaskPlanStatus, TaskPlanStep, TaskPlanStepKind,
-    TaskPlanStepRisk,
+    PlanClarificationRequestedPayload, PlanId, RunId, RunMode, TaskPlan, TaskPlanCheckpointPolicy,
+    TaskPlanClarification, TaskPlanClarificationItem, TaskPlanClarificationKind,
+    TaskPlanClarificationOption, TaskPlanClarificationSubmitMode, TaskPlanLifecycleStatus,
+    TaskPlanPayload, TaskPlanStatus, TaskPlanStep, TaskPlanStepKind, TaskPlanStepRisk,
 };
 use serde_json::Value;
 
@@ -88,6 +89,7 @@ pub(crate) fn plan_clarification_requested_payload(
     }
 }
 
+#[cfg(test)]
 pub(crate) fn plan_step_status_payload(
     run_id: &RunId,
     plan: &TaskPlan,

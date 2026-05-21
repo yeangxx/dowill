@@ -8,10 +8,11 @@ use opend_core::{CoreError, CoreResult, SessionStore};
 use opend_protocol::RuntimeEventType;
 use opend_protocol::{
     ArtifactRef, CheckpointId, CheckpointSummary, CreateSession, EventPayload, Message,
-    MessageAttachment, MessageAttachmentKind, MessageRole, RunId, RunMode, RuntimeEvent, Session,
-    SessionId, SessionMessage, SessionQuery, SessionSummary, TaskPlan, TaskPlanApprovalDecision,
-    TaskPlanApprovalRecord, TaskPlanLifecycleStatus, TaskPlanReplanRecord, TaskPlanStatus,
-    TaskPlanStepKind, TaskRun, TaskRunSource, TaskRunStatus, TokenUsage, ToolCallId, ToolCallInfo,
+    MessageAttachment, MessageAttachmentKind, MessageRole, PlanId, RunId, RunMode, RuntimeEvent,
+    Session, SessionId, SessionMessage, SessionQuery, SessionSummary, TaskPlan,
+    TaskPlanApprovalDecision, TaskPlanApprovalRecord, TaskPlanLifecycleStatus,
+    TaskPlanReplanRecord, TaskPlanStatus, TaskPlanStepKind, TaskRun, TaskRunSource, TaskRunStatus,
+    TokenUsage, ToolCallId, ToolCallInfo,
 };
 #[cfg(feature = "sqlite")]
 use rusqlite::OptionalExtension;
@@ -163,6 +164,8 @@ pub struct SessionHistory {
     pub session: Session,
     pub checkpoints: Vec<LocalCheckpointMetadata>,
     pub events: Vec<RuntimeEvent>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plans: Vec<TaskPlan>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub event_log_diagnostics: Vec<SessionEventDiagnostic>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -952,10 +955,12 @@ impl LocalSessionStore {
             session_id: query.session_id,
             tail: query.event_tail,
         })?;
+        let plans = project_session_plan_history(session.plan.as_ref(), &event_page.events);
         Ok(SessionHistory {
             session,
             checkpoints,
             events: event_page.events,
+            plans,
             event_log_diagnostics: event_page.diagnostics,
             event_log_repair: event_page.repair,
         })
@@ -2510,10 +2515,12 @@ impl SqliteSessionStore {
             session_id: query.session_id,
             tail: query.event_tail,
         })?;
+        let plans = project_session_plan_history(session.plan.as_ref(), &event_page.events);
         Ok(SessionHistory {
             session,
             checkpoints,
             events: event_page.events,
+            plans,
             event_log_diagnostics: event_page.diagnostics,
             event_log_repair: event_page.repair,
         })
@@ -3061,6 +3068,177 @@ fn project_task_run(session: &mut Session, run: TaskRun) -> bool {
     true
 }
 
+fn project_session_plan_history(
+    snapshot_plan: Option<&TaskPlan>,
+    events: &[RuntimeEvent],
+) -> Vec<TaskPlan> {
+    let mut plans = Vec::new();
+    for event in events {
+        match &event.payload {
+            EventPayload::TaskPlanCreated(payload) | EventPayload::TaskPlanUpdated(payload) => {
+                let mut plan = payload.plan.clone();
+                plan.updated_at = event.timestamp;
+                upsert_session_plan_history(&mut plans, plan);
+            }
+            EventPayload::PlanApproved(payload) => {
+                if let Some(plan) = find_session_plan_history_mut(
+                    &mut plans,
+                    &payload.approval.plan_id,
+                    payload.approval.plan_revision,
+                ) {
+                    project_plan_approval(plan, &payload.approval, event.timestamp);
+                }
+            }
+            EventPayload::PlanRejected(payload) => {
+                if let Some(plan) = find_session_plan_history_mut(
+                    &mut plans,
+                    &payload.approval.plan_id,
+                    payload.approval.plan_revision,
+                ) {
+                    project_plan_approval(plan, &payload.approval, event.timestamp);
+                }
+            }
+            EventPayload::PlanClarificationRequested(payload) => {
+                if let Some(plan) = find_session_plan_history_mut(
+                    &mut plans,
+                    &payload.plan_id,
+                    payload.plan_revision,
+                ) {
+                    plan.run_id = Some(payload.run_id.clone());
+                    plan.status = TaskPlanLifecycleStatus::Blocked;
+                    plan.approval_required = false;
+                    plan.clarification = Some(payload.clarification.clone());
+                    mark_plan_blocked_step(plan);
+                    plan.updated_at = event.timestamp;
+                }
+            }
+            EventPayload::PlanClarificationReceived(payload) => {
+                if let Some(plan) = find_session_plan_history_mut(
+                    &mut plans,
+                    &payload.plan_id,
+                    payload.plan_revision,
+                ) {
+                    plan.clarification = None;
+                    let approved_step_clarification =
+                        plan.approved_by_user && complete_blocked_clarification_step(plan);
+                    if approved_step_clarification {
+                        plan.status = TaskPlanLifecycleStatus::Approved;
+                    } else if !task_plan_lifecycle_is_terminal(plan.status) {
+                        plan.status = TaskPlanLifecycleStatus::Draft;
+                    }
+                    plan.updated_at = event.timestamp;
+                }
+            }
+            EventPayload::ReplanRequested(payload) => {
+                if let Some(plan) = find_session_plan_history_mut(
+                    &mut plans,
+                    &payload.plan_id,
+                    payload.from_revision,
+                ) {
+                    if !plan.replans.iter().any(|record| {
+                        record.run_id == payload.run_id
+                            && record.plan_id == payload.plan_id
+                            && record.from_revision == payload.from_revision
+                            && record.reason == payload.reason
+                    }) {
+                        plan.replans.push(TaskPlanReplanRecord {
+                            id: opend_protocol::ReplanId::new(),
+                            run_id: payload.run_id.clone(),
+                            plan_id: payload.plan_id.clone(),
+                            from_revision: payload.from_revision,
+                            to_revision: payload.from_revision.saturating_add(1),
+                            reason: payload.reason.clone(),
+                            requires_reapproval: true,
+                            created_at: event.timestamp,
+                        });
+                    }
+                    plan.status = TaskPlanLifecycleStatus::Superseded;
+                    converge_plan_steps_for_terminal(plan, TaskPlanLifecycleStatus::Superseded);
+                    plan.updated_at = event.timestamp;
+                }
+            }
+            EventPayload::PlanStepStarted(payload)
+            | EventPayload::PlanStepCompleted(payload)
+            | EventPayload::PlanStepFailed(payload) => {
+                if let Some(plan) = find_session_plan_history_mut(
+                    &mut plans,
+                    &payload.plan_id,
+                    payload.plan_revision,
+                ) {
+                    if let Some(step) = plan
+                        .steps
+                        .iter_mut()
+                        .find(|step| step.step_id == payload.step_id)
+                    {
+                        step.status = payload.status;
+                        if !payload.evidence.is_empty() {
+                            step.evidence = payload.evidence.clone();
+                        }
+                        if matches!(payload.status, TaskPlanStatus::Running)
+                            && !task_plan_lifecycle_is_terminal(plan.status)
+                        {
+                            plan.status = TaskPlanLifecycleStatus::Running;
+                            plan.approval_required = false;
+                        }
+                        plan.updated_at = event.timestamp;
+                    }
+                }
+            }
+            EventPayload::TaskRunCompleted(payload)
+            | EventPayload::TaskRunFailed(payload)
+            | EventPayload::TaskRunCancelled(payload) => {
+                for plan in plans.iter_mut().filter(|plan| {
+                    plan.run_id
+                        .as_ref()
+                        .is_some_and(|run_id| run_id == &payload.run_id)
+                        && !task_plan_lifecycle_is_terminal(plan.status)
+                }) {
+                    let terminal_plan_status = match payload.status {
+                        TaskRunStatus::Completed => Some(TaskPlanLifecycleStatus::Done),
+                        TaskRunStatus::Failed => Some(TaskPlanLifecycleStatus::Failed),
+                        TaskRunStatus::Cancelled => Some(TaskPlanLifecycleStatus::Cancelled),
+                        _ => None,
+                    };
+                    if let Some(status) = terminal_plan_status {
+                        converge_plan_steps_for_terminal(plan, status);
+                        plan.status = status;
+                    }
+                    plan.approval_required = false;
+                    plan.requires_reapproval = false;
+                    plan.updated_at = event.timestamp;
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(plan) = snapshot_plan {
+        upsert_session_plan_history(&mut plans, plan.clone());
+    }
+    plans
+}
+
+fn upsert_session_plan_history(plans: &mut Vec<TaskPlan>, plan: TaskPlan) -> bool {
+    if let Some(index) = plans.iter().position(|existing| existing.id == plan.id) {
+        if stale_plan_update_after_terminal(Some(&plans[index]), &plan, plan.updated_at) {
+            return false;
+        }
+        plans[index] = plan;
+    } else {
+        plans.push(plan);
+    }
+    true
+}
+
+fn find_session_plan_history_mut<'a>(
+    plans: &'a mut [TaskPlan],
+    plan_id: &PlanId,
+    revision: u64,
+) -> Option<&'a mut TaskPlan> {
+    plans
+        .iter_mut()
+        .find(|plan| &plan.id == plan_id && plan.revision == revision)
+}
+
 fn project_task_run_status(
     session: &mut Session,
     run_id: &RunId,
@@ -3121,6 +3299,7 @@ fn ensure_task_run<'a>(
         last_event_at: Some(timestamp),
         deadline_at: None,
         budget_summary: None,
+        worker_graph: None,
         cancel_requested_at: None,
         cancel_completed_at: None,
         cancel_latency_ms: None,
@@ -3298,6 +3477,7 @@ fn materialize_legacy_task_run_projection(mut session: Session) -> Session {
         last_event_at: Some(plan.updated_at),
         deadline_at: None,
         budget_summary: None,
+        worker_graph: None,
         cancel_requested_at: None,
         cancel_completed_at: None,
         cancel_latency_ms: None,
@@ -4406,6 +4586,7 @@ mod tests {
         ReplanRequestedPayload, RunActivityKind, RunActivityPayload, RunActivityStatus,
         RunActivityVisibility, RunDiagnostics, RunId, RuntimeEvent, TaskPlanApprovalRecord,
         TaskPlanPayload, TaskPlanStep, TaskRunTerminalPayload, TextDeltaPayload, ToolCallId,
+        WorkerArtifactHandoff, WorkerGraph, WorkerGraphStatus, WorkerRun, WorkerRunStatus,
     };
     use serde_json::json;
     use tempfile::tempdir;
@@ -4883,6 +5064,47 @@ mod tests {
                 }]
             }
         });
+        let worker_handoff = WorkerArtifactHandoff {
+            artifact_uri: worker_artifact.uri.clone(),
+            kind: "analysis".to_owned(),
+            from_worker_run_id: Some(RunId::from("worker-context")),
+            to_worker_run_id: None,
+            status: "ready".to_owned(),
+        };
+        session_doc.runs.push(TaskRun {
+            id: RunId::from("run-parent"),
+            session_id: session.id.clone(),
+            mode: RunMode::Plan,
+            status: TaskRunStatus::Executing,
+            source: TaskRunSource::Runtime,
+            active_plan_id: None,
+            approvals: Vec::new(),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            last_event_at: None,
+            deadline_at: None,
+            budget_summary: None,
+            worker_graph: Some(WorkerGraph {
+                parent_run_id: RunId::from("run-parent"),
+                status: WorkerGraphStatus::Running,
+                workers: vec![WorkerRun {
+                    worker_run_id: RunId::from("worker-context"),
+                    parent_run_id: RunId::from("run-parent"),
+                    worker_role: "context_worker".to_owned(),
+                    status: WorkerRunStatus::Succeeded,
+                    allowed_capability_tags: vec![
+                        "project.read".to_owned(),
+                        "document.read".to_owned(),
+                    ],
+                    artifact_handoffs: vec![worker_handoff.clone()],
+                    summary: Some("worker evidence handed off".to_owned()),
+                }],
+                artifact_handoffs: vec![worker_handoff],
+            }),
+            cancel_requested_at: None,
+            cancel_completed_at: None,
+            cancel_latency_ms: None,
+        });
         store.save_session(&session_doc).unwrap();
 
         store
@@ -4919,6 +5141,15 @@ mod tests {
             bundle.session.runtime_state["orchestration"]["worker_runs"][0]["worker_role"],
             "context_worker"
         );
+        let bundled_graph = bundle.session.runs[0]
+            .worker_graph
+            .as_ref()
+            .expect("worker graph");
+        assert_eq!(bundled_graph.parent_run_id, RunId::from("run-parent"));
+        assert_eq!(
+            bundled_graph.workers[0].allowed_capability_tags,
+            vec!["project.read".to_owned(), "document.read".to_owned()]
+        );
         assert_eq!(bundle.artifacts.len(), 1);
         assert_eq!(bundle.events.len(), 1);
 
@@ -4936,6 +5167,15 @@ mod tests {
             imported_history.session.runtime_state["orchestration"]["worker_runs"][0]
                 ["worker_run_id"],
             "worker-context"
+        );
+        let imported_graph = imported_history.session.runs[0]
+            .worker_graph
+            .as_ref()
+            .expect("imported worker graph");
+        assert_eq!(imported_graph.workers[0].worker_role, "context_worker");
+        assert_eq!(
+            imported_graph.artifact_handoffs[0].artifact_uri,
+            worker_artifact.uri
         );
         assert!(matches!(
             &imported_history.events[0].payload,
@@ -5452,6 +5692,169 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn session_history_projects_multiple_plan_snapshots_from_events() {
+        let dir = tempdir().unwrap();
+        let store = LocalSessionStore::new(dir.path()).unwrap();
+        let session = store
+            .create_session(CreateSession {
+                project_path: "project-a".to_owned(),
+                model_name: "gpt-test".to_owned(),
+            })
+            .await
+            .unwrap();
+        let run_one = RunId::from("run-1");
+        let run_two = RunId::from("run-2");
+        let plan_one = TaskPlan {
+            id: opend_protocol::PlanId::from("plan-1"),
+            run_id: Some(run_one.clone()),
+            mode: RunMode::Plan,
+            status: TaskPlanLifecycleStatus::Running,
+            goal: "First run".to_owned(),
+            summary: None,
+            steps: vec![
+                TaskPlanStep::new(1, "Inspect files", TaskPlanStatus::Running),
+                TaskPlanStep::new(2, "Verify", TaskPlanStatus::Pending),
+            ],
+            approval_required: false,
+            parent_revision: None,
+            revision_reason: None,
+            requires_reapproval: false,
+            replans: Vec::new(),
+            approved_at: None,
+            approved_by_user: true,
+            approvals: Vec::new(),
+            revision: 1,
+            clarification: None,
+            updated_at: Utc::now(),
+        };
+        let plan_two = TaskPlan {
+            id: opend_protocol::PlanId::from("plan-2"),
+            run_id: Some(run_two.clone()),
+            mode: RunMode::Plan,
+            status: TaskPlanLifecycleStatus::Running,
+            goal: "Second run".to_owned(),
+            summary: None,
+            steps: vec![TaskPlanStep::new(
+                1,
+                "Collect evidence",
+                TaskPlanStatus::Running,
+            )],
+            approval_required: false,
+            parent_revision: None,
+            revision_reason: None,
+            requires_reapproval: false,
+            replans: Vec::new(),
+            approved_at: None,
+            approved_by_user: true,
+            approvals: Vec::new(),
+            revision: 1,
+            clarification: None,
+            updated_at: Utc::now(),
+        };
+
+        store
+            .append_event(RuntimeEvent::new(
+                run_one.clone(),
+                session.id.clone(),
+                1,
+                EventPayload::TaskPlanCreated(TaskPlanPayload {
+                    plan: plan_one.clone(),
+                }),
+            ))
+            .await
+            .unwrap();
+        store
+            .append_event(RuntimeEvent::new(
+                run_one.clone(),
+                session.id.clone(),
+                2,
+                EventPayload::TaskRunCompleted(TaskRunTerminalPayload {
+                    run_id: run_one.clone(),
+                    status: TaskRunStatus::Completed,
+                    message: Some("done".to_owned()),
+                }),
+            ))
+            .await
+            .unwrap();
+        let terminal_plan = store.load(&session.id).unwrap().plan.unwrap();
+        let mut stale_update = RuntimeEvent::new(
+            run_one,
+            session.id.clone(),
+            3,
+            EventPayload::TaskPlanUpdated(TaskPlanPayload { plan: plan_one }),
+        );
+        stale_update.timestamp = terminal_plan.updated_at - chrono::Duration::seconds(1);
+        store.append_event(stale_update).await.unwrap();
+        store
+            .append_event(RuntimeEvent::new(
+                run_two.clone(),
+                session.id.clone(),
+                4,
+                EventPayload::TaskPlanCreated(TaskPlanPayload {
+                    plan: plan_two.clone(),
+                }),
+            ))
+            .await
+            .unwrap();
+        store
+            .append_event(RuntimeEvent::new(
+                run_two,
+                session.id.clone(),
+                5,
+                EventPayload::PlanStepCompleted(PlanStepStatusPayload {
+                    run_id: RunId::from("run-2"),
+                    plan_id: opend_protocol::PlanId::from("plan-2"),
+                    plan_revision: 1,
+                    step_id: "step-1".to_owned(),
+                    status: TaskPlanStatus::Done,
+                    evidence: vec!["evidence:run-2:call-1".to_owned()],
+                }),
+            ))
+            .await
+            .unwrap();
+
+        let history = store
+            .session_history(SessionHistoryQuery {
+                session_id: session.id,
+                event_tail: None,
+            })
+            .unwrap();
+
+        assert_eq!(
+            history
+                .plans
+                .iter()
+                .map(|plan| plan.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["plan-1", "plan-2"]
+        );
+        let first_plan = history
+            .plans
+            .iter()
+            .find(|plan| plan.id.as_str() == "plan-1")
+            .expect("first plan history");
+        assert_eq!(first_plan.status, TaskPlanLifecycleStatus::Done);
+        assert!(first_plan
+            .steps
+            .iter()
+            .all(|step| step.status == TaskPlanStatus::Done));
+        let second_plan = history
+            .plans
+            .iter()
+            .find(|plan| plan.id.as_str() == "plan-2")
+            .expect("second plan history");
+        assert_eq!(second_plan.steps[0].status, TaskPlanStatus::Done);
+        assert_eq!(
+            second_plan.steps[0].evidence,
+            vec!["evidence:run-2:call-1".to_owned()]
+        );
+        assert_eq!(
+            history.session.plan.as_ref().map(|plan| plan.id.as_str()),
+            Some("plan-2")
+        );
+    }
+
+    #[tokio::test]
     async fn replan_requested_updates_run_and_plan_projection() {
         let dir = tempdir().unwrap();
         let store = LocalSessionStore::new(dir.path()).unwrap();
@@ -5585,6 +5988,7 @@ mod tests {
             last_event_at: None,
             deadline_at: None,
             budget_summary: None,
+            worker_graph: None,
             cancel_requested_at: None,
             cancel_completed_at: None,
             cancel_latency_ms: None,

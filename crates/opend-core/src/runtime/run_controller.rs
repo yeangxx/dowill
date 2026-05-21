@@ -1,10 +1,11 @@
 use crate::{TaskCompilation, TaskTargetKind};
 use opend_protocol::{
     EngineActionDefinition, EngineCall, EngineResult, EventPayload, PermissionLevel,
-    PlanApprovalRequestedPayload, PlanId, PlanStepStatusPayload, ReplanRequestedPayload, RunId,
-    Session, TaskPlan, TaskPlanCheckpointPolicy, TaskPlanLifecycleStatus, TaskPlanPayload,
-    TaskPlanReplanRecord, TaskPlanStatus, TaskPlanStep, TaskPlanStepKind, TaskPlanStepRisk,
-    TaskRunStatus, TaskRunStatusChangedPayload,
+    PlanApprovalRequestedPayload, PlanClarificationRequestedPayload, PlanId, PlanStepStatusPayload,
+    ReplanRequestedPayload, RunId, Session, TaskPlan, TaskPlanCheckpointPolicy,
+    TaskPlanClarification, TaskPlanLifecycleStatus, TaskPlanPayload, TaskPlanReplanRecord,
+    TaskPlanStatus, TaskPlanStep, TaskPlanStepKind, TaskPlanStepRisk, TaskRunStatus,
+    TaskRunStatusChangedPayload, TaskRunTerminalPayload,
 };
 
 pub(crate) use crate::planning_control::{
@@ -88,9 +89,153 @@ pub(crate) enum ReplanReadiness {
     BudgetExhausted { message: String },
 }
 
+pub(crate) fn task_run_status_is_terminal(status: TaskRunStatus) -> bool {
+    matches!(
+        status,
+        TaskRunStatus::Completed
+            | TaskRunStatus::Rejected
+            | TaskRunStatus::Cancelled
+            | TaskRunStatus::Failed
+    )
+}
+
 impl RunController {
     pub(crate) fn decide(&self, input: PlanningControlInput<'_>) -> PlanningControlAction {
         crate::planning_control::decide(input)
+    }
+
+    pub(crate) fn run_can_receive_cancel(&self, session: &Session, run_id: &RunId) -> bool {
+        let run_status = session
+            .runs
+            .iter()
+            .find(|run| &run.id == run_id)
+            .map(|run| run.status);
+        if run_status.is_some_and(task_run_status_is_terminal) {
+            return false;
+        }
+        run_status.is_some()
+            || session
+                .active_run_id
+                .as_ref()
+                .is_some_and(|active_run_id| active_run_id == run_id)
+    }
+
+    pub(crate) fn run_blockable_status(
+        &self,
+        session: &Session,
+        run_id: &RunId,
+    ) -> Option<TaskRunStatus> {
+        let status = session
+            .runs
+            .iter()
+            .find(|run| &run.id == run_id)
+            .map(|run| run.status)?;
+        if task_run_status_is_terminal(status) || status == TaskRunStatus::Blocked {
+            None
+        } else {
+            Some(status)
+        }
+    }
+
+    pub(crate) fn plan_can_receive_cancel(&self, session: &Session, run_id: &RunId) -> bool {
+        session.plan.as_ref().is_some_and(|plan| {
+            plan.run_id
+                .as_ref()
+                .is_some_and(|plan_run_id| plan_run_id == run_id)
+                && matches!(
+                    plan.status,
+                    TaskPlanLifecycleStatus::Approved | TaskPlanLifecycleStatus::Running
+                )
+        })
+    }
+
+    pub(crate) fn block_task_run_payload(
+        &self,
+        session: &Session,
+        run_id: &RunId,
+    ) -> Option<EventPayload> {
+        let previous_status = self.run_blockable_status(session, run_id)?;
+        Some(EventPayload::TaskRunStatusChanged(
+            TaskRunStatusChangedPayload {
+                run_id: run_id.clone(),
+                previous_status,
+                status: TaskRunStatus::Blocked,
+                reason: Some("circuit_breaker".to_owned()),
+            },
+        ))
+    }
+
+    pub(crate) fn cancel_task_run_payload(
+        &self,
+        session: &Session,
+        run_id: &RunId,
+        message: String,
+    ) -> Option<EventPayload> {
+        (self.run_can_receive_cancel(session, run_id)
+            || self.plan_can_receive_cancel(session, run_id))
+        .then(|| {
+            EventPayload::TaskRunCancelled(TaskRunTerminalPayload {
+                run_id: run_id.clone(),
+                status: TaskRunStatus::Cancelled,
+                message: Some(message),
+            })
+        })
+    }
+
+    pub(crate) fn fail_task_run_payloads(
+        &self,
+        session: &Session,
+        run_id: &RunId,
+        message: String,
+    ) -> Vec<EventPayload> {
+        let mut payloads = Vec::new();
+        if let Some(plan) = active_plan_for_run(session, run_id) {
+            if plan.status == TaskPlanLifecycleStatus::Running {
+                payloads.extend(
+                    plan.steps
+                        .iter()
+                        .filter(|step| matches!(step.status, TaskPlanStatus::Running))
+                        .map(|step| {
+                            EventPayload::PlanStepFailed(PlanStepStatusPayload {
+                                run_id: run_id.clone(),
+                                plan_id: plan.id.clone(),
+                                plan_revision: plan.revision,
+                                step_id: step.step_id.clone(),
+                                status: TaskPlanStatus::Failed,
+                                evidence: vec!["task_run_failed".to_owned()],
+                            })
+                        }),
+                );
+            }
+        }
+        payloads.push(EventPayload::TaskRunFailed(TaskRunTerminalPayload {
+            run_id: run_id.clone(),
+            status: TaskRunStatus::Failed,
+            message: Some(message),
+        }));
+        payloads
+    }
+
+    pub(crate) fn clarification_block_payloads(
+        &self,
+        run_id: &RunId,
+        context: &CurrentPlanStepContext,
+        clarification: TaskPlanClarification,
+    ) -> Vec<EventPayload> {
+        vec![
+            EventPayload::TaskRunStatusChanged(TaskRunStatusChangedPayload {
+                run_id: run_id.clone(),
+                previous_status: TaskRunStatus::Executing,
+                status: TaskRunStatus::BlockedOnClarification,
+                reason: Some("clarification_required".to_owned()),
+            }),
+            EventPayload::PlanClarificationRequested(PlanClarificationRequestedPayload {
+                run_id: run_id.clone(),
+                plan_id: context.plan_id.clone(),
+                plan_revision: context.plan_revision,
+                clarification,
+            }),
+        ]
     }
 
     pub(crate) fn approved_execution_payloads(
@@ -457,6 +602,107 @@ impl RunController {
         } else {
             PlanStepTransition::StayRunning
         }
+    }
+
+    pub(crate) fn step_payloads_after_tool(
+        &self,
+        session: &Session,
+        run_id: &RunId,
+        call: &EngineCall,
+        permission_level: &PermissionLevel,
+        result: &EngineResult,
+    ) -> Vec<EventPayload> {
+        let Some(plan) = active_plan_for_run(session, run_id) else {
+            return Vec::new();
+        };
+        if plan.status != TaskPlanLifecycleStatus::Running {
+            return Vec::new();
+        }
+        let Some(step) = plan
+            .steps
+            .iter()
+            .find(|step| matches!(step.status, TaskPlanStatus::Running))
+            .or_else(|| {
+                plan.steps
+                    .iter()
+                    .find(|step| matches!(step.status, TaskPlanStatus::Pending))
+            })
+            .cloned()
+        else {
+            return Vec::new();
+        };
+
+        let transition = self.step_transition_after_tool(&step, call, permission_level, result);
+        let mut payloads = Vec::new();
+        if matches!(step.status, TaskPlanStatus::Pending) {
+            payloads.push(self.step_started_payload(
+                run_id,
+                plan,
+                &step,
+                vec![format!("tool:{}:step_started", call.name)],
+            ));
+        }
+        if let PlanStepTransition::Complete { evidence } = transition {
+            payloads.push(self.step_completed_payload(run_id, plan, &step, evidence));
+            if let Some(next_step) = plan
+                .steps
+                .iter()
+                .find(|candidate| {
+                    candidate.id > step.id && matches!(candidate.status, TaskPlanStatus::Pending)
+                })
+                .cloned()
+            {
+                payloads.push(self.step_started_payload(
+                    run_id,
+                    plan,
+                    &next_step,
+                    vec![format!("previous_step_completed:{}", step.step_id)],
+                ));
+            }
+        }
+        payloads
+    }
+
+    pub(crate) fn verified_completion_step_payloads(
+        &self,
+        run_id: &RunId,
+        plan: &TaskPlan,
+        evidence: Vec<String>,
+    ) -> Vec<EventPayload> {
+        let Some(step) = plan
+            .steps
+            .iter()
+            .find(|step| {
+                matches!(step.status, TaskPlanStatus::Running)
+                    && matches!(
+                        step.kind,
+                        TaskPlanStepKind::Verify | TaskPlanStepKind::Report
+                    )
+            })
+            .or_else(|| {
+                plan.steps.iter().find(|step| {
+                    matches!(step.status, TaskPlanStatus::Pending)
+                        && matches!(
+                            step.kind,
+                            TaskPlanStepKind::Verify | TaskPlanStepKind::Report
+                        )
+                })
+            })
+        else {
+            return Vec::new();
+        };
+
+        let mut payloads = Vec::new();
+        if matches!(step.status, TaskPlanStatus::Pending) {
+            payloads.push(self.step_started_payload(
+                run_id,
+                plan,
+                step,
+                vec!["verification_step_started".to_owned()],
+            ));
+        }
+        payloads.push(self.step_completed_payload(run_id, plan, step, evidence));
+        payloads
     }
 
     pub(crate) fn verify_completion(
@@ -985,6 +1231,133 @@ mod tests {
         context.forbidden_capability_tags = default_forbidden_capability_tags(context.kind);
     }
 
+    fn session_with_plan(plan: TaskPlan) -> Session {
+        Session {
+            id: opend_protocol::SessionId::from("session-1"),
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+            project_path: ".".to_owned(),
+            messages: Vec::new(),
+            usage: opend_protocol::TokenUsage::default(),
+            model_name: "gpt-test".to_owned(),
+            cost_usd: 0.0,
+            plan: Some(plan),
+            active_run_id: None,
+            runs: Vec::new(),
+            runtime_state: serde_json::Value::Null,
+        }
+    }
+
+    fn empty_session(active_run_id: Option<RunId>) -> Session {
+        Session {
+            id: opend_protocol::SessionId::from("session-1"),
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+            project_path: ".".to_owned(),
+            messages: Vec::new(),
+            usage: opend_protocol::TokenUsage::default(),
+            model_name: "gpt-test".to_owned(),
+            cost_usd: 0.0,
+            plan: None,
+            active_run_id,
+            runs: Vec::new(),
+            runtime_state: serde_json::Value::Null,
+        }
+    }
+
+    fn task_run(run_id: RunId, status: TaskRunStatus) -> opend_protocol::TaskRun {
+        let now = chrono::Utc::now();
+        opend_protocol::TaskRun {
+            id: run_id,
+            session_id: opend_protocol::SessionId::from("session-1"),
+            mode: opend_protocol::RunMode::Plan,
+            status,
+            source: opend_protocol::TaskRunSource::Runtime,
+            active_plan_id: None,
+            approvals: Vec::new(),
+            created_at: now,
+            updated_at: now,
+            last_event_at: Some(now),
+            deadline_at: None,
+            budget_summary: None,
+            worker_graph: None,
+            cancel_requested_at: None,
+            cancel_completed_at: None,
+            cancel_latency_ms: None,
+        }
+    }
+
+    fn running_plan_with_replans(run_id: RunId, replan_count: usize) -> TaskPlan {
+        let now = chrono::Utc::now();
+        let plan_id = PlanId::from("plan-1");
+        TaskPlan {
+            id: plan_id.clone(),
+            run_id: Some(run_id.clone()),
+            mode: opend_protocol::RunMode::Plan,
+            status: TaskPlanLifecycleStatus::Running,
+            goal: "verify completion".to_owned(),
+            summary: None,
+            steps: vec![TaskPlanStep::new(
+                1,
+                "Verify completion",
+                TaskPlanStatus::Running,
+            )],
+            approval_required: false,
+            parent_revision: None,
+            revision_reason: None,
+            requires_reapproval: false,
+            replans: (0..replan_count)
+                .map(|index| TaskPlanReplanRecord {
+                    id: opend_protocol::ReplanId::from(format!("replan-{index}")),
+                    run_id: run_id.clone(),
+                    plan_id: plan_id.clone(),
+                    from_revision: index as u64 + 1,
+                    to_revision: index as u64 + 2,
+                    reason: "verification_failed".to_owned(),
+                    requires_reapproval: true,
+                    created_at: now,
+                })
+                .collect(),
+            approved_at: Some(now),
+            approved_by_user: true,
+            approvals: Vec::new(),
+            revision: 1,
+            clarification: None,
+            updated_at: now,
+        }
+    }
+
+    fn plan_for_run(run_id: RunId, status: TaskPlanLifecycleStatus) -> TaskPlan {
+        let now = chrono::Utc::now();
+        TaskPlan {
+            id: PlanId::from("plan-1"),
+            run_id: Some(run_id),
+            mode: opend_protocol::RunMode::Plan,
+            status,
+            goal: "inspect README".to_owned(),
+            summary: None,
+            steps: vec![TaskPlanStep::new(
+                1,
+                "Inspect README",
+                TaskPlanStatus::Pending,
+            )],
+            approval_required: matches!(status, TaskPlanLifecycleStatus::AwaitingApproval),
+            parent_revision: None,
+            revision_reason: None,
+            requires_reapproval: false,
+            replans: Vec::new(),
+            approved_at: None,
+            approved_by_user: matches!(
+                status,
+                TaskPlanLifecycleStatus::Approved | TaskPlanLifecycleStatus::Running
+            ),
+            approvals: Vec::new(),
+            revision: 1,
+            clarification: None,
+            updated_at: now,
+        }
+    }
+
     #[test]
     fn filter_tools_for_step_prefers_capability_tags() {
         let controller = RunController::default();
@@ -1102,5 +1475,361 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["preview_mutation", "apply_mutation"]
         );
+    }
+
+    #[test]
+    fn task_run_terminal_status_predicate_keeps_blocked_cancellable() {
+        assert!(task_run_status_is_terminal(TaskRunStatus::Completed));
+        assert!(task_run_status_is_terminal(TaskRunStatus::Rejected));
+        assert!(task_run_status_is_terminal(TaskRunStatus::Cancelled));
+        assert!(task_run_status_is_terminal(TaskRunStatus::Failed));
+        assert!(!task_run_status_is_terminal(TaskRunStatus::Blocked));
+        assert!(!task_run_status_is_terminal(TaskRunStatus::Executing));
+    }
+
+    #[test]
+    fn run_can_receive_cancel_ignores_terminal_stale_active_run() {
+        let controller = RunController::default();
+        let run_id = RunId::from("run-1");
+        let mut terminal_session = empty_session(Some(run_id.clone()));
+        terminal_session
+            .runs
+            .push(task_run(run_id.clone(), TaskRunStatus::Completed));
+        assert!(!controller.run_can_receive_cancel(&terminal_session, &run_id));
+
+        let mut blocked_session = empty_session(None);
+        blocked_session
+            .runs
+            .push(task_run(run_id.clone(), TaskRunStatus::Blocked));
+        assert!(controller.run_can_receive_cancel(&blocked_session, &run_id));
+
+        let active_without_run = empty_session(Some(run_id.clone()));
+        assert!(controller.run_can_receive_cancel(&active_without_run, &run_id));
+    }
+
+    #[test]
+    fn run_blockable_status_excludes_terminal_blocked_and_missing_runs() {
+        let controller = RunController::default();
+        let run_id = RunId::from("run-1");
+
+        let mut executing_session = empty_session(None);
+        executing_session
+            .runs
+            .push(task_run(run_id.clone(), TaskRunStatus::Executing));
+        assert_eq!(
+            controller.run_blockable_status(&executing_session, &run_id),
+            Some(TaskRunStatus::Executing)
+        );
+
+        let mut blocked_session = empty_session(None);
+        blocked_session
+            .runs
+            .push(task_run(run_id.clone(), TaskRunStatus::Blocked));
+        assert_eq!(
+            controller.run_blockable_status(&blocked_session, &run_id),
+            None
+        );
+
+        let mut terminal_session = empty_session(None);
+        terminal_session
+            .runs
+            .push(task_run(run_id.clone(), TaskRunStatus::Completed));
+        assert_eq!(
+            controller.run_blockable_status(&terminal_session, &run_id),
+            None
+        );
+
+        assert_eq!(
+            controller.run_blockable_status(&empty_session(None), &run_id),
+            None
+        );
+    }
+
+    #[test]
+    fn block_task_run_payload_uses_previous_status_and_skips_terminal() {
+        let controller = RunController::default();
+        let run_id = RunId::from("run-1");
+        let mut executing_session = empty_session(None);
+        executing_session
+            .runs
+            .push(task_run(run_id.clone(), TaskRunStatus::Executing));
+
+        let payload = controller
+            .block_task_run_payload(&executing_session, &run_id)
+            .expect("block payload");
+
+        assert!(matches!(
+            payload,
+            EventPayload::TaskRunStatusChanged(payload)
+                if payload.run_id == run_id
+                    && payload.previous_status == TaskRunStatus::Executing
+                    && payload.status == TaskRunStatus::Blocked
+                    && payload.reason.as_deref() == Some("circuit_breaker")
+        ));
+
+        let mut terminal_session = empty_session(None);
+        terminal_session
+            .runs
+            .push(task_run(run_id.clone(), TaskRunStatus::Completed));
+        assert!(controller
+            .block_task_run_payload(&terminal_session, &run_id)
+            .is_none());
+    }
+
+    #[test]
+    fn plan_can_receive_cancel_only_allows_approved_or_running_current_plan() {
+        let controller = RunController::default();
+        let run_id = RunId::from("run-1");
+
+        assert!(controller.plan_can_receive_cancel(
+            &session_with_plan(plan_for_run(
+                run_id.clone(),
+                TaskPlanLifecycleStatus::Approved,
+            )),
+            &run_id,
+        ));
+        assert!(controller.plan_can_receive_cancel(
+            &session_with_plan(plan_for_run(
+                run_id.clone(),
+                TaskPlanLifecycleStatus::Running,
+            )),
+            &run_id,
+        ));
+        assert!(!controller.plan_can_receive_cancel(
+            &session_with_plan(plan_for_run(
+                run_id.clone(),
+                TaskPlanLifecycleStatus::AwaitingApproval,
+            )),
+            &run_id,
+        ));
+        assert!(!controller.plan_can_receive_cancel(
+            &session_with_plan(plan_for_run(run_id.clone(), TaskPlanLifecycleStatus::Done,)),
+            &run_id,
+        ));
+        assert!(!controller.plan_can_receive_cancel(
+            &session_with_plan(plan_for_run(
+                RunId::from("other-run"),
+                TaskPlanLifecycleStatus::Running,
+            )),
+            &run_id,
+        ));
+        assert!(!controller.plan_can_receive_cancel(&empty_session(None), &run_id));
+    }
+
+    #[test]
+    fn cancel_task_run_payload_allows_active_run_and_skips_terminal_stale_active() {
+        let controller = RunController::default();
+        let run_id = RunId::from("run-1");
+
+        let payload = controller
+            .cancel_task_run_payload(
+                &empty_session(Some(run_id.clone())),
+                &run_id,
+                "stop".to_owned(),
+            )
+            .expect("cancel payload");
+        assert!(matches!(
+            payload,
+            EventPayload::TaskRunCancelled(payload)
+                if payload.run_id == run_id
+                    && payload.status == TaskRunStatus::Cancelled
+                    && payload.message.as_deref() == Some("stop")
+        ));
+
+        let mut terminal_session = empty_session(Some(run_id.clone()));
+        terminal_session
+            .runs
+            .push(task_run(run_id.clone(), TaskRunStatus::Completed));
+        assert!(controller
+            .cancel_task_run_payload(&terminal_session, &run_id, "late".to_owned())
+            .is_none());
+    }
+
+    #[test]
+    fn fail_task_run_payloads_fail_running_steps_and_terminal_run() {
+        let controller = RunController::default();
+        let run_id = RunId::from("run-1");
+        let mut plan = plan_for_run(run_id.clone(), TaskPlanLifecycleStatus::Running);
+        plan.steps = vec![
+            TaskPlanStep::new(1, "Running step", TaskPlanStatus::Running),
+            TaskPlanStep::new(2, "Pending step", TaskPlanStatus::Pending),
+        ];
+        let session = session_with_plan(plan);
+
+        let payloads = controller.fail_task_run_payloads(&session, &run_id, "boom".to_owned());
+
+        let failed_steps = payloads
+            .iter()
+            .filter_map(|payload| match payload {
+                EventPayload::PlanStepFailed(payload) => Some(payload.step_id.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(failed_steps, vec!["step-1"]);
+        assert!(matches!(
+            payloads.last(),
+            Some(EventPayload::TaskRunFailed(payload))
+                if payload.run_id == run_id
+                    && payload.status == TaskRunStatus::Failed
+                    && payload.message.as_deref() == Some("boom")
+        ));
+    }
+
+    #[test]
+    fn clarification_block_payloads_keep_run_and_plan_context() {
+        let controller = RunController::default();
+        let run_id = RunId::from("run-1");
+        let mut context = context();
+        context.plan_id = PlanId::from("plan-9");
+        context.plan_revision = 7;
+        let clarification = TaskPlanClarification {
+            id: opend_protocol::ClarificationId::from("clarification-1"),
+            kind: opend_protocol::TaskPlanClarificationKind::Clarification,
+            submit_mode: opend_protocol::TaskPlanClarificationSubmitMode::AllRequired,
+            question: "Which file?".to_owned(),
+            options: Vec::new(),
+            allow_free_text: true,
+            items: Vec::new(),
+        };
+
+        let payloads =
+            controller.clarification_block_payloads(&run_id, &context, clarification.clone());
+
+        assert!(matches!(
+            &payloads[0],
+            EventPayload::TaskRunStatusChanged(payload)
+                if payload.run_id == run_id
+                    && payload.previous_status == TaskRunStatus::Executing
+                    && payload.status == TaskRunStatus::BlockedOnClarification
+                    && payload.reason.as_deref() == Some("clarification_required")
+        ));
+        assert!(matches!(
+            &payloads[1],
+            EventPayload::PlanClarificationRequested(payload)
+                if payload.run_id == run_id
+                    && payload.plan_id == PlanId::from("plan-9")
+                    && payload.plan_revision == 7
+                    && payload.clarification == clarification
+        ));
+    }
+
+    #[test]
+    fn step_payloads_after_tool_completes_current_step_and_starts_next() {
+        let controller = RunController::default();
+        let run_id = RunId::from("run-1");
+        let mut plan = plan_for_run(run_id.clone(), TaskPlanLifecycleStatus::Running);
+        let mut inspect = TaskPlanStep::new(1, "Inspect README", TaskPlanStatus::Pending);
+        inspect.kind = TaskPlanStepKind::Inspect;
+        let mut modify = TaskPlanStep::new(2, "Apply changes", TaskPlanStatus::Pending);
+        modify.kind = TaskPlanStepKind::Modify;
+        plan.steps = vec![inspect, modify];
+        let session = session_with_plan(plan);
+        let call = EngineCall {
+            id: opend_protocol::ToolCallId::from("call-1"),
+            name: "read_file".to_owned(),
+            arguments: json!({"path": "README.md"}),
+        };
+
+        let payloads = controller.step_payloads_after_tool(
+            &session,
+            &run_id,
+            &call,
+            &PermissionLevel::Read,
+            &EngineResult::ok("README contents"),
+        );
+
+        let step_events = payloads
+            .iter()
+            .filter_map(|payload| match payload {
+                EventPayload::PlanStepStarted(payload) => {
+                    Some(("started", payload.step_id.as_str()))
+                }
+                EventPayload::PlanStepCompleted(payload) => {
+                    Some(("completed", payload.step_id.as_str()))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            step_events,
+            vec![
+                ("started", "step-1"),
+                ("completed", "step-1"),
+                ("started", "step-2"),
+            ]
+        );
+        assert!(matches!(
+            &payloads[1],
+            EventPayload::PlanStepCompleted(payload)
+                if payload.evidence.contains(&"tool:read_file:success".to_owned())
+                    && payload.evidence.contains(&"read_evidence_recorded".to_owned())
+        ));
+    }
+
+    #[test]
+    fn verified_completion_step_payloads_start_and_complete_pending_verify_step() {
+        let controller = RunController::default();
+        let run_id = RunId::from("run-1");
+        let mut plan = plan_for_run(run_id.clone(), TaskPlanLifecycleStatus::Running);
+        let mut verify = TaskPlanStep::new(1, "Verify result", TaskPlanStatus::Pending);
+        verify.kind = TaskPlanStepKind::Verify;
+        plan.steps = vec![verify];
+
+        let payloads = controller.verified_completion_step_payloads(
+            &run_id,
+            &plan,
+            vec!["final_response_verified".to_owned()],
+        );
+
+        let step_events = payloads
+            .iter()
+            .filter_map(|payload| match payload {
+                EventPayload::PlanStepStarted(payload) => Some((
+                    "started",
+                    payload.step_id.as_str(),
+                    payload.evidence.clone(),
+                )),
+                EventPayload::PlanStepCompleted(payload) => Some((
+                    "completed",
+                    payload.step_id.as_str(),
+                    payload.evidence.clone(),
+                )),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            step_events,
+            vec![
+                (
+                    "started",
+                    "step-1",
+                    vec!["verification_step_started".to_owned()]
+                ),
+                (
+                    "completed",
+                    "step-1",
+                    vec!["final_response_verified".to_owned()]
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn verification_failure_respects_replan_budget() {
+        let controller = RunController::default();
+        let run_id = RunId::from("run-1");
+        let session = session_with_plan(running_plan_with_replans(
+            run_id.clone(),
+            DEFAULT_MAX_REPLAN_REVISIONS_PER_RUN,
+        ));
+
+        let resolution =
+            controller.resolve_verification_failure(&session, &run_id, "missing evidence");
+
+        assert!(matches!(
+            resolution,
+            VerificationFailureResolution::BudgetExhausted { message }
+                if message.contains("replan budget exhausted for run run-1")
+        ));
     }
 }

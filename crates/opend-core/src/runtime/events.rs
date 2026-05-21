@@ -8,11 +8,12 @@ use opend_protocol::{
     AgentStatusPayload, AgentStatusPhase, AgentStatusSource, AssistantMessageCompletedPayload,
     CheckpointCreatedPayload, CheckpointId, CommandOutput, DonePayload, EngineCall,
     EngineCallDeltaPayload, EngineCallFinishedPayload, EngineCallStartedPayload, EngineResult,
-    EventId, Message, MessageAttachment, PermissionRequest, PlanId, RunActivityKind,
-    RunActivityPayload, RunActivityStatus, RunActivityVisibility, RunDiagnostics, RunId, RunMode,
-    RunStartedPayload, RuntimeEvent, SessionId, SessionMessage, TaskPlanApprovalRecord, TaskRun,
-    TaskRunPayload, TaskRunSource, TaskRunStatus, TaskRunStatusChangedPayload,
-    TaskRunTerminalPayload, TextDeltaPayload, TokenUsage, ToolCallId, UsageUpdatedPayload,
+    EventId, FinalResultContract, Message, MessageAttachment, PermissionRequest, PlanId,
+    RunActivityKind, RunActivityPayload, RunActivityStatus, RunActivityVisibility, RunDiagnostics,
+    RunId, RunMode, RunStartedPayload, RuntimeEvent, SessionId, SessionMessage,
+    TaskPlanApprovalRecord, TaskRun, TaskRunPayload, TaskRunSource, TaskRunStatus,
+    TaskRunStatusChangedPayload, TaskRunTerminalPayload, TextDeltaPayload, TokenUsage, ToolCallId,
+    UsageUpdatedPayload,
 };
 use serde_json::Value;
 use std::sync::Arc;
@@ -96,6 +97,7 @@ pub(crate) fn task_run_created_payload(input: TaskRunCreatedPayloadInput) -> Tas
             last_event_at: Some(now),
             deadline_at: None,
             budget_summary: None,
+            worker_graph: None,
             cancel_requested_at: None,
             cancel_completed_at: None,
             cancel_latency_ms: None,
@@ -188,6 +190,21 @@ pub(crate) fn done_payload(
         message,
         usage,
         finish_reason,
+        final_result: None,
+    }
+}
+
+pub(crate) fn done_payload_with_final_result(
+    message: Option<Message>,
+    usage: Option<TokenUsage>,
+    finish_reason: Option<String>,
+    final_result: Option<FinalResultContract>,
+) -> DonePayload {
+    DonePayload {
+        message,
+        usage,
+        finish_reason,
+        final_result,
     }
 }
 
@@ -563,9 +580,9 @@ fn tool_activity_detail(
                     .error_message()
                     .filter(|error| !error.trim().is_empty())
                     .unwrap_or("Tool failed");
-                return Some(trim_activity_detail(&format!("{error}; {detail}")));
+                return Some(trim_activity_detail_to(&format!("{error}; {detail}"), 160));
             }
-            return Some(trim_activity_detail(&detail));
+            return Some(trim_activity_detail_to(&detail, 160));
         }
         if let Some(command) = result.command_output() {
             return Some(trim_activity_detail(&command_activity_detail(
@@ -634,16 +651,19 @@ fn search_result_activity_detail(result: &EngineResult) -> Option<String> {
     let telemetry = research.get("telemetry").unwrap_or(&Value::Null);
 
     let mut parts = Vec::new();
+    let mut citation_gate_needed = false;
     if let Some(count) = array_len(research, "query_plan") {
         parts.push(format!("query_plan={count}"));
     }
     if let Some(counts) = source_counts {
         parts.push(format!("fetched={}", counts.fetched));
         parts.push(format!("candidate_only={}", counts.candidate_only));
+        parts.push(format!("stale={}", counts.stale));
         parts.push(format!("failed={}", counts.failed));
-        if counts.candidate_only > 0 {
-            parts.push("open before citing".to_owned());
-        }
+        citation_gate_needed = counts.candidate_only > 0 || counts.stale > 0 || counts.failed > 0;
+    }
+    if search_freshness_unverified(research, &result.data) {
+        parts.push("freshness=unverified".to_owned());
     }
     if failure_count > 0 {
         parts.push(format!("provider_failures={failure_count}"));
@@ -651,8 +671,52 @@ fn search_result_activity_detail(result: &EngineResult) -> Option<String> {
     if let Some(stop_reason) = string_field(telemetry, "stop_reason") {
         parts.push(format!("stop_reason={stop_reason}"));
     }
+    if citation_gate_needed {
+        parts.push("no_cite".to_owned());
+    }
 
     (!parts.is_empty()).then(|| parts.join(", "))
+}
+
+fn search_freshness_unverified(research: &Value, data: &Value) -> bool {
+    [research, data].iter().any(|value| {
+        string_field(value, "error_kind").as_deref() == Some("freshness_unverified")
+            || array_has_error_kind(value, "failures", "freshness_unverified")
+            || array_has_freshness_signal(value, "sources")
+            || array_has_freshness_signal(value, "results")
+    })
+}
+
+fn array_has_error_kind(value: &Value, key: &str, error_kind: &str) -> bool {
+    value
+        .get(key)
+        .and_then(Value::as_array)
+        .is_some_and(|items| {
+            items
+                .iter()
+                .any(|item| string_field(item, "error_kind").as_deref() == Some(error_kind))
+        })
+}
+
+fn array_has_freshness_signal(value: &Value, key: &str) -> bool {
+    value
+        .get(key)
+        .and_then(Value::as_array)
+        .is_some_and(|items| items.iter().any(source_has_freshness_signal))
+}
+
+fn source_has_freshness_signal(source: &Value) -> bool {
+    source
+        .get("signals")
+        .and_then(Value::as_array)
+        .is_some_and(|signals| {
+            signals.iter().any(|signal| {
+                matches!(
+                    signal.as_str(),
+                    Some("freshness_unverified" | "requires_freshness_disclosure")
+                )
+            })
+        })
 }
 
 fn local_index_activity_detail(data: &Value) -> Option<String> {
@@ -682,6 +746,7 @@ fn local_index_activity_detail(data: &Value) -> Option<String> {
 struct SourceStateCounts {
     fetched: usize,
     candidate_only: usize,
+    stale: usize,
     failed: usize,
 }
 
@@ -689,6 +754,7 @@ fn source_state_counts(sources: &[Value]) -> SourceStateCounts {
     let mut counts = SourceStateCounts {
         fetched: 0,
         candidate_only: 0,
+        stale: 0,
         failed: 0,
     };
     for source in sources {
@@ -698,7 +764,8 @@ fn source_state_counts(sources: &[Value]) -> SourceStateCounts {
             .as_deref()
         {
             Some("fetched" | "browser_fetched" | "artifact_ref") => counts.fetched += 1,
-            Some("candidate_only" | "stale") => counts.candidate_only += 1,
+            Some("candidate_only") => counts.candidate_only += 1,
+            Some("stale") => counts.stale += 1,
             Some("failed") => counts.failed += 1,
             _ => {}
         }
@@ -837,11 +904,14 @@ fn tool_activity_title(kind: RunActivityKind, status: RunActivityStatus) -> Stri
 }
 
 pub(crate) fn trim_activity_detail(detail: &str) -> String {
-    const MAX_CHARS: usize = 120;
-    if detail.chars().count() <= MAX_CHARS {
+    trim_activity_detail_to(detail, 120)
+}
+
+fn trim_activity_detail_to(detail: &str, max_chars: usize) -> String {
+    if detail.chars().count() <= max_chars {
         return detail.to_owned();
     }
-    let mut output = detail.chars().take(MAX_CHARS).collect::<String>();
+    let mut output = detail.chars().take(max_chars).collect::<String>();
     output.push_str("...");
     output
 }
@@ -959,7 +1029,8 @@ mod tests {
                 "query_plan": [{"query": "pricing"}, {"query": "pricing docs"}],
                 "sources": [
                     {"source_state": "fetched"},
-                    {"source_state": "candidate_only"}
+                    {"source_state": "candidate_only"},
+                    {"source_state": "stale", "signals": ["freshness_unverified"]}
                 ],
                 "failures": [{"provider_id": "searxng", "error_kind": "timeout"}],
                 "telemetry": {"stop_reason": "partial"}
@@ -977,9 +1048,11 @@ mod tests {
         assert!(detail.contains("query_plan=2"));
         assert!(detail.contains("fetched=1"));
         assert!(detail.contains("candidate_only=1"));
+        assert!(detail.contains("stale=1"));
+        assert!(detail.contains("freshness=unverified"));
         assert!(detail.contains("provider_failures=1"));
         assert!(detail.contains("stop_reason=partial"));
-        assert!(detail.contains("open before citing"));
+        assert!(detail.contains("no_cite"));
     }
 
     #[test]
@@ -1104,6 +1177,7 @@ mod tests {
         let done = done_payload(Some(message), Some(usage), Some("stop".to_owned()));
         assert!(done.message.is_some());
         assert_eq!(done.finish_reason.as_deref(), Some("stop"));
+        assert!(done.final_result.is_none());
 
         let status = agent_status_payload(AgentStatusPayloadInput {
             phase: AgentStatusPhase::Preparing,

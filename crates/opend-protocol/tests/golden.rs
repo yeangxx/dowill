@@ -1,15 +1,17 @@
 use chrono::{TimeZone, Utc};
 use opend_protocol::{
-    AgentStatusPayload, AgentStatusPhase, AgentStatusSource, ChangeId, CommandOutput,
-    EngineActionDefinition, EngineArtifact, EngineCall, EngineCallFinishedPayload,
-    EngineCallStartedPayload, EngineEffect, EngineResult, ErrorCode, ErrorEnvelope, ErrorPayload,
-    EventId, EventPayload, FileChange, PermissionDecision, PermissionDecisionRecord,
+    AcceptanceCriterion, AcceptanceVerification, AgentStatusPayload, AgentStatusPhase,
+    AgentStatusSource, ChangeId, CommandOutput, DonePayload, EngineActionDefinition,
+    EngineArtifact, EngineCall, EngineCallFinishedPayload, EngineCallStartedPayload, EngineEffect,
+    EngineResult, ErrorCode, ErrorEnvelope, ErrorPayload, EventId, EventPayload, EvidencePacket,
+    EvidenceRef, FileChange, FinalResultContract, PermissionDecision, PermissionDecisionRecord,
     PermissionLevel, PermissionResolvedPayload, PermissionRuleScope, PlanId, RequestId,
     RunActivityKind, RunActivityPayload, RunActivityStatus, RunActivityVisibility,
     RunBudgetSummary, RunDiagnostics, RunId, RunMode, RuntimeEvent, RuntimeEventType, SessionId,
     TaskPlan, TaskPlanClarification, TaskPlanClarificationOption, TaskPlanLifecycleStatus,
     TaskPlanStatus, TaskPlanStep, TaskRun, TaskRunSource, TaskRunStatus, TextDeltaPayload,
-    ToolCallId, RUNTIME_EVENT_PROTOCOL_VERSION,
+    ToolCallId, VerificationResult, WorkerArtifactHandoff, WorkerGraph, WorkerGraphStatus,
+    WorkerRun, WorkerRunStatus, RUNTIME_EVENT_PROTOCOL_VERSION,
 };
 use serde_json::json;
 
@@ -444,6 +446,168 @@ fn serializes_task_plan_run_control_fields() {
 }
 
 #[test]
+fn serializes_acceptance_evidence_and_final_result_contracts() {
+    let criterion = AcceptanceCriterion {
+        id: "criterion-1".to_owned(),
+        description: "Focused tests pass".to_owned(),
+        required: true,
+        evidence_kinds: vec!["test_result".to_owned()],
+        verification: AcceptanceVerification::Test,
+    };
+
+    assert_eq!(
+        serde_json::to_value(&criterion).unwrap(),
+        json!({
+            "id": "criterion-1",
+            "description": "Focused tests pass",
+            "required": true,
+            "evidence_kinds": ["test_result"],
+            "verification": "test"
+        })
+    );
+
+    let legacy: AcceptanceCriterion = serde_json::from_value(json!({
+        "id": "criterion-legacy",
+        "description": "Legacy criterion"
+    }))
+    .unwrap();
+    assert!(legacy.required);
+    assert_eq!(legacy.verification, AcceptanceVerification::Manual);
+    assert!(legacy.evidence_kinds.is_empty());
+
+    let packet = EvidencePacket {
+        id: "evidence-1".to_owned(),
+        run_id: RunId::from("run-1"),
+        plan_id: Some(PlanId::from("plan-1")),
+        step_id: Some("step-1".to_owned()),
+        engine_id: Some("file".to_owned()),
+        action_name: "read_file".to_owned(),
+        status: "ok".to_owned(),
+        summary: "Read README.md".to_owned(),
+        refs: vec![EvidenceRef {
+            event_id: Some(EventId::from("event-1")),
+            engine_call_id: Some(ToolCallId::from("call-1")),
+            artifact_uri: Some("artifact://session/readme".to_owned()),
+            kind: "read_path".to_owned(),
+            status: "ok".to_owned(),
+        }],
+        diagnostics: json!({ "duration_ms": 42 }),
+        confidence: Some(0.9),
+    };
+
+    let verification = VerificationResult {
+        status: "passed".to_owned(),
+        satisfied_criteria: vec!["criterion-1".to_owned()],
+        unmet_criteria: Vec::new(),
+        evidence_packet_ids: vec!["evidence-1".to_owned()],
+        diagnostics: json!({ "verified_by": "focused_test" }),
+    };
+
+    let final_result = FinalResultContract {
+        run_id: RunId::from("run-1"),
+        plan_id: Some(PlanId::from("plan-1")),
+        status: "succeeded".to_owned(),
+        summary: "Updated README and verified focused tests.".to_owned(),
+        evidence_packet_ids: vec!["evidence-1".to_owned()],
+        acceptance_criteria: vec![criterion],
+        verification: Some(verification),
+        diagnostics: json!({ "artifact_count": 1 }),
+    };
+
+    assert_eq!(
+        serde_json::to_value(packet).unwrap(),
+        json!({
+            "id": "evidence-1",
+            "run_id": "run-1",
+            "plan_id": "plan-1",
+            "step_id": "step-1",
+            "engine_id": "file",
+            "action_name": "read_file",
+            "status": "ok",
+            "summary": "Read README.md",
+            "refs": [
+                {
+                    "event_id": "event-1",
+                    "engine_call_id": "call-1",
+                    "artifact_uri": "artifact://session/readme",
+                    "kind": "read_path",
+                    "status": "ok"
+                }
+            ],
+            "diagnostics": { "duration_ms": 42 },
+            "confidence": 0.9
+        })
+    );
+
+    assert_eq!(
+        serde_json::to_value(final_result).unwrap(),
+        json!({
+            "run_id": "run-1",
+            "plan_id": "plan-1",
+            "status": "succeeded",
+            "summary": "Updated README and verified focused tests.",
+            "evidence_packet_ids": ["evidence-1"],
+            "acceptance_criteria": [
+                {
+                    "id": "criterion-1",
+                    "description": "Focused tests pass",
+                    "required": true,
+                    "evidence_kinds": ["test_result"],
+                    "verification": "test"
+                }
+            ],
+            "verification": {
+                "status": "passed",
+                "satisfied_criteria": ["criterion-1"],
+                "evidence_packet_ids": ["evidence-1"],
+                "diagnostics": { "verified_by": "focused_test" }
+            },
+            "diagnostics": { "artifact_count": 1 }
+        })
+    );
+}
+
+#[test]
+fn done_payload_final_result_is_optional_and_serializes_when_present() {
+    let legacy: DonePayload = serde_json::from_value(json!({
+        "finish_reason": "stop"
+    }))
+    .unwrap();
+
+    assert_eq!(legacy.finish_reason.as_deref(), Some("stop"));
+    assert!(legacy.final_result.is_none());
+
+    let payload = DonePayload {
+        message: None,
+        usage: None,
+        finish_reason: Some("stop".to_owned()),
+        final_result: Some(FinalResultContract {
+            run_id: RunId::from("run-1"),
+            plan_id: None,
+            status: "succeeded".to_owned(),
+            summary: "Completed with traceable evidence.".to_owned(),
+            evidence_packet_ids: vec!["evidence-1".to_owned()],
+            acceptance_criteria: Vec::new(),
+            verification: None,
+            diagnostics: json!(null),
+        }),
+    };
+
+    assert_eq!(
+        serde_json::to_value(payload).unwrap(),
+        json!({
+            "finish_reason": "stop",
+            "final_result": {
+                "run_id": "run-1",
+                "status": "succeeded",
+                "summary": "Completed with traceable evidence.",
+                "evidence_packet_ids": ["evidence-1"]
+            }
+        })
+    );
+}
+
+#[test]
 fn task_plan_deserializes_legacy_shape_with_defaults() {
     let plan: TaskPlan = serde_json::from_value(json!({
         "goal": "legacy plan",
@@ -606,6 +770,8 @@ fn serializes_run_activity_with_diagnostics() {
         diagnostics: Some(RunDiagnostics {
             stage: Some("verify".to_owned()),
             status: Some("blocked".to_owned()),
+            plan_id: Some(PlanId::from("plan-1")),
+            step_id: Some("step-1".to_owned()),
             final_outcome: Some("Blocker".to_owned()),
             recoverable: Some(false),
             completed_steps: Some(3),
@@ -634,6 +800,8 @@ fn serializes_run_activity_with_diagnostics() {
         json!({
             "stage": "verify",
             "status": "blocked",
+            "plan_id": "plan-1",
+            "step_id": "step-1",
             "final_outcome": "Blocker",
             "recoverable": false,
             "completed_steps": 3,
@@ -673,8 +841,16 @@ fn task_run_reliability_fields_are_compatible_and_stable() {
     assert_eq!(legacy.source, TaskRunSource::Runtime);
     assert!(legacy.last_event_at.is_none());
     assert!(legacy.budget_summary.is_none());
+    assert!(legacy.worker_graph.is_none());
     assert!(legacy.cancel_latency_ms.is_none());
 
+    let worker_handoff = WorkerArtifactHandoff {
+        artifact_uri: "opend-artifact://session/session-1/worker-summary".to_owned(),
+        kind: "analysis".to_owned(),
+        from_worker_run_id: Some(RunId::from("worker-run-1")),
+        to_worker_run_id: None,
+        status: "ready".to_owned(),
+    };
     let run = TaskRun {
         id: RunId::from("run-2"),
         session_id: SessionId::from("session-1"),
@@ -693,6 +869,20 @@ fn task_run_reliability_fields_are_compatible_and_stable() {
             tool_calls_used: Some(4),
             tool_calls_remaining: Some(6),
             ..RunBudgetSummary::default()
+        }),
+        worker_graph: Some(WorkerGraph {
+            parent_run_id: RunId::from("run-2"),
+            status: WorkerGraphStatus::Running,
+            workers: vec![WorkerRun {
+                worker_run_id: RunId::from("worker-run-1"),
+                parent_run_id: RunId::from("run-2"),
+                worker_role: "research".to_owned(),
+                status: WorkerRunStatus::Running,
+                allowed_capability_tags: vec!["project.read".to_owned(), "web.search".to_owned()],
+                artifact_handoffs: vec![worker_handoff.clone()],
+                summary: Some("Collected source notes.".to_owned()),
+            }],
+            artifact_handoffs: vec![worker_handoff],
         }),
         cancel_requested_at: Some(Utc.with_ymd_and_hms(2026, 5, 16, 0, 0, 1).unwrap()),
         cancel_completed_at: Some(Utc.with_ymd_and_hms(2026, 5, 16, 0, 0, 2).unwrap()),
@@ -718,6 +908,36 @@ fn task_run_reliability_fields_are_compatible_and_stable() {
                 "elapsed_ms": 2000,
                 "tool_calls_used": 4,
                 "tool_calls_remaining": 6
+            },
+            "worker_graph": {
+                "parent_run_id": "run-2",
+                "status": "running",
+                "workers": [
+                    {
+                        "worker_run_id": "worker-run-1",
+                        "parent_run_id": "run-2",
+                        "worker_role": "research",
+                        "status": "running",
+                        "allowed_capability_tags": ["project.read", "web.search"],
+                        "artifact_handoffs": [
+                            {
+                                "artifact_uri": "opend-artifact://session/session-1/worker-summary",
+                                "kind": "analysis",
+                                "from_worker_run_id": "worker-run-1",
+                                "status": "ready"
+                            }
+                        ],
+                        "summary": "Collected source notes."
+                    }
+                ],
+                "artifact_handoffs": [
+                    {
+                        "artifact_uri": "opend-artifact://session/session-1/worker-summary",
+                        "kind": "analysis",
+                        "from_worker_run_id": "worker-run-1",
+                        "status": "ready"
+                    }
+                ]
             },
             "cancel_requested_at": "2026-05-16T00:00:01Z",
             "cancel_completed_at": "2026-05-16T00:00:02Z",

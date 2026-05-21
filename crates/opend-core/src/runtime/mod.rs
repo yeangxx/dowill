@@ -1,7 +1,9 @@
+pub(crate) mod acceptance;
 pub(crate) mod code_task;
 pub(crate) mod errors;
 pub(crate) mod event_budget;
 pub(crate) mod events;
+pub(crate) mod evidence;
 pub(crate) mod finalization;
 pub(crate) mod history;
 pub(crate) mod intake;
@@ -11,4 +13,5 @@ pub(crate) mod permissions;
 pub(crate) mod planning;
 pub(crate) mod run_controller;
 pub(crate) mod run_gate;
+pub(crate) mod synthesis;
 pub(crate) mod tool_dispatch;

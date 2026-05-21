@@ -251,6 +251,7 @@ pub fn create_plan_action(session_id: &SessionId, goal: String) -> PlanAction {
                     last_event_at: None,
                     deadline_at: None,
                     budget_summary: None,
+                    worker_graph: None,
                     cancel_requested_at: None,
                     cancel_completed_at: None,
                     cancel_latency_ms: None,
@@ -1063,6 +1064,53 @@ mod tests {
         .unwrap_err();
 
         assert!(error.to_string().contains("expected run run-2"));
+    }
+
+    #[test]
+    fn submit_task_run_action_rejects_stale_plan_revision() {
+        let session = session_with_plan(task_plan(
+            Some(RunId::from("run-1")),
+            TaskPlanLifecycleStatus::AwaitingApproval,
+        ));
+
+        let approval_error = submit_task_run_action(
+            &session,
+            SubmitTaskRunAction {
+                run_id: "run-1".to_owned(),
+                action: TaskRunAction::ApprovePlan {
+                    plan_id: "plan-1".to_owned(),
+                    revision: 6,
+                    note: None,
+                },
+            },
+        )
+        .unwrap_err();
+        assert!(approval_error
+            .to_string()
+            .contains("expected revision 6, found 7"));
+
+        let mut approved_plan = task_plan(
+            Some(RunId::from("run-1")),
+            TaskPlanLifecycleStatus::Approved,
+        );
+        approved_plan.approved_by_user = true;
+        approved_plan.approved_at = Some(Utc::now());
+        let approved_session = session_with_plan(approved_plan);
+
+        let resume_error = submit_task_run_action(
+            &approved_session,
+            SubmitTaskRunAction {
+                run_id: "run-1".to_owned(),
+                action: TaskRunAction::ResumePlan {
+                    plan_id: "plan-1".to_owned(),
+                    revision: 6,
+                },
+            },
+        )
+        .unwrap_err();
+        assert!(resume_error
+            .to_string()
+            .contains("expected revision 6, found 7"));
     }
 
     #[test]
