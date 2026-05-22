@@ -211,6 +211,28 @@ describe("workbench state", () => {
     expect(state.sessionWorkspaces["session-1"]?.pendingPermission).toBeUndefined();
   });
 
+  it("ignores no-op engine call delta runtime events without changing state", () => {
+    const state = workbenchReducer(createInitialState("light"), {
+      type: "set_selected_session",
+      sessionId: "session-1",
+    });
+    const next = workbenchReducer(state, {
+      type: "runtime_event",
+      event: {
+        type: "engine_call_delta",
+        session_id: "session-1",
+        payload: {
+          index: 0,
+          id: "pending",
+          arguments_delta: "",
+        },
+      },
+    });
+
+    expect(next).toBe(state);
+    expect(next.sessionWorkspaces["session-1"]?.timeline ?? []).toHaveLength(0);
+  });
+
   it("stores inspector tab state for a project before a session exists", () => {
     const app: DesktopAppState = {
       app_name: "OpenD",

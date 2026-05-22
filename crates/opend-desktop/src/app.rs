@@ -18,8 +18,9 @@ use opend_app::{
 use opend_config::{
     diagnose_model_config, evaluate_permission_rules, explain_error_text, load_project_config,
     AppConfig, CapabilityRuntimeMode as ConfigCapabilityRuntimeMode, ConfigLoader,
-    DynamicToolSettings, ErrorDiagnostic, HttpModelTemplate, ModelDiagnosticReport,
-    ModelProviderKind, ModelVariant, ProviderCompatibilityConfig, ToolSchemaCompatibility,
+    DiagnosticSeverity, DynamicToolSettings, ErrorDiagnostic, HttpModelTemplate,
+    ModelDiagnosticReport, ModelProviderKind, ModelVariant, ProviderCompatibilityConfig,
+    ToolSchemaCompatibility,
 };
 use opend_core::{
     evaluate_capabilities, permission_decision_record, promotion_allowed, AgentRuntime,
@@ -38,9 +39,9 @@ use opend_model::{
 use opend_protocol::{
     path_risk_reason, Action, AgentStatusPayload, AgentStatusPhase, AgentStatusSource,
     AuthorizationLevel, CheckpointCreatedPayload, CheckpointId, CleanupReport, CreateSession,
-    EngineCallFinishedPayload, EngineResult, ErrorCode, ErrorEnvelope, ErrorPayload, EventPayload,
-    GeneratedToolsLoadMode, InterruptedPayload, MessageAttachment, MessageRole,
-    MutationApplyRequest, MutationApplyResult, MutationOperation, MutationPreview,
+    EngineActionDefinition, EngineCallFinishedPayload, EngineResult, ErrorCode, ErrorEnvelope,
+    ErrorPayload, EventPayload, GeneratedToolsLoadMode, InterruptedPayload, MessageAttachment,
+    MessageRole, MutationApplyRequest, MutationApplyResult, MutationOperation, MutationPreview,
     PermissionDecision, PermissionLevel, PermissionMode, PermissionRequest,
     PermissionResolvedPayload, PermissionRisk, PermissionRule, PermissionRuleScope,
     PlanClarificationResponseItem, RequestId, RunActivityKind, RunActivityPayload,
@@ -51,7 +52,7 @@ use opend_protocol::{
 };
 use opend_session::{
     ArtifactRead, CheckpointTrigger, ConfiguredSessionStore, SessionEventDiagnostic,
-    SessionEventLogRepair, SessionEventQuery, WorkspaceSnapshotRequest,
+    SessionEventLogCompaction, SessionEventLogRepair, SessionEventQuery, WorkspaceSnapshotRequest,
 };
 use opend_tools::{cleanup_expired_temporary_tools, GeneratedToolsPathValidator, GitService};
 use serde::{Deserialize, Serialize};
@@ -138,6 +139,7 @@ struct SnapshotTrace {
     cmd: &'static str,
     start: Instant,
     last: Instant,
+    stages: Vec<SnapshotStageMetricDto>,
 }
 
 impl SnapshotTrace {
@@ -148,20 +150,51 @@ impl SnapshotTrace {
             cmd,
             start: now,
             last: now,
+            stages: Vec::new(),
         }
     }
 
     fn stage(&mut self, stage: &'static str) {
         let now = Instant::now();
+        let elapsed_ms = duration_millis(now.duration_since(self.last));
+        let total_ms = duration_millis(now.duration_since(self.start));
         eprintln!(
             "[opend-desktop] cmd={} stage={} elapsed_ms={} total_ms={}",
-            self.cmd,
-            stage,
-            now.duration_since(self.last).as_millis(),
-            now.duration_since(self.start).as_millis()
+            self.cmd, stage, elapsed_ms, total_ms
         );
+        self.stages.push(SnapshotStageMetricDto {
+            stage: stage.to_owned(),
+            elapsed_ms,
+            total_ms,
+        });
         self.last = now;
     }
+
+    fn metrics(&self, input: SnapshotMetricsInput) -> SnapshotMetricsDto {
+        SnapshotMetricsDto {
+            total_ms: duration_millis(self.start.elapsed()),
+            stages: self.stages.clone(),
+            event_tail: input.event_tail,
+            event_count: input.event_count,
+            message_count: input.message_count,
+            checkpoint_count: input.checkpoint_count,
+            plan_count: input.plan_count,
+            run_count: input.run_count,
+        }
+    }
+}
+
+struct SnapshotMetricsInput {
+    event_tail: Option<usize>,
+    event_count: usize,
+    message_count: usize,
+    checkpoint_count: usize,
+    plan_count: usize,
+    run_count: usize,
+}
+
+fn duration_millis(duration: std::time::Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
 impl DesktopState {
@@ -387,6 +420,7 @@ pub fn run() {
             respond_permission,
             get_session_snapshot,
             get_session_history,
+            compact_session_events,
             list_checkpoints,
             list_files,
             search_project_files,
@@ -537,6 +571,27 @@ pub struct SessionSnapshotDto {
     pub event_log_diagnostics: Vec<SessionEventDiagnostic>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub event_log_repair: Option<SessionEventLogRepair>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metrics: Option<SnapshotMetricsDto>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct SnapshotMetricsDto {
+    pub total_ms: u64,
+    pub stages: Vec<SnapshotStageMetricDto>,
+    pub event_tail: Option<usize>,
+    pub event_count: usize,
+    pub message_count: usize,
+    pub checkpoint_count: usize,
+    pub plan_count: usize,
+    pub run_count: usize,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct SnapshotStageMetricDto {
+    pub stage: String,
+    pub elapsed_ms: u64,
+    pub total_ms: u64,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -573,6 +628,25 @@ pub struct SendMessageInput {
     pub message: String,
     #[serde(default)]
     pub attachments: Vec<AttachmentInput>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct CompactSessionEventsInput {
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub dry_run: Option<bool>,
+    #[serde(default)]
+    pub apply: Option<bool>,
+}
+
+impl CompactSessionEventsInput {
+    fn dry_run(&self) -> Result<bool> {
+        if self.dry_run == Some(true) && self.apply == Some(true) {
+            anyhow::bail!("dry_run and apply cannot both be true");
+        }
+        Ok(!self.apply.unwrap_or(false) && self.dry_run.unwrap_or(true))
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -1568,6 +1642,14 @@ fn session_history_event_tail(
 }
 
 #[tauri::command]
+fn compact_session_events(
+    input: CompactSessionEventsInput,
+    state: State<'_, DesktopState>,
+) -> Result<SessionEventLogCompaction, String> {
+    state.compact_session_events(input).map_err(to_error)
+}
+
+#[tauri::command]
 async fn list_checkpoints(
     session_id: Option<String>,
     state: State<'_, DesktopState>,
@@ -2361,6 +2443,21 @@ impl DesktopState {
         Ok(())
     }
 
+    fn compact_session_events(
+        &self,
+        input: CompactSessionEventsInput,
+    ) -> Result<SessionEventLogCompaction> {
+        let dry_run = input.dry_run()?;
+        let (session_id, binding) = self.require_session_binding(input.session_id.as_deref())?;
+        if !dry_run {
+            self.ensure_no_active_run(&session_id)?;
+        }
+        binding
+            .session_store
+            .compact_noop_event_log(&session_id, dry_run)
+            .map_err(Into::into)
+    }
+
     fn session_snapshot_traced(
         &self,
         session_query: Option<&str>,
@@ -2390,6 +2487,7 @@ impl DesktopState {
                 runs: Vec::new(),
                 event_log_diagnostics: Vec::new(),
                 event_log_repair: None,
+                metrics: None,
             });
         };
         self.session_history_with_trace(Some(session_id.as_str()), Some(200), trace)
@@ -2426,6 +2524,7 @@ impl DesktopState {
                 runs: Vec::new(),
                 event_log_diagnostics: Vec::new(),
                 event_log_repair: None,
+                metrics: None,
             });
         };
         if let Some(trace) = trace.as_deref_mut() {
@@ -2454,43 +2553,63 @@ impl DesktopState {
             .plans
             .iter()
             .map(|plan| task_plan_dto(&session_id, plan))
-            .collect();
-        let snapshot = SessionSnapshotDto {
-            session_id: Some(session.id.as_str().to_owned()),
-            messages: session
-                .messages
-                .into_iter()
-                .map(|entry| SessionMessageDto {
-                    role: message_role_name(&entry.message.role).to_owned(),
-                    content: redact_text(&entry.message.content.unwrap_or_default()),
-                    timestamp: entry.timestamp.to_rfc3339(),
-                    attachments: entry.message.attachments,
-                    tool_calls: entry.message.tool_calls.len(),
-                    engine_call_id: entry
-                        .message
-                        .engine_call_id
-                        .map(|id| id.as_str().to_owned()),
-                })
-                .collect(),
-            checkpoints: history
-                .checkpoints
-                .into_iter()
-                .map(checkpoint_dto)
-                .collect(),
-            events: history.events.into_iter().map(redacted_event).collect(),
-            plan,
-            plans,
-            active_run_id: session
-                .active_run_id
-                .map(|run_id| run_id.as_str().to_owned()),
-            runs: session.runs,
-            event_log_diagnostics: history.event_log_diagnostics,
-            event_log_repair: history.event_log_repair,
-        };
-        if let Some(trace) = trace.as_mut() {
+            .collect::<Vec<_>>();
+        let messages = session
+            .messages
+            .into_iter()
+            .map(|entry| SessionMessageDto {
+                role: message_role_name(&entry.message.role).to_owned(),
+                content: redact_text(&entry.message.content.unwrap_or_default()),
+                timestamp: entry.timestamp.to_rfc3339(),
+                attachments: entry.message.attachments,
+                tool_calls: entry.message.tool_calls.len(),
+                engine_call_id: entry
+                    .message
+                    .engine_call_id
+                    .map(|id| id.as_str().to_owned()),
+            })
+            .collect::<Vec<_>>();
+        let checkpoints = history
+            .checkpoints
+            .into_iter()
+            .map(checkpoint_dto)
+            .collect::<Vec<_>>();
+        let events = history
+            .events
+            .into_iter()
+            .map(redacted_event)
+            .collect::<Vec<_>>();
+        let active_run_id = session
+            .active_run_id
+            .map(|run_id| run_id.as_str().to_owned());
+        let runs = session.runs;
+        if let Some(trace) = trace.as_deref_mut() {
             trace.stage("dto_redaction");
         }
-        Ok(snapshot)
+        let metrics = trace.as_ref().map(|trace| {
+            trace.metrics(SnapshotMetricsInput {
+                event_tail,
+                event_count: events.len(),
+                message_count: messages.len(),
+                checkpoint_count: checkpoints.len(),
+                plan_count: plans.len(),
+                run_count: runs.len(),
+            })
+        });
+
+        Ok(SessionSnapshotDto {
+            session_id: Some(session.id.as_str().to_owned()),
+            messages,
+            checkpoints,
+            events,
+            plan,
+            plans,
+            active_run_id,
+            runs,
+            event_log_diagnostics: history.event_log_diagnostics,
+            event_log_repair: history.event_log_repair,
+            metrics,
+        })
     }
 
     fn list_checkpoints(&self, session_query: Option<&str>) -> Result<Vec<CheckpointDto>> {
@@ -2907,22 +3026,6 @@ impl DesktopState {
                 &session_id,
                 sequence,
                 AgentStatusPhase::Preparing,
-                "Initializing model",
-                "building_model_provider",
-                false,
-                AgentStatusSource::Runtime,
-                started_at,
-                None,
-            )
-            .await?;
-            let model = build_model_gateway(&binding.project_path, &binding.config).await?;
-
-            self.emit_agent_status(
-                &binding.session_store,
-                &run_id,
-                &session_id,
-                sequence,
-                AgentStatusPhase::Preparing,
                 "Loading tools",
                 "loading_tools",
                 false,
@@ -2933,6 +3036,40 @@ impl DesktopState {
             .await?;
             let tools =
                 Arc::new(build_engine_manager(&binding.project_path, &binding.config).await?);
+            let tool_definitions = tools.list_tools();
+
+            self.emit_agent_status(
+                &binding.session_store,
+                &run_id,
+                &session_id,
+                sequence,
+                AgentStatusPhase::Preparing,
+                "Checking model readiness",
+                "checking_model_readiness",
+                false,
+                AgentStatusSource::Runtime,
+                started_at,
+                None,
+            )
+            .await?;
+            ensure_model_ready_for_run(&binding.project_path, &binding.config, &tool_definitions)
+                .await?;
+
+            self.emit_agent_status(
+                &binding.session_store,
+                &run_id,
+                &session_id,
+                sequence,
+                AgentStatusPhase::Preparing,
+                "Initializing model",
+                "building_model_provider",
+                false,
+                AgentStatusSource::Runtime,
+                started_at,
+                None,
+            )
+            .await?;
+            let model = build_model_gateway(&binding.project_path, &binding.config).await?;
             let _prepared_model_name = prepared_run.model_name;
             let _prepared_tool_count_hint = prepared_run.tool_count_hint;
 
@@ -5552,6 +5689,42 @@ async fn build_model_gateway(
     build_shared_model_gateway(project_path, config, CredentialScopeMode::Global, || {}).await
 }
 
+async fn ensure_model_ready_for_run(
+    project_path: &Path,
+    config: &AppConfig,
+    tools: &[EngineActionDefinition],
+) -> Result<()> {
+    let credential_source = credential_source(project_path, config).await;
+    let report = diagnose_model_config(config, credential_source, tools);
+    let errors = report
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.severity == DiagnosticSeverity::Error)
+        .collect::<Vec<_>>();
+    if errors.is_empty() {
+        return Ok(());
+    }
+
+    let provider = report
+        .active_provider
+        .as_deref()
+        .unwrap_or_else(|| report.provider.credential_provider_name());
+    let details = errors
+        .iter()
+        .map(|diagnostic| {
+            format!(
+                "{}: {}; fix: {}",
+                diagnostic.code, diagnostic.summary, diagnostic.recommended_fix
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    anyhow::bail!(
+        "model readiness failed for provider `{provider}` model `{}`: {details}",
+        report.resolved_model
+    )
+}
+
 async fn credential_source(project_path: &Path, config: &AppConfig) -> String {
     shared_credential_source(project_path, config, CredentialScopeMode::Global).await
 }
@@ -7155,6 +7328,106 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn compact_session_events_defaults_to_dry_run_and_apply_requires_idle_session() {
+        let project = tempdir().unwrap();
+        let sessions = tempdir().unwrap();
+        let runtime = tempdir().unwrap();
+        let mut config = AppConfig::default();
+        config.session.save_dir = sessions.path().display().to_string();
+        let session_store = ConfiguredSessionStore::json(&config.session.save_dir).unwrap();
+        let session = session_store
+            .create_session(CreateSession {
+                project_path: project.path().display().to_string(),
+                model_name: "gpt-test".to_owned(),
+            })
+            .await
+            .unwrap();
+        session_store
+            .append_event(RuntimeEvent::new(
+                RunId::from("run-1"),
+                session.id.clone(),
+                1,
+                EventPayload::EngineCallDelta(opend_protocol::EngineCallDeltaPayload {
+                    index: 0,
+                    id: Some("pending".to_owned()),
+                    name_delta: None,
+                    arguments_delta: Some(String::new()),
+                }),
+            ))
+            .await
+            .unwrap();
+        let state = test_state(
+            config,
+            project.path().canonicalize().unwrap(),
+            session_store.clone(),
+            Some(session.id.clone()),
+            runtime.path(),
+        );
+
+        let dry_run = state
+            .compact_session_events(CompactSessionEventsInput {
+                session_id: Some(session.id.as_str().to_owned()),
+                dry_run: None,
+                apply: None,
+            })
+            .unwrap();
+
+        assert!(dry_run.dry_run);
+        assert_eq!(dry_run.pruned_noop_event_count, 1);
+        assert!(dry_run.backup_path.is_none());
+        assert_eq!(
+            session_store
+                .session_events(SessionEventQuery {
+                    session_id: session.id.clone(),
+                    tail: None,
+                })
+                .unwrap()
+                .events
+                .len(),
+            1
+        );
+
+        state.inner.active_runs.lock().unwrap().insert(
+            session.id.clone(),
+            test_active_run_lane(1, CancellationToken::new()),
+        );
+        let active_error = state
+            .compact_session_events(CompactSessionEventsInput {
+                session_id: Some(session.id.as_str().to_owned()),
+                dry_run: None,
+                apply: Some(true),
+            })
+            .unwrap_err();
+        assert!(active_error
+            .to_string()
+            .contains("session already has an active run"));
+        state.inner.active_runs.lock().unwrap().remove(&session.id);
+
+        let applied = state
+            .compact_session_events(CompactSessionEventsInput {
+                session_id: Some(session.id.as_str().to_owned()),
+                dry_run: None,
+                apply: Some(true),
+            })
+            .unwrap();
+
+        assert!(!applied.dry_run);
+        assert_eq!(applied.pruned_noop_event_count, 1);
+        assert!(applied.backup_path.is_some());
+        assert_eq!(
+            session_store
+                .session_events(SessionEventQuery {
+                    session_id: session.id,
+                    tail: None,
+                })
+                .unwrap()
+                .events
+                .len(),
+            0
+        );
+    }
+
+    #[tokio::test]
     async fn submit_task_run_action_reject_plan_uses_shared_dispatcher() {
         let project = tempdir().unwrap();
         let sessions = tempdir().unwrap();
@@ -7465,6 +7738,78 @@ mod tests {
         assert!(events
             .iter()
             .any(|event| matches!(event.payload, EventPayload::Error(_))));
+    }
+
+    #[tokio::test]
+    async fn send_message_preflight_rejects_model_config_errors_before_runtime_spawn() {
+        let project = tempdir().unwrap();
+        let sessions = tempdir().unwrap();
+        let runtime = tempdir().unwrap();
+        let mut config = AppConfig::default();
+        config.session.save_dir = sessions.path().display().to_string();
+        config.model.active_provider = Some("broken-http".to_owned());
+        config.model.providers.insert(
+            "broken-http".to_owned(),
+            opend_config::ProviderConfig {
+                kind: ModelProviderKind::CustomHttp,
+                ..Default::default()
+            },
+        );
+        let session_store = ConfiguredSessionStore::json(&config.session.save_dir).unwrap();
+        let session = session_store
+            .create_session(CreateSession {
+                project_path: project.path().display().to_string(),
+                model_name: "gpt-test".to_owned(),
+            })
+            .await
+            .unwrap();
+        let state = test_state(
+            config,
+            project.path().canonicalize().unwrap(),
+            session_store.clone(),
+            Some(session.id.clone()),
+            runtime.path(),
+        );
+
+        let result = state
+            .send_message(SendMessageInput {
+                session_id: Some(session.id.as_str().to_owned()),
+                message: "hello".to_owned(),
+                attachments: Vec::new(),
+            })
+            .await;
+
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("model readiness failed"));
+        assert!(error.contains("custom_http_template_missing"));
+        assert!(!state
+            .inner
+            .active_runs
+            .lock()
+            .unwrap()
+            .contains_key(&session.id));
+        let events = session_store
+            .session_events(SessionEventQuery {
+                session_id: session.id,
+                tail: None,
+            })
+            .unwrap()
+            .events;
+        assert!(events.iter().any(|event| {
+            matches!(
+                &event.payload,
+                EventPayload::AgentStatus(AgentStatusPayload {
+                    stage: Some(stage),
+                    ..
+                }) if stage == "checking_model_readiness"
+            )
+        }));
+        assert!(events
+            .iter()
+            .any(|event| matches!(event.payload, EventPayload::Error(_))));
+        assert!(!events
+            .iter()
+            .any(|event| matches!(event.payload, EventPayload::RunStarted(_))));
     }
 
     #[test]
@@ -8887,6 +9232,66 @@ model:
             state.inner.project_path.lock().unwrap().as_path(),
             project_one.path().canonicalize().unwrap().as_path()
         );
+    }
+
+    #[tokio::test]
+    async fn session_snapshot_includes_observability_metrics_when_traced() {
+        let project = tempdir().unwrap();
+        let sessions = tempdir().unwrap();
+        let runtime = tempdir().unwrap();
+        let mut config = AppConfig::default();
+        config.session.save_dir = sessions.path().display().to_string();
+        let store = ConfiguredSessionStore::json(sessions.path()).unwrap();
+        let state = test_state(
+            config,
+            project.path().canonicalize().unwrap(),
+            store.clone(),
+            None,
+            runtime.path(),
+        );
+        let session = store
+            .create_session(CreateSession {
+                project_path: project.path().canonicalize().unwrap().display().to_string(),
+                model_name: "gpt-test".to_owned(),
+            })
+            .await
+            .unwrap();
+        store
+            .append_session_message(&session.id, user_message("hello"))
+            .unwrap();
+        store
+            .append_event(RuntimeEvent::new(
+                RunId::from("run-1"),
+                session.id.clone(),
+                1,
+                EventPayload::RunStarted(RunStartedPayload {
+                    input: Some("hello".to_owned()),
+                    attachments: Vec::new(),
+                }),
+            ))
+            .await
+            .unwrap();
+        let mut trace = SnapshotTrace::start("get_session_snapshot");
+
+        let snapshot = state
+            .session_snapshot_traced(Some(session.id.as_str()), &mut trace)
+            .unwrap();
+
+        let metrics = snapshot.metrics.expect("snapshot metrics");
+        assert_eq!(metrics.event_tail, Some(200));
+        assert_eq!(metrics.event_count, 1);
+        assert_eq!(metrics.message_count, 1);
+        assert_eq!(metrics.checkpoint_count, 0);
+        assert_eq!(metrics.plan_count, 0);
+        assert_eq!(metrics.run_count, 0);
+        assert!(metrics
+            .stages
+            .iter()
+            .any(|stage| stage.stage == "read_event_tail"));
+        assert!(metrics
+            .stages
+            .iter()
+            .any(|stage| stage.stage == "dto_redaction"));
     }
 
     #[tokio::test]

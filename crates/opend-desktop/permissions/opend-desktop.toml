@@ -19,6 +19,7 @@ commands.allow = [
   "respond_permission",
   "get_session_snapshot",
   "get_session_history",
+  "compact_session_events",
   "list_checkpoints",
   "list_files",
   "search_project_files",

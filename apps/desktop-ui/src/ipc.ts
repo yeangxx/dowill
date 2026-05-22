@@ -38,6 +38,7 @@ import type {
   RunCapabilitySummary,
   RuntimeSurface,
   SearchStatusReport,
+  SessionEventLogCompaction,
   SessionSnapshot,
   SessionSummary,
   TaskPlan,
@@ -110,6 +111,11 @@ export interface TaskRunActionResult {
   plan?: TaskPlan;
 }
 
+export interface CompactSessionEventsOptions {
+  dryRun?: boolean;
+  apply?: boolean;
+}
+
 export const api = {
   getAppState: (sessionId?: string) =>
     invokeTauri<DesktopAppState>("get_app_state", { sessionId }),
@@ -138,6 +144,17 @@ export const api = {
       sessionId,
       eventTail,
       includeAllEvents,
+    }),
+  compactSessionEvents: (
+    sessionId?: string,
+    options: CompactSessionEventsOptions = {},
+  ) =>
+    invokeTauri<SessionEventLogCompaction>("compact_session_events", {
+      input: {
+        session_id: sessionId,
+        dry_run: options.dryRun ?? !options.apply,
+        apply: options.apply,
+      },
     }),
   listLogs: () => invokeTauri<LogEntry[]>("list_logs"),
   sendMessage: (

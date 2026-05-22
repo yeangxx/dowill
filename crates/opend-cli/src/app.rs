@@ -153,6 +153,10 @@ enum Command {
         #[arg(long)]
         overwrite: bool,
     },
+    Session {
+        #[command(subcommand)]
+        action: SessionCommand,
+    },
     Credentials {
         #[command(subcommand)]
         action: CredentialCommand,
@@ -200,6 +204,18 @@ enum ConfigCommand {
     List,
     Get { key: String },
     Set { key: String, value: String },
+}
+
+#[derive(Debug, Subcommand)]
+enum SessionCommand {
+    CompactEvents {
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        apply: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -469,6 +485,9 @@ async fn run_cli(cli: Cli) -> Result<()> {
         }
         Some(Command::ImportSession { input, overwrite }) => {
             handle_import_session_command(&config, &input, overwrite, json_output).await
+        }
+        Some(Command::Session { action }) => {
+            handle_session_command(&project_path, &config, action, json_output).await
         }
         Some(Command::Credentials { action }) => {
             handle_credentials_command(&project_path, action, json_output).await
@@ -1612,6 +1631,51 @@ async fn handle_import_session_command(
         )?;
     } else {
         println!("imported session {}", session_id.as_str());
+    }
+    Ok(())
+}
+
+async fn handle_session_command(
+    project_path: &Path,
+    config: &AppConfig,
+    action: SessionCommand,
+    json_output: bool,
+) -> Result<()> {
+    match action {
+        SessionCommand::CompactEvents {
+            session,
+            dry_run,
+            apply,
+        } => {
+            if dry_run && apply {
+                anyhow::bail!("use either --dry-run or --apply, not both");
+            }
+            let store = build_session_store(config)?;
+            let session = resolve_existing_session(&store, project_path, session.as_deref())?;
+            let dry_run = !apply || dry_run;
+            let compaction = store.compact_noop_event_log(&session.id, dry_run)?;
+            if json_output {
+                print_json_value(json!({
+                    "session": session.id.as_str(),
+                    "compaction": compaction,
+                }))?;
+            } else {
+                println!(
+                    "session={} dry_run={} original={} retained={} pruned={} invalid_lines={} original_bytes={} retained_bytes={}",
+                    session.id.as_str(),
+                    compaction.dry_run,
+                    compaction.original_event_count,
+                    compaction.retained_event_count,
+                    compaction.pruned_noop_event_count,
+                    compaction.invalid_line_count,
+                    compaction.original_log_bytes,
+                    compaction.retained_log_bytes
+                );
+                if let Some(backup_path) = compaction.backup_path {
+                    println!("backup={backup_path}");
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -3016,6 +3080,26 @@ mod tests {
                 overwrite: false,
                 ..
             })
+        ));
+
+        let compact_events = Cli::try_parse_from([
+            "opend",
+            "session",
+            "compact-events",
+            "--session",
+            "abc",
+            "--apply",
+        ])
+        .unwrap();
+        assert!(matches!(
+            compact_events.command,
+            Some(Command::Session {
+                action: SessionCommand::CompactEvents {
+                    session: Some(id),
+                    apply: true,
+                    ..
+                }
+            }) if id == "abc"
         ));
 
         let credentials =

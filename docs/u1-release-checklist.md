@@ -5,6 +5,19 @@ the command output, OS, date, commit, and any known baseline failures.
 
 ## Required Baseline
 
+Run the full gate through the stable script entrypoint:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\release-gate.ps1
+```
+
+The script writes per-check logs and a JSON summary under
+`target\release-gate\<run-id>\`. For targeted local verification, use
+`-List` to inspect available check ids and `-Only <id>` to run one or more
+checks.
+
+Equivalent explicit commands:
+
 ```powershell
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
@@ -13,6 +26,7 @@ cargo check -p opend-desktop
 npm run test --prefix apps/desktop-ui
 npm run build --prefix apps/desktop-ui
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\smoke-cli.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\run-trace-replay.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\run-u1-eval.ps1 -Pretty
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\run-u1-eval.ps1 -DatasetPath docs\u_search1-eval-dataset.json -Pretty
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts\run-u1-eval.ps1 -DatasetPath docs\u_search1-eval-dataset.json -ResultsPath docs\u_search1-eval-results.sample.json -Pretty
@@ -39,6 +53,7 @@ bash scripts/run-u-search1-smoke.sh --pretty
   guardrails, and UI worker projection tests. On Windows developer machines,
   record when focused orchestration tests require `RUST_MIN_STACK=16777216`.
 - Error taxonomy: `opend errors explain` smoke output for timeout and cancellation.
+- Trace replay: `powershell -NoProfile -ExecutionPolicy Bypass -File scripts\run-trace-replay.ps1`.
 - Eval dataset: `cargo test -p opend-core u1_eval_dataset`.
 - Eval runner JSON: `powershell -NoProfile -ExecutionPolicy Bypass -File scripts\run-u1-eval.ps1 -Pretty`.
 - Search eval runner JSON: `powershell -NoProfile -ExecutionPolicy Bypass -File scripts\run-u1-eval.ps1 -DatasetPath docs\u_search1-eval-dataset.json -Pretty`.

@@ -3,7 +3,7 @@ import type { RuntimeEvent } from "./types";
 type JsonObject = Record<string, unknown>;
 
 export function normalizeRuntimeEvents(events: RuntimeEvent[]): RuntimeEvent[] {
-  return events.map(normalizeRuntimeEvent);
+  return events.map(normalizeRuntimeEvent).filter(shouldRetainRuntimeEvent);
 }
 
 export function normalizeRuntimeEvent(event: RuntimeEvent): RuntimeEvent {
@@ -18,6 +18,21 @@ export function normalizeRuntimeEvent(event: RuntimeEvent): RuntimeEvent {
   }
 
   return event;
+}
+
+export function shouldRetainRuntimeEvent(event: RuntimeEvent): boolean {
+  return !isSemanticNoopRuntimeEvent(event);
+}
+
+export function isSemanticNoopRuntimeEvent(event: RuntimeEvent): boolean {
+  if (event.type !== "engine_call_delta") {
+    return false;
+  }
+  const payload = event.payload as Record<string, unknown>;
+  return (
+    isEmptyDelta(payload.name_delta ?? payload.nameDelta) &&
+    isEmptyDelta(payload.arguments_delta ?? payload.argumentsDelta)
+  );
 }
 
 export function eventRunId(event: RuntimeEvent): string | undefined {
@@ -252,6 +267,12 @@ function arrayValue(value: unknown): unknown[] {
 
 function stringValue(value: unknown): string | undefined {
   return typeof value === "string" && value.trim() ? value : undefined;
+}
+
+function isEmptyDelta(value: unknown): boolean {
+  return value === undefined ||
+    value === null ||
+    (typeof value === "string" && value.length === 0);
 }
 
 function numberValue(value: unknown): number | undefined {

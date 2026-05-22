@@ -1,4 +1,5 @@
 import type { RuntimeEvent } from "../../../types";
+import { shouldRetainRuntimeEvent } from "../../../runtimeEventV2";
 import {
   eventEndsRun,
   runtimeEventRunId,
@@ -146,6 +147,7 @@ export function mergeTimelineEvents(events: RuntimeEvent[]): RuntimeEvent[] {
   const seen = new Set<string>();
   const merged: Array<{ event: RuntimeEvent; index: number }> = [];
   events.forEach((event, index) => {
+    if (!shouldRetainRuntimeEvent(event)) return;
     const key = eventIdentity(event);
     if (seen.has(key)) return;
     seen.add(key);

@@ -10,6 +10,9 @@ use crate::runtime::code_task::{
     code_step_tool_allowed_with_definition, restored_code_run_state,
     restored_code_task_goal_for_run, stage_contract_violation_result,
 };
+use crate::runtime::control_model_policy::{
+    classify_control_model_result, ControlModelPolicyDecision,
+};
 use crate::runtime::errors::{
     cancelled_payload, error_payload, error_payload_with_envelope_message,
     model_stream_interrupted_payload,
@@ -48,8 +51,8 @@ use crate::runtime::model_loop::{
     model_tool_calls_or_repair, model_turn_request, progress_narration_followup_message,
     progress_status_summary, semantic_progress_marker, should_retry_progress_narration,
     tool_call_progress_narration_summary, ModelLoopRetryState, ModelStreamEventAction,
-    ModelStreamRound, ModelToolCallResult, ModelTurnRequestConfig, ModelTurnRequestInput,
-    PROGRESS_NARRATION_RETRY_LIMIT,
+    ModelStreamMetrics, ModelStreamRound, ModelToolCallResult, ModelTurnRequestConfig,
+    ModelTurnRequestInput, PROGRESS_NARRATION_RETRY_LIMIT,
 };
 use crate::runtime::orchestration_adapter::{
     apply_worker_execution, blocked_worker_execution, deterministic_orchestration_answer,
@@ -636,6 +639,7 @@ struct RuntimeIntentCompileInput<'a> {
     conversation_context: Option<&'a str>,
     baseline: &'a crate::TaskCompilation,
     tools: &'a [EngineActionDefinition],
+    sequence: &'a mut u64,
     cancellation: CancellationToken,
 }
 
@@ -656,6 +660,18 @@ struct FinishBlockedControlRunInput<'a> {
 enum ControlModelResult<T> {
     Value(T),
     RunFinished(Box<RunOutcome>),
+}
+
+fn append_model_stream_metrics_diagnostics(
+    diagnostics: &mut RunDiagnostics,
+    metrics: &ModelStreamMetrics,
+) {
+    if metrics.dropped_noop_tool_call_delta_count > 0 {
+        diagnostics.reasons.push(format!(
+            "dropped_noop_engine_call_delta:{}",
+            metrics.dropped_noop_tool_call_delta_count
+        ));
+    }
 }
 
 impl AgentRuntime {
@@ -682,14 +698,14 @@ impl AgentRuntime {
         request: RunAgentRequest,
         cancellation: CancellationToken,
     ) -> CoreResult<RunOutcome> {
-        self.run_agent_with_options(
+        Box::pin(self.run_agent_with_options(
             request,
             cancellation,
             RunAgentOptions {
                 append_user_message: true,
                 include_current_plan_context: false,
             },
-        )
+        ))
         .await
     }
 
@@ -698,14 +714,14 @@ impl AgentRuntime {
         request: RunAgentRequest,
         cancellation: CancellationToken,
     ) -> CoreResult<RunOutcome> {
-        self.run_agent_with_options(
+        Box::pin(self.run_agent_with_options(
             request,
             cancellation,
             RunAgentOptions {
                 append_user_message: false,
                 include_current_plan_context: true,
             },
-        )
+        ))
         .await
     }
 
@@ -783,9 +799,14 @@ impl AgentRuntime {
                 conversation_context: turn_context.as_deref(),
                 baseline: &baseline_task_compilation,
                 tools: &available_tools,
+                sequence: &mut sequence,
                 cancellation: cancellation.clone(),
             })
-            .await;
+            .await?;
+        let intent_outcome = match intent_outcome {
+            ControlModelResult::Value(outcome) => outcome,
+            ControlModelResult::RunFinished(outcome) => return Ok(*outcome),
+        };
         let task_compilation = intent_outcome.task;
         let engine_descriptors = self.tools.engine_descriptors();
         let registered_tools = self.tools.registered_tools();
@@ -1104,6 +1125,7 @@ impl AgentRuntime {
         // consume this budget so that the configured limit reflects real agent progress.
         let mut tool_rounds = 0usize;
         let mut semantic_no_progress_rounds = 0usize;
+        let mut model_stream_metrics = ModelStreamMetrics::default();
         'run: loop {
             if tool_rounds >= self.config.max_iterations {
                 break 'run;
@@ -1386,6 +1408,7 @@ impl AgentRuntime {
                 }
             }
 
+            model_stream_metrics.record_round(model_stream_round.metrics());
             let Some(completion) = model_stream_round.take_completion() else {
                 return self
                     .interrupted(
@@ -1806,6 +1829,11 @@ impl AgentRuntime {
                             .iter()
                             .any(|id| id == "run_mutation_evidence_traceable")
                     });
+                let mut final_diagnostics = final_result_diagnostics(&final_result);
+                append_model_stream_metrics_diagnostics(
+                    &mut final_diagnostics,
+                    &model_stream_metrics,
+                );
                 self.emit_run_activity(
                     &run_id,
                     &request.session_id,
@@ -1816,7 +1844,7 @@ impl AgentRuntime {
                         "Final response ready",
                         completion.finish_reason.clone(),
                         vec![done_event.id.clone()],
-                        Some(final_result_diagnostics(&final_result)),
+                        Some(final_diagnostics),
                     ),
                 )
                 .await?;
@@ -2779,13 +2807,13 @@ impl AgentRuntime {
         sequence: &mut u64,
         result: ModelResult<T>,
     ) -> CoreResult<ControlModelResult<T>> {
-        match result {
-            Ok(value) => Ok(ControlModelResult::Value(value)),
-            Err(ModelError::Cancelled) => self
+        match classify_control_model_result(result) {
+            ControlModelPolicyDecision::Value(value) => Ok(ControlModelResult::Value(value)),
+            ControlModelPolicyDecision::Cancelled => self
                 .cancelled(run_id, session_id, sequence)
                 .await
                 .map(|outcome| ControlModelResult::RunFinished(Box::new(outcome))),
-            Err(error) => self
+            ControlModelPolicyDecision::ProviderFailure(error) => self
                 .interrupt_for_model_error(run_id, session_id, sequence, error)
                 .await
                 .map(|outcome| ControlModelResult::RunFinished(Box::new(outcome))),
@@ -3295,7 +3323,7 @@ impl AgentRuntime {
     async fn compile_runtime_intent(
         &self,
         compile: RuntimeIntentCompileInput<'_>,
-    ) -> IntentCompilationOutcome {
+    ) -> CoreResult<ControlModelResult<IntentCompilationOutcome>> {
         let input = IntentCompilerInput {
             user_request: compile.user_request,
             conversation_context: compile.conversation_context,
@@ -3304,7 +3332,61 @@ impl AgentRuntime {
             dynamic_policy: &self.config.dynamic_tool_policy,
         };
         if should_use_intent_compiler(&input) {
-            let model_outcome = crate::compile_intent_with_model(
+            let model_outcome = match self
+                .resolve_control_model_result(
+                    compile.run_id,
+                    compile.session_id,
+                    compile.sequence,
+                    crate::try_compile_intent_with_model(
+                        self.model.clone(),
+                        ModelCallContext::new(
+                            compile.session_id.clone(),
+                            compile.run_id.clone(),
+                            "opend-core::intent_compiler",
+                            ModelCallPurpose::IntentCompile,
+                        ),
+                        input.clone(),
+                        compile.cancellation.clone(),
+                    )
+                    .await,
+                )
+                .await?
+            {
+                ControlModelResult::Value(outcome) => outcome,
+                ControlModelResult::RunFinished(outcome) => {
+                    return Ok(ControlModelResult::RunFinished(outcome));
+                }
+            };
+            if model_outcome.intent.is_some() {
+                return Ok(ControlModelResult::Value(model_outcome));
+            }
+            if let Some(intent) = deterministic_compiled_intent(input.clone()) {
+                let decision = validate_compiled_intent(input, &intent);
+                return Ok(ControlModelResult::Value(IntentCompilationOutcome {
+                    task: decision.task,
+                    intent: Some(intent),
+                    used_model: model_outcome.used_model,
+                    fallback_reason: model_outcome
+                        .fallback_reason
+                        .or_else(|| decision.reasons.into_iter().next()),
+                }));
+            }
+            return Ok(ControlModelResult::Value(model_outcome));
+        }
+        if let Some(intent) = deterministic_compiled_intent(input.clone()) {
+            let decision = validate_compiled_intent(input, &intent);
+            return Ok(ControlModelResult::Value(IntentCompilationOutcome {
+                task: decision.task,
+                intent: Some(intent),
+                used_model: false,
+                fallback_reason: decision.reasons.into_iter().next(),
+            }));
+        }
+        self.resolve_control_model_result(
+            compile.run_id,
+            compile.session_id,
+            compile.sequence,
+            crate::try_compile_intent_with_model(
                 self.model.clone(),
                 ModelCallContext::new(
                     compile.session_id.clone(),
@@ -3315,42 +3397,7 @@ impl AgentRuntime {
                 input.clone(),
                 compile.cancellation.clone(),
             )
-            .await;
-            if model_outcome.intent.is_some() {
-                return model_outcome;
-            }
-            if let Some(intent) = deterministic_compiled_intent(input.clone()) {
-                let decision = validate_compiled_intent(input, &intent);
-                return IntentCompilationOutcome {
-                    task: decision.task,
-                    intent: Some(intent),
-                    used_model: model_outcome.used_model,
-                    fallback_reason: model_outcome
-                        .fallback_reason
-                        .or_else(|| decision.reasons.into_iter().next()),
-                };
-            }
-            return model_outcome;
-        }
-        if let Some(intent) = deterministic_compiled_intent(input.clone()) {
-            let decision = validate_compiled_intent(input, &intent);
-            return IntentCompilationOutcome {
-                task: decision.task,
-                intent: Some(intent),
-                used_model: false,
-                fallback_reason: decision.reasons.into_iter().next(),
-            };
-        }
-        crate::compile_intent_with_model(
-            self.model.clone(),
-            ModelCallContext::new(
-                compile.session_id.clone(),
-                compile.run_id.clone(),
-                "opend-core::intent_compiler",
-                ModelCallPurpose::IntentCompile,
-            ),
-            input,
-            compile.cancellation,
+            .await,
         )
         .await
     }
@@ -3604,14 +3651,16 @@ impl AgentRuntime {
 
             match wave.parallelism {
                 ScheduleParallelism::ParallelRead => {
-                    let futures = wave
-                        .node_ids
-                        .iter()
-                        .filter_map(|node_id| find_node(&plan, node_id))
-                        .map(|node| {
-                            self.run_orchestration_node(&input, &plan, &state, node, &sequencer)
-                        })
-                        .collect::<Vec<_>>();
+                    let futures =
+                        wave.node_ids
+                            .iter()
+                            .filter_map(|node_id| find_node(&plan, node_id))
+                            .map(|node| {
+                                Box::pin(self.run_orchestration_node(
+                                    &input, &plan, &state, node, &sequencer,
+                                ))
+                            })
+                            .collect::<Vec<_>>();
                     let results = join_all(futures).await;
                     for result in results {
                         let execution = result?;
@@ -3628,17 +3677,19 @@ impl AgentRuntime {
                         };
                         let execution = match node.kind {
                             TaskNodeKind::ApplyProposals => {
-                                self.apply_orchestration_patch_proposals(
+                                Box::pin(self.apply_orchestration_patch_proposals(
                                     &input, &mut state, node, &sequencer,
-                                )
+                                ))
                                 .await?
                             }
                             TaskNodeKind::ValidationGate => {
                                 self.run_orchestration_validation_gate(node, None, &state)
                             }
                             TaskNodeKind::Worker => {
-                                self.run_orchestration_node(&input, &plan, &state, node, &sequencer)
-                                    .await?
+                                Box::pin(self.run_orchestration_node(
+                                    &input, &plan, &state, node, &sequencer,
+                                ))
+                                .await?
                             }
                         };
                         if let Some(text) = execution.final_text.clone() {
@@ -3774,7 +3825,7 @@ impl AgentRuntime {
             sequencer,
             cancellation: input.cancellation.clone(),
         };
-        let execution = self.run_orchestration_worker_loop(ctx, state, node).await?;
+        let execution = Box::pin(self.run_orchestration_worker_loop(ctx, state, node)).await?;
         let status = if execution.worker_result.status == WorkerResultStatus::Success {
             RunActivityStatus::Succeeded
         } else {
@@ -4053,8 +4104,8 @@ impl AgentRuntime {
                         continue;
                     }
 
-                    let result = match self
-                        .execute_orchestration_tool_call(OrchestrationToolExecutionRequest {
+                    let result = match Box::pin(self.execute_orchestration_tool_call(
+                        OrchestrationToolExecutionRequest {
                             run_id: ctx.run_id,
                             session_id: ctx.session_id,
                             project_root: ctx.project_root,
@@ -4062,8 +4113,9 @@ impl AgentRuntime {
                             call: &call,
                             allowed_tools: &allowed_tools,
                             cancellation: ctx.cancellation.clone(),
-                        })
-                        .await?
+                        },
+                    ))
+                    .await?
                     {
                         Ok(result) => result,
                         Err(blocker) => {
@@ -4257,8 +4309,8 @@ impl AgentRuntime {
                 name: "apply_mutation".to_owned(),
                 arguments,
             };
-            let result = match self
-                .execute_orchestration_tool_call(OrchestrationToolExecutionRequest {
+            let result = match Box::pin(self.execute_orchestration_tool_call(
+                OrchestrationToolExecutionRequest {
                     run_id: input.run_id,
                     session_id: input.session_id,
                     project_root: input.project_root,
@@ -4266,8 +4318,9 @@ impl AgentRuntime {
                     call: &call,
                     allowed_tools: &allowed_tools,
                     cancellation: input.cancellation.clone(),
-                })
-                .await?
+                },
+            ))
+            .await?
             {
                 Ok(result) => result,
                 Err(blocker) => {
@@ -4519,14 +4572,14 @@ impl AgentRuntime {
 
         let result = {
             let mut sequence = sequencer.lock().await;
-            self.execute_tool_call_with_hooks(ToolExecutionRequest {
+            Box::pin(self.execute_tool_call_with_hooks(ToolExecutionRequest {
                 run_id,
                 session_id,
                 project_root,
                 sequence: &mut sequence,
                 call,
                 cancellation,
-            })
+            }))
             .await?
         };
 
@@ -6318,6 +6371,56 @@ mod tests {
         assert!(diff_artifact.1.is_some());
         assert!(*diff_artifact.2);
         assert_eq!(store.artifacts.lock().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn event_budget_bounds_artifact_ref_previews_and_diagnostics() {
+        let store = MockSessionStore::default();
+        let session_id = SessionId::from("session-1");
+        let budget = EventBudgetConfig::default();
+        let large_preview = "p".repeat(EVENT_PREVIEW_LIMIT + 1024);
+        let reference = ArtifactRef::new(
+            "opend-artifact://session/session-1/presentation",
+            "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+            42,
+            "presentation",
+            Some(large_preview),
+            Some("generated_tool".to_owned()),
+            Some("trusted".to_owned()),
+        );
+        let mut result = EngineResult::ok("done")
+            .with_data(json!({ "artifact_ref": reference.clone() }))
+            .with_artifact(EngineArtifact::ArtifactRef { reference })
+            .with_diagnostics(json!({
+                "debug": "d".repeat(EVENT_INLINE_STRING_LIMIT + 1),
+            }));
+
+        budget_engine_result(&store, &session_id, &mut result, &budget)
+            .await
+            .unwrap();
+
+        let data_preview = result.data["artifact_ref"]["preview"].as_str().unwrap();
+        assert!(data_preview.len() <= EVENT_PREVIEW_LIMIT + 20);
+        assert!(result.data["artifact_ref"].get("preview_ref").is_none());
+
+        let typed_preview = result
+            .artifacts
+            .iter()
+            .find_map(|artifact| match artifact {
+                EngineArtifact::ArtifactRef { reference } => reference.preview.as_deref(),
+                _ => None,
+            })
+            .unwrap();
+        assert!(typed_preview.len() <= EVENT_PREVIEW_LIMIT + 20);
+
+        assert!(result.diagnostics.get("debug").is_none());
+        assert!(result.diagnostics["debug_ref"]["uri"]
+            .as_str()
+            .is_some_and(|uri| uri.starts_with("opend-artifact://session/session-1/")));
+        assert!(result.diagnostics["debug_preview"]
+            .as_str()
+            .is_some_and(|preview| preview.len() <= EVENT_PREVIEW_LIMIT + 20));
+        assert_eq!(store.artifacts.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]
@@ -9476,6 +9579,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn intent_compiler_provider_failure_interrupts_run_without_plan() {
+        let session_store = Arc::new(MockSessionStore::default());
+        {
+            let mut prior = session("session-1", ".", "gpt-test");
+            prior.messages.push(session_message(Message {
+                role: MessageRole::User,
+                content: Some("Create an editable security guide document".to_owned()),
+                reasoning_content: None,
+                attachments: Vec::new(),
+                tool_calls: Vec::new(),
+                engine_call_id: None,
+            }));
+            *session_store.session.lock().unwrap() = Some(prior);
+        }
+        let transport = Arc::new(CapturingTransport::default());
+        let runtime = AgentRuntime::new(
+            Arc::new(TimeoutModel),
+            session_store.clone(),
+            Arc::new(MockTools),
+            Arc::new(AllowPermissions),
+            transport.clone(),
+            RuntimeConfig::default(),
+        );
+
+        let outcome = runtime
+            .run_agent(
+                RunAgentRequest {
+                    input: "continue the previous task".to_owned(),
+                    ..run_request()
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        assert!(outcome.interrupted);
+        assert!(outcome.message.is_none());
+        let persisted = session_store
+            .load_session(SessionId::from("session-1"))
+            .await
+            .unwrap();
+        assert!(persisted.plan.is_none());
+        let events = transport.events.lock().unwrap();
+        let event_types = non_activity_event_types(&events);
+        assert!(event_types.contains(&RuntimeEventType::Interrupted));
+        assert!(event_types.contains(&RuntimeEventType::TaskRunFailed));
+        assert!(!event_types.contains(&RuntimeEventType::TaskPlanCreated));
+        assert!(!event_types.contains(&RuntimeEventType::PlanApprovalRequested));
+    }
+
+    #[tokio::test]
     async fn plan_run_mode_keeps_model_wording_for_mixed_language_request() {
         let session_store = Arc::new(MockSessionStore::default());
         let transport = Arc::new(CapturingTransport::default());
@@ -12284,6 +12438,76 @@ mod tests {
             .collect::<Vec<_>>();
         assert!(event_types.contains(&RuntimeEventType::EngineCallDelta));
         assert!(event_types.contains(&RuntimeEventType::EngineCallStarted));
+    }
+
+    #[tokio::test]
+    async fn run_agent_drops_incident_scale_empty_tool_call_delta_storm() {
+        let session_store = Arc::new(MockSessionStore::default());
+        let transport = Arc::new(CapturingTransport::default());
+        let mut stream_events = (0..12_000)
+            .map(|_| {
+                ModelEvent::ToolCallDelta(ToolCallDelta {
+                    index: 0,
+                    id: Some("pending".to_owned()),
+                    name_delta: None,
+                    arguments_delta: Some(String::new()),
+                })
+            })
+            .collect::<Vec<_>>();
+        stream_events.push(ModelEvent::Done(completion("Done.", "stop", Vec::new())));
+        let runtime = runtime_with_model(
+            vec![stream_events],
+            session_store.clone(),
+            transport.clone(),
+            RuntimeConfig::default(),
+        );
+
+        let outcome = runtime
+            .run_agent(run_request(), CancellationToken::new())
+            .await
+            .unwrap();
+
+        assert_eq!(outcome.finish_reason.as_deref(), Some("stop"));
+        assert_eq!(
+            transport
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|event| event.event_type == RuntimeEventType::EngineCallDelta)
+                .count(),
+            0
+        );
+        assert!(transport.events.lock().unwrap().iter().any(|event| {
+            matches!(
+                &event.payload,
+                EventPayload::RunActivity(RunActivityPayload {
+                    diagnostics: Some(diagnostics),
+                    ..
+                }) if diagnostics
+                    .reasons
+                    .iter()
+                    .any(|reason| reason == "dropped_noop_engine_call_delta:12000")
+            )
+        }));
+        assert_eq!(
+            session_store
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|event| matches!(event.payload, EventPayload::EngineCallDelta(_)))
+                .count(),
+            0
+        );
+        let projected = session_store
+            .load_session(SessionId::from("session-1"))
+            .await
+            .unwrap();
+        assert!(projected.messages.iter().any(|message| {
+            message.message.role == MessageRole::Assistant
+                && message.message.content.as_deref() == Some("Done.")
+        }));
     }
 
     #[tokio::test]

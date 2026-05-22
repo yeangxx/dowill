@@ -259,13 +259,14 @@ export function App({ api = defaultApi, listenRuntimeEvent }: AppProps) {
     addProject,
     setInspectorTab,
   } = useWorkbenchController({ api, listenRuntimeEvent });
+  const activeSessionId = state.selectedSessionId ?? state.app?.current_session_id;
   const sessionScopedApi = React.useMemo(
     () =>
       bindSessionApi(
         api,
-        state.selectedSessionId ?? state.app?.current_session_id,
+        activeSessionId,
       ),
-    [api, state.selectedSessionId, state.app?.current_session_id],
+    [api, activeSessionId],
   );
 
   const filesPanel = (
@@ -319,7 +320,7 @@ export function App({ api = defaultApi, listenRuntimeEvent }: AppProps) {
           hiddenProjectKeys={hiddenProjectKeys}
           sessionsByPath={projectSessionsByPath}
           activeProjectPath={selectedProjectPath || activeProjectPath}
-          activeSessionId={state.selectedSessionId ?? state.app?.current_session_id}
+          activeSessionId={activeSessionId}
           sessionRunStatuses={sessionRunStatuses}
           globalPendingPermissions={globalPendingPermissions}
           sidebarExpanded={sidebarExpanded}
@@ -456,9 +457,13 @@ export function App({ api = defaultApi, listenRuntimeEvent }: AppProps) {
             authorizationLevel={authorizationDraft}
             theme={state.theme}
             locale={locale}
+            activeSessionId={activeSessionId}
             onScope={(scope) => void loadModelSettings(scope)}
             onSave={(input) => void saveSettingsDialog(input)}
             onValidateDynamicTools={validateDynamicToolSettings}
+            onCompactSessionEvents={(options) =>
+              api.compactSessionEvents(activeSessionId, options)
+            }
             onRefreshCapabilities={refreshCapabilityLibrary}
             onValidateCapabilities={validateCapabilities}
             onPromoteCapability={promoteCapability}

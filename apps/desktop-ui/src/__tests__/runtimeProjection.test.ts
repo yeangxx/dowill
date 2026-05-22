@@ -2,9 +2,11 @@ import { beforeEach, describe, expect, it } from "vitest";
 import {
   bindPlanCardsToUserMessages,
   buildRuntimeProjection,
+  getRuntimeProjectionMetrics,
   hasTerminalRunEvent,
   isBlockedFinalResponseRunActivity,
   selectPendingPermission,
+  resetRuntimeProjectionMetrics,
   runtimeEventPreservesStreamingText,
   selectPlanCardViews,
   selectRunDiagnostics,
@@ -12,6 +14,7 @@ import {
   selectRunSummaryViewState,
   selectTimelineRows,
   selectRuntimeProjectionView,
+  mergeLocalRunEvents,
 } from "../features/chat-runtime";
 import type { RunTraceViewEntry } from "../features/chat-runtime";
 import { persistLocale, t } from "../i18n";
@@ -101,6 +104,13 @@ function taskPlan(goal: string): TaskPlan {
     updated_at: "2026-05-01T00:00:00Z",
     steps: [],
   };
+}
+
+function isEmptyEngineCallDelta(item: RuntimeEvent): boolean {
+  return (
+    item.type === "engine_call_delta" &&
+    (item.payload as { arguments_delta?: unknown }).arguments_delta === ""
+  );
 }
 
 function runTraceEntry(
@@ -259,6 +269,52 @@ describe("runtime projection selectors", () => {
     ]);
     expect(completed.draft.streaming).toBe(false);
     expect(completed.draft.assistantDraft).toBe("");
+  });
+
+  it("drops no-op engine call deltas at projection and snapshot merge boundaries", () => {
+    const noisyDeltas = Array.from({ length: 12_000 }, (_, index) =>
+      event(index + 2, "engine_call_delta", {
+        index: 0,
+        id: "pending",
+        arguments_delta: "",
+      })
+    );
+    const materialDelta = event(12_002, "engine_call_delta", {
+      index: 0,
+      id: "call-1",
+      arguments_delta: "{\"path\"",
+    });
+    const events = [
+      event(1, "run_started", { input: "generate document" }),
+      ...noisyDeltas,
+      materialDelta,
+      event(12_003, "done", { message: { content: "ready" } }),
+    ];
+
+    resetRuntimeProjectionMetrics();
+    const projection = buildRuntimeProjection(events);
+    expect(projection.orderedEvents.filter(isEmptyEngineCallDelta)).toHaveLength(0);
+    expect(projection.orderedEvents.map((item) => item.type)).toEqual([
+      "run_started",
+      "engine_call_delta",
+      "done",
+    ]);
+    expect(getRuntimeProjectionMetrics()).toMatchObject({
+      call_count: 1,
+      last_input_event_count: events.length,
+      last_projected_event_count: projection.orderedEvents.length,
+      total_input_event_count: events.length,
+      total_projected_event_count: projection.orderedEvents.length,
+    });
+    expect(getRuntimeProjectionMetrics().last_duration_ms).toBeGreaterThanOrEqual(0);
+
+    const merged = mergeLocalRunEvents([], events);
+    expect(merged.filter(isEmptyEngineCallDelta)).toHaveLength(0);
+    expect(merged.map((item) => item.type)).toEqual([
+      "run_started",
+      "engine_call_delta",
+      "done",
+    ]);
   });
 
   it("projects shared terminal run events as runtime timeline rows", () => {

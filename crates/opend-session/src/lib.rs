@@ -206,6 +206,23 @@ pub struct SessionEventLogRepair {
     pub invalid_line_count: usize,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionEventLogCompaction {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup_path: Option<String>,
+    pub original_event_count: usize,
+    pub retained_event_count: usize,
+    pub pruned_noop_event_count: usize,
+    #[serde(default)]
+    pub invalid_line_count: usize,
+    #[serde(default)]
+    pub original_log_bytes: usize,
+    #[serde(default)]
+    pub retained_log_bytes: usize,
+    pub dry_run: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SessionBundle {
     pub schema_version: u32,
@@ -981,33 +998,50 @@ impl LocalSessionStore {
         //
         // Trade-off: we skip diagnostics/repair in the fast-path because that requires
         // scanning the full file; interactive tools can still read the full log later.
-        let (events, diagnostics, repair) = if let Some(tail) = query.tail {
+        let (events, diagnostics) = if let Some(tail) = query.tail {
             let events = read_event_log_tail(&path, tail, 2_000_000)?;
-            (events, Vec::new(), None)
+            (events, Vec::new())
         } else {
             let text = fs::read_to_string(&path).map_err(|source| SessionError::Io {
                 path: path.display().to_string(),
                 source,
             })?;
             let (events, diagnostics) = read_event_log(&path, &text)?;
-            let repair = if diagnostics.is_empty() {
-                None
-            } else {
-                Some(repair_event_log(
-                    &path,
-                    &events,
-                    text.lines().count(),
-                    diagnostics.len(),
-                )?)
-            };
-            (events, diagnostics, repair)
+            (events, diagnostics)
         };
         Ok(SessionEventPage {
             session_id: query.session_id,
             events,
             diagnostics,
-            repair,
+            repair: None,
         })
+    }
+
+    pub fn compact_noop_event_log(
+        &self,
+        session_id: &SessionId,
+        dry_run: bool,
+    ) -> SessionResult<SessionEventLogCompaction> {
+        let path = self.event_log_path(session_id);
+        if !path.exists() {
+            return Ok(SessionEventLogCompaction {
+                path: path.display().to_string(),
+                backup_path: None,
+                original_event_count: 0,
+                retained_event_count: 0,
+                pruned_noop_event_count: 0,
+                invalid_line_count: 0,
+                original_log_bytes: 0,
+                retained_log_bytes: 0,
+                dry_run,
+            });
+        }
+        let text = fs::read_to_string(&path).map_err(|source| SessionError::Io {
+            path: path.display().to_string(),
+            source,
+        })?;
+        let (events, diagnostics) = read_event_log(&path, &text)?;
+        compact_noop_events(&path, &events, text.len(), dry_run, diagnostics.len())
     }
 
     pub fn export_bundle(&self, session_id: &SessionId) -> SessionResult<SessionBundle> {
@@ -1986,6 +2020,18 @@ impl ConfiguredSessionStore {
         }
     }
 
+    pub fn compact_noop_event_log(
+        &self,
+        session_id: &SessionId,
+        dry_run: bool,
+    ) -> SessionResult<SessionEventLogCompaction> {
+        match self {
+            Self::Json(store) => store.compact_noop_event_log(session_id, dry_run),
+            #[cfg(feature = "sqlite")]
+            Self::Sqlite(store) => store.compact_noop_event_log(session_id, dry_run),
+        }
+    }
+
     pub fn export_bundle(&self, session_id: &SessionId) -> SessionResult<SessionBundle> {
         match self {
             Self::Json(store) => store.export_bundle(session_id),
@@ -2561,6 +2607,19 @@ impl SqliteSessionStore {
             diagnostics,
             repair,
         })
+    }
+
+    pub fn compact_noop_event_log(
+        &self,
+        session_id: &SessionId,
+        dry_run: bool,
+    ) -> SessionResult<SessionEventLogCompaction> {
+        let compaction = self.json.compact_noop_event_log(session_id, dry_run)?;
+        if !dry_run && (compaction.pruned_noop_event_count > 0 || compaction.invalid_line_count > 0)
+        {
+            let _ = self.sync_events(session_id)?;
+        }
+        Ok(compaction)
     }
 
     pub fn export_bundle(&self, session_id: &SessionId) -> SessionResult<SessionBundle> {
@@ -4270,28 +4329,69 @@ fn read_event_log_tail(
     Ok(events[start..].to_vec())
 }
 
-fn repair_event_log(
+fn compact_noop_events(
     path: &Path,
     events: &[RuntimeEvent],
-    original_line_count: usize,
+    original_log_bytes: usize,
+    dry_run: bool,
     invalid_line_count: usize,
-) -> SessionResult<SessionEventLogRepair> {
-    let backup_path = event_log_backup_path(path);
-    fs::copy(path, &backup_path).map_err(|source| SessionError::Io {
-        path: backup_path.display().to_string(),
-        source,
-    })?;
-    write_event_log(path, events)?;
-    Ok(SessionEventLogRepair {
+) -> SessionResult<SessionEventLogCompaction> {
+    let retained = events
+        .iter()
+        .filter(|event| !is_noop_engine_call_delta(event))
+        .cloned()
+        .collect::<Vec<_>>();
+    let retained_log = event_log_text(path, &retained)?;
+    let retained_log_bytes = retained_log.len();
+    let pruned_noop_event_count = events.len().saturating_sub(retained.len());
+    let backup_path = if (pruned_noop_event_count > 0 || invalid_line_count > 0) && !dry_run {
+        let reason = match (invalid_line_count > 0, pruned_noop_event_count > 0) {
+            (true, true) => "repair-noop",
+            (true, false) => "corrupt",
+            (false, true) => "noop",
+            (false, false) => unreachable!(),
+        };
+        let backup_path = event_log_backup_path(path, reason);
+        fs::copy(path, &backup_path).map_err(|source| SessionError::Io {
+            path: backup_path.display().to_string(),
+            source,
+        })?;
+        write_event_log_text(path, &retained_log)?;
+        Some(backup_path.display().to_string())
+    } else {
+        None
+    };
+
+    Ok(SessionEventLogCompaction {
         path: path.display().to_string(),
-        backup_path: backup_path.display().to_string(),
-        original_line_count,
-        retained_event_count: events.len(),
+        backup_path,
+        original_event_count: events.len(),
+        retained_event_count: retained.len(),
+        pruned_noop_event_count,
         invalid_line_count,
+        original_log_bytes,
+        retained_log_bytes,
+        dry_run,
     })
 }
 
-fn event_log_backup_path(path: &Path) -> PathBuf {
+fn is_noop_engine_call_delta(event: &RuntimeEvent) -> bool {
+    matches!(
+        &event.payload,
+        EventPayload::EngineCallDelta(payload)
+            if is_empty_optional_delta(payload.name_delta.as_deref())
+                && is_empty_optional_delta(payload.arguments_delta.as_deref())
+    )
+}
+
+fn is_empty_optional_delta(value: Option<&str>) -> bool {
+    match value {
+        Some(value) => value.is_empty(),
+        None => true,
+    }
+}
+
+fn event_log_backup_path(path: &Path, reason: &str) -> PathBuf {
     let file_name = path
         .file_name()
         .map(|name| name.to_string_lossy())
@@ -4300,13 +4400,15 @@ fn event_log_backup_path(path: &Path) -> PathBuf {
         .timestamp_nanos_opt()
         .map(|value| value.to_string())
         .unwrap_or_else(|| Utc::now().timestamp_millis().to_string());
-    path.with_file_name(format!("{file_name}.corrupt-{suffix}.bak"))
+    path.with_file_name(format!("{file_name}.{reason}-{suffix}.bak"))
 }
 
 fn write_event_log(path: &Path, events: &[RuntimeEvent]) -> SessionResult<()> {
-    if let Some(parent) = path.parent() {
-        create_dir_all(parent)?;
-    }
+    let text = event_log_text(path, events)?;
+    write_event_log_text(path, &text)
+}
+
+fn event_log_text(path: &Path, events: &[RuntimeEvent]) -> SessionResult<String> {
     let mut text = String::new();
     for event in events {
         let line = serde_json::to_string(event).map_err(|source| SessionError::Json {
@@ -4315,6 +4417,13 @@ fn write_event_log(path: &Path, events: &[RuntimeEvent]) -> SessionResult<()> {
         })?;
         text.push_str(&line);
         text.push('\n');
+    }
+    Ok(text)
+}
+
+fn write_event_log_text(path: &Path, text: &str) -> SessionResult<()> {
+    if let Some(parent) = path.parent() {
+        create_dir_all(parent)?;
     }
     fs::write(path, text).map_err(|source| SessionError::Io {
         path: path.display().to_string(),
@@ -4757,6 +4866,202 @@ mod tests {
                 if result.output_text() == "found 1 match"
         ));
     }
+
+    #[tokio::test]
+    async fn noop_engine_call_delta_compaction_prunes_with_backup() {
+        let dir = tempdir().unwrap();
+        let store = LocalSessionStore::new(dir.path()).unwrap();
+        let session = store
+            .create_session(CreateSession {
+                project_path: "project-a".to_owned(),
+                model_name: "gpt-test".to_owned(),
+            })
+            .await
+            .unwrap();
+
+        store
+            .append_event(RuntimeEvent::new(
+                RunId::from("run-1"),
+                session.id.clone(),
+                1,
+                EventPayload::EngineCallDelta(EngineCallDeltaPayload {
+                    index: 0,
+                    id: Some("pending".to_owned()),
+                    name_delta: None,
+                    arguments_delta: Some(String::new()),
+                }),
+            ))
+            .await
+            .unwrap();
+        store
+            .append_event(RuntimeEvent::new(
+                RunId::from("run-1"),
+                session.id.clone(),
+                2,
+                EventPayload::EngineCallDelta(EngineCallDeltaPayload {
+                    index: 0,
+                    id: None,
+                    name_delta: None,
+                    arguments_delta: None,
+                }),
+            ))
+            .await
+            .unwrap();
+        store
+            .append_event(RuntimeEvent::new(
+                RunId::from("run-1"),
+                session.id.clone(),
+                3,
+                EventPayload::EngineCallDelta(EngineCallDeltaPayload {
+                    index: 0,
+                    id: Some("call-empty".to_owned()),
+                    name_delta: None,
+                    arguments_delta: None,
+                }),
+            ))
+            .await
+            .unwrap();
+        store
+            .append_event(RuntimeEvent::new(
+                RunId::from("run-1"),
+                session.id.clone(),
+                4,
+                EventPayload::EngineCallDelta(EngineCallDeltaPayload {
+                    index: 0,
+                    id: Some("call-1".to_owned()),
+                    name_delta: None,
+                    arguments_delta: Some("{\"path\":".to_owned()),
+                }),
+            ))
+            .await
+            .unwrap();
+        store
+            .append_event(RuntimeEvent::new(
+                RunId::from("run-1"),
+                session.id.clone(),
+                5,
+                EventPayload::TextDelta(TextDeltaPayload {
+                    text: "done".to_owned(),
+                }),
+            ))
+            .await
+            .unwrap();
+
+        let dry_run = store.compact_noop_event_log(&session.id, true).unwrap();
+        assert_eq!(dry_run.original_event_count, 5);
+        assert_eq!(dry_run.retained_event_count, 2);
+        assert_eq!(dry_run.pruned_noop_event_count, 3);
+        assert_eq!(dry_run.invalid_line_count, 0);
+        assert!(dry_run.original_log_bytes > dry_run.retained_log_bytes);
+        assert!(dry_run.retained_log_bytes > 0);
+        assert!(dry_run.backup_path.is_none());
+        assert!(dry_run.dry_run);
+        assert_eq!(
+            store
+                .session_events(SessionEventQuery {
+                    session_id: session.id.clone(),
+                    tail: None,
+                })
+                .unwrap()
+                .events
+                .len(),
+            5
+        );
+
+        let compaction = store.compact_noop_event_log(&session.id, false).unwrap();
+        assert_eq!(compaction.original_event_count, 5);
+        assert_eq!(compaction.retained_event_count, 2);
+        assert_eq!(compaction.pruned_noop_event_count, 3);
+        assert_eq!(compaction.invalid_line_count, 0);
+        assert_eq!(compaction.original_log_bytes, dry_run.original_log_bytes);
+        assert_eq!(compaction.retained_log_bytes, dry_run.retained_log_bytes);
+        let backup_path = compaction.backup_path.expect("backup path");
+        assert!(Path::new(&backup_path).exists());
+
+        let page = store
+            .session_events(SessionEventQuery {
+                session_id: session.id.clone(),
+                tail: None,
+            })
+            .unwrap();
+        assert_eq!(page.events.len(), 2);
+        assert_eq!(page.events[0].sequence, 4);
+        assert_eq!(page.events[1].sequence, 5);
+        assert!(!fs::read_to_string(store.event_log_path(&session.id))
+            .unwrap()
+            .contains("\"arguments_delta\":\"\""));
+    }
+
+    #[tokio::test]
+    async fn noop_engine_call_delta_compaction_handles_incident_scale_event_storm() {
+        let dir = tempdir().unwrap();
+        let store = LocalSessionStore::new(dir.path()).unwrap();
+        let session = store
+            .create_session(CreateSession {
+                project_path: "project-a".to_owned(),
+                model_name: "gpt-test".to_owned(),
+            })
+            .await
+            .unwrap();
+
+        for sequence in 1..=12_000 {
+            store
+                .append_event(RuntimeEvent::new(
+                    RunId::from("run-1"),
+                    session.id.clone(),
+                    sequence,
+                    EventPayload::EngineCallDelta(EngineCallDeltaPayload {
+                        index: 0,
+                        id: Some("pending".to_owned()),
+                        name_delta: None,
+                        arguments_delta: Some(String::new()),
+                    }),
+                ))
+                .await
+                .unwrap();
+        }
+        store
+            .append_event(RuntimeEvent::new(
+                RunId::from("run-1"),
+                session.id.clone(),
+                12_001,
+                EventPayload::Done(opend_protocol::DonePayload {
+                    message: None,
+                    usage: None,
+                    finish_reason: Some("stop".to_owned()),
+                    final_result: None,
+                }),
+            ))
+            .await
+            .unwrap();
+
+        let dry_run = store.compact_noop_event_log(&session.id, true).unwrap();
+        assert_eq!(dry_run.original_event_count, 12_001);
+        assert_eq!(dry_run.retained_event_count, 1);
+        assert_eq!(dry_run.pruned_noop_event_count, 12_000);
+        assert_eq!(dry_run.invalid_line_count, 0);
+        assert!(dry_run.original_log_bytes > dry_run.retained_log_bytes);
+        assert!(dry_run.retained_log_bytes > 0);
+        assert!(dry_run.backup_path.is_none());
+
+        let compaction = store.compact_noop_event_log(&session.id, false).unwrap();
+        assert_eq!(compaction.original_event_count, 12_001);
+        assert_eq!(compaction.retained_event_count, 1);
+        assert_eq!(compaction.pruned_noop_event_count, 12_000);
+        assert_eq!(compaction.invalid_line_count, 0);
+        assert_eq!(compaction.original_log_bytes, dry_run.original_log_bytes);
+        assert_eq!(compaction.retained_log_bytes, dry_run.retained_log_bytes);
+        assert!(compaction.backup_path.is_some());
+        let page = store
+            .session_events(SessionEventQuery {
+                session_id: session.id.clone(),
+                tail: None,
+            })
+            .unwrap();
+        assert_eq!(page.events.len(), 1);
+        assert!(matches!(&page.events[0].payload, EventPayload::Done(_)));
+    }
+
     #[tokio::test]
     async fn event_log_round_trips_engine_events_as_utf8_jsonl() {
         let dir = tempdir().unwrap();
@@ -4830,7 +5135,7 @@ mod tests {
         ));
     }
     #[tokio::test]
-    async fn session_events_repair_corrupt_jsonl_and_report_diagnostics() {
+    async fn session_events_report_corrupt_jsonl_without_repair() {
         let dir = tempdir().unwrap();
         let store = LocalSessionStore::new(dir.path()).unwrap();
         let session = store
@@ -4879,17 +5184,12 @@ mod tests {
         assert_eq!(history.event_log_diagnostics.len(), 1);
         assert_eq!(history.event_log_diagnostics[0].line, 3);
         assert!(!history.event_log_diagnostics[0].error.is_empty());
-        let repair = history.event_log_repair.expect("repair metadata");
-        assert!(Path::new(&repair.backup_path).exists());
-        assert_eq!(repair.invalid_line_count, 1);
-        assert_eq!(repair.retained_event_count, 2);
+        assert!(history.event_log_repair.is_none());
 
-        let repaired_log = fs::read_to_string(&path).unwrap();
-        assert!(!repaired_log.lines().any(|line| line == "{\"type\":"));
-        assert!(repaired_log.contains("\"first\""));
-        assert!(repaired_log.contains("\"second\""));
-        let backup_log = fs::read_to_string(&repair.backup_path).unwrap();
-        assert!(backup_log.lines().any(|line| line == "{\"type\":"));
+        let unchanged_log = fs::read_to_string(&path).unwrap();
+        assert!(unchanged_log.lines().any(|line| line == "{\"type\":"));
+        assert!(unchanged_log.contains("\"first\""));
+        assert!(unchanged_log.contains("\"second\""));
 
         let tail = store
             .session_events(SessionEventQuery {
@@ -4902,6 +5202,73 @@ mod tests {
 
         let bundle = store.export_bundle(&session.id).unwrap();
         assert_eq!(bundle.events.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn noop_compaction_dry_run_reports_corrupt_jsonl_without_writing() {
+        let dir = tempdir().unwrap();
+        let store = LocalSessionStore::new(dir.path()).unwrap();
+        let session = store
+            .create_session(CreateSession {
+                project_path: "project-a".to_owned(),
+                model_name: "gpt-test".to_owned(),
+            })
+            .await
+            .unwrap();
+        store
+            .append_event(RuntimeEvent::new(
+                RunId::from("run-1"),
+                session.id.clone(),
+                1,
+                EventPayload::EngineCallDelta(EngineCallDeltaPayload {
+                    index: 0,
+                    id: Some("pending".to_owned()),
+                    name_delta: None,
+                    arguments_delta: Some(String::new()),
+                }),
+            ))
+            .await
+            .unwrap();
+        store
+            .append_event(RuntimeEvent::new(
+                RunId::from("run-1"),
+                session.id.clone(),
+                2,
+                EventPayload::TextDelta(TextDeltaPayload {
+                    text: "done".to_owned(),
+                }),
+            ))
+            .await
+            .unwrap();
+
+        let path = store.event_log_path(&session.id);
+        let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+        writeln!(file, "{{\"type\":").unwrap();
+        let original_log = fs::read_to_string(&path).unwrap();
+
+        let dry_run = store.compact_noop_event_log(&session.id, true).unwrap();
+        assert!(dry_run.dry_run);
+        assert_eq!(dry_run.original_event_count, 2);
+        assert_eq!(dry_run.retained_event_count, 1);
+        assert_eq!(dry_run.pruned_noop_event_count, 1);
+        assert_eq!(dry_run.invalid_line_count, 1);
+        assert_eq!(dry_run.original_log_bytes, original_log.len());
+        assert!(dry_run.original_log_bytes > dry_run.retained_log_bytes);
+        assert!(dry_run.backup_path.is_none());
+        assert_eq!(fs::read_to_string(&path).unwrap(), original_log);
+
+        let applied = store.compact_noop_event_log(&session.id, false).unwrap();
+        assert!(!applied.dry_run);
+        assert_eq!(applied.retained_event_count, 1);
+        assert_eq!(applied.pruned_noop_event_count, 1);
+        assert_eq!(applied.invalid_line_count, 1);
+        assert_eq!(applied.original_log_bytes, original_log.len());
+        assert_eq!(applied.retained_log_bytes, dry_run.retained_log_bytes);
+        assert!(applied.backup_path.is_some());
+        let repaired_log = fs::read_to_string(&path).unwrap();
+        assert!(!repaired_log.lines().any(|line| line == "{\"type\":"));
+        assert!(!repaired_log.contains("\"arguments_delta\":\"\""));
+        assert!(repaired_log.contains("\"done\""));
     }
 
     #[tokio::test]
@@ -6631,7 +6998,7 @@ mod tests {
 
     #[cfg(feature = "sqlite")]
     #[tokio::test]
-    async fn sqlite_store_surfaces_jsonl_repair_on_first_event_sync() {
+    async fn sqlite_store_surfaces_jsonl_diagnostics_on_first_event_sync() {
         let dir = tempdir().unwrap();
         let json_store = LocalSessionStore::new(dir.path()).unwrap();
         let session = json_store
@@ -6667,7 +7034,7 @@ mod tests {
 
         assert_eq!(history.events.len(), 1);
         assert_eq!(history.event_log_diagnostics.len(), 1);
-        assert!(history.event_log_repair.is_some());
+        assert!(history.event_log_repair.is_none());
 
         let second = sqlite_store
             .session_history(SessionHistoryQuery {

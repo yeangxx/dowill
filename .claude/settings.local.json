@@ -14,7 +14,8 @@
       "Bash(pnpm test *)",
       "Bash(echo \"EXIT:$?\")",
       "Bash(pnpm --dir \"F:/workspace/home/dowill/apps/desktop-ui\" test)",
-      "Bash(npm run *)"
+      "Bash(npm run *)",
+      "Bash(cargo fmt *)"
     ]
   }
 }

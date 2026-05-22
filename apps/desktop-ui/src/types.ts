@@ -208,6 +208,18 @@ export interface SessionEventLogRepair {
   invalid_line_count: number;
 }
 
+export interface SessionEventLogCompaction {
+  path: string;
+  backup_path?: string;
+  original_event_count: number;
+  retained_event_count: number;
+  pruned_noop_event_count: number;
+  invalid_line_count: number;
+  original_log_bytes: number;
+  retained_log_bytes: number;
+  dry_run: boolean;
+}
+
 export interface ErrorEnvelope {
   code: string;
   message: string;
@@ -225,6 +237,24 @@ export interface SessionSnapshot {
   runs?: TaskRun[];
   event_log_diagnostics?: SessionEventDiagnostic[];
   event_log_repair?: SessionEventLogRepair;
+  metrics?: SessionSnapshotMetrics;
+}
+
+export interface SessionSnapshotMetrics {
+  total_ms: number;
+  stages: SessionSnapshotStageMetric[];
+  event_tail?: number;
+  event_count: number;
+  message_count: number;
+  checkpoint_count: number;
+  plan_count: number;
+  run_count: number;
+}
+
+export interface SessionSnapshotStageMetric {
+  stage: string;
+  elapsed_ms: number;
+  total_ms: number;
 }
 
 export interface LogEntry {

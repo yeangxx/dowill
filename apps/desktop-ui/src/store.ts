@@ -14,6 +14,7 @@ import {
   updateRuntimePermissionInboxForEvent,
   type RuntimePermissionInboxItem,
 } from "./features/chat-runtime/store/workspace-runtime-event-state";
+import { shouldRetainRuntimeEvent } from "./runtimeEventV2";
 import { formatError } from "./views";
 import type {
   AuthorizationLevel,
@@ -450,6 +451,9 @@ export function workbenchReducer(
       });
     }
     case "runtime_event": {
+      if (!shouldRetainRuntimeEvent(action.event)) {
+        return state;
+      }
       const sessionId = normalizeSessionId(state, action.event.session_id);
       if (!sessionId) {
         return state;

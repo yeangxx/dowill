@@ -1241,7 +1241,7 @@ pub fn diagnose_model_config(
         let has_properties = schema
             .get("properties")
             .and_then(Value::as_object)
-            .is_some_and(|properties| !properties.is_empty());
+            .is_some();
         if schema.get("type").and_then(Value::as_str) != Some("object") || !has_properties {
             diagnostics.push(ModelDiagnostic {
                 severity: DiagnosticSeverity::Error,
@@ -2816,6 +2816,57 @@ model:
         assert_eq!(
             report.calibration.unwrap().active_provider.as_deref(),
             Some("local")
+        );
+    }
+
+    #[test]
+    fn model_diagnostics_accept_empty_properties_for_no_arg_tool() {
+        let mut config = AppConfig::default();
+        config.model.active_provider = Some("local".to_owned());
+        config.model.active_model = Some("gpt-test".to_owned());
+        config.model.providers.insert(
+            "local".to_owned(),
+            ProviderConfig {
+                kind: ModelProviderKind::OpenAiResponses,
+                api_base: Some("http://localhost/v1".to_owned()),
+                api_key: Some("sk-test".to_owned()),
+                credential_provider: None,
+                compatibility: ProviderCompatibilityConfig::default(),
+                http: None,
+                models: {
+                    let mut m = BTreeMap::new();
+                    m.insert("gpt-test".to_owned(), ModelVariant::default());
+                    m
+                },
+                timeout_secs: None,
+                stream_chunk_timeout_secs: None,
+                max_retries: None,
+            },
+        );
+
+        let report = diagnose_model_config(
+            &config,
+            "config",
+            &[EngineActionDefinition {
+                name: "no_arg_tool".to_owned(),
+                description: "No args".to_owned(),
+                input_schema: serde_json::json!({"type": "object", "properties": {}}),
+                permission_level: opend_protocol::PermissionLevel::Read,
+                output_schema: serde_json::json!({"type": "object"}),
+                visibility: opend_protocol::EngineActionVisibility::User,
+                side_effects: Vec::new(),
+                capability_tags: Vec::new(),
+                engine_id: None,
+            }],
+        );
+
+        assert!(
+            !report
+                .diagnostics
+                .iter()
+                .any(|item| item.code == "tool_schema_invalid"),
+            "{:?}",
+            report.diagnostics
         );
     }
 

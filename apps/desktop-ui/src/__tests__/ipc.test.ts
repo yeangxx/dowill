@@ -33,6 +33,50 @@ describe("ipc api", () => {
     });
   });
 
+  it("requests manual session event compaction through the backend command", async () => {
+    invoke
+      .mockResolvedValueOnce({
+        path: "sessions/session-1/events.jsonl",
+        original_event_count: 12_003,
+        retained_event_count: 3,
+        pruned_noop_event_count: 12_000,
+        invalid_line_count: 0,
+        original_log_bytes: 1_200_000,
+        retained_log_bytes: 512,
+        dry_run: true,
+      })
+      .mockResolvedValueOnce({
+        path: "sessions/session-1/events.jsonl",
+        backup_path: "sessions/session-1/events.noop-20260521.bak",
+        original_event_count: 12_003,
+        retained_event_count: 3,
+        pruned_noop_event_count: 12_000,
+        invalid_line_count: 0,
+        original_log_bytes: 1_200_000,
+        retained_log_bytes: 512,
+        dry_run: false,
+      });
+    const { api } = await import("../ipc");
+
+    await api.compactSessionEvents("session-1");
+    await api.compactSessionEvents("session-1", { apply: true });
+
+    expect(invoke).toHaveBeenNthCalledWith(1, "compact_session_events", {
+      input: {
+        session_id: "session-1",
+        dry_run: true,
+        apply: undefined,
+      },
+    });
+    expect(invoke).toHaveBeenNthCalledWith(2, "compact_session_events", {
+      input: {
+        session_id: "session-1",
+        dry_run: false,
+        apply: true,
+      },
+    });
+  });
+
   it("uses Tauri direct command argument names for plan approval", async () => {
     invoke.mockResolvedValueOnce({
       session_id: "session-1",

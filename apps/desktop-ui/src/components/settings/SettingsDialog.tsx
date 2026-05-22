@@ -30,6 +30,7 @@ import type {
   PermissionMode,
   RunCapabilitySummary,
   SearchStatusReport,
+  SessionEventLogCompaction,
   ThemeMode,
   LocaleMode,
 } from "../../types";
@@ -178,9 +179,11 @@ export function SettingsDialog({
   authorizationLevel,
   theme,
   locale,
+  activeSessionId,
   onScope,
   onSave,
   onValidateDynamicTools,
+  onCompactSessionEvents,
   onRefreshCapabilities,
   onValidateCapabilities,
   onPromoteCapability,
@@ -208,9 +211,14 @@ export function SettingsDialog({
   authorizationLevel: AuthorizationLevel;
   theme: ThemeMode;
   locale: LocaleMode;
+  activeSessionId?: string;
   onScope: (scope: ModelSettingsScope) => void;
   onSave: (input: SettingsSaveInput) => void;
   onValidateDynamicTools: (input: DynamicToolSettingsInput) => Promise<void>;
+  onCompactSessionEvents: (options: {
+    dryRun?: boolean;
+    apply?: boolean;
+  }) => Promise<SessionEventLogCompaction>;
   onRefreshCapabilities: () => Promise<void>;
   onValidateCapabilities: () => Promise<CapabilityValidation>;
   onPromoteCapability: (id: string, trusted?: boolean) => Promise<unknown>;
@@ -370,10 +378,12 @@ export function SettingsDialog({
             <GeneralSettingsPanel
               maxFileSize={maxFileSize}
               maxFileSizeDisabled={!settings}
+              activeSessionId={activeSessionId}
               permissionMode={permissionMode}
               authorizationLevel={authorizationLevel}
               theme={theme}
               locale={locale}
+              onCompactSessionEvents={onCompactSessionEvents}
               onMaxFileSizeChange={setMaxFileSize}
               onPermissionModeChange={onPermissionModeChange}
               onAuthorizationLevelChange={onAuthorizationLevelChange}
@@ -448,10 +458,12 @@ export function SettingsDialog({
 function GeneralSettingsPanel({
   maxFileSize,
   maxFileSizeDisabled,
+  activeSessionId,
   permissionMode,
   authorizationLevel,
   theme,
   locale,
+  onCompactSessionEvents,
   onMaxFileSizeChange,
   onPermissionModeChange,
   onAuthorizationLevelChange,
@@ -460,10 +472,15 @@ function GeneralSettingsPanel({
 }: {
   maxFileSize: string;
   maxFileSizeDisabled: boolean;
+  activeSessionId?: string;
   permissionMode: PermissionMode;
   authorizationLevel: AuthorizationLevel;
   theme: ThemeMode;
   locale: LocaleMode;
+  onCompactSessionEvents: (options: {
+    dryRun?: boolean;
+    apply?: boolean;
+  }) => Promise<SessionEventLogCompaction>;
   onMaxFileSizeChange: (value: string) => void;
   onPermissionModeChange: (mode: PermissionMode) => void;
   onAuthorizationLevelChange: (level: AuthorizationLevel) => void;
@@ -558,8 +575,149 @@ function GeneralSettingsPanel({
           <span className="item-meta">{t("attachmentMaxFileSizeHelp")}</span>
         </div>
       </div>
+
+      <SessionEventMaintenancePanel
+        activeSessionId={activeSessionId}
+        onCompactSessionEvents={onCompactSessionEvents}
+      />
     </div>
   );
+}
+
+function SessionEventMaintenancePanel({
+  activeSessionId,
+  onCompactSessionEvents,
+}: {
+  activeSessionId?: string;
+  onCompactSessionEvents: (options: {
+    dryRun?: boolean;
+    apply?: boolean;
+  }) => Promise<SessionEventLogCompaction>;
+}) {
+  const [busyAction, setBusyAction] = useState<"dry-run" | "apply" | "">("");
+  const [result, setResult] = useState<SessionEventLogCompaction>();
+  const [error, setError] = useState("");
+  const hasSession = Boolean(activeSessionId);
+  const canApply =
+    hasSession &&
+    !busyAction &&
+    result?.dry_run === true &&
+    result.pruned_noop_event_count > 0;
+
+  async function compactSessionEvents(apply: boolean) {
+    if (!activeSessionId) {
+      setError("No active session is selected.");
+      return;
+    }
+    if (
+      apply &&
+      !window.confirm(
+        "Apply session event compaction now? A backup is created before the log is rewritten.",
+      )
+    ) {
+      return;
+    }
+    setBusyAction(apply ? "apply" : "dry-run");
+    setError("");
+    try {
+      const next = await onCompactSessionEvents(
+        apply ? { apply: true } : { dryRun: true },
+      );
+      setResult(next);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyAction("");
+    }
+  }
+
+  return (
+    <section className="settings-maintenance-group">
+      <div className="settings-maintenance-group-title">
+        <h3>Session event maintenance</h3>
+        <span>{activeSessionId ?? "No active session"}</span>
+      </div>
+      <div className="capability-action-row">
+        <Button
+          type="button"
+          variant="secondary"
+          size="sm"
+          disabled={!hasSession}
+          loading={busyAction === "dry-run"}
+          onClick={() => void compactSessionEvents(false)}
+        >
+          Dry run compaction
+        </Button>
+        <Button
+          type="button"
+          variant="secondary"
+          size="sm"
+          disabled={!canApply}
+          loading={busyAction === "apply"}
+          onClick={() => void compactSessionEvents(true)}
+        >
+          Apply compaction
+        </Button>
+      </div>
+      <p className="item-meta">
+        Dry-run reports noisy no-op runtime events first. Apply is enabled only
+        after a dry-run finds prunable events.
+      </p>
+      {result && <SessionEventCompactionSummary result={result} />}
+      {error && <div className="settings-banner error">{error}</div>}
+    </section>
+  );
+}
+
+function SessionEventCompactionSummary({
+  result,
+}: {
+  result: SessionEventLogCompaction;
+}) {
+  return (
+    <div className="settings-form-grid compact">
+      <CompactionMetric label="Mode" value={result.dry_run ? "Dry run" : "Applied"} />
+      <CompactionMetric
+        label="Events"
+        value={`${formatCount(result.original_event_count)} -> ${formatCount(result.retained_event_count)}`}
+      />
+      <CompactionMetric
+        label="Pruned no-op"
+        value={formatCount(result.pruned_noop_event_count)}
+      />
+      <CompactionMetric
+        label="Invalid lines"
+        value={formatCount(result.invalid_line_count)}
+      />
+      <CompactionMetric
+        label="Bytes"
+        value={`${formatBytes(result.original_log_bytes)} -> ${formatBytes(result.retained_log_bytes)}`}
+      />
+      <CompactionMetric label="Log" value={result.path} />
+      {result.backup_path && (
+        <CompactionMetric label="Backup" value={result.backup_path} />
+      )}
+    </div>
+  );
+}
+
+function CompactionMetric({ label, value }: { label: string; value: string }) {
+  return (
+    <div className="field">
+      <span className="field-label">{label}</span>
+      <div className="item-meta">{value}</div>
+    </div>
+  );
+}
+
+function formatCount(value: number) {
+  return value.toLocaleString();
+}
+
+function formatBytes(bytes: number) {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
 interface ModelSettingsPanelProps {

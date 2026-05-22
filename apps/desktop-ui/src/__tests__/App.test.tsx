@@ -288,6 +288,16 @@ function createApi(overrides: Partial<ApiClient> = {}): ApiClient {
         events: [],
       }),
     getSessionHistory: vi.fn(),
+    compactSessionEvents: vi.fn().mockResolvedValue({
+      path: "sessions/session-1/events.jsonl",
+      original_event_count: 0,
+      retained_event_count: 0,
+      pruned_noop_event_count: 0,
+      invalid_line_count: 0,
+      original_log_bytes: 0,
+      retained_log_bytes: 0,
+      dry_run: true,
+    }),
     listLogs: vi.fn().mockResolvedValue([]),
     sendMessage: vi.fn().mockResolvedValue(undefined),
     newSession: vi.fn().mockResolvedValue("session-2"),
@@ -6739,6 +6749,64 @@ describe("App", () => {
         scope: "global",
       }),
     );
+  });
+
+  it("runs manual session event compaction from settings", async () => {
+    const compactSessionEvents = vi
+      .fn()
+      .mockResolvedValueOnce({
+        path: "sessions/session-1/events.jsonl",
+        original_event_count: 12_003,
+        retained_event_count: 3,
+        pruned_noop_event_count: 12_000,
+        invalid_line_count: 0,
+        original_log_bytes: 1_200_000,
+        retained_log_bytes: 512,
+        dry_run: true,
+      })
+      .mockResolvedValueOnce({
+        path: "sessions/session-1/events.jsonl",
+        backup_path: "sessions/session-1/events.noop-20260521.bak",
+        original_event_count: 12_003,
+        retained_event_count: 3,
+        pruned_noop_event_count: 12_000,
+        invalid_line_count: 0,
+        original_log_bytes: 1_200_000,
+        retained_log_bytes: 512,
+        dry_run: false,
+      });
+    const confirmSpy = vi.spyOn(window, "confirm").mockReturnValue(true);
+    const api = createApi({ compactSessionEvents });
+    render(<App api={api} listenRuntimeEvent={async () => () => undefined} />);
+
+    fireEvent.click(await screen.findByRole("button", { name: /Settings/ }));
+    const dialog = await screen.findByRole("dialog", { name: /Settings/ });
+
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: /Dry run compaction/ }),
+    );
+
+    await waitFor(() =>
+      expect(compactSessionEvents).toHaveBeenCalledWith("session-1", {
+        dryRun: true,
+      }),
+    );
+    expect(await within(dialog).findByText("12,000")).toBeInTheDocument();
+
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: /Apply compaction/ }),
+    );
+
+    await waitFor(() =>
+      expect(compactSessionEvents).toHaveBeenCalledWith("session-1", {
+        apply: true,
+      }),
+    );
+    expect(confirmSpy).toHaveBeenCalled();
+    expect(
+      await within(dialog).findByText(/events\.noop-20260521\.bak/),
+    ).toBeInTheDocument();
+    confirmSpy.mockRestore();
   });
 
   it("shows search provider status in the settings tools panel", async () => {

@@ -1859,17 +1859,17 @@ impl BuiltInToolRegistry {
 
         let result = match wait {
             CommandWait::Status(Ok(status)) => {
-                let (stdout_raw, stdout_truncated, stderr_raw, stderr_truncated) =
-                    match collect_command_outputs(stdout_task, stderr_task).await {
-                        Ok(output) => output,
-                        Err(error) => {
-                            return EngineResult::fail(format!(
-                                "failed to read command output: {error}"
-                            ));
-                        }
-                    };
-                let stdout = redact_text(&stdout_raw);
-                let stderr = redact_text(&stderr_raw);
+                let collected_output = match collect_command_outputs(stdout_task, stderr_task).await
+                {
+                    Ok(output) => output,
+                    Err(error) => {
+                        return EngineResult::fail(format!(
+                            "failed to read command output: {error}"
+                        ));
+                    }
+                };
+                let stdout = redact_text(&collected_output.stdout.text);
+                let stderr = redact_text(&collected_output.stderr.text);
                 let exit_code = status.code();
                 let command_output = CommandOutput {
                     stdout: stdout.clone(),
@@ -1878,7 +1878,8 @@ impl BuiltInToolRegistry {
                     stderr_ref: None,
                     exit_code,
                     timed_out: false,
-                    truncated: stdout_truncated || stderr_truncated,
+                    truncated: collected_output.stdout.truncated
+                        || collected_output.stderr.truncated,
                 };
                 let mut text = String::new();
                 if !stdout.is_empty() {
@@ -1899,7 +1900,13 @@ impl BuiltInToolRegistry {
                 } else {
                     None
                 };
-                (success, text, error_hint, command_output)
+                (
+                    success,
+                    text,
+                    error_hint,
+                    command_output,
+                    Some(collected_output),
+                )
             }
             CommandWait::Status(Err(error)) => {
                 return EngineResult::fail(format!("failed to execute command: {error}"));
@@ -1932,6 +1939,7 @@ impl BuiltInToolRegistry {
                         .to_owned(),
                     Some("command timed out and process tree was terminated".to_owned()),
                     command_output,
+                    None,
                 )
             }
             CommandWait::Cancelled => {
@@ -1962,6 +1970,7 @@ impl BuiltInToolRegistry {
                         .to_owned(),
                     Some("command cancelled and process tree was terminated".to_owned()),
                     command_output,
+                    None,
                 )
             }
         };
@@ -1978,6 +1987,7 @@ impl BuiltInToolRegistry {
         }
 
         let command_output = result.3;
+        let command_output_metrics = result.4.as_ref().map(command_output_metrics_json);
         let mut engine_result = if result.0 {
             EngineResult::ok(output.clone())
         } else {
@@ -1994,6 +2004,7 @@ impl BuiltInToolRegistry {
             "command": command_display.clone(),
             "timeout_secs": timeout_secs,
             "file_effect_count": file_changes.len(),
+            "output_metrics": command_output_metrics,
         }))
         .with_command(command_output.clone())
         .with_effect(EngineEffect::ExecuteCommand {
@@ -3176,6 +3187,20 @@ struct BoundedCommandOutput {
     tail_capacity: usize,
 }
 
+#[derive(Debug)]
+struct BoundedCommandText {
+    text: String,
+    total_bytes: usize,
+    retained_bytes: usize,
+    truncated: bool,
+}
+
+#[derive(Debug)]
+struct CollectedCommandOutput {
+    stdout: BoundedCommandText,
+    stderr: BoundedCommandText,
+}
+
 impl BoundedCommandOutput {
     fn new(max_bytes: usize) -> Self {
         let head_capacity = max_bytes / 2;
@@ -3210,24 +3235,31 @@ impl BoundedCommandOutput {
         self.tail.extend(chunk.iter().copied());
     }
 
-    fn into_text(self) -> (String, bool) {
+    fn into_text(self) -> BoundedCommandText {
         let retained = self.head.len().saturating_add(self.tail.len());
         let truncated = self.total_bytes > retained;
         if !truncated {
             let mut bytes = self.head;
             bytes.extend(self.tail);
-            return (String::from_utf8_lossy(&bytes).to_string(), false);
+            return BoundedCommandText {
+                text: String::from_utf8_lossy(&bytes).to_string(),
+                total_bytes: self.total_bytes,
+                retained_bytes: retained,
+                truncated: false,
+            };
         }
         let head = String::from_utf8_lossy(&self.head);
         let tail = self.tail.into_iter().collect::<Vec<_>>();
         let tail = String::from_utf8_lossy(&tail);
-        (
-            format!(
+        BoundedCommandText {
+            text: format!(
                 "{head}\n... omitted {} bytes ...\n{tail}",
                 self.total_bytes.saturating_sub(retained)
             ),
-            true,
-        )
+            total_bytes: self.total_bytes,
+            retained_bytes: retained,
+            truncated: true,
+        }
     }
 }
 
@@ -3253,12 +3285,24 @@ where
 async fn collect_command_outputs(
     stdout_task: tokio::task::JoinHandle<io::Result<BoundedCommandOutput>>,
     stderr_task: tokio::task::JoinHandle<io::Result<BoundedCommandOutput>>,
-) -> io::Result<(String, bool, String, bool)> {
+) -> io::Result<CollectedCommandOutput> {
     let stdout = join_bounded_command_output(stdout_task, "stdout").await?;
     let stderr = join_bounded_command_output(stderr_task, "stderr").await?;
-    let (stdout, stdout_truncated) = stdout.into_text();
-    let (stderr, stderr_truncated) = stderr.into_text();
-    Ok((stdout, stdout_truncated, stderr, stderr_truncated))
+    Ok(CollectedCommandOutput {
+        stdout: stdout.into_text(),
+        stderr: stderr.into_text(),
+    })
+}
+
+fn command_output_metrics_json(output: &CollectedCommandOutput) -> Value {
+    json!({
+        "stdout_total_bytes": output.stdout.total_bytes,
+        "stdout_retained_bytes": output.stdout.retained_bytes,
+        "stdout_truncated": output.stdout.truncated,
+        "stderr_total_bytes": output.stderr.total_bytes,
+        "stderr_retained_bytes": output.stderr.retained_bytes,
+        "stderr_truncated": output.stderr.truncated,
+    })
 }
 
 async fn drain_command_output_tasks(
@@ -3581,8 +3625,8 @@ console.log(JSON.stringify({{ jsonrpc: "2.0", id: request.id, result: {{ output:
                     .input_schema
                     .get("properties")
                     .and_then(Value::as_object)
-                    .is_some_and(|properties| !properties.is_empty()),
-                "tool {} must declare JSON schema properties",
+                    .is_some(),
+                "tool {} must declare a JSON schema properties object",
                 definition.name
             );
         }
@@ -3597,6 +3641,73 @@ console.log(JSON.stringify({{ jsonrpc: "2.0", id: request.id, result: {{ output:
         assert_eq!(variants[0]["type"], "string");
         assert_eq!(variants[1]["type"], "array");
         assert_eq!(variants[1]["items"]["type"], "string");
+    }
+
+    #[tokio::test]
+    async fn project_tool_registry_public_definitions_have_conformance_metadata() {
+        let dir = tempdir().unwrap();
+        let registry = ProjectToolRegistry::new(ToolRuntimeConfig::new(dir.path()))
+            .await
+            .unwrap();
+        let definitions = registry.list_tools();
+
+        assert!(!definitions.is_empty());
+        for definition in definitions {
+            assert!(
+                definition
+                    .engine_id
+                    .as_deref()
+                    .is_some_and(|engine_id| !engine_id.trim().is_empty()),
+                "tool {} must declare an engine owner",
+                definition.name
+            );
+            assert!(
+                definition.input_schema.get("type").and_then(Value::as_str) == Some("object"),
+                "tool {} must declare an object input schema",
+                definition.name
+            );
+            assert!(
+                definition
+                    .input_schema
+                    .get("properties")
+                    .and_then(Value::as_object)
+                    .is_some(),
+                "tool {} must declare input schema properties",
+                definition.name
+            );
+            assert!(
+                definition.output_schema.is_object(),
+                "tool {} must declare an output schema object",
+                definition.name
+            );
+            assert!(
+                !definition.side_effects.is_empty(),
+                "tool {} must declare side effects",
+                definition.name
+            );
+            assert!(
+                !definition.capability_tags.is_empty(),
+                "tool {} must declare capability tags",
+                definition.name
+            );
+
+            let wire = serde_json::to_value(&definition).unwrap();
+            for field in [
+                "engine_id",
+                "input_schema",
+                "output_schema",
+                "permission_level",
+                "visibility",
+                "side_effects",
+                "capability_tags",
+            ] {
+                assert!(
+                    wire.get(field).is_some(),
+                    "tool {} serialized definition must include {field}",
+                    definition.name
+                );
+            }
+        }
     }
 
     #[test]
@@ -4718,6 +4829,14 @@ console.log(JSON.stringify({{ jsonrpc: "2.0", id: request.id, result: {{ output:
         assert!(output.stderr.contains("omitted"));
         assert!(output.stdout.len() < 160);
         assert!(output.stderr.len() < 160);
+        assert!(result.data["output_metrics"]["stdout_total_bytes"]
+            .as_u64()
+            .is_some_and(|bytes| bytes > 64));
+        assert!(result.data["output_metrics"]["stderr_total_bytes"]
+            .as_u64()
+            .is_some_and(|bytes| bytes > 64));
+        assert_eq!(result.data["output_metrics"]["stdout_truncated"], true);
+        assert_eq!(result.data["output_metrics"]["stderr_truncated"], true);
     }
 
     #[tokio::test]

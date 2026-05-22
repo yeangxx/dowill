@@ -1,4 +1,7 @@
 use crate::runtime::event_budget::ToolArgumentDeltaBudget;
+use crate::runtime::event_normalization::{
+    is_semantic_noop_tool_call_delta, normalize_tool_call_delta,
+};
 use crate::runtime::planning::messages_with_plan_step_context;
 use crate::CompletionEvidence;
 use opend_model::{
@@ -124,6 +127,20 @@ pub(crate) struct ModelStreamRound {
     text_since_status: usize,
     suppress_text_delta: bool,
     tool_argument_delta_budget: ToolArgumentDeltaBudget,
+    metrics: ModelStreamMetrics,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ModelStreamMetrics {
+    pub(crate) dropped_noop_tool_call_delta_count: u64,
+}
+
+impl ModelStreamMetrics {
+    pub(crate) fn record_round(&mut self, round: ModelStreamMetrics) {
+        self.dropped_noop_tool_call_delta_count = self
+            .dropped_noop_tool_call_delta_count
+            .saturating_add(round.dropped_noop_tool_call_delta_count);
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -150,6 +167,7 @@ impl ModelStreamRound {
             text_since_status: 0,
             suppress_text_delta,
             tool_argument_delta_budget: ToolArgumentDeltaBudget::new(argument_delta_limit),
+            metrics: ModelStreamMetrics::default(),
         }
     }
 
@@ -197,18 +215,19 @@ impl ModelStreamRound {
                 Some(ModelStreamEventAction::Done)
             }
             ModelEvent::ToolCallDelta(delta) => {
-                let name_delta = delta.name_delta.filter(|value| !value.is_empty());
-                let arguments_delta =
-                    self.filter_tool_arguments_delta(delta.index, delta.arguments_delta);
-                if name_delta.is_none() && arguments_delta.is_none() {
-                    return None;
+                let is_noop = is_semantic_noop_tool_call_delta(&delta);
+                match normalize_tool_call_delta(delta, &mut self.tool_argument_delta_budget) {
+                    Some(delta) => Some(ModelStreamEventAction::ToolCallDelta(delta)),
+                    None => {
+                        if is_noop {
+                            self.metrics.dropped_noop_tool_call_delta_count = self
+                                .metrics
+                                .dropped_noop_tool_call_delta_count
+                                .saturating_add(1);
+                        }
+                        None
+                    }
                 }
-                Some(ModelStreamEventAction::ToolCallDelta(ToolCallDelta {
-                    index: delta.index,
-                    id: delta.id,
-                    name_delta,
-                    arguments_delta,
-                }))
             }
             ModelEvent::ToolCallCompleted(tool_call) => {
                 Some(ModelStreamEventAction::ToolCallStarted(
@@ -238,15 +257,8 @@ impl ModelStreamRound {
         &self.text
     }
 
-    pub(crate) fn filter_tool_arguments_delta(
-        &mut self,
-        index: u64,
-        delta: Option<String>,
-    ) -> Option<String> {
-        if delta.as_deref().is_some_and(str::is_empty) {
-            return None;
-        }
-        self.tool_argument_delta_budget.filter(index, delta)
+    pub(crate) fn metrics(&self) -> ModelStreamMetrics {
+        self.metrics
     }
 }
 
@@ -830,6 +842,21 @@ mod tests {
             arguments: "{bad".to_owned(),
         });
         assert_eq!(invalid.arguments, json!({ "raw_arguments": "{bad" }));
+    }
+
+    #[test]
+    fn stream_round_counts_dropped_noop_tool_call_deltas() {
+        let mut round = ModelStreamRound::new(false, 4);
+        assert!(round
+            .record_event(ModelEvent::ToolCallDelta(ToolCallDelta {
+                index: 0,
+                id: Some("pending".to_owned()),
+                name_delta: None,
+                arguments_delta: Some(String::new()),
+            }))
+            .is_none());
+
+        assert_eq!(round.metrics().dropped_noop_tool_call_delta_count, 1);
     }
 
     #[test]

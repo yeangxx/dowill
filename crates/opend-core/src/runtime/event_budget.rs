@@ -70,6 +70,10 @@ fn budget_json_value<'a>(
     async move {
         match value {
             Value::Object(map) => {
+                if looks_like_artifact_ref_json(map) {
+                    budget_artifact_ref_preview_json(map, budget);
+                    return Ok(());
+                }
                 let keys = map.keys().cloned().collect::<Vec<_>>();
                 for key in keys {
                     let large_text = map
@@ -193,6 +197,14 @@ pub(crate) async fn budget_engine_result(
         budget,
     )
     .await?;
+    budget_json_value(
+        store,
+        session_id,
+        &mut result.diagnostics,
+        "engine_result_diagnostics",
+        budget,
+    )
+    .await?;
 
     let mut additional_artifacts = Vec::new();
     for artifact in &mut result.artifacts {
@@ -224,7 +236,9 @@ async fn budget_engine_artifact(
     budget: &EventBudgetConfig,
 ) -> CoreResult<()> {
     match artifact {
-        EngineArtifact::ArtifactRef { .. } => {}
+        EngineArtifact::ArtifactRef { reference } => {
+            budget_artifact_ref_preview(reference, budget);
+        }
         EngineArtifact::Text { text, .. } if text.len() > budget.inline_string_threshold_bytes => {
             let original = text.clone();
             let preview = truncate_chars(&original, budget.preview_bytes);
@@ -283,6 +297,9 @@ async fn budget_command_output(
         budget,
     )
     .await?;
+    if let Some(reference) = &mut output.stdout_ref {
+        budget_artifact_ref_preview(reference, budget);
+    }
     budget_string_with_ref(
         store,
         session_id,
@@ -293,6 +310,9 @@ async fn budget_command_output(
         budget,
     )
     .await?;
+    if let Some(reference) = &mut output.stderr_ref {
+        budget_artifact_ref_preview(reference, budget);
+    }
     if output.stdout_ref.is_some() || output.stderr_ref.is_some() {
         output.truncated = true;
     }
@@ -305,6 +325,9 @@ async fn budget_file_change(
     change: &mut FileChange,
     budget: &EventBudgetConfig,
 ) -> CoreResult<()> {
+    if let Some(reference) = &mut change.diff_ref {
+        budget_artifact_ref_preview(reference, budget);
+    }
     let Some(diff) = &mut change.diff else {
         return Ok(());
     };
@@ -337,6 +360,9 @@ async fn budget_diff_string(
         budget,
     )
     .await?;
+    if let Some(reference) = diff_ref {
+        budget_artifact_ref_preview(reference, budget);
+    }
     if diff_ref.is_some() {
         *diff_truncated = true;
     }
@@ -352,11 +378,20 @@ async fn budget_string_with_ref(
     origin: &str,
     budget: &EventBudgetConfig,
 ) -> CoreResult<()> {
-    if value.len() <= budget.inline_string_threshold_bytes || reference_slot.is_some() {
+    let inline_limit = if reference_slot.is_some() {
+        budget.preview_bytes
+    } else {
+        budget.inline_string_threshold_bytes
+    };
+    if value.len() <= inline_limit {
         return Ok(());
     }
     let original = value.clone();
     let preview = truncate_chars(&original, budget.preview_bytes);
+    if reference_slot.is_some() {
+        *value = preview;
+        return Ok(());
+    }
     if let Some(reference) = store_text_artifact(
         store,
         session_id,
@@ -414,6 +449,31 @@ async fn store_text_artifact_with_trust(
             trust,
         )
         .await
+}
+
+fn looks_like_artifact_ref_json(map: &Map<String, Value>) -> bool {
+    map.contains_key("uri")
+        && map.contains_key("mime_type")
+        && map.contains_key("size_bytes")
+        && map.contains_key("sha256")
+}
+
+fn budget_artifact_ref_preview_json(map: &mut Map<String, Value>, budget: &EventBudgetConfig) {
+    if let Some(Value::String(preview)) = map.get_mut("preview") {
+        budget_preview_string(preview, budget);
+    }
+}
+
+fn budget_artifact_ref_preview(reference: &mut ArtifactRef, budget: &EventBudgetConfig) {
+    if let Some(preview) = &mut reference.preview {
+        budget_preview_string(preview, budget);
+    }
+}
+
+fn budget_preview_string(preview: &mut String, budget: &EventBudgetConfig) {
+    if preview.len() > budget.preview_bytes {
+        *preview = truncate_chars(preview, budget.preview_bytes);
+    }
 }
 
 fn should_alias_web_content_ref(map: &serde_json::Map<String, Value>, key: &str) -> bool {

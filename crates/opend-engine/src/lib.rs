@@ -5,7 +5,7 @@ use opend_protocol::{
     EngineActionDefinition, EngineActionSideEffect, EngineCall, EngineContext, EngineResult,
     PermissionLevel,
 };
-use serde_json::Value;
+use serde_json::{Map, Value};
 use std::{collections::BTreeMap, fmt, sync::Arc};
 use tokio_util::sync::CancellationToken;
 
@@ -132,6 +132,8 @@ impl EngineRegistry {
                 self.conflicts.push(conflict);
                 continue;
             }
+            normalize_object_schema(&mut definition.input_schema);
+            normalize_object_schema(&mut definition.output_schema);
             if definition.engine_id.is_none() {
                 definition.engine_id = Some(owner.as_str().to_owned());
             }
@@ -195,6 +197,24 @@ impl EngineRegistry {
 
     pub fn descriptors(&self) -> Vec<EngineDescriptor> {
         self.engines.values().cloned().collect()
+    }
+}
+
+fn normalize_object_schema(schema: &mut Value) {
+    let Some(object) = schema.as_object_mut() else {
+        return;
+    };
+    if object.is_empty() {
+        object.insert("type".to_owned(), Value::String("object".to_owned()));
+        object.insert("properties".to_owned(), Value::Object(Map::new()));
+        return;
+    }
+    if object.get("type").and_then(Value::as_str) == Some("object") {
+        object
+            .entry("properties".to_owned())
+            .or_insert_with(|| Value::Object(Map::new()));
+    } else if !object.contains_key("type") && object.contains_key("properties") {
+        object.insert("type".to_owned(), Value::String("object".to_owned()));
     }
 }
 
@@ -551,6 +571,13 @@ mod tests {
         assert_eq!(descriptors[0].id, EngineId::from("one"));
         assert_eq!(registered_tools.len(), 1);
         assert_eq!(registered_tools[0].definition.name, "echo");
+        assert_eq!(
+            registered_tools[0].definition.input_schema["type"],
+            "object"
+        );
+        assert!(registered_tools[0].definition.input_schema["properties"]
+            .as_object()
+            .is_some());
         assert_eq!(
             registered_tools[0].definition.engine_id.as_deref(),
             Some("one")
