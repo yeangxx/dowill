@@ -15,7 +15,7 @@ use opend_protocol::{
 };
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
@@ -2574,11 +2574,15 @@ fn content_ref_uri(arguments: &Value, key: &str) -> Result<String, Box<EngineRes
 fn mutation_request_from_value(
     arguments: &Value,
 ) -> Result<MutationApplyRequest, Box<EngineResult>> {
+    let normalized = normalize_mutation_request_value(arguments);
     let mut request: MutationApplyRequest =
-        serde_json::from_value(arguments.clone()).map_err(|error| {
-            Box::new(EngineResult::fail(format!(
-                "invalid mutation request: {error}"
-            )))
+        serde_json::from_value(normalized).map_err(|error| {
+            Box::new(fail_with_kind(
+                "invalid_input",
+                format!(
+                    "invalid mutation request: {error}. Expected {{\"path\":\"...\",\"mutation\":{{\"kind\":\"write\",\"content\":\"...\"}}}}, {{\"path\":\"...\",\"mutation\":{{\"kind\":\"replace\",\"old_text\":\"...\",\"new_text\":\"...\"}}}}, {{\"path\":\"...\",\"mutation\":{{\"kind\":\"patch\",\"patch\":\"...\"}}}}, or compatibility form {{\"path\":\"...\",\"kind\":\"patch\",\"patch\":\"...\"}}."
+                ),
+            ))
         })?;
     request.expected_hash = request
         .expected_hash
@@ -2587,6 +2591,75 @@ fn mutation_request_from_value(
         .filter(|value| !value.is_empty())
         .map(ToOwned::to_owned);
     Ok(request)
+}
+
+fn normalize_mutation_request_value(arguments: &Value) -> Value {
+    let mut normalized = arguments.clone();
+    let Some(object) = normalized.as_object_mut() else {
+        return normalized;
+    };
+    let top_level_kind = object
+        .get("kind")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(ToOwned::to_owned);
+    let top_level_fields = mutation_operation_fields(object);
+    if let Some(mutation) = object.get_mut("mutation") {
+        let Some(mutation_object) = mutation.as_object_mut() else {
+            return normalized;
+        };
+        for (key, value) in top_level_fields {
+            mutation_object.entry(key).or_insert(value);
+        }
+        if !mutation_object.contains_key("kind") {
+            if let Some(kind) = top_level_kind
+                .or_else(|| infer_mutation_kind(mutation_object).map(ToOwned::to_owned))
+            {
+                mutation_object.insert("kind".to_owned(), Value::String(kind.to_owned()));
+            }
+        }
+    } else if let Some(mut mutation_object) =
+        mutation_operation_object_from_fields(top_level_fields)
+    {
+        if let Some(kind) =
+            top_level_kind.or_else(|| infer_mutation_kind(&mutation_object).map(ToOwned::to_owned))
+        {
+            mutation_object.insert("kind".to_owned(), Value::String(kind.to_owned()));
+            object.insert("mutation".to_owned(), Value::Object(mutation_object));
+        }
+    }
+    normalized
+}
+
+fn mutation_operation_fields(object: &Map<String, Value>) -> Map<String, Value> {
+    ["patch", "content", "old_text", "new_text", "replace_all"]
+        .into_iter()
+        .filter_map(|key| {
+            object
+                .get(key)
+                .cloned()
+                .map(|value| (key.to_owned(), value))
+        })
+        .collect()
+}
+
+fn mutation_operation_object_from_fields(fields: Map<String, Value>) -> Option<Map<String, Value>> {
+    (!fields.is_empty()).then_some(fields)
+}
+
+fn infer_mutation_kind(object: &Map<String, Value>) -> Option<&'static str> {
+    if object.get("patch").and_then(Value::as_str).is_some() {
+        Some("patch")
+    } else if object.get("content").and_then(Value::as_str).is_some() {
+        Some("write")
+    } else if object.get("old_text").and_then(Value::as_str).is_some()
+        && object.get("new_text").and_then(Value::as_str).is_some()
+    {
+        Some("replace")
+    } else {
+        None
+    }
 }
 
 fn ok_with_metadata(output: String, metadata: Value) -> EngineResult {
@@ -4213,6 +4286,108 @@ mod tests {
         assert_eq!(result.file_change.path, "a.txt");
         assert!(result.file_change.before_hash.is_some());
         assert!(result.file_change.after_hash.is_some());
+    }
+
+    #[test]
+    fn apply_mutation_tool_infers_patch_kind_when_nested_tag_is_missing() {
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join("a.txt"), "hello\n").unwrap();
+        let engine = FileEngine::new(FileEngineConfig::new(dir.path())).unwrap();
+        let patch = "--- a.txt\n+++ a.txt\n@@ -1,1 +1,1 @@\n-hello\n+world\n";
+
+        let result = engine.apply_mutation_tool(&json!({
+            "path": "a.txt",
+            "mutation": {
+                "patch": patch
+            }
+        }));
+
+        assert!(result.is_success(), "{result:?}");
+        assert_eq!(
+            fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+            "world\n"
+        );
+    }
+
+    #[test]
+    fn apply_mutation_tool_accepts_flat_patch_arguments_as_compatibility_shape() {
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join("a.txt"), "hello\n").unwrap();
+        let engine = FileEngine::new(FileEngineConfig::new(dir.path())).unwrap();
+        let patch = "--- a.txt\n+++ a.txt\n@@ -1,1 +1,1 @@\n-hello\n+world\n";
+
+        let result = engine.apply_mutation_tool(&json!({
+            "path": "a.txt",
+            "patch": patch
+        }));
+
+        assert!(result.is_success(), "{result:?}");
+        assert_eq!(
+            fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+            "world\n"
+        );
+    }
+
+    #[test]
+    fn apply_mutation_tool_accepts_flat_kind_and_patch_arguments() {
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join("a.txt"), "hello\n").unwrap();
+        let engine = FileEngine::new(FileEngineConfig::new(dir.path())).unwrap();
+        let patch = "--- a.txt\n+++ a.txt\n@@ -1,1 +1,1 @@\n-hello\n+world\n";
+
+        let result = engine.apply_mutation_tool(&json!({
+            "path": "a.txt",
+            "kind": "patch",
+            "patch": patch
+        }));
+
+        assert!(result.is_success(), "{result:?}");
+        assert_eq!(
+            fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+            "world\n"
+        );
+    }
+
+    #[test]
+    fn apply_mutation_tool_uses_top_level_patch_with_nested_kind() {
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join("a.txt"), "hello\n").unwrap();
+        let engine = FileEngine::new(FileEngineConfig::new(dir.path())).unwrap();
+        let patch = "--- a.txt\n+++ a.txt\n@@ -1,1 +1,1 @@\n-hello\n+world\n";
+
+        let result = engine.apply_mutation_tool(&json!({
+            "path": "a.txt",
+            "patch": patch,
+            "mutation": {
+                "kind": "patch"
+            }
+        }));
+
+        assert!(result.is_success(), "{result:?}");
+        assert_eq!(
+            fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+            "world\n"
+        );
+    }
+
+    #[test]
+    fn apply_mutation_tool_reports_actionable_missing_patch_error() {
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join("a.txt"), "hello\n").unwrap();
+        let engine = FileEngine::new(FileEngineConfig::new(dir.path())).unwrap();
+
+        let result = engine.apply_mutation_tool(&json!({
+            "path": "a.txt",
+            "mutation": {
+                "kind": "patch"
+            }
+        }));
+
+        assert!(!result.is_success());
+        let error = result.error_message().unwrap_or_default();
+        assert!(error.contains("missing field `patch`"), "{error}");
+        assert!(error.contains("\"kind\":\"patch\""), "{error}");
+        assert_eq!(result.data_value()["error_kind"], json!("invalid_input"));
     }
 
     #[test]

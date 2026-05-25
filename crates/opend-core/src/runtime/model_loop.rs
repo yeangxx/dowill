@@ -17,12 +17,15 @@ const PROGRESS_NARRATION_FOLLOWUP: &str = "The previous assistant message was pr
 const TEXT_STREAM_STATUS_CHARS: usize = 160;
 pub(crate) const PROGRESS_NARRATION_RETRY_LIMIT: usize = 4;
 const TOOL_ARGUMENT_REPAIR_RETRY_LIMIT: usize = 1;
+const TOOL_INVALID_INPUT_REPAIR_RETRY_LIMIT: usize = 2;
 
 #[derive(Debug, Default)]
 pub(crate) struct ModelLoopRetryState {
     progress_narration_retries: usize,
     tool_argument_repair_retries: usize,
     tool_argument_repair_pending: bool,
+    tool_invalid_input_repair_retries: usize,
+    tool_invalid_input_repair_pending: bool,
 }
 
 impl ModelLoopRetryState {
@@ -36,6 +39,7 @@ impl ModelLoopRetryState {
             || tool_evidence_retries > 0
             || code_step_evidence_retries > 0
             || self.tool_argument_repair_pending
+            || self.tool_invalid_input_repair_pending
             || plan_step_requires_tool
         {
             ToolChoice::Required
@@ -55,6 +59,19 @@ impl ModelLoopRetryState {
 
     pub(crate) fn clear_tool_argument_repair_pending(&mut self) {
         self.tool_argument_repair_pending = false;
+    }
+
+    pub(crate) fn begin_tool_invalid_input_repair_retry(&mut self) -> bool {
+        if self.tool_invalid_input_repair_retries >= TOOL_INVALID_INPUT_REPAIR_RETRY_LIMIT {
+            return false;
+        }
+        self.tool_invalid_input_repair_retries += 1;
+        self.tool_invalid_input_repair_pending = true;
+        true
+    }
+
+    pub(crate) fn clear_tool_invalid_input_repair_pending(&mut self) {
+        self.tool_invalid_input_repair_pending = false;
     }
 
     pub(crate) fn begin_progress_narration_retry(&mut self) -> bool {
@@ -359,6 +376,59 @@ pub(crate) fn tool_argument_repair_followup_message(detail: &str) -> Message {
         tool_calls: Vec::new(),
         engine_call_id: None,
     }
+}
+
+pub(crate) fn tool_invalid_input_repair_followup_message(
+    tool: &EngineActionDefinition,
+    result_summary: &str,
+) -> Message {
+    let schema_summary = tool_schema_repair_summary(&tool.input_schema);
+    Message {
+        role: MessageRole::System,
+        content: Some(format!(
+            "Continue the same user request. The previous call to tool `{}` failed because its input did not match the tool contract: {}. Use the registered schema and retry with corrected arguments now. Schema summary: {}",
+            tool.name,
+            result_summary.trim(),
+            schema_summary,
+        )),
+        reasoning_content: None,
+        attachments: Vec::new(),
+        tool_calls: Vec::new(),
+        engine_call_id: None,
+    }
+}
+
+fn tool_schema_repair_summary(schema: &serde_json::Value) -> String {
+    let Some(properties) = schema
+        .get("properties")
+        .and_then(serde_json::Value::as_object)
+    else {
+        return "object arguments are required".to_owned();
+    };
+    let required = schema
+        .get("required")
+        .and_then(serde_json::Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let keys = properties.keys().map(String::as_str).collect::<Vec<_>>();
+    let mut summary = format!("properties=[{}]", keys.join(", "));
+    if !required.is_empty() {
+        summary.push_str(&format!(" required=[{}]", required.join(", ")));
+    }
+    if properties.contains_key("kind")
+        && properties.contains_key("patch")
+        && properties.contains_key("content")
+    {
+        summary.push_str(
+            "; for file mutation use top-level {path, kind, patch|content|old_text+new_text, expected_hash?}",
+        );
+    }
+    summary
 }
 
 pub(crate) fn progress_narration_followup_message() -> Message {
@@ -889,6 +959,7 @@ mod tests {
         };
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].name, "read_file");
+        retries.clear_tool_invalid_input_repair_pending();
         assert_eq!(retries.tool_choice(0, 0, false), ToolChoice::Auto);
     }
 
@@ -933,5 +1004,48 @@ mod tests {
             second,
             ModelToolCallResult::InvalidArguments { detail } if detail.contains("model output hit max tokens")
         ));
+    }
+
+    #[test]
+    fn retry_state_requires_tool_choice_for_invalid_input_repair() {
+        let mut state = ModelLoopRetryState::default();
+
+        assert!(state.begin_tool_invalid_input_repair_retry());
+        assert_eq!(state.tool_choice(0, 0, false), ToolChoice::Required);
+        state.clear_tool_invalid_input_repair_pending();
+        assert!(state.begin_tool_invalid_input_repair_retry());
+        assert_eq!(state.tool_choice(0, 0, false), ToolChoice::Required);
+        state.clear_tool_invalid_input_repair_pending();
+        assert_eq!(state.tool_choice(0, 0, false), ToolChoice::Auto);
+        assert!(!state.begin_tool_invalid_input_repair_retry());
+    }
+
+    #[test]
+    fn invalid_input_repair_followup_summarizes_mutation_schema() {
+        let tool = EngineActionDefinition::new(
+            "apply_mutation",
+            "",
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "kind": {"type": "string"},
+                    "patch": {"type": "string"},
+                    "content": {"type": "string"}
+                },
+                "required": ["path", "kind"]
+            }),
+            PermissionLevel::Write,
+        );
+
+        let followup = tool_invalid_input_repair_followup_message(
+            &tool,
+            "invalid mutation request: missing field `kind`",
+        );
+        let content = followup.content.expect("followup content");
+
+        assert!(content.contains("apply_mutation"));
+        assert!(content.contains("missing field `kind`"));
+        assert!(content.contains("top-level {path, kind"));
     }
 }

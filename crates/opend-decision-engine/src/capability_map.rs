@@ -2,7 +2,7 @@
 
 use crate::{PrimaryGoal, TaskCompilation};
 use opend_engine::{EngineDescriptor, EngineKind, RegisteredTool};
-use opend_protocol::{EngineActionDefinition, PermissionLevel};
+use opend_protocol::{capability_tag, EngineActionDefinition, PermissionLevel};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
@@ -128,7 +128,7 @@ fn build_capability_map_internal(
             .and_then(|metadata| metadata.for_tool(&definition.name));
         let groups =
             classify_tool_with_engine(definition, engine.as_ref().map(|engine| engine.kind));
-        if groups.is_empty() && !is_dynamic_tool_registration(&definition.name) {
+        if groups.is_empty() && !is_dynamic_tool_management_tool(definition) {
             unknowns.push(format!(
                 "Tool '{}' did not match a known capability group.",
                 definition.name
@@ -278,10 +278,13 @@ fn classify_capability_tags(tags: &[String]) -> Vec<CapabilityGroup> {
             "image.generate" => {
                 groups.insert(CapabilityGroup::ImageGenerate);
             }
-            "plugin.call" => {
+            capability_tag::PLUGIN_CALL => {
                 groups.insert(CapabilityGroup::PluginCall);
             }
-            "session.memory" => {
+            capability_tag::TOOL_DYNAMIC_MANAGE => {
+                groups.insert(CapabilityGroup::PluginCall);
+            }
+            capability_tag::SESSION_MEMORY => {
                 groups.insert(CapabilityGroup::SessionMemory);
             }
             _ => {}
@@ -341,9 +344,7 @@ fn dynamic_tool_policy_snapshot(
     input: &DynamicToolPolicyInput,
     task: &TaskCompilation,
 ) -> DynamicToolPolicySnapshot {
-    let registered = tools
-        .iter()
-        .any(|tool| is_dynamic_tool_registration(&tool.name));
+    let registered = tools.iter().any(is_dynamic_tool_management_tool);
     let enabled = input.enable_dynamic_tool_creation;
     let eligible_for_current_task = enabled
         && registered
@@ -361,11 +362,10 @@ fn dynamic_tool_policy_snapshot(
     }
 }
 
-fn is_dynamic_tool_registration(name: &str) -> bool {
-    matches!(
-        name,
-        "tool_factory_install" | "tool_registry_invoke" | "tool_discovery_analysis"
-    )
+fn is_dynamic_tool_management_tool(tool: &EngineActionDefinition) -> bool {
+    tool.capability_tags
+        .iter()
+        .any(|tag| tag == capability_tag::TOOL_DYNAMIC_MANAGE)
 }
 
 fn project_capability_snapshot(root: Option<&Path>) -> ProjectCapabilitySnapshot {
@@ -493,6 +493,10 @@ mod tests {
             capability_tags: Vec::new(),
             engine_id: None,
         }
+    }
+
+    fn dynamic_tool(name: &str, permission_level: PermissionLevel) -> EngineActionDefinition {
+        tool(name, permission_level).with_capability_tags(["tool.dynamic.manage", "plugin.call"])
     }
 
     fn map_for_tools(tools: &[EngineActionDefinition]) -> CapabilityMap {
@@ -658,7 +662,10 @@ mod tests {
     #[test]
     fn capability_map_dynamic_registered_modify_task_is_not_eligible() {
         let task = modify_task();
-        let tools = vec![tool("tool_factory_install", PermissionLevel::Execute)];
+        let tools = vec![dynamic_tool(
+            "tool_factory_install",
+            PermissionLevel::Execute,
+        )];
         let policy = DynamicToolPolicyInput {
             enable_dynamic_tool_creation: true,
             ..DynamicToolPolicyInput::default()
@@ -678,7 +685,10 @@ mod tests {
     #[test]
     fn capability_map_dynamic_disabled_is_not_enabled_or_eligible() {
         let task = extend_task();
-        let tools = vec![tool("tool_factory_install", PermissionLevel::Execute)];
+        let tools = vec![dynamic_tool(
+            "tool_factory_install",
+            PermissionLevel::Execute,
+        )];
         let policy = DynamicToolPolicyInput::default();
         let map = build_capability_map(CapabilityMapInput {
             tools: &tools,
@@ -695,7 +705,10 @@ mod tests {
     #[test]
     fn capability_map_dynamic_extend_task_enabled_and_registered_is_eligible() {
         let task = extend_task();
-        let tools = vec![tool("tool_registry_invoke", PermissionLevel::Execute)];
+        let tools = vec![dynamic_tool(
+            "tool_registry_invoke",
+            PermissionLevel::Execute,
+        )];
         let policy = DynamicToolPolicyInput {
             enable_dynamic_tool_creation: true,
             ..DynamicToolPolicyInput::default()

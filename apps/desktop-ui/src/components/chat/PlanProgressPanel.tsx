@@ -1,17 +1,30 @@
 import { ChevronLeft, ChevronRight } from "lucide-react";
 import { t } from "../../i18n";
-import type { PlanCardView } from "../../types";
-import { IconButton } from "../ui";
+import { planCardCanApprove } from "../../planCardState";
+import {
+  planStatusLabel,
+  planStepStatusLabel,
+} from "../../planCardPresentation";
+import type { PlanActionRef, PlanCardView } from "../../types";
+import { Button, IconButton } from "../ui";
 
 export function PlanProgressPanel({
   planCard,
   collapsed,
   onToggleCollapsed,
+  busy,
+  runInProgress,
+  onApprovePlan,
 }: {
   planCard: PlanCardView;
   collapsed: boolean;
   onToggleCollapsed: () => void;
+  busy: boolean;
+  runInProgress: boolean;
+  onApprovePlan?: (planRef: PlanActionRef) => void;
 }) {
+  const canApprove = planCardCanApprove(planCard);
+  const approveActionRef = canApprove ? planCard.actionRef : undefined;
   if (collapsed) {
     return (
       <aside
@@ -36,8 +49,8 @@ export function PlanProgressPanel({
                   type="button"
                   size="sm"
                   className={`plan-progress-rail-step ${step.status}`}
-                  aria-label={`${index + 1}. ${step.title} (${step.status})`}
-                  title={`${index + 1}. ${step.title} (${step.status})`}
+                  aria-label={`${index + 1}. ${step.title} (${planStepStatusLabel(step.status)})`}
+                  title={`${index + 1}. ${step.title} (${planStepStatusLabel(step.status)})`}
                   onClick={onToggleCollapsed}
                 >
                   <span className="plan-progress-rail-dot" aria-hidden="true" />
@@ -55,7 +68,7 @@ export function PlanProgressPanel({
       <div className="plan-progress-header">
         <strong>{t("taskProgress")}</strong>
         <div className="plan-progress-header-actions">
-          {planCard.status ? <span>{planCard.status}</span> : null}
+          {planCard.status ? <span>{planStatusLabel(planCard.status)}</span> : null}
           <IconButton
             type="button"
             size="sm"
@@ -85,6 +98,18 @@ export function PlanProgressPanel({
             </li>
           ))}
         </ol>
+      ) : null}
+      {approveActionRef ? (
+        <div className="inline-plan-actions">
+          <Button
+            type="button"
+            variant="primary"
+            disabled={busy || runInProgress}
+            onClick={() => onApprovePlan?.(approveActionRef)}
+          >
+            {t("approvePlan")}
+          </Button>
+        </div>
       ) : null}
       {planCard.staleReason ? (
         <p className="plan-progress-stale">{planCard.staleReason}</p>

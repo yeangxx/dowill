@@ -64,6 +64,9 @@ impl RunGatePolicy {
         if is_direct_chat_task(task) {
             return RunGateDecision::DirectChat;
         }
+        if is_read_only_task(task) && !read_only_task_needs_plan_gate(runtime_decision) {
+            return RunGateDecision::DirectReadOnly;
+        }
         if is_read_only_task(task) {
             return RunGateDecision::DirectReadOnly;
         }
@@ -277,10 +280,34 @@ fn has_plan_gate_effect(task: &TaskCompilation, runtime_decision: &RuntimeDecisi
     ) {
         return true;
     }
-    if runtime_decision.execution_graph.should_enter || runtime_decision.code_step.should_enter {
+    if runtime_decision.code_step.should_enter {
+        return true;
+    }
+    if runtime_decision.execution_graph.should_enter
+        && read_only_task_needs_plan_gate(runtime_decision)
+    {
         return true;
     }
     false
+}
+
+fn read_only_task_needs_plan_gate(runtime_decision: &RuntimeDecision) -> bool {
+    runtime_decision.code_step.should_enter
+        || runtime_decision
+            .execution_graph
+            .reasons
+            .iter()
+            .any(|reason| {
+                matches!(
+                    reason.as_str(),
+                    "real_capability_gap"
+                        | "draft_blocker_or_replan_branch"
+                        | "heterogeneous_multistep_artifact_task"
+                        | "dynamic_extend_eligible"
+                        | "explicit_artifact_request"
+                        | "done_when_requires_artifact_evidence"
+                )
+            })
 }
 
 fn is_policy_blocked(task: &TaskCompilation, runtime_decision: &RuntimeDecision) -> bool {
@@ -406,8 +433,12 @@ mod tests {
 
     #[test]
     fn auto_run_mode_gates_structured_mutation_effects() {
-        let mut task = compile_task("apply the requested change");
+        let mut task = compile_task("apply the requested code change");
         task.primary_goal = PrimaryGoal::Modify;
+        task.target = crate::TaskTarget {
+            kind: TaskTargetKind::Code,
+            description: "Code artifact.".to_owned(),
+        };
         task.next_action.kind = NextActionKind::ModifyWorkspace;
         task.missing_context.clear();
         let decision = runtime_decision_with_unknowns(&task);
@@ -426,6 +457,28 @@ mod tests {
         assert_eq!(
             RunGatePolicy::decide(&answer_task, &code_decision, false),
             RunGateDecision::PlanGate
+        );
+    }
+
+    #[test]
+    fn auto_run_mode_allows_read_only_evidence_graph_without_plan_gate() {
+        let mut task = compile_task("look up the latest official pricing");
+        task.primary_goal = PrimaryGoal::Understand;
+        task.next_action.kind = NextActionKind::InspectWorkspace;
+        task.target = crate::TaskTarget {
+            kind: TaskTargetKind::ExternalCapability,
+            description: "Fresh public external evidence.".to_owned(),
+        };
+        task.missing_context.clear();
+        let mut decision = runtime_decision_with_unknowns(&task);
+        decision.capability_map.unknowns.clear();
+        decision.capability_map.project.unknowns.clear();
+        decision.execution_graph.should_enter = true;
+        decision.execution_graph.reasons = vec!["web_research_requested".to_owned()];
+
+        assert_eq!(
+            RunGatePolicy::decide(&task, &decision, false),
+            RunGateDecision::DirectReadOnly
         );
     }
 }

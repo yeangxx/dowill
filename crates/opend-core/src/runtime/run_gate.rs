@@ -1,5 +1,5 @@
-use crate::{is_dynamic_factory_tool_name, DynamicToolPolicyInput, PrimaryGoal};
-use opend_protocol::EngineActionDefinition;
+use crate::{is_dynamic_tool_management_tool, DynamicToolPolicyInput, PrimaryGoal};
+use opend_protocol::{capability_tag, EngineActionDefinition};
 
 pub(crate) fn plan_execution_exposed_tools(
     tools: &[EngineActionDefinition],
@@ -7,14 +7,14 @@ pub(crate) fn plan_execution_exposed_tools(
     tools
         .iter()
         .filter(|tool| {
-            !is_dynamic_factory_tool_name(&tool.name) && !broad_web_search_unavailable(tool)
+            !is_dynamic_tool_management_tool(tool) && !broad_web_search_unavailable(tool)
         })
         .cloned()
         .collect()
 }
 
 pub(crate) fn dynamic_factory_execution_allowed(
-    tool_name: &str,
+    tool: &EngineActionDefinition,
     task: &crate::TaskCompilation,
     policy: &DynamicToolPolicyInput,
 ) -> bool {
@@ -24,13 +24,13 @@ pub(crate) fn dynamic_factory_execution_allowed(
     {
         return false;
     }
-    is_dynamic_factory_tool_name(tool_name)
+    is_dynamic_tool_management_tool(tool)
 }
 
 fn broad_web_search_unavailable(tool: &EngineActionDefinition) -> bool {
     tool.capability_tags
         .iter()
-        .any(|tag| tag == "web.search.unavailable")
+        .any(|tag| tag == capability_tag::WEB_SEARCH_UNAVAILABLE)
 }
 
 #[cfg(test)]
@@ -51,7 +51,10 @@ mod tests {
             tool("web_open_page", &["web.fetch"]),
             tool("web_open_page_browser", &["web.fetch.browser"]),
             tool("search_local_index", &["project.read", "search.local"]),
-            tool("tool_factory_install", &["plugin.call"]),
+            tool(
+                "tool_factory_install",
+                &["plugin.call", "tool.dynamic.manage"],
+            ),
         ];
 
         let exposed = plan_execution_exposed_tools(&tools)

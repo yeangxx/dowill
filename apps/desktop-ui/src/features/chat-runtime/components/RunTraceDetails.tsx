@@ -43,6 +43,13 @@ export function RunTraceDetails({
         stickToBottomRef.current = isNearScrollBottom(event.currentTarget);
       }}
     >
+      {progressStreamingText.trim() ? (
+        <RunTraceGroup label={t("runTraceThinking")}>
+          <div className="run-progress-streaming">
+            <StreamingText text={progressStreamingText} />
+          </div>
+        </RunTraceGroup>
+      ) : null}
       {trace.steps.length > 0 ? (
         <RunTraceGroup label={t("actions")}>
           {trace.steps.map((step) => (
@@ -52,13 +59,6 @@ export function RunTraceDetails({
               onPermissionAction={onPermissionAction}
             />
           ))}
-        </RunTraceGroup>
-      ) : null}
-      {progressStreamingText.trim() ? (
-        <RunTraceGroup label={t("runTraceThinking")}>
-          <div className="run-progress-streaming">
-            <StreamingText text={progressStreamingText} />
-          </div>
         </RunTraceGroup>
       ) : null}
       {trace.permissions.length > 0 ? (

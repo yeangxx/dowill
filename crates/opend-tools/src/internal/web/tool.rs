@@ -2,7 +2,6 @@ use std::{collections::BTreeMap, time::Duration};
 
 use chrono::Utc;
 use opend_protocol::EngineResult;
-use opend_search::config::provider_source_registry_metadata;
 use opend_search::{
     allowed_by_domains, api_summary_to_value, classify_fetch_error, extract_api_spec_from_page,
     extract_api_spec_from_url, extract_structured, failure_metadata, normalize_url, parse_page,
@@ -455,7 +454,6 @@ pub async fn execute_web_provider_status(
                 "tier": provider_tier(id, provider),
                 "provider_class": provider_effective_class(id, provider),
                 "general_search_capable": provider_general_search_capable(id, provider),
-                "source_registry": provider_source_registry_metadata(id, provider),
                 "has_api_key": provider.api_key.as_deref().is_some_and(|value| !value.trim().is_empty()),
                 "base_url_configured": provider.base_url.as_deref().is_some_and(|value| !value.trim().is_empty()),
                 "weight": provider.weight,

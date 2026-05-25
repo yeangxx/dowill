@@ -39,9 +39,9 @@ export function RunTraceRow({
   const detailParts = [
     step.target,
     step.detail,
-    ...traceStepMetadata(step),
     formatDuration(step.durationMs),
   ].filter(Boolean);
+  const metadata = traceStepMetadata(step);
 
   return (
     <div className={`running-operation-row ${statusClass}`}>
@@ -56,6 +56,18 @@ export function RunTraceRow({
           <small title={traceStepEvidenceLabel(step)}>
             {detailParts.join(" - ")}
           </small>
+        ) : null}
+        {metadata.length > 0 ? (
+          <span className="run-trace-chip-row" aria-label={t("executionDetails")}>
+            {metadata.map((item, index) => (
+              <span
+                key={`${item.kind}:${item.value}:${index}`}
+                className={`run-trace-chip run-trace-chip-${item.kind}`}
+              >
+                {item.value}
+              </span>
+            ))}
+          </span>
         ) : null}
       </span>
       {showPermissionActions ? (
@@ -85,14 +97,17 @@ function traceStepEvidenceLabel(step: RunTraceStep) {
   return step.eventIds.length > 0 ? step.eventIds.join(", ") : step.id;
 }
 
-function traceStepMetadata(step: RunTraceStep) {
+function traceStepMetadata(step: RunTraceStep): Array<{
+  kind: "engine" | "action" | "effect" | "artifact" | "diagnostic";
+  value: string;
+}> {
   return [
-    step.engine ? `Engine: ${step.engine}` : "",
-    step.action ? `Action: ${step.action}` : "",
-    step.effects?.length ? `Effects: ${step.effects.slice(0, 3).join(", ")}` : "",
-    step.artifacts?.length ? `Artifacts: ${step.artifacts.slice(0, 3).join(", ")}` : "",
-    step.diagnostics?.length ? `Diagnostics: ${step.diagnostics.slice(0, 3).join(", ")}` : "",
-  ];
+    step.engine ? [{ kind: "engine" as const, value: step.engine }] : [],
+    step.action ? [{ kind: "action" as const, value: step.action }] : [],
+    ...(step.effects ?? []).slice(0, 3).map((value) => ({ kind: "effect" as const, value })),
+    ...(step.artifacts ?? []).slice(0, 3).map((value) => ({ kind: "artifact" as const, value })),
+    ...(step.diagnostics ?? []).slice(0, 3).map((value) => ({ kind: "diagnostic" as const, value })),
+  ].flat();
 }
 
 function formatDuration(durationMs?: number) {

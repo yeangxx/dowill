@@ -53,21 +53,6 @@ pub struct SearchProviderConfig {
     pub provider_class: Option<ProviderClass>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ProviderSourceRegistryMetadata {
-    pub id: String,
-    pub title: String,
-    pub source_type: String,
-    pub trust: String,
-    pub version: String,
-    pub license: String,
-    pub refresh_policy: String,
-    pub provenance: String,
-    pub freshness: String,
-    pub candidate_only: bool,
-    pub requires_open_before_citation: bool,
-}
-
 impl Default for SearchRuntimeConfig {
     fn default() -> Self {
         Self {
@@ -110,7 +95,7 @@ pub fn default_provider_configs() -> BTreeMap<String, SearchProviderConfig> {
     providers.insert(
         "duckduckgo_html".to_owned(),
         SearchProviderConfig {
-            enabled: false,
+            enabled: true,
             api_key: None,
             base_url: None,
             weight: 0.3,
@@ -176,23 +161,12 @@ pub fn default_provider_configs() -> BTreeMap<String, SearchProviderConfig> {
     providers.insert(
         "local_discover".to_owned(),
         SearchProviderConfig {
-            enabled: true,
+            enabled: false,
             api_key: None,
             base_url: None,
             weight: 0.85,
             timeout: Some(Duration::from_secs(10)),
             provider_class: Some(ProviderClass::LocalDiscovery),
-        },
-    );
-    providers.insert(
-        "catalog".to_owned(),
-        SearchProviderConfig {
-            enabled: true,
-            api_key: None,
-            base_url: None,
-            weight: 0.95,
-            timeout: None,
-            provider_class: Some(ProviderClass::Catalog),
         },
     );
     providers
@@ -211,11 +185,10 @@ pub fn provider_tier(provider_id: &str, provider: &SearchProviderConfig) -> &'st
     match provider_id {
         "duckduckgo_html" => "html_serp",
         "local_discover" => "local",
-        "catalog" => "catalog",
         _ => match provider_effective_class(provider_id, provider) {
             Some(ProviderClass::SelfHostedMetasearch) => "self_hosted_metasearch",
             Some(ProviderClass::LocalDiscovery) => "local",
-            Some(ProviderClass::Catalog) => "catalog",
+            Some(ProviderClass::Catalog) => "disabled_compat",
             Some(ProviderClass::StructuredExtraction) => "structured_extraction",
             Some(
                 ProviderClass::AgentAnswerSearch
@@ -276,31 +249,9 @@ pub fn provider_diagnosis(provider_id: &str, provider: &SearchProviderConfig) ->
         }
         "html_serp" => "best_effort_html_serp",
         "local" => "local_discovery_ready",
-        "catalog" => "catalog_candidate_source",
+        "disabled_compat" => "disabled_compat_provider",
         _ => "ready",
     }
-}
-
-pub fn provider_source_registry_metadata(
-    provider_id: &str,
-    provider: &SearchProviderConfig,
-) -> Option<ProviderSourceRegistryMetadata> {
-    if provider_tier(provider_id, provider) != "catalog" {
-        return None;
-    }
-    Some(ProviderSourceRegistryMetadata {
-        id: "builtin-catalog".to_owned(),
-        title: "Built-in Search Bootstrap Catalog".to_owned(),
-        source_type: "curated_catalog".to_owned(),
-        trust: "curated_bootstrap".to_owned(),
-        version: "builtin".to_owned(),
-        license: "project_bundled".to_owned(),
-        refresh_policy: "code_release".to_owned(),
-        provenance: "opend_search_builtin_catalog".to_owned(),
-        freshness: "static_bootstrap_not_fresh".to_owned(),
-        candidate_only: true,
-        requires_open_before_citation: true,
-    })
 }
 
 fn default_provider_class(provider_id: &str) -> Option<ProviderClass> {

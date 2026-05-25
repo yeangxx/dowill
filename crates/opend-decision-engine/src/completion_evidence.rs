@@ -1,6 +1,6 @@
 //! Completion evidence checks for workspace-modification tasks.
 
-use crate::{PrimaryGoal, TaskCompilation};
+use crate::{NextActionKind, PrimaryGoal, TaskCompilation, TaskTargetKind};
 use opend_protocol::{EngineActionDefinition, EngineCall, EngineResult, PermissionLevel};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -55,6 +55,15 @@ pub fn completion_decision(
     evidence: &CompletionEvidence,
     content: Option<&str>,
 ) -> CompletionDecision {
+    if task.primary_goal == PrimaryGoal::Understand && requires_read_evidence(task) {
+        if evidence.successful_tool_calls > 0 {
+            return CompletionDecision::Complete;
+        }
+        if evidence.completed_tool_calls > 0 && content.is_some_and(looks_like_explicit_blocker) {
+            return CompletionDecision::ExplicitBlocker;
+        }
+        return CompletionDecision::NeedsToolEvidence;
+    }
     if task.primary_goal != PrimaryGoal::Modify {
         return CompletionDecision::Complete;
     }
@@ -67,8 +76,45 @@ pub fn completion_decision(
     CompletionDecision::NeedsToolEvidence
 }
 
-pub fn tool_evidence_followup_message() -> String {
-    "This request is a workspace modification task. Do not finish with text-only narration. Call the appropriate existing tool(s) now, or reply with a concrete blocker if the change cannot be made.".to_owned()
+fn requires_read_evidence(task: &TaskCompilation) -> bool {
+    matches!(
+        task.next_action.kind,
+        NextActionKind::InspectWorkspace | NextActionKind::Diagnose
+    ) && matches!(
+        task.target.kind,
+        TaskTargetKind::Code
+            | TaskTargetKind::File
+            | TaskTargetKind::Document
+            | TaskTargetKind::ExternalCapability
+            | TaskTargetKind::Project
+            | TaskTargetKind::Unknown
+    )
+}
+
+pub fn tool_evidence_followup_message(task: &TaskCompilation) -> String {
+    match task.primary_goal {
+        PrimaryGoal::Modify => "This request is a workspace modification task. Do not finish with text-only narration. Call the appropriate existing tool(s) now, or reply with a concrete blocker if the change cannot be made.".to_owned(),
+        PrimaryGoal::Understand => {
+            "This request requires grounded evidence before the final answer. Call the appropriate read-only tool(s) now, or reply with a concrete source/provider blocker if evidence cannot be collected.".to_owned()
+        }
+        PrimaryGoal::Answer | PrimaryGoal::Extend => {
+            "Do not finish with text-only narration. Call the appropriate existing tool(s) now, or reply with a concrete blocker if the task cannot be completed.".to_owned()
+        }
+    }
+}
+
+pub fn missing_evidence_error_message(task: &TaskCompilation) -> String {
+    match task.primary_goal {
+        PrimaryGoal::Modify => {
+            "workspace modification task completed without structured tool evidence".to_owned()
+        }
+        PrimaryGoal::Understand => {
+            "evidence-grounded task completed without structured read evidence".to_owned()
+        }
+        PrimaryGoal::Answer | PrimaryGoal::Extend => {
+            "task completed without required structured tool evidence".to_owned()
+        }
+    }
 }
 
 fn looks_like_explicit_blocker(content: &str) -> bool {
@@ -100,7 +146,7 @@ fn contains_any(haystack: &str, needles: &[&str]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{compile_task, PrimaryGoal};
+    use crate::{compile_task, NextActionKind, PrimaryGoal, TaskTargetKind};
     use opend_protocol::{ChangeId, FileChange, ToolCallId};
     use serde_json::json;
 
@@ -135,6 +181,70 @@ mod tests {
         assert_eq!(
             completion_decision(&task, &evidence, Some("I changed the file.")),
             CompletionDecision::NeedsToolEvidence
+        );
+    }
+
+    #[test]
+    fn completion_evidence_requires_read_evidence_for_fresh_web_understanding() {
+        let mut task = compile_task("current external source evidence");
+        task.primary_goal = PrimaryGoal::Understand;
+        task.next_action.kind = NextActionKind::InspectWorkspace;
+        task.target.kind = TaskTargetKind::ExternalCapability;
+        let evidence = CompletionEvidence::default();
+
+        assert_eq!(
+            completion_decision(&task, &evidence, Some("不能实时联网核验官网最新价格。")),
+            CompletionDecision::NeedsToolEvidence
+        );
+    }
+
+    #[test]
+    fn completion_evidence_requires_read_evidence_for_project_diagnosis() {
+        let mut task = compile_task("project issue location");
+        task.primary_goal = PrimaryGoal::Understand;
+        task.next_action.kind = NextActionKind::Diagnose;
+        task.target.kind = TaskTargetKind::Code;
+        let evidence = CompletionEvidence::default();
+
+        assert_eq!(
+            completion_decision(&task, &evidence, Some("需要查看代码。")),
+            CompletionDecision::NeedsToolEvidence
+        );
+    }
+
+    #[test]
+    fn completion_evidence_rejects_text_only_blocker_before_read_attempt() {
+        let mut task = compile_task("current external source evidence");
+        task.primary_goal = PrimaryGoal::Understand;
+        task.next_action.kind = NextActionKind::InspectWorkspace;
+        task.target.kind = TaskTargetKind::ExternalCapability;
+        let evidence = CompletionEvidence::default();
+
+        assert_eq!(
+            completion_decision(&task, &evidence, Some("I cannot browse the web.")),
+            CompletionDecision::NeedsToolEvidence
+        );
+    }
+
+    #[test]
+    fn completion_evidence_accepts_blocker_after_read_attempt() {
+        let mut task = compile_task("current external source evidence");
+        task.primary_goal = PrimaryGoal::Understand;
+        task.next_action.kind = NextActionKind::InspectWorkspace;
+        task.target.kind = TaskTargetKind::ExternalCapability;
+        let evidence = CompletionEvidence {
+            completed_tool_calls: 1,
+            failed_tool_calls: 1,
+            ..CompletionEvidence::default()
+        };
+
+        assert_eq!(
+            completion_decision(
+                &task,
+                &evidence,
+                Some("Blocked: general search provider is not configured.")
+            ),
+            CompletionDecision::ExplicitBlocker
         );
     }
 

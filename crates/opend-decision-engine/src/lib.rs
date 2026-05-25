@@ -8,14 +8,17 @@
 mod capability_map;
 mod code_step_runner;
 mod completion_evidence;
+mod evidence_policy;
 mod execution_graph;
 mod intent_policy;
+mod intent_signals;
 mod task_compilation;
 mod tool_exposure;
 
 pub use capability_map::*;
 pub use code_step_runner::*;
 pub use completion_evidence::*;
+pub use evidence_policy::*;
 pub use execution_graph::*;
 pub use intent_policy::*;
 pub use task_compilation::*;
@@ -70,19 +73,23 @@ impl DecisionEngine {
                 registered_tools: input.registered_tools,
             },
         );
+        let needs_web_research = input.intent.is_some_and(|intent| intent.needs_web_research)
+            || task_needs_web_research(input.task);
+        let needs_draft_or_replan = input.intent.is_some_and(|intent| {
+            intent.needs_tool_draft || intent.needs_skill_draft || intent.capability_gap
+        });
         let tool_exposure = exposed_tools_for_task(ToolExposureInput {
             tools: input.tools,
             task: input.task,
             capability_map: &capability_map,
+            needs_web_research,
         });
         let execution_graph = trigger_execution_graph(ExecutionGraphTriggerInput {
             user_request: input.user_request,
             task: input.task,
             capability_map: &capability_map,
-            needs_web_research: input.intent.is_some_and(|intent| intent.needs_web_research),
-            needs_draft_or_replan: input.intent.is_some_and(|intent| {
-                intent.needs_tool_draft || intent.needs_skill_draft || intent.capability_gap
-            }),
+            needs_web_research,
+            needs_draft_or_replan,
         });
         let code_step = trigger_code_step_runner(StepRunnerTriggerInput {
             user_request: input.user_request,
@@ -164,6 +171,10 @@ mod tests {
             capability_tags: Vec::new(),
             engine_id: None,
         }
+    }
+
+    fn dynamic_tool(name: &str, permission_level: PermissionLevel) -> EngineActionDefinition {
+        tool(name, permission_level).with_capability_tags(["plugin.call", "tool.dynamic.manage"])
     }
 
     fn descriptor(id: &str, kind: EngineKind) -> EngineDescriptor {
@@ -257,6 +268,37 @@ mod tests {
     }
 
     #[test]
+    fn style_transform_request_exposes_workspace_tools() {
+        let request = "把个人日程改为google风格";
+        let task = compile_task(request);
+        let tools = vec![
+            tool("read_file", PermissionLevel::Read),
+            tool("write_file", PermissionLevel::Write),
+        ];
+        let decision = decide(
+            request,
+            &task,
+            &tools,
+            &DynamicToolPolicyInput::default(),
+            None,
+            &CompletionEvidence::default(),
+        );
+
+        assert_eq!(decision.task.primary_goal, PrimaryGoal::Modify);
+        assert!(decision
+            .tool_exposure
+            .tools
+            .iter()
+            .any(|tool| tool.name == "read_file"));
+        assert!(decision
+            .tool_exposure
+            .tools
+            .iter()
+            .any(|tool| tool.name == "write_file"));
+        assert_eq!(decision.completion, CompletionDecision::NeedsToolEvidence);
+    }
+
+    #[test]
     fn external_capability_gap_enters_graph_without_dynamic_invoke() {
         let request = "create a tool for a not integrated external api to generate video";
         let mut task = compile_task(request);
@@ -275,8 +317,8 @@ mod tests {
             next_action: IntentNextAction::ResearchCapabilityGap,
         };
         let tools = vec![
-            tool("tool_registry_invoke", PermissionLevel::Execute),
-            tool("tool_factory_install", PermissionLevel::Execute),
+            dynamic_tool("tool_registry_invoke", PermissionLevel::Execute),
+            dynamic_tool("tool_factory_install", PermissionLevel::Execute),
         ];
         let decision = decide(
             request,
@@ -302,9 +344,9 @@ mod tests {
         task.primary_goal = PrimaryGoal::Extend;
         task.allow_dynamic_tool = true;
         let tools = vec![
-            tool("tool_discovery_analysis", PermissionLevel::Read),
-            tool("tool_factory_install", PermissionLevel::Execute),
-            tool("tool_registry_invoke", PermissionLevel::Execute),
+            dynamic_tool("tool_discovery_analysis", PermissionLevel::Read),
+            dynamic_tool("tool_factory_install", PermissionLevel::Execute),
+            dynamic_tool("tool_registry_invoke", PermissionLevel::Execute),
         ];
         let decision = decide(
             request,

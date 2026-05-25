@@ -552,24 +552,15 @@ async fn default_web_providers_do_not_include_static_official_source_provider() 
     assert!(provider_ids.contains(&"exa"));
     assert!(provider_ids.contains(&"firecrawl"));
     assert!(!provider_ids.contains(&"official_sites"));
+    assert!(!provider_ids.contains(&"catalog"));
     let providers = status.data["providers"].as_array().unwrap();
-    let catalog = providers
+    let duckduckgo = providers
         .iter()
-        .find(|provider| provider["provider_id"] == "catalog")
+        .find(|provider| provider["provider_id"] == "duckduckgo_html")
         .unwrap();
-    assert_eq!(catalog["tier"], "catalog");
-    assert_eq!(catalog["ready"], true);
-    assert_eq!(catalog["general_search_capable"], false);
-    assert_eq!(catalog["source_registry"]["id"], "builtin-catalog");
-    assert_eq!(catalog["source_registry"]["source_type"], "curated_catalog");
-    assert_eq!(
-        catalog["source_registry"]["freshness"],
-        "static_bootstrap_not_fresh"
-    );
-    assert_eq!(
-        catalog["source_registry"]["requires_open_before_citation"],
-        true
-    );
+    assert_eq!(duckduckgo["tier"], "html_serp");
+    assert_eq!(duckduckgo["ready"], true);
+    assert_eq!(duckduckgo["general_search_capable"], true);
     let brave = providers
         .iter()
         .find(|provider| provider["provider_id"] == "brave")
@@ -873,6 +864,12 @@ async fn no_key_mode_keeps_direct_url_and_local_search_useful() {
     let mut config = ToolRuntimeConfig::new(project.path());
     config.web.allow_private_network = true;
     config.web.rate_limit = Duration::from_millis(0);
+    for provider in config.web.providers.values_mut() {
+        provider.enabled = false;
+    }
+    if let Some(provider) = config.web.providers.get_mut("local_discover") {
+        provider.enabled = true;
+    }
     let registry = ProjectToolRegistry::new(config).await.unwrap();
 
     let broad = registry

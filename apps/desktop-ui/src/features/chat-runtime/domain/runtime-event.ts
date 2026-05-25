@@ -80,13 +80,7 @@ export function eventEndsRun(event: RuntimeEventRecord): boolean {
 }
 
 export function runtimeEventPreservesStreamingText(event: RuntimeEventRecord): boolean {
-  return (
-    event.type === "cancelled" ||
-    event.type === "task_run_cancelled" ||
-    event.type === "interrupted" ||
-    event.type === "error" ||
-    event.type === "task_run_failed"
-  );
+  return event.type === "cancelled" || event.type === "task_run_cancelled";
 }
 
 export function agentStatusKeepsRunActive(

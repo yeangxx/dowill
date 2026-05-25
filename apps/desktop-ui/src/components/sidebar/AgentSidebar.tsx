@@ -1,12 +1,7 @@
 import { useState } from "react";
 import {
   Code2,
-  FileText,
-  Hammer,
   PanelRight,
-  RefreshCw,
-  TestTube2,
-  Wrench,
 } from "lucide-react";
 import { t } from "../../i18n";
 import type { AgentRunView, DesktopAppState } from "../../types";
@@ -17,56 +12,14 @@ export function AgentSidebar({
   app,
   runView,
   sessionCount,
-  busy,
-  onAction,
   onSettings,
 }: {
   app?: DesktopAppState;
   runView: AgentRunView;
   sessionCount: number;
-  busy: boolean;
-  onAction: (message: string) => Promise<void>;
   onSettings: () => void;
 }) {
   const [expanded, setExpanded] = useState(false);
-  const actions = [
-    {
-      label: t("runTests"),
-      icon: <TestTube2 size={15} aria-hidden="true" />,
-      prompt:
-        "Run the narrowest relevant verification gates for the current task. Report the exact commands and results.",
-    },
-    {
-      label: t("fixIssues"),
-      icon: <Wrench size={15} aria-hidden="true" />,
-      prompt:
-        "Investigate the current failures or issues, implement the smallest safe fix, and verify it.",
-    },
-    {
-      label: t("refactor"),
-      icon: <Hammer size={15} aria-hidden="true" />,
-      prompt:
-        "Refactor the current implementation conservatively without changing public behavior. Keep the change reviewable.",
-    },
-    {
-      label: t("addTests"),
-      icon: <TestTube2 size={15} aria-hidden="true" />,
-      prompt:
-        "Add focused tests for the current behavior or recent change. Keep the tests aligned with existing patterns.",
-    },
-    {
-      label: t("docs"),
-      icon: <FileText size={15} aria-hidden="true" />,
-      prompt:
-        "Update the relevant documentation for the current user-facing or developer-facing behavior.",
-    },
-    {
-      label: t("optimize"),
-      icon: <RefreshCw size={15} aria-hidden="true" />,
-      prompt:
-        "Look for a small, measurable optimization in the current task area and explain the tradeoffs before changing it.",
-    },
-  ];
   return (
     <aside
       className={`agent-sidebar ${expanded ? "expanded" : "collapsed"}`}
@@ -124,25 +77,6 @@ export function AgentSidebar({
             <Code2 size={14} aria-hidden="true" />
             <span>{t("editInstructions")}</span>
           </Button>
-        </Panel>
-        <Panel title={t("actions")}>
-          <div className="action-grid">
-            {actions.map((action) => (
-              <Button
-                key={action.label}
-                type="button"
-                variant="secondary"
-                align="start"
-                fullWidth
-                className="action-button"
-                disabled={busy}
-                onClick={() => void onAction(action.prompt)}
-              >
-                {action.icon}
-                <span>{action.label}</span>
-              </Button>
-            ))}
-          </div>
         </Panel>
         <Panel title={t("context")}>
           <div className="context-grid">

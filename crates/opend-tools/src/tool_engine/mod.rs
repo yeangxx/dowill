@@ -5,8 +5,8 @@ use crate::{
 use opend_file_engine::read_document_tool_schema;
 use opend_file_engine::ArtifactRuntimeConfig;
 use opend_protocol::{
-    EngineActionDefinition, EngineActionSideEffect, EngineContext, EngineResult, GeneratedToolKind,
-    GeneratedToolRiskLevel, PermissionLevel, ToolProposal,
+    capability_tag, EngineActionDefinition, EngineActionSideEffect, EngineContext, EngineResult,
+    GeneratedToolKind, GeneratedToolRiskLevel, PermissionLevel, ToolProposal,
 };
 use serde_json::{json, Value};
 use sha2::Digest;
@@ -243,6 +243,122 @@ impl ToolEngine {
     }
 }
 
+fn mutation_tool_input_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "path": {
+                "type": "string",
+                "description": "Workspace-relative file path to preview or mutate."
+            },
+            "kind": {
+                "type": "string",
+                "enum": ["write", "replace", "patch"],
+                "description": "Mutation operation kind. Use write with content, replace with old_text and new_text, or patch with a unified diff patch."
+            },
+            "content": {
+                "type": "string",
+                "description": "Full UTF-8 file content when kind=write."
+            },
+            "old_text": {
+                "type": "string",
+                "description": "Exact existing text to replace when kind=replace."
+            },
+            "new_text": {
+                "type": "string",
+                "description": "Replacement text when kind=replace."
+            },
+            "replace_all": {
+                "type": "boolean",
+                "description": "When kind=replace, replace every match when true; otherwise replace one match."
+            },
+            "patch": {
+                "type": "string",
+                "description": "Unified diff patch text when kind=patch."
+            },
+            "mutation": {
+                "type": "object",
+                "description": "Compatibility nested mutation object. Prefer top-level kind plus operation fields.",
+                "oneOf": [
+                    {
+                        "type": "object",
+                        "properties": {
+                            "kind": {"type": "string", "enum": ["write"]},
+                            "content": {
+                                "type": "string",
+                                "description": "Full UTF-8 file content."
+                            }
+                        },
+                        "required": ["kind", "content"]
+                    },
+                    {
+                        "type": "object",
+                        "properties": {
+                            "kind": {"type": "string", "enum": ["replace"]},
+                            "old_text": {
+                                "type": "string",
+                                "description": "Exact existing text to replace."
+                            },
+                            "new_text": {
+                                "type": "string",
+                                "description": "Replacement text."
+                            },
+                            "replace_all": {
+                                "type": "boolean",
+                                "description": "Replace every match when true; otherwise replace one match."
+                            }
+                        },
+                        "required": ["kind", "old_text", "new_text"]
+                    },
+                    {
+                        "type": "object",
+                        "properties": {
+                            "kind": {"type": "string", "enum": ["patch"]},
+                            "patch": {
+                                "type": "string",
+                                "description": "Unified diff patch text."
+                            }
+                        },
+                        "required": ["kind", "patch"]
+                    }
+                ]
+            },
+            "expected_hash": {
+                "type": "string",
+                "description": "Optional expected pre-mutation SHA-256 hash."
+            },
+            "context_lines": {
+                "type": "integer",
+                "minimum": 0
+            }
+        },
+        "required": ["path"],
+        "oneOf": [
+            {
+                "properties": {
+                    "kind": {"type": "string", "enum": ["write"]}
+                },
+                "required": ["path", "kind", "content"]
+            },
+            {
+                "properties": {
+                    "kind": {"type": "string", "enum": ["replace"]}
+                },
+                "required": ["path", "kind", "old_text", "new_text"]
+            },
+            {
+                "properties": {
+                    "kind": {"type": "string", "enum": ["patch"]}
+                },
+                "required": ["path", "kind", "patch"]
+            },
+            {
+                "required": ["path", "mutation"]
+            }
+        ]
+    })
+}
+
 pub fn static_tool_definitions() -> Vec<EngineActionDefinition> {
     vec![
         tool_definition(
@@ -377,37 +493,13 @@ pub fn static_tool_definitions() -> Vec<EngineActionDefinition> {
             "preview_mutation",
             "Preview a file mutation and return diff plus hashes without writing.",
             PermissionLevel::Write,
-            json!({
-                "type": "object",
-                "properties": {
-                    "path": {"type": "string"},
-                    "mutation": {
-                        "type": "object",
-                        "description": "Tagged mutation request with write, replace, or patch operation."
-                    },
-                    "expected_hash": {"type": "string"},
-                    "context_lines": {"type": "integer", "minimum": 0}
-                },
-                "required": ["path", "mutation"]
-            }),
+            mutation_tool_input_schema(),
         ),
         tool_definition(
             "apply_mutation",
             "Apply a file mutation with hash validation and return diff plus hashes.",
             PermissionLevel::Write,
-            json!({
-                "type": "object",
-                "properties": {
-                    "path": {"type": "string"},
-                    "mutation": {
-                        "type": "object",
-                        "description": "Tagged mutation request with write, replace, or patch operation."
-                    },
-                    "expected_hash": {"type": "string"},
-                    "context_lines": {"type": "integer", "minimum": 0}
-                },
-                "required": ["path", "mutation"]
-            }),
+            mutation_tool_input_schema(),
         ),
         tool_definition(
             "write_file",
@@ -1235,7 +1327,10 @@ fn tool_capability_tags(name: &str, permission_level: &PermissionLevel) -> Vec<&
         "tool_discovery_analysis"
         | "tool_factory_install"
         | "tool_registry_list"
-        | "tool_registry_invoke" => vec!["plugin.call"],
+        | "tool_registry_invoke" => vec![
+            capability_tag::PLUGIN_CALL,
+            capability_tag::TOOL_DYNAMIC_MANAGE,
+        ],
         _ => default_tool_capability_tags(permission_level),
     }
 }
@@ -1441,6 +1536,67 @@ mod tests {
     }
 
     #[test]
+    fn mutation_tool_schemas_expose_flat_operation_contract_with_nested_compatibility() {
+        let definitions = static_tool_definitions();
+        for name in ["preview_mutation", "apply_mutation"] {
+            let definition = find_definition(&definitions, name);
+            let mutation_schema = &definition.input_schema["properties"]["mutation"];
+
+            assert_eq!(definition.input_schema["required"], json!(["path"]));
+            assert_eq!(
+                definition.input_schema["properties"]["kind"]["enum"],
+                json!(["write", "replace", "patch"])
+            );
+            assert!(definition.input_schema["properties"].get("patch").is_some());
+            assert!(definition.input_schema["properties"]
+                .get("content")
+                .is_some());
+            assert!(definition.input_schema["properties"]
+                .get("old_text")
+                .is_some());
+            assert!(definition.input_schema["properties"]
+                .get("new_text")
+                .is_some());
+            let top_level_variants = definition.input_schema["oneOf"]
+                .as_array()
+                .expect("top-level mutation variants");
+            assert_eq!(top_level_variants.len(), 4);
+            assert_eq!(
+                top_level_variants[0]["required"],
+                json!(["path", "kind", "content"])
+            );
+            assert_eq!(
+                top_level_variants[1]["required"],
+                json!(["path", "kind", "old_text", "new_text"])
+            );
+            assert_eq!(
+                top_level_variants[2]["required"],
+                json!(["path", "kind", "patch"])
+            );
+            assert_eq!(
+                top_level_variants[3]["required"],
+                json!(["path", "mutation"])
+            );
+            let variants = mutation_schema["oneOf"]
+                .as_array()
+                .expect("mutation variants");
+            assert_eq!(variants.len(), 3);
+            assert_eq!(variants[0]["properties"]["kind"]["enum"], json!(["write"]));
+            assert_eq!(variants[0]["required"], json!(["kind", "content"]));
+            assert_eq!(
+                variants[1]["properties"]["kind"]["enum"],
+                json!(["replace"])
+            );
+            assert_eq!(
+                variants[1]["required"],
+                json!(["kind", "old_text", "new_text"])
+            );
+            assert_eq!(variants[2]["properties"]["kind"]["enum"], json!(["patch"]));
+            assert_eq!(variants[2]["required"], json!(["kind", "patch"]));
+        }
+    }
+
+    #[test]
     fn dynamic_factory_definitions_include_phase3_metadata() {
         let definitions = dynamic_factory_tool_definitions();
         for definition in &definitions {
@@ -1451,7 +1607,7 @@ mod tests {
             );
             assert_eq!(
                 definition.capability_tags,
-                vec!["plugin.call".to_owned()],
+                vec!["plugin.call".to_owned(), "tool.dynamic.manage".to_owned()],
                 "{} must route through plugin/tool capability",
                 definition.name
             );

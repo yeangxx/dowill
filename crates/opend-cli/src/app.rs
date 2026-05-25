@@ -3324,8 +3324,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn search_status_report_marks_default_no_general_provider() {
-        let config = AppConfig::default();
+    async fn search_status_report_marks_disabled_general_providers() {
+        let mut config = AppConfig::default();
+        for provider in config.tools.web.providers.values_mut() {
+            provider.enabled = false;
+        }
 
         let report = search_status_report(Path::new("."), &config).await.unwrap();
 

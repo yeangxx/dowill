@@ -192,7 +192,7 @@ textarea {
 
 body {
     margin: 0;
-    min-width: 960px;
+    min-width: 0;
     overflow: hidden;
     background: var(--bg);
     color: var(--text);
@@ -1282,7 +1282,7 @@ textarea:focus-visible {
 .cockpit-shell {
     display: flex;
     height: 100vh;
-    min-width: 1180px;
+    min-width: 0;
     overflow: hidden;
     background: var(--bg);
     color: var(--text);
@@ -1298,11 +1298,11 @@ textarea:focus-visible {
 }
 
 .cockpit-shell > .agent-sidebar {
-    flex: 0 0 44px;
+    flex: 0 0 0;
 }
 
 .cockpit-shell > .agent-sidebar.expanded {
-    flex-basis: 320px;
+    flex-basis: 0;
 }
 
 .app-sidebar,
@@ -1522,16 +1522,28 @@ textarea:focus-visible {
 
 .cockpit-main {
     display: grid;
+    grid-template-columns: minmax(0, 1fr);
     grid-template-rows: auto auto minmax(0, 1fr);
     overflow: hidden;
     background: var(--bg);
     contain: layout style;
 }
 
+.runtime-workbench-content,
+.runtime-document {
+    width: 100%;
+    max-width: 100%;
+    min-width: 0;
+    min-height: 0;
+    overflow: hidden;
+}
+
 .task-topbar {
     position: relative;
     z-index: var(--z-dropdown);
     display: flex;
+    min-width: 0;
+    max-width: 100%;
     min-height: 52px;
     align-items: center;
     justify-content: space-between;
@@ -2154,13 +2166,24 @@ textarea:focus-visible {
 }
 
 .agent-sidebar {
+    position: fixed;
+    top: 58px;
+    right: 12px;
+    z-index: 12;
     display: flex;
     gap: 0;
+    width: 44px;
+    max-height: calc(100vh - 76px);
     overflow: hidden;
-    border-left: 1px solid var(--border);
+    border: 1px solid var(--border);
+    border-radius: 8px;
     background: var(--panel);
-    padding: 12px;
-    transition: flex-basis var(--duration-slow) var(--ease-standard);
+    box-shadow: var(--shadow-sm);
+    padding: 6px;
+    transition:
+        width var(--duration-slow) var(--ease-standard),
+        border-color var(--duration-base) var(--ease-standard),
+        box-shadow var(--duration-base) var(--ease-standard);
 }
 
 .agent-sidebar .panel {
@@ -2168,8 +2191,13 @@ textarea:focus-visible {
 }
 
 .agent-sidebar.collapsed {
-    padding: 8px 6px;
+    padding: 6px;
     align-items: flex-start;
+}
+
+.agent-sidebar.expanded {
+    width: min(320px, calc(100vw - 24px));
+    box-shadow: var(--shadow-lg);
 }
 
 .agent-sidebar-toggle {
@@ -2217,7 +2245,7 @@ textarea:focus-visible {
     gap: 12px;
     min-width: 0;
     width: auto;
-    margin-left: 12px;
+    margin-left: 10px;
     overflow: auto;
 }
 
@@ -2230,6 +2258,93 @@ textarea:focus-visible {
     color: var(--muted);
     font-size: 12px;
     line-height: 1.45;
+}
+
+@media (max-width: 700px) {
+    .cockpit-shell {
+        width: 100vw;
+    }
+
+    .app-sidebar {
+        width: 48px !important;
+        min-width: 48px;
+        max-width: 48px;
+        padding: 8px 6px;
+    }
+
+    .sidebar-resize-handle,
+    .sidebar-project-tree {
+        display: none;
+    }
+
+    .sidebar-footer {
+        gap: 6px;
+        padding-top: 0;
+    }
+
+    .sidebar-footer .nav-item.ui-button {
+        justify-content: center;
+        width: 36px;
+        min-width: 36px;
+        min-height: 36px;
+        padding: 0;
+    }
+
+    .sidebar-footer .nav-item span {
+        display: none;
+    }
+
+    .task-topbar {
+        flex-wrap: wrap;
+        min-height: 0;
+        gap: 8px;
+        padding: 8px 10px;
+    }
+
+    .task-title-wrap {
+        flex: 1 1 100%;
+    }
+
+    .task-title-wrap h1 {
+        font-size: 14px;
+    }
+
+    .run-badge {
+        min-width: 48px;
+        padding: 3px 8px;
+    }
+
+    .topbar-tools {
+        flex: 1 1 100%;
+        flex-wrap: wrap;
+        max-width: 100%;
+        justify-content: flex-start;
+        overflow: visible;
+    }
+
+    .model-selector {
+        flex: 0 0 122px;
+        width: 122px;
+        min-width: 122px;
+    }
+
+    .topbar-select.ui-input {
+        flex-basis: 104px;
+        width: 104px;
+        min-width: 104px;
+        max-width: 104px;
+    }
+
+    .topbar-select-permission.ui-input,
+    .topbar-select-authorization.ui-input {
+        width: 104px;
+        min-width: 104px;
+        max-width: 104px;
+    }
+
+    .agent-sidebar {
+        right: 8px;
+    }
 }
 
 .right-status-stack {

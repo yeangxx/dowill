@@ -11,6 +11,24 @@ fn is_false(value: &bool) -> bool {
 
 pub const ENGINE_RESULT_PROTOCOL_VERSION: u16 = 3;
 
+pub mod capability_tag {
+    pub const PROJECT_READ: &str = "project.read";
+    pub const PROJECT_WRITE: &str = "project.write";
+    pub const PROJECT_WRITE_PREVIEW: &str = "project.write.preview";
+    pub const WEB_SEARCH: &str = "web.search";
+    pub const WEB_SEARCH_UNAVAILABLE: &str = "web.search.unavailable";
+    pub const WEB_FETCH: &str = "web.fetch";
+    pub const WEB_FETCH_BROWSER: &str = "web.fetch.browser";
+    pub const COMMAND_EXECUTE: &str = "command.execute";
+    pub const DATA_REFINE: &str = "data.refine";
+    pub const DOCUMENT_READ: &str = "document.read";
+    pub const DOCUMENT_GENERATE: &str = "document.generate";
+    pub const IMAGE_GENERATE: &str = "image.generate";
+    pub const SESSION_MEMORY: &str = "session.memory";
+    pub const PLUGIN_CALL: &str = "plugin.call";
+    pub const TOOL_DYNAMIC_MANAGE: &str = "tool.dynamic.manage";
+}
+
 fn engine_result_protocol_version() -> u16 {
     ENGINE_RESULT_PROTOCOL_VERSION
 }

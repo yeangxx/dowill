@@ -123,7 +123,9 @@ pub(crate) fn extend_cold_path_answer(
             validation.errors.len()
         ));
     }
-    if intent.is_some_and(|intent| intent.needs_web_research) {
+    if intent.is_some_and(|intent| intent.needs_web_research)
+        || crate::task_needs_web_research(task)
+    {
         lines.push("Web research required.".to_owned());
         match web_research_result {
             Some(result) if result.is_success() => {
@@ -253,6 +255,7 @@ mod tests {
             },
             constraints: Vec::new(),
             missing_context: Vec::new(),
+            evidence_requirements: Vec::new(),
             next_action: NextAction {
                 kind: NextActionKind::ResearchCapabilityGap,
                 description: "research gap".to_owned(),

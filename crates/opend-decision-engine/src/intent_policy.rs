@@ -1,8 +1,11 @@
 //! Built-in system intent compiler for task routing.
 
 use crate::{
-    DoneWhen, DynamicToolPolicyInput, NextAction, NextActionKind, PrimaryGoal, TaskCompilation,
-    TaskCompilationEvidence, TaskConstraint, TaskConstraintKind, TaskTarget, TaskTargetKind,
+    apply_evidence_requirement, evidence_requirements_for_request,
+    intent_signals::{normalize, RequestSignals},
+    is_dynamic_tool_management_tool, DoneWhen, DynamicToolPolicyInput, NextAction, NextActionKind,
+    PrimaryGoal, TaskCompilation, TaskCompilationEvidence, TaskConstraint, TaskConstraintKind,
+    TaskTarget, TaskTargetKind,
 };
 use opend_protocol::EngineActionDefinition;
 use serde::{Deserialize, Serialize};
@@ -89,10 +92,9 @@ pub fn should_use_intent_compiler(input: &IntentCompilerInput<'_>) -> bool {
     if input.baseline.primary_goal == PrimaryGoal::Extend {
         return false;
     }
-    if should_include_turn_context(input) {
-        return true;
-    }
-    looks_like_key_request(input.user_request)
+    should_include_turn_context(input)
+        || request_should_bypass_intent_compiler(input.user_request, input.baseline)
+            == IntentCompilerBypassDecision::UseCompiler
 }
 
 pub fn should_include_turn_context(input: &IntentCompilerInput<'_>) -> bool {
@@ -143,15 +145,21 @@ pub fn validate_compiled_intent(
 ) -> IntentPolicyDecision {
     let mut reasons = Vec::new();
     let user_text = normalize(input.user_request);
+    let evidence_requirements = merged_evidence_requirements(input.user_request, input.baseline);
     let requested_goal = primary_goal_from_intent(intent.primary_goal);
-    let capability_gap = intent.capability_gap || request_implies_external_artifact(&user_text);
+    let capability_gap =
+        intent.capability_gap || RequestSignals::analyze(input.user_request).external_artifact;
     let has_existing_tool = existing_tool_can_satisfy(&user_text, input.tools);
     let protected_non_extend = matches!(
         input.baseline.primary_goal,
         PrimaryGoal::Modify | PrimaryGoal::Understand
     ) && !capability_gap;
-    let preserve_context_independent_answer =
-        should_preserve_context_independent_answer(&input, requested_goal, capability_gap);
+    let preserve_context_independent_answer = should_preserve_context_independent_answer(
+        &input,
+        requested_goal,
+        capability_gap,
+        intent.needs_web_research,
+    );
 
     let final_goal = if preserve_context_independent_answer {
         reasons.push("policy preserved context-independent direct answer".to_owned());
@@ -196,6 +204,25 @@ pub fn validate_compiled_intent(
     } else if !preserve_context_independent_answer {
         task.next_action = next_action_from_intent(intent.next_action, task.next_action.clone());
     }
+    if final_goal == PrimaryGoal::Understand && intent.needs_web_research && !capability_gap {
+        task.target = TaskTarget {
+            kind: TaskTargetKind::ExternalCapability,
+            description: intent
+                .requested_artifact
+                .clone()
+                .filter(|value| !value.trim().is_empty())
+                .unwrap_or_else(|| "Current external evidence.".to_owned()),
+        };
+        task.done_when = DoneWhen {
+            description:
+                "Web evidence is collected or a precise source/provider blocker is reported."
+                    .to_owned(),
+        };
+    }
+    for requirement in evidence_requirements {
+        apply_evidence_requirement(&mut task, requirement, input.user_request);
+        reasons.push("policy applied typed evidence requirement".to_owned());
+    }
 
     task.allow_dynamic_tool = final_goal == PrimaryGoal::Extend
         && capability_gap
@@ -207,6 +234,12 @@ pub fn validate_compiled_intent(
         rule: "intent_compiler.model".to_owned(),
         excerpt: intent.evidence.join("; ").chars().take(160).collect(),
     });
+    if final_goal == PrimaryGoal::Understand && intent.needs_web_research && !capability_gap {
+        task.evidence.push(TaskCompilationEvidence {
+            rule: "intent_compiler.fresh_web_research".to_owned(),
+            excerpt: "Fresh web evidence is required before answering.".to_owned(),
+        });
+    }
     if final_goal == PrimaryGoal::Extend && !input.dynamic_policy.enable_dynamic_tool_creation {
         task.evidence.push(TaskCompilationEvidence {
             rule: "intent_compiler.dynamic_disabled".to_owned(),
@@ -231,16 +264,36 @@ pub fn parse_compiled_intent(text: &str) -> Result<CompiledIntent, String> {
 }
 
 pub fn deterministic_compiled_intent(input: IntentCompilerInput<'_>) -> Option<CompiledIntent> {
-    if !looks_like_key_request(input.user_request) {
-        return None;
+    let signals = RequestSignals::analyze(input.user_request);
+    let evidence_requirements = merged_evidence_requirements(input.user_request, input.baseline);
+    if !evidence_requirements.is_empty() {
+        let mut task = input.baseline.clone();
+        for requirement in evidence_requirements {
+            apply_evidence_requirement(&mut task, requirement, input.user_request);
+        }
+        return Some(CompiledIntent {
+            primary_goal: intent_primary_goal_from_task(task.primary_goal),
+            requested_artifact: Some(task.target.description.clone()),
+            capability_gap: false,
+            needs_web_research: task_needs_web_research_for_intent(&task),
+            needs_skill_draft: false,
+            needs_tool_draft: false,
+            allow_dynamic_tool_requested: false,
+            confidence: task.confidence,
+            evidence: task
+                .evidence
+                .iter()
+                .map(|evidence| evidence.rule.clone())
+                .collect(),
+            next_action: intent_next_action_from_task(task.next_action.kind),
+        });
     }
-    let normalized = normalize(input.user_request);
-    if request_implies_external_artifact(&normalized) {
+    if signals.external_artifact {
         return Some(CompiledIntent {
             primary_goal: IntentPrimaryGoal::Extend,
-            requested_artifact: Some(external_artifact_name(&normalized)),
+            requested_artifact: Some(external_artifact_name(&signals)),
             capability_gap: true,
-            needs_web_research: web_research_useful(&normalized),
+            needs_web_research: signals.web_research_request,
             needs_skill_draft: true,
             needs_tool_draft: true,
             allow_dynamic_tool_requested: true,
@@ -254,15 +307,67 @@ pub fn deterministic_compiled_intent(input: IntentCompilerInput<'_>) -> Option<C
     None
 }
 
+fn task_has_evidence_requirements(task: &TaskCompilation) -> bool {
+    !task.evidence_requirements.is_empty()
+}
+
+fn merged_evidence_requirements(
+    user_request: &str,
+    baseline: &TaskCompilation,
+) -> Vec<crate::EvidenceRequirement> {
+    let mut requirements = baseline
+        .evidence_requirements
+        .iter()
+        .copied()
+        .map(|kind| crate::EvidenceRequirement { kind })
+        .collect::<Vec<_>>();
+    for requirement in evidence_requirements_for_request(user_request, baseline) {
+        if !requirements
+            .iter()
+            .any(|existing| existing.kind == requirement.kind)
+        {
+            requirements.push(requirement);
+        }
+    }
+    requirements
+}
+
+fn intent_primary_goal_from_task(goal: PrimaryGoal) -> IntentPrimaryGoal {
+    match goal {
+        PrimaryGoal::Modify => IntentPrimaryGoal::Modify,
+        PrimaryGoal::Understand => IntentPrimaryGoal::Understand,
+        PrimaryGoal::Answer => IntentPrimaryGoal::Answer,
+        PrimaryGoal::Extend => IntentPrimaryGoal::Extend,
+    }
+}
+
+fn intent_next_action_from_task(action: NextActionKind) -> IntentNextAction {
+    match action {
+        NextActionKind::AnswerDirectly => IntentNextAction::AnswerDirectly,
+        NextActionKind::InspectWorkspace => IntentNextAction::InspectWorkspace,
+        NextActionKind::ModifyWorkspace => IntentNextAction::ModifyWorkspace,
+        NextActionKind::Diagnose => IntentNextAction::Diagnose,
+        NextActionKind::ResearchCapabilityGap => IntentNextAction::ResearchCapabilityGap,
+        NextActionKind::AskClarification => IntentNextAction::AskClarification,
+    }
+}
+
+fn task_needs_web_research_for_intent(task: &TaskCompilation) -> bool {
+    crate::task_needs_web_research(task)
+}
+
 fn should_preserve_context_independent_answer(
     input: &IntentCompilerInput<'_>,
     requested_goal: PrimaryGoal,
     capability_gap: bool,
+    needs_web_research: bool,
 ) -> bool {
     requested_goal != PrimaryGoal::Answer
         && (requested_goal != PrimaryGoal::Extend || !capability_gap)
+        && !needs_web_research
         && input.baseline.primary_goal == PrimaryGoal::Answer
         && input.baseline.next_action.kind == NextActionKind::AnswerDirectly
+        && input.baseline.target.kind == TaskTargetKind::Concept
         && !turn_references_prior_context(input.user_request)
 }
 
@@ -324,12 +429,7 @@ fn ensure_constraint(task: &mut TaskCompilation, kind: TaskConstraintKind) {
 }
 
 fn dynamic_factory_registered(tools: &[EngineActionDefinition]) -> bool {
-    tools.iter().any(|tool| {
-        matches!(
-            tool.name.as_str(),
-            "tool_factory_install" | "tool_registry_invoke" | "tool_discovery_analysis"
-        )
-    })
+    tools.iter().any(is_dynamic_tool_management_tool)
 }
 
 fn existing_tool_can_satisfy(text: &str, tools: &[EngineActionDefinition]) -> bool {
@@ -341,152 +441,74 @@ fn existing_tool_can_satisfy(text: &str, tools: &[EngineActionDefinition]) -> bo
     false
 }
 
-fn looks_like_key_request(input: &str) -> bool {
-    let text = normalize(input);
-    request_implies_external_artifact(&text)
-        || contains_any(
-            &text,
-            &[
-                "创建工具",
-                "unicode trigger",
-                "专用工具",
-                "skill",
-                "tool draft",
-                "tooldraft",
-                "unicode trigger",
-                "外部 api",
-                "外部服务",
-                "当前系统没有",
-                "current system does not",
-                "external api",
-                "external service",
-            ],
-        )
-}
-
 fn turn_references_prior_context(input: &str) -> bool {
-    let text = normalize(input);
-    contains_any(
-        &text,
-        &[
-            "carry on",
-            "keep going",
-            "go on",
-            "last task",
-            "last plan",
-            "previous task",
-            "previous plan",
-            "prior task",
-            "prior plan",
-            "same task",
-            "same plan",
-            "this task",
-            "this plan",
-            "that task",
-            "that plan",
-            "do it",
-            "change it",
-            "update it",
-            "fix it",
-            "make it",
-            "上一个",
-            "上个",
-            "上条",
-            "上次",
-            "上面的",
-            "刚才",
-            "之前",
-            "前面",
-            "原计划",
-            "旧计划",
-            "同一个",
-            "这个任务",
-            "这个计划",
-            "那个任务",
-            "那个计划",
-            "继续",
-            "接着",
-        ],
-    ) || contains_word(&text, "continue")
-        || contains_word(&text, "resume")
-        || contains_word(&text, "previous")
-        || contains_word(&text, "prior")
-        || contains_word(&text, "above")
-        || contains_word(&text, "earlier")
-        || contains_word(&text, "same")
-}
-
-fn request_implies_external_artifact(text: &str) -> bool {
-    request_implies_video(text)
-        || contains_any(
-            text,
-            &[
-                "生成音频",
-                "制作音频",
-                "生成图片",
-                "生成图像",
-                "生成海报",
-                "调用外部",
-                "unicode trigger",
-                "unicode trigger",
-                "接入",
-                "make audio",
-                "generate audio",
-                "generate image",
-                "external api",
-                "send email",
-                "send message",
-            ],
-        )
+    RequestSignals::analyze(input).references_prior_context
 }
 
 fn request_implies_video(text: &str) -> bool {
-    contains_any(
-        text,
-        &[
-            "生成视频",
-            "制作视频",
-            "视频",
-            "video",
-            "make a video",
-            "generate a video",
-        ],
-    )
+    RequestSignals::analyze(text).video_artifact
 }
 
-fn web_research_useful(text: &str) -> bool {
-    request_implies_external_artifact(text)
-        || contains_any(text, &["搜索", "联网", "查找", "web", "search", "research"])
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum IntentCompilerBypassDecision {
+    UseCompiler,
+    BypassDirectAnswer,
 }
 
-fn external_artifact_name(text: &str) -> String {
-    if request_implies_video(text) {
+fn request_should_bypass_intent_compiler(
+    user_request: &str,
+    baseline: &TaskCompilation,
+) -> IntentCompilerBypassDecision {
+    if task_has_evidence_requirements(baseline)
+        || !evidence_requirements_for_request(user_request, baseline).is_empty()
+        || request_has_any_route_signal(user_request)
+    {
+        return IntentCompilerBypassDecision::UseCompiler;
+    }
+    let signals = RequestSignals::analyze(user_request);
+    if baseline.primary_goal == PrimaryGoal::Answer
+        && baseline.next_action.kind == NextActionKind::AnswerDirectly
+        && baseline.target.kind == TaskTargetKind::Concept
+        && !signals.substantial_user_content
+    {
+        return IntentCompilerBypassDecision::BypassDirectAnswer;
+    }
+    IntentCompilerBypassDecision::UseCompiler
+}
+
+fn request_has_any_route_signal(user_request: &str) -> bool {
+    let signals = RequestSignals::analyze(user_request);
+    signals.action.needs_intent_resolution()
+        || signals.real_capability_gap()
+        || signals.web_research_request
+        || signals.external_lookup_action
+        || signals.freshness_or_authority
+        || signals.commercial_public_fact
+        || signals.public_dynamic_fact
+        || signals.workspace_inspection
+        || signals.diagnostic
+        || signals.workspace_scope
+        || signals.code_scope
+        || signals.diagnosis_or_issue
+        || signals.location_request
+        || signals.file_target
+        || signals.code_target
+        || signals.project_target
+        || signals.presentation_target
+        || signals.document_target
+        || signals.external_artifact
+}
+
+fn external_artifact_name(signals: &RequestSignals) -> String {
+    if signals.video_artifact {
         "video generation".to_owned()
-    } else if contains_any(text, &["音频", "audio"]) {
+    } else if signals.audio_artifact {
         "audio generation".to_owned()
-    } else if contains_any(text, &["图片", "图像", "image"]) {
+    } else if signals.image_artifact {
         "image generation".to_owned()
     } else {
         "external capability artifact".to_owned()
     }
-}
-
-fn normalize(input: &str) -> String {
-    input
-        .replace("\r\n", "\n")
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_ascii_lowercase()
-}
-
-fn contains_any(text: &str, needles: &[&str]) -> bool {
-    needles.iter().any(|needle| text.contains(needle))
-}
-
-fn contains_word(text: &str, needle: &str) -> bool {
-    text.split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
-        .any(|token| token == needle)
 }
 
 #[cfg(test)]
@@ -508,6 +530,10 @@ mod tests {
             capability_tags: Vec::new(),
             engine_id: None,
         }
+    }
+
+    fn dynamic_tool(name: &str, permission_level: PermissionLevel) -> EngineActionDefinition {
+        tool(name, permission_level).with_capability_tags(["tool.dynamic.manage", "plugin.call"])
     }
 
     fn input<'a>(
@@ -570,6 +596,200 @@ mod tests {
             text, &baseline, &tools, &policy
         )));
         assert!(deterministic_compiled_intent(input(text, &baseline, &tools, &policy)).is_none());
+    }
+
+    #[test]
+    fn intent_compiler_runs_for_answer_like_requests_with_routing_signals() {
+        let text = "Compare the current official billing for a coding service";
+        let mut baseline = compile_task(text);
+        baseline.primary_goal = PrimaryGoal::Answer;
+        baseline.target = TaskTarget {
+            kind: TaskTargetKind::Concept,
+            description: "Conceptual answer.".to_owned(),
+        };
+        baseline.next_action = NextAction {
+            kind: NextActionKind::AnswerDirectly,
+            description: "Answer directly without executing tools.".to_owned(),
+        };
+        baseline.evidence = vec![TaskCompilationEvidence {
+            rule: "goal.answer.explanation_request".to_owned(),
+            excerpt: text.to_owned(),
+        }];
+        let tools = vec![tool("web_research", PermissionLevel::Read)];
+        let policy = DynamicToolPolicyInput::default();
+
+        assert!(should_use_intent_compiler(&input(
+            text, &baseline, &tools, &policy
+        )));
+    }
+
+    #[test]
+    fn intent_compiler_runs_by_default_for_substantial_requests() {
+        let text = "Evaluate this repository architecture and identify concrete risks across routing, tools, tests, and UI behavior without making changes yet.";
+        let baseline = compile_task(text);
+        let tools = vec![tool("read_file", PermissionLevel::Read)];
+        let policy = DynamicToolPolicyInput::default();
+
+        assert!(should_use_intent_compiler(&input(
+            text, &baseline, &tools, &policy
+        )));
+    }
+
+    #[test]
+    fn intent_compiler_still_skips_short_direct_answers() {
+        let text = "what is rust?";
+        let baseline = compile_task(text);
+        let tools = vec![tool("read_file", PermissionLevel::Read)];
+        let policy = DynamicToolPolicyInput::default();
+
+        assert!(!should_use_intent_compiler(&input(
+            text, &baseline, &tools, &policy
+        )));
+    }
+
+    #[test]
+    fn intent_policy_allows_model_to_route_fresh_pricing_without_dynamic_extend() {
+        let text = "看下某厂商 coding service 的官方计费方式";
+        let baseline = compile_task(text);
+        let tools = vec![
+            tool("web_research", PermissionLevel::Read),
+            dynamic_tool("tool_factory_install", PermissionLevel::Execute),
+        ];
+        let policy = DynamicToolPolicyInput {
+            enable_dynamic_tool_creation: true,
+            ..DynamicToolPolicyInput::default()
+        };
+
+        assert!(should_use_intent_compiler(&input(
+            text, &baseline, &tools, &policy
+        )));
+        let deterministic = deterministic_compiled_intent(input(text, &baseline, &tools, &policy))
+            .expect("fresh external evidence policy should route without model luck");
+        assert_eq!(deterministic.primary_goal, IntentPrimaryGoal::Understand);
+        assert!(deterministic.needs_web_research);
+        assert!(!deterministic.capability_gap);
+        assert_eq!(
+            deterministic.next_action,
+            IntentNextAction::InspectWorkspace
+        );
+        let intent = CompiledIntent {
+            primary_goal: IntentPrimaryGoal::Understand,
+            requested_artifact: Some("current external source evidence".to_owned()),
+            capability_gap: false,
+            needs_web_research: true,
+            needs_skill_draft: false,
+            needs_tool_draft: false,
+            allow_dynamic_tool_requested: false,
+            confidence: 0.86,
+            evidence: vec!["current external facts require web evidence".to_owned()],
+            next_action: IntentNextAction::InspectWorkspace,
+        };
+        let decision = validate_compiled_intent(input(text, &baseline, &tools, &policy), &intent);
+
+        assert_eq!(intent.primary_goal, IntentPrimaryGoal::Understand);
+        assert!(intent.needs_web_research);
+        assert!(!intent.capability_gap);
+        assert!(!intent.needs_tool_draft);
+        assert_eq!(decision.task.primary_goal, PrimaryGoal::Understand);
+        assert_eq!(
+            decision.task.next_action.kind,
+            NextActionKind::InspectWorkspace
+        );
+        assert!(!decision.task.allow_dynamic_tool);
+    }
+
+    #[test]
+    fn intent_policy_routes_recent_public_hiring_lookup_to_fresh_web_evidence() {
+        let text = "帮我看下某公司最近招聘信息";
+        let baseline = compile_task(text);
+        let tools = vec![
+            tool("web_research", PermissionLevel::Read),
+            dynamic_tool("tool_factory_install", PermissionLevel::Execute),
+        ];
+        let policy = DynamicToolPolicyInput {
+            enable_dynamic_tool_creation: true,
+            ..DynamicToolPolicyInput::default()
+        };
+
+        assert!(should_use_intent_compiler(&input(
+            text, &baseline, &tools, &policy
+        )));
+        let deterministic = deterministic_compiled_intent(input(text, &baseline, &tools, &policy))
+            .expect("recent public facts require evidence without model luck");
+
+        assert_eq!(deterministic.primary_goal, IntentPrimaryGoal::Understand);
+        assert_eq!(
+            deterministic.next_action,
+            IntentNextAction::InspectWorkspace
+        );
+        assert!(deterministic.needs_web_research);
+        assert!(!deterministic.capability_gap);
+    }
+
+    #[test]
+    fn intent_policy_allows_model_to_route_project_issue_to_diagnose() {
+        let text = "识别项目存在问题 找不到具体代码";
+        let baseline = compile_task(text);
+        let tools = vec![
+            tool("read_file", PermissionLevel::Read),
+            tool("search_files", PermissionLevel::Read),
+            tool("run_command", PermissionLevel::Execute),
+        ];
+        let policy = DynamicToolPolicyInput::default();
+        let intent = CompiledIntent {
+            primary_goal: IntentPrimaryGoal::Understand,
+            requested_artifact: Some("project issue location".to_owned()),
+            capability_gap: false,
+            needs_web_research: false,
+            needs_skill_draft: false,
+            needs_tool_draft: false,
+            allow_dynamic_tool_requested: false,
+            confidence: 0.88,
+            evidence: vec!["request asks to inspect project code and locate issues".to_owned()],
+            next_action: IntentNextAction::Diagnose,
+        };
+
+        assert!(should_use_intent_compiler(&input(
+            text, &baseline, &tools, &policy
+        )));
+        let decision = validate_compiled_intent(input(text, &baseline, &tools, &policy), &intent);
+
+        assert_eq!(decision.task.primary_goal, PrimaryGoal::Understand);
+        assert_eq!(decision.task.next_action.kind, NextActionKind::Diagnose);
+        assert!(!decision.task.allow_dynamic_tool);
+    }
+
+    #[test]
+    fn intent_compiler_runs_for_short_chinese_style_transform() {
+        let text = "把个人日程改为google风格";
+        let baseline = compile_task(text);
+        let mut direct_answer_baseline = baseline.clone();
+        direct_answer_baseline.primary_goal = PrimaryGoal::Answer;
+        direct_answer_baseline.target = TaskTarget {
+            kind: TaskTargetKind::Concept,
+            description: "Conceptual answer.".to_owned(),
+        };
+        direct_answer_baseline.next_action = NextAction {
+            kind: NextActionKind::AnswerDirectly,
+            description: "Answer directly without executing tools.".to_owned(),
+        };
+        direct_answer_baseline.evidence = vec![TaskCompilationEvidence {
+            rule: "goal.answer.default".to_owned(),
+            excerpt: text.to_owned(),
+        }];
+        let tools = vec![
+            tool("read_file", PermissionLevel::Read),
+            tool("write_file", PermissionLevel::Write),
+        ];
+        let policy = DynamicToolPolicyInput::default();
+
+        assert_ne!(baseline.next_action.kind, NextActionKind::AnswerDirectly);
+        assert!(should_use_intent_compiler(&input(
+            text,
+            &direct_answer_baseline,
+            &tools,
+            &policy
+        )));
     }
 
     #[test]
@@ -789,7 +1009,10 @@ mod tests {
     fn dynamic_allowed_requires_config_and_registered_factory() {
         let text = "create a tool for a not integrated external api to generate video";
         let baseline = compile_task(text);
-        let tools = vec![tool("tool_factory_install", PermissionLevel::Execute)];
+        let tools = vec![dynamic_tool(
+            "tool_factory_install",
+            PermissionLevel::Execute,
+        )];
         let policy = DynamicToolPolicyInput {
             enable_dynamic_tool_creation: true,
             ..DynamicToolPolicyInput::default()

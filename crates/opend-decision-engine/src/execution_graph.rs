@@ -1,7 +1,10 @@
 //! Controlled artifact execution graph contracts and MVP validation.
 
-use crate::{CapabilityMap, DynamicToolPolicyInput, PrimaryGoal, TaskCompilation, TaskTargetKind};
-use opend_protocol::{EngineActionDefinition, PermissionLevel};
+use crate::{
+    is_dynamic_tool_management_tool, CapabilityMap, DynamicToolPolicyInput, PrimaryGoal,
+    TaskCompilation, TaskTargetKind,
+};
+use opend_protocol::{capability_tag, EngineActionDefinition, PermissionLevel};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -498,13 +501,18 @@ pub fn build_execution_graph(input: ExecutionGraphPlanInput<'_>) -> ExecutionGra
 
     let mut previous = "capability_check";
     if input.needs_web_research || explicit_artifact_request(input.user_request) {
+        let read_only_web_research = input.needs_web_research
+            && !input.needs_tool_draft
+            && !input.needs_skill_draft
+            && input.task.primary_goal != PrimaryGoal::Extend;
         push_node(
             &mut nodes,
             "web_research",
             GraphNodeKind::WebResearch,
             json!({
-                "tool": "web_research",
+                "capability": capability_tag::WEB_SEARCH,
                 "query": input.user_request,
+                "allow_unavailable_provider": read_only_web_research,
             }),
         );
         push_edge(&mut edges, previous, "web_research");
@@ -912,22 +920,24 @@ fn validate_node(
             );
         }
         GraphNodeKind::WebResearch => {
-            let Some(tool) = tools
-                .get("web_research")
-                .or_else(|| tools.get("web_search"))
-            else {
+            let Some(tool) = find_read_only_web_evidence_tool(tools) else {
                 errors.push(validation_error(
                     GraphErrorCode::ToolNotFound,
                     Some(&node.id),
-                    "web_research requires registered web_research or web_search tool",
+                    "web research requires a registered read-only web evidence capability",
                 ));
                 return;
             };
-            if broad_web_search_unavailable(tool) {
+            let allow_unavailable_provider = node
+                .input
+                .get("allow_unavailable_provider")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if broad_web_search_unavailable(tool) && !allow_unavailable_provider {
                 errors.push(validation_error(
                     GraphErrorCode::ToolNotAllowed,
                     Some(&node.id),
-                    "web_research requires a ready general web search provider; provide a URL, use local docs, or enable a provider",
+                    "web.search provider is not ready; provide a URL, use local docs, or enable a general provider",
                 ));
                 return;
             }
@@ -935,7 +945,7 @@ fn validate_node(
                 errors.push(validation_error(
                     GraphErrorCode::ToolNotAllowed,
                     Some(&node.id),
-                    "web_research/web_search must be read-only for web_research node",
+                    "web evidence capability must be read-only for web research nodes",
                 ));
             } else {
                 resolved_tools.push(ResolvedToolHandle {
@@ -1022,10 +1032,65 @@ fn validate_node(
     }
 }
 
+fn find_read_only_web_evidence_tool<'a>(
+    tools: &'a BTreeMap<&str, &'a EngineActionDefinition>,
+) -> Option<&'a EngineActionDefinition> {
+    tools
+        .values()
+        .copied()
+        .filter(|tool| {
+            tool.permission_level == PermissionLevel::Read
+                && tool.capability_tags.iter().any(|tag| {
+                    matches!(
+                        tag.as_str(),
+                        capability_tag::WEB_SEARCH
+                            | capability_tag::WEB_FETCH
+                            | capability_tag::WEB_FETCH_BROWSER
+                    )
+                })
+        })
+        .max_by_key(|tool| web_evidence_tool_rank(tool))
+}
+
+fn web_evidence_tool_rank(tool: &EngineActionDefinition) -> u8 {
+    let capability_rank = if tool
+        .capability_tags
+        .iter()
+        .any(|tag| tag == capability_tag::WEB_SEARCH)
+    {
+        20
+    } else if tool
+        .capability_tags
+        .iter()
+        .any(|tag| tag == capability_tag::WEB_FETCH_BROWSER)
+    {
+        10
+    } else {
+        5
+    };
+    let schema_rank = if schema_has_property(&tool.input_schema, "task")
+        && schema_has_property(&tool.input_schema, "max_sources")
+    {
+        2
+    } else if schema_has_property(&tool.input_schema, "task") {
+        1
+    } else {
+        0
+    };
+    capability_rank + schema_rank
+}
+
+fn schema_has_property(schema: &Value, property: &str) -> bool {
+    schema
+        .get("properties")
+        .and_then(Value::as_object)
+        .is_some_and(|properties| properties.contains_key(property))
+}
+
 fn broad_web_search_unavailable(tool: &EngineActionDefinition) -> bool {
     tool.capability_tags
         .iter()
-        .any(|tag| tag == "web.search.unavailable")
+        .any(|tag| tag == capability_tag::WEB_SEARCH_UNAVAILABLE)
 }
 
 fn validate_tool_ref(
@@ -1052,7 +1117,7 @@ fn validate_tool_ref(
         ));
         return;
     };
-    if is_dynamic_factory_tool(tool_name)
+    if is_dynamic_tool_management_tool(tool)
         && (!dynamic_policy.enable_dynamic_tool_creation
             || !capability_map.dynamic_tool_policy.eligible_for_current_task)
     {
@@ -1080,13 +1145,6 @@ fn validation_error(
         node_id: node_id.map(ToOwned::to_owned),
         message: message.into(),
     }
-}
-
-fn is_dynamic_factory_tool(name: &str) -> bool {
-    matches!(
-        name,
-        "tool_factory_install" | "tool_registry_invoke" | "tool_discovery_analysis"
-    )
 }
 
 fn explicit_artifact_request(text: &str) -> bool {
@@ -1185,6 +1243,10 @@ mod tests {
         tool(name, level).with_capability_tags(tags.iter().copied())
     }
 
+    fn dynamic_tool(name: &str, level: PermissionLevel) -> EngineActionDefinition {
+        tagged_tool(name, level, &["plugin.call", "tool.dynamic.manage"])
+    }
+
     fn capability_map_for<'a>(
         tools: &'a [EngineActionDefinition],
         policy: &'a DynamicToolPolicyInput,
@@ -1244,10 +1306,14 @@ mod tests {
 
     #[test]
     fn trigger_policy_enters_for_explicit_web_research_request() {
-        let request = "search the latest Z.ai coding plan pricing";
+        let request = "search the latest official commercial terms";
         let task = compile_task(request);
         let policy = DynamicToolPolicyInput::default();
-        let tools = vec![tool("web_research", PermissionLevel::Read)];
+        let tools = vec![tagged_tool(
+            "web_research",
+            PermissionLevel::Read,
+            &["web.search"],
+        )];
         let map = capability_map_for(&tools, &policy, &task);
 
         let decision = trigger_execution_graph(ExecutionGraphTriggerInput {
@@ -1269,7 +1335,11 @@ mod tests {
     fn graph_policy_validator_resolves_web_research_and_rejects_missing_tool() {
         let task = compile_task("I need a video");
         let policy = DynamicToolPolicyInput::default();
-        let tools = vec![tool("web_research", PermissionLevel::Read)];
+        let tools = vec![tagged_tool(
+            "web_research",
+            PermissionLevel::Read,
+            &["web.search"],
+        )];
         let map = capability_map_for(&tools, &policy, &task);
         let graph = build_execution_graph(ExecutionGraphPlanInput {
             user_request: "I need a video",
@@ -1337,9 +1407,44 @@ mod tests {
         assert!(!validation.valid);
         assert!(validation.errors.iter().any(|error| {
             error.code == GraphErrorCode::ToolNotAllowed
-                && error.message.contains("ready general web search provider")
+                && error.message.contains("web.search provider is not ready")
         }));
         assert!(validation.resolved_tools.is_empty());
+    }
+
+    #[test]
+    fn graph_policy_validator_allows_unavailable_broad_search_for_read_only_web_evidence() {
+        let request = "看下某厂商 coding service 的官方计费方式";
+        let task = compile_task(request);
+        let policy = DynamicToolPolicyInput::default();
+        let tools = vec![tagged_tool(
+            "web_research",
+            PermissionLevel::Read,
+            &["web.search", "web.search.unavailable"],
+        )];
+        let map = capability_map_for(&tools, &policy, &task);
+        let graph = build_execution_graph(ExecutionGraphPlanInput {
+            user_request: request,
+            task: &task,
+            capability_map: &map,
+            needs_web_research: true,
+            needs_tool_draft: false,
+            needs_skill_draft: false,
+            runtime_config: &ExecutionGraphRuntimeConfig::default(),
+        });
+
+        let validation = validate_execution_graph(GraphValidationInput {
+            graph: &graph,
+            tools: &tools,
+            capability_map: &map,
+            dynamic_policy: &policy,
+        });
+
+        assert!(validation.valid, "{validation:?}");
+        assert!(validation
+            .resolved_tools
+            .iter()
+            .any(|tool| tool.tool_name == "web_research"));
     }
 
     #[test]
@@ -1348,11 +1453,15 @@ mod tests {
     }
 
     #[test]
-    fn graph_policy_validator_falls_back_to_legacy_web_search() {
+    fn graph_policy_validator_resolves_tagged_compat_web_search() {
         let request = "I need a realistic basketball dunk video";
         let task = compile_task(request);
         let policy = DynamicToolPolicyInput::default();
-        let tools = vec![tool("web_search", PermissionLevel::Read)];
+        let tools = vec![tagged_tool(
+            "web_search",
+            PermissionLevel::Read,
+            &["web.search"],
+        )];
         let map = capability_map_for(&tools, &policy, &task);
         let graph = build_execution_graph(ExecutionGraphPlanInput {
             user_request: request,
@@ -1379,10 +1488,48 @@ mod tests {
     }
 
     #[test]
+    fn graph_policy_validator_resolves_fetch_when_broad_search_is_absent() {
+        let request = "search the latest public documentation";
+        let task = compile_task(request);
+        let policy = DynamicToolPolicyInput::default();
+        let tools = vec![tagged_tool(
+            "web_open_page",
+            PermissionLevel::Read,
+            &["web.fetch"],
+        )];
+        let map = capability_map_for(&tools, &policy, &task);
+        let graph = build_execution_graph(ExecutionGraphPlanInput {
+            user_request: request,
+            task: &task,
+            capability_map: &map,
+            needs_web_research: true,
+            needs_tool_draft: false,
+            needs_skill_draft: false,
+            runtime_config: &ExecutionGraphRuntimeConfig::default(),
+        });
+
+        let valid = validate_execution_graph(GraphValidationInput {
+            graph: &graph,
+            tools: &tools,
+            capability_map: &map,
+            dynamic_policy: &policy,
+        });
+
+        assert!(valid.valid, "{valid:?}");
+        assert!(valid
+            .resolved_tools
+            .iter()
+            .any(|tool| tool.tool_name == "web_open_page"));
+    }
+
+    #[test]
     fn graph_policy_validator_rejects_dynamic_factory_when_disabled() {
         let task = compile_task("create a tool for a not integrated external api");
         let policy = DynamicToolPolicyInput::default();
-        let tools = vec![tool("tool_factory_install", PermissionLevel::Execute)];
+        let tools = vec![dynamic_tool(
+            "tool_factory_install",
+            PermissionLevel::Execute,
+        )];
         let map = capability_map_for(&tools, &policy, &task);
         let mut graph = build_execution_graph(ExecutionGraphPlanInput {
             user_request: "create a tool for a not integrated external api",

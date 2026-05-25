@@ -129,18 +129,27 @@ fn query_planner_supports_discover_projects_budget() {
 }
 
 #[test]
-fn default_search_providers_use_local_discovery_before_external_search() {
+fn default_search_providers_use_general_search_without_static_catalog() {
     let config = SearchRuntimeConfig::default();
 
-    assert!(config.providers["local_discover"].enabled);
-    assert!(!config.providers["duckduckgo_html"].enabled);
-    assert!(config.providers["catalog"].enabled);
+    assert!(config.providers["duckduckgo_html"].enabled);
+    assert!(!config.providers["local_discover"].enabled);
+    assert!(!config.providers.contains_key("catalog"));
 }
 
 #[tokio::test]
-async fn broad_query_with_only_local_catalog_reports_no_general_provider() {
+async fn broad_query_without_general_provider_reports_no_general_provider() {
+    let mut providers = BTreeMap::new();
+    providers.insert(
+        "local_discover".to_owned(),
+        SearchProviderConfig {
+            enabled: true,
+            weight: 1.0,
+            ..SearchProviderConfig::default()
+        },
+    );
     let config = SearchRuntimeConfig {
-        rate_limit: Duration::from_millis(0),
+        providers,
         ..SearchRuntimeConfig::default()
     };
     let engine = WebSearchEngine::new(config);
@@ -361,6 +370,49 @@ async fn local_discovery_crawls_seed_site_without_search_api() {
             && !evidence.needs_verification));
 }
 
+#[tokio::test]
+async fn local_discovery_does_not_seed_vendor_urls_from_query_text() {
+    let mut providers = BTreeMap::new();
+    providers.insert(
+        "local_discover".to_owned(),
+        SearchProviderConfig {
+            enabled: true,
+            weight: 1.0,
+            ..SearchProviderConfig::default()
+        },
+    );
+    let config = SearchRuntimeConfig {
+        providers,
+        rate_limit: Duration::from_millis(0),
+        ..SearchRuntimeConfig::default()
+    };
+    let engine = WebSearchEngine::new(config);
+
+    let result = engine
+        .research(WebResearchRequest {
+            task: "智谱 GLM Coding Plan pricing billing".to_owned(),
+            query: Some("智谱 GLM Coding Plan pricing billing".to_owned()),
+            mode: SearchMode::Research,
+            language: None,
+            region: None,
+            freshness: None,
+            allowed_domains: Vec::new(),
+            blocked_domains: Vec::new(),
+            max_sources: 1,
+            max_pages: 4,
+            search_depth: "standard".to_owned(),
+            include_raw_content: false,
+        })
+        .await;
+
+    assert!(result.sources.is_empty(), "{result:?}");
+    assert!(result
+        .telemetry
+        .provider_attempts
+        .iter()
+        .all(|attempt| { attempt.provider_id == "local_discover" && attempt.returned == 0 }));
+}
+
 #[test]
 fn pricing_schema_reports_field_evidence_and_missing_fields() {
     let page = page_from_html(
@@ -391,26 +443,29 @@ fn pricing_schema_reports_field_evidence_and_missing_fields() {
 }
 
 #[tokio::test]
-async fn orchestrator_returns_candidate_only_when_fetch_is_blocked() {
+async fn orchestrator_returns_candidate_only_when_candidates_cannot_be_opened() {
+    let server = TestWebServer::start().await;
     let mut config = SearchRuntimeConfig {
         providers: std::collections::BTreeMap::new(),
         ..SearchRuntimeConfig::default()
     };
     config.providers.insert(
-        "catalog".to_owned(),
+        "searxng".to_owned(),
         SearchProviderConfig {
             enabled: true,
+            base_url: Some(server.url("/searxng-redirect-cache")),
             weight: 1.0,
             ..SearchProviderConfig::default()
         },
     );
     config.max_fetch_time = Duration::from_millis(100);
+    config.allow_private_network = false;
     let orchestrator = SearchOrchestrator::new(config);
 
     let result = orchestrator
         .search(SearchRequest {
-            request_id: "req-catalog".to_owned(),
-            task: "OpenAI API pricing official".to_owned(),
+            request_id: "req-candidate-only".to_owned(),
+            task: "GLM Coding Plan pricing official".to_owned(),
             query: None,
             mode: SearchMode::Research,
             filters: SearchFilters::default(),
@@ -424,11 +479,7 @@ async fn orchestrator_returns_candidate_only_when_fetch_is_blocked() {
         })
         .await;
 
-    assert_eq!(result.request_id, "req-catalog");
-    assert!(result
-        .failures
-        .iter()
-        .any(|failure| failure.error_kind == WebErrorKind::FreshnessUnverified.as_str()));
+    assert_eq!(result.request_id, "req-candidate-only");
     assert_eq!(result.telemetry.stop_reason, "partial_success");
     assert!(!result.sources.is_empty(), "{result:?}");
     assert_eq!(
@@ -443,23 +494,7 @@ async fn orchestrator_returns_candidate_only_when_fetch_is_blocked() {
     assert!(result.sources[0]
         .signals
         .iter()
-        .any(|signal| signal == "source_registry:builtin-catalog"));
-    assert!(result.sources[0]
-        .signals
-        .iter()
-        .any(|signal| signal == "freshness:static_bootstrap_not_fresh"));
-    assert!(result.sources[0]
-        .signals
-        .iter()
         .any(|signal| signal == "requires_open_before_citation"));
-    assert!(result.sources[0]
-        .signals
-        .iter()
-        .any(|signal| signal == "freshness_unverified"));
-    assert!(result.sources[0]
-        .signals
-        .iter()
-        .any(|signal| signal == "requires_freshness_disclosure"));
 }
 
 #[tokio::test]

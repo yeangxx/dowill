@@ -877,9 +877,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn search_status_report_marks_default_no_general_provider() {
+    async fn search_status_report_marks_disabled_general_providers() {
         let project = tempdir().unwrap();
-        let config = AppConfig::default();
+        let mut config = AppConfig::default();
+        for provider in config.tools.web.providers.values_mut() {
+            provider.enabled = false;
+        }
 
         let report = search_status_report(project.path(), &config).await.unwrap();
 

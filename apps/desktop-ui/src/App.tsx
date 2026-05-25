@@ -237,7 +237,6 @@ export function App({ api = defaultApi, listenRuntimeEvent }: AppProps) {
     deleteCapabilityDraft,
     testModelSettings,
     sendMessage,
-    sendAgentAction,
     chooseAttachments,
     pendingAttachments,
     removePendingAttachment,
@@ -415,8 +414,6 @@ export function App({ api = defaultApi, listenRuntimeEvent }: AppProps) {
           app={state.app}
           runView={visibleRunView}
           sessionCount={activeProjectSessions}
-          busy={composerBusy}
-          onAction={sendAgentAction}
           onSettings={() => void openSettingsPage()}
         />
       }

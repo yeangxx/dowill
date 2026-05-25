@@ -1,7 +1,12 @@
 import { Fragment, useEffect, useMemo, useRef, useState } from "react";
 import { ChevronLeft, ChevronRight } from "lucide-react";
 import { t } from "../../i18n";
-import { planCardCanSubmitClarification } from "../../planCardState";
+import { planCardCanApprove, planCardCanSubmitClarification } from "../../planCardState";
+import {
+  planStatusLabel,
+  planStepMeta,
+  planToolGroupLabel,
+} from "../../planCardPresentation";
 import type {
   PlanActionRef,
   PlanCardView,
@@ -30,11 +35,8 @@ export function PlanApprovalCard({
   ) => void | Promise<void>;
 }) {
   const clarification = planCard.clarification;
-  const canApprove =
-    planCard.actionable &&
-    Boolean(planCard.actionRef) &&
-    planCard.approvalRequired &&
-    planCard.status === "awaiting_approval";
+  const canApprove = planCardCanApprove(planCard);
+  const approveActionRef = canApprove ? planCard.actionRef : undefined;
   const canClarify =
     planCardCanSubmitClarification(planCard);
   const clarificationActionRef =
@@ -52,7 +54,7 @@ export function PlanApprovalCard({
       </div>
       <div className="content-card-body">
         <div className="plan-approval-header">
-          <span>{planCard.status ?? t("planning")}</span>
+          <span>{planStatusLabel(planCard.status)}</span>
           <strong>{planCard.summary ?? planCard.goal}</strong>
         </div>
         <div className="plan-approval-goal">
@@ -103,15 +105,13 @@ export function PlanApprovalCard({
         {planCard.staleReason ? (
           <p className="plan-progress-stale">{planCard.staleReason}</p>
         ) : null}
-        {canApprove ? (
+        {approveActionRef ? (
           <div className="inline-plan-actions">
             <Button
               type="button"
               variant="primary"
               disabled={busy || runInProgress}
-              onClick={() =>
-                planCard.actionRef ? onApprovePlan?.(planCard.actionRef) : undefined
-              }
+              onClick={() => onApprovePlan?.(approveActionRef)}
             >
               {t("approvePlan")}
             </Button>
@@ -544,7 +544,7 @@ function PlanStepDetailList({ step }: { step: PlanCardView["steps"][number] }) {
       ? [t("evidence"), step.evidence.join(", ")]
       : undefined,
     step.allowed_tool_groups?.length
-      ? [t("planStepTools"), step.allowed_tool_groups.join(", ")]
+      ? [t("planStepTools"), step.allowed_tool_groups.map(planToolGroupLabel).join(", ")]
       : undefined,
   ].filter(Boolean) as [string, string][];
   if (details.length === 0) return null;
@@ -558,10 +558,4 @@ function PlanStepDetailList({ step }: { step: PlanCardView["steps"][number] }) {
       ))}
     </dl>
   );
-}
-
-function planStepMeta(step: PlanCardView["steps"][number]) {
-  return [step.kind, step.risk, step.checkpoint_policy, step.status]
-    .filter(Boolean)
-    .join(" 路 ");
 }

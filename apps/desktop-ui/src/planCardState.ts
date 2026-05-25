@@ -1,5 +1,19 @@
 import type { PlanCardView } from "./types";
 
+export function planCardCanApprove(
+  planCard: PlanCardView | undefined,
+): planCard is PlanCardView & { actionRef: NonNullable<PlanCardView["actionRef"]> } {
+  return Boolean(
+    planCard?.actionable &&
+      planCard.approvalRequired &&
+      planCard.status === "awaiting_approval" &&
+      planCard.actionRef?.sessionId &&
+      planCard.actionRef?.runId &&
+      planCard.actionRef.planId &&
+      planCard.actionRef.revision != null,
+  );
+}
+
 export function planCardCanSubmitClarification(
   planCard: PlanCardView | undefined,
 ): planCard is PlanCardView & { actionRef: NonNullable<PlanCardView["actionRef"]> } {

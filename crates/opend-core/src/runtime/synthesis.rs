@@ -468,6 +468,7 @@ mod tests {
             },
             constraints: Vec::new(),
             missing_context: Vec::new(),
+            evidence_requirements: Vec::new(),
             next_action: NextAction {
                 kind: NextActionKind::ModifyWorkspace,
                 description: "modify workspace".to_owned(),

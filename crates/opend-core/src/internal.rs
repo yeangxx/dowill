@@ -50,9 +50,10 @@ use crate::runtime::model_loop::looks_like_progress_narration;
 use crate::runtime::model_loop::{
     model_tool_calls_or_repair, model_turn_request, progress_narration_followup_message,
     progress_status_summary, semantic_progress_marker, should_retry_progress_narration,
-    tool_call_progress_narration_summary, ModelLoopRetryState, ModelStreamEventAction,
-    ModelStreamMetrics, ModelStreamRound, ModelToolCallResult, ModelTurnRequestConfig,
-    ModelTurnRequestInput, PROGRESS_NARRATION_RETRY_LIMIT,
+    tool_call_progress_narration_summary, tool_invalid_input_repair_followup_message,
+    ModelLoopRetryState, ModelStreamEventAction, ModelStreamMetrics, ModelStreamRound,
+    ModelToolCallResult, ModelTurnRequestConfig, ModelTurnRequestInput,
+    PROGRESS_NARRATION_RETRY_LIMIT,
 };
 use crate::runtime::orchestration_adapter::{
     apply_worker_execution, blocked_worker_execution, deterministic_orchestration_answer,
@@ -77,8 +78,9 @@ use crate::runtime::planning::{
     plan_approval_requested_payload, plan_clarification_requested_payload,
     plan_step_clarification_is_usable, plan_step_clarification_model_request,
     plan_steps_for_lifecycle, task_clarification_from_model_output,
-    task_clarification_model_request, task_plan_is_current_for_run, task_plan_model_request,
-    task_plan_payload, PlanBuildOptions, PlanModelContext, TaskPlanModelOutput,
+    task_clarification_model_request, task_plan_is_current_for_run,
+    task_plan_model_output_matches_request_language, task_plan_model_request, task_plan_payload,
+    PlanBuildOptions, PlanModelContext, TaskPlanModelOutput,
 };
 use crate::runtime::run_gate::{dynamic_factory_execution_allowed, plan_execution_exposed_tools};
 use crate::runtime::synthesis::{
@@ -97,15 +99,16 @@ use crate::runtime::tool_dispatch::{
 use crate::{
     compile_task, completion_decision, deterministic_compiled_intent, evidence_record,
     final_guard_decision, final_guard_outcome_name, graph_error_code_name, guard_final_answer,
-    is_dynamic_factory_tool_name, node_result, research_capability_gap,
-    should_include_turn_context, should_use_intent_compiler, tool_draft_spec,
-    tool_evidence_followup_message, validate_compiled_intent, validate_execution_graph,
-    BlockerRecord, CapabilityMap, CapabilityResearchInput, CapabilityResearchResult,
-    CapabilityRuntimeConfig, CompletionDecision, CompletionEvidence, DecisionEngine, DecisionInput,
-    DraftRecord, DynamicToolPolicyInput, EvidenceKind, EvidenceValidity, ExecutionGraphPlanInput,
-    ExecutionGraphRuntimeConfig, ExecutionGraphState, ExecutionGraphStatus, FinalGuardOutcome,
-    GraphErrorCode, GraphNodeKind, GraphValidationInput, GraphValidationResult,
-    IntentCompilationOutcome, IntentCompilerInput, NodeResultStatus, PrimaryGoal,
+    is_dynamic_tool_management_tool, missing_evidence_error_message, node_result,
+    research_capability_gap, should_include_turn_context, should_use_intent_compiler,
+    task_needs_web_research, tool_draft_spec, tool_evidence_followup_message,
+    validate_compiled_intent, validate_execution_graph, BlockerRecord, CapabilityMap,
+    CapabilityResearchInput, CapabilityResearchResult, CapabilityRuntimeConfig, CompletionDecision,
+    CompletionEvidence, DecisionEngine, DecisionInput, DraftRecord, DynamicToolPolicyInput,
+    EvidenceKind, EvidenceValidity, ExecutionGraphPlanInput, ExecutionGraphRuntimeConfig,
+    ExecutionGraphState, ExecutionGraphStatus, FinalGuardOutcome, GraphErrorCode, GraphNodeKind,
+    GraphValidationInput, GraphValidationResult, IntentCompilationOutcome, IntentCompilerInput,
+    NodeResultStatus, PrimaryGoal,
 };
 use async_trait::async_trait;
 #[cfg(test)]
@@ -126,7 +129,7 @@ use opend_orchestration_engine::{
     TaskNodeKind, WorkerKind, WorkerResult, WorkerResultStatus, WorkerSpec,
 };
 use opend_protocol::{
-    Action, AgentStatusPhase, AgentStatusSource, ArtifactRef, CreateSession,
+    capability_tag, Action, AgentStatusPhase, AgentStatusSource, ArtifactRef, CreateSession,
     EngineActionDefinition, EngineCall, EngineContext, EngineResult, ErrorCode, EventPayload,
     Message, MessageAttachment, MessageRole, PermissionContext, PermissionDecision,
     PermissionDecisionRecord, PermissionLevel, PermissionMode, PermissionRequest,
@@ -147,6 +150,15 @@ pub type CoreResult<T> = Result<T, CoreError>;
 
 fn elapsed_millis(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+fn tool_result_is_invalid_input(result: &EngineResult) -> bool {
+    result.is_failure()
+        && result
+            .data_value()
+            .get("error_kind")
+            .and_then(Value::as_str)
+            == Some("invalid_input")
 }
 
 #[derive(Debug, Error)]
@@ -545,6 +557,7 @@ struct ExecutionGraphRunOutput {
     state: ExecutionGraphState,
     research: Option<CapabilityResearchResult>,
     web_research_result: Option<EngineResult>,
+    web_research_tool_message: Option<Message>,
     validation: GraphValidationResult,
 }
 
@@ -936,13 +949,25 @@ impl AgentRuntime {
         }
 
         let graph_trigger = runtime_decision.execution_graph;
+        let needs_web_research = intent_outcome
+            .intent
+            .as_ref()
+            .is_some_and(|intent| intent.needs_web_research)
+            || task_needs_web_research(&task_compilation);
+        let intent_requires_draft_or_gap = intent_outcome.intent.as_ref().is_some_and(|intent| {
+            intent.needs_tool_draft || intent.needs_skill_draft || intent.capability_gap
+        });
         if graph_trigger.should_enter
             && (task_compilation.primary_goal == PrimaryGoal::Extend
-                || intent_outcome.intent.as_ref().is_some_and(|intent| {
-                    intent.needs_tool_draft || intent.needs_skill_draft || intent.needs_web_research
-                }))
+                || intent_requires_draft_or_gap
+                || needs_web_research)
             && !capability_map.dynamic_tool_policy.eligible_for_current_task
         {
+            let finish_reason = if needs_web_research && !intent_requires_draft_or_gap {
+                "web_research"
+            } else {
+                "capability_gap"
+            };
             let graph_output = self
                 .run_execution_graph_mvp(ExecutionGraphRunInput {
                     run_id: &run_id,
@@ -957,106 +982,153 @@ impl AgentRuntime {
                     cancellation: cancellation.clone(),
                 })
                 .await?;
-            let content = extend_cold_path_answer(
-                &task_compilation,
-                graph_output.research.as_ref(),
-                intent_outcome.intent.as_ref(),
-                graph_output.web_research_result.as_ref(),
-                Some(&graph_output.state),
-                Some(&graph_output.validation),
-            );
-            let final_message = Message {
-                role: MessageRole::Assistant,
-                content: Some(content.clone()),
-                reasoning_content: None,
-                attachments: Vec::new(),
-                tool_calls: Vec::new(),
-                engine_call_id: None,
-            };
-            self.emit_buffered_text_delta(&run_id, &request.session_id, &mut sequence, &content)
-                .await?;
-            self.run_pre_response_hooks(ResponseHookRequest {
-                run_id: &run_id,
-                session_id: &request.session_id,
-                project_root: &request.project_root,
-                sequence: &mut sequence,
-                message: &final_message,
-                finish_reason: Some("capability_gap"),
-                cancellation: cancellation.clone(),
-            })
-            .await?;
-            self.sessions
-                .append_message(
-                    request.session_id.clone(),
-                    session_message(redacted_message(final_message.clone())),
+            if finish_reason == "web_research" {
+                if let Some(result) = graph_output.web_research_result.as_ref() {
+                    completion_evidence.completed_tool_calls += 1;
+                    if result.is_success() {
+                        completion_evidence.successful_tool_calls += 1;
+                    } else {
+                        completion_evidence.failed_tool_calls += 1;
+                    }
+                }
+                if let Some(tool_message) = graph_output.web_research_tool_message {
+                    messages.push(tool_message);
+                } else {
+                    let content = extend_cold_path_answer(
+                        &task_compilation,
+                        graph_output.research.as_ref(),
+                        intent_outcome.intent.as_ref(),
+                        graph_output.web_research_result.as_ref(),
+                        Some(&graph_output.state),
+                        Some(&graph_output.validation),
+                    );
+                    messages.push(Message {
+                        role: MessageRole::System,
+                        content: Some(content),
+                        reasoning_content: None,
+                        attachments: Vec::new(),
+                        tool_calls: Vec::new(),
+                        engine_call_id: None,
+                    });
+                }
+            } else {
+                let content = extend_cold_path_answer(
+                    &task_compilation,
+                    graph_output.research.as_ref(),
+                    intent_outcome.intent.as_ref(),
+                    graph_output.web_research_result.as_ref(),
+                    Some(&graph_output.state),
+                    Some(&graph_output.validation),
+                );
+                let final_message = Message {
+                    role: MessageRole::Assistant,
+                    content: Some(content.clone()),
+                    reasoning_content: None,
+                    attachments: Vec::new(),
+                    tool_calls: Vec::new(),
+                    engine_call_id: None,
+                };
+                self.emit_buffered_text_delta(
+                    &run_id,
+                    &request.session_id,
+                    &mut sequence,
+                    &content,
                 )
                 .await?;
-            let completion = ModelCompletion {
-                message: final_message.clone(),
-                finish_reason: Some("capability_gap".to_owned()),
-                usage: None,
-            };
-            self.emit_completion(&run_id, &request.session_id, &mut sequence, &completion)
-                .await?;
-            {
-                let mut hook_request = ResponseHookRequest {
+                self.run_pre_response_hooks(ResponseHookRequest {
                     run_id: &run_id,
                     session_id: &request.session_id,
                     project_root: &request.project_root,
                     sequence: &mut sequence,
                     message: &final_message,
-                    finish_reason: Some("capability_gap"),
+                    finish_reason: Some(finish_reason),
                     cancellation: cancellation.clone(),
-                };
-                self.run_response_hooks(HookPhase::PostResponse, &mut hook_request)
+                })
+                .await?;
+                self.sessions
+                    .append_message(
+                        request.session_id.clone(),
+                        session_message(redacted_message(final_message.clone())),
+                    )
                     .await?;
-            }
-            let done_event = self
-                .emit(
+                let completion = ModelCompletion {
+                    message: final_message.clone(),
+                    finish_reason: Some(finish_reason.to_owned()),
+                    usage: None,
+                };
+                self.emit_completion(&run_id, &request.session_id, &mut sequence, &completion)
+                    .await?;
+                {
+                    let mut hook_request = ResponseHookRequest {
+                        run_id: &run_id,
+                        session_id: &request.session_id,
+                        project_root: &request.project_root,
+                        sequence: &mut sequence,
+                        message: &final_message,
+                        finish_reason: Some(finish_reason),
+                        cancellation: cancellation.clone(),
+                    };
+                    self.run_response_hooks(HookPhase::PostResponse, &mut hook_request)
+                        .await?;
+                }
+                let done_event = self
+                    .emit(
+                        &run_id,
+                        &request.session_id,
+                        &mut sequence,
+                        EventPayload::Done(done_payload(
+                            Some(final_message.clone()),
+                            None,
+                            Some(finish_reason.to_owned()),
+                        )),
+                    )
+                    .await?;
+                self.emit_run_activity(
                     &run_id,
                     &request.session_id,
                     &mut sequence,
-                    EventPayload::Done(done_payload(
-                        Some(final_message.clone()),
+                    final_response_activity_payload(
+                        &run_id,
+                        RunActivityStatus::Succeeded,
+                        if finish_reason == "web_research" {
+                            "Web research handled"
+                        } else {
+                            "Capability gap handled"
+                        },
+                        Some(
+                            if finish_reason == "web_research" {
+                                "web_research_evidence_path"
+                            } else {
+                                "research_and_draft_cold_path"
+                            }
+                            .to_owned(),
+                        ),
+                        vec![done_event.id.clone()],
                         None,
-                        Some("capability_gap".to_owned()),
-                    )),
+                    ),
                 )
                 .await?;
-            self.emit_run_activity(
-                &run_id,
-                &request.session_id,
-                &mut sequence,
-                final_response_activity_payload(
+                self.complete_task_plan_if_running(
                     &run_id,
-                    RunActivityStatus::Succeeded,
-                    "Capability gap handled",
-                    Some("research_and_draft_cold_path".to_owned()),
-                    vec![done_event.id.clone()],
-                    None,
-                ),
-            )
-            .await?;
-            self.complete_task_plan_if_running(
-                &run_id,
-                &request.session_id,
-                &mut sequence,
-                crate::runtime::run_controller::PlanVerificationEvidence {
-                    has_tool_evidence: true,
-                    has_mutation_evidence: true,
-                    final_response: Some(content.clone()),
-                    notes: vec!["capability_gap_path_completed".to_owned()],
-                },
-            )
-            .await?;
-            return Ok(RunOutcome {
-                run_id,
-                session_id: request.session_id,
-                message: Some(final_message),
-                finish_reason: Some("capability_gap".to_owned()),
-                cancelled: false,
-                interrupted: false,
-            });
+                    &request.session_id,
+                    &mut sequence,
+                    crate::runtime::run_controller::PlanVerificationEvidence {
+                        has_tool_evidence: true,
+                        has_mutation_evidence: true,
+                        final_response: Some(content.clone()),
+                        notes: vec!["capability_gap_path_completed".to_owned()],
+                    },
+                )
+                .await?;
+                return Ok(RunOutcome {
+                    run_id,
+                    session_id: request.session_id,
+                    message: Some(final_message),
+                    finish_reason: Some(finish_reason.to_owned()),
+                    cancelled: false,
+                    interrupted: false,
+                });
+            }
         }
 
         let step_trigger = runtime_decision.code_step;
@@ -1507,6 +1579,64 @@ impl AgentRuntime {
                 if let Some(guarded) = guarded_content.as_ref() {
                     final_message.content = Some(guarded.answer.clone());
                 }
+                // Narration-retry applies before evidence finalization so
+                // progress text still surfaces as a recoverable status instead
+                // of being treated as a failed text-only completion.
+                if tool_rounds == 0 && should_retry_progress_narration(&completion) {
+                    self.emit(
+                        &run_id,
+                        &request.session_id,
+                        &mut sequence,
+                        EventPayload::AgentStatus(agent_status_payload(AgentStatusPayloadInput {
+                            phase: AgentStatusPhase::ProgressNarration,
+                            summary: progress_status_summary(
+                                completion
+                                    .message
+                                    .content
+                                    .as_deref()
+                                    .unwrap_or(model_stream_round.text()),
+                            ),
+                            recoverable: true,
+                            source: AgentStatusSource::Runtime,
+                            stage: Some("progress_narration".to_owned()),
+                            run_id: Some(&run_id),
+                            session_id: Some(&request.session_id),
+                            elapsed_ms: None,
+                            details: None,
+                        })),
+                    )
+                    .await?;
+                    if model_loop_retries.begin_progress_narration_retry() {
+                        messages.push(progress_narration_followup_message());
+                        continue 'run;
+                    }
+
+                    let message = format!(
+                        "model returned progress narration without a tool call after {PROGRESS_NARRATION_RETRY_LIMIT} retries"
+                    );
+                    let error_event = self
+                        .emit(
+                            &run_id,
+                            &request.session_id,
+                            &mut sequence,
+                            EventPayload::Error(error_payload(ErrorCode::Runtime, message.clone())),
+                        )
+                        .await?;
+                    self.emit_run_activity(
+                        &run_id,
+                        &request.session_id,
+                        &mut sequence,
+                        terminal_activity(
+                            &run_id,
+                            RunActivityStatus::Failed,
+                            "Run failed",
+                            &message,
+                            vec![error_event.id.clone()],
+                        ),
+                    )
+                    .await?;
+                    return Err(CoreError::Runtime(message));
+                }
                 let completion_decision = completion_decision(
                     &task_compilation,
                     &completion_evidence,
@@ -1518,7 +1648,7 @@ impl AgentRuntime {
                         tool_evidence_retries += 1;
                         messages.push(Message {
                             role: MessageRole::System,
-                            content: Some(tool_evidence_followup_message()),
+                            content: Some(tool_evidence_followup_message(&task_compilation)),
                             reasoning_content: None,
                             attachments: Vec::new(),
                             tool_calls: Vec::new(),
@@ -1527,7 +1657,7 @@ impl AgentRuntime {
                         continue 'run;
                     }
                     CompletionDecision::NeedsToolEvidence => {
-                        let message = "workspace modification task completed without structured tool evidence".to_owned();
+                        let message = missing_evidence_error_message(&task_compilation);
                         let error_event = self
                             .emit(
                                 &run_id,
@@ -1619,66 +1749,6 @@ impl AgentRuntime {
                             return Err(CoreError::Runtime(message));
                         }
                     }
-                }
-                // Narration-retry only applies before any productive tool rounds.
-                // Once the agent has actually done work (tool_rounds > 0), a text-only
-                // response is the final answer, not narration of intent. Without this
-                // guard the loop never terminates: every completion summary triggers
-                // a forced tool call, the counter resets, and the cycle repeats.
-                if tool_rounds == 0 && should_retry_progress_narration(&completion) {
-                    self.emit(
-                        &run_id,
-                        &request.session_id,
-                        &mut sequence,
-                        EventPayload::AgentStatus(agent_status_payload(AgentStatusPayloadInput {
-                            phase: AgentStatusPhase::ProgressNarration,
-                            summary: progress_status_summary(
-                                completion
-                                    .message
-                                    .content
-                                    .as_deref()
-                                    .unwrap_or(model_stream_round.text()),
-                            ),
-                            recoverable: true,
-                            source: AgentStatusSource::Runtime,
-                            stage: Some("progress_narration".to_owned()),
-                            run_id: Some(&run_id),
-                            session_id: Some(&request.session_id),
-                            elapsed_ms: None,
-                            details: None,
-                        })),
-                    )
-                    .await?;
-                    if model_loop_retries.begin_progress_narration_retry() {
-                        messages.push(progress_narration_followup_message());
-                        continue 'run; // narration overhead - does not count against the productive budget
-                    }
-
-                    let message = format!(
-                        "model returned progress narration without a tool call after {PROGRESS_NARRATION_RETRY_LIMIT} retries"
-                    );
-                    let error_event = self
-                        .emit(
-                            &run_id,
-                            &request.session_id,
-                            &mut sequence,
-                            EventPayload::Error(error_payload(ErrorCode::Runtime, message.clone())),
-                        )
-                        .await?;
-                    self.emit_run_activity(
-                        &run_id,
-                        &request.session_id,
-                        &mut sequence,
-                        terminal_activity(
-                            &run_id,
-                            RunActivityStatus::Failed,
-                            "Run failed",
-                            &message,
-                            vec![error_event.id.clone()],
-                        ),
-                    )
-                    .await?;
-                    return Err(CoreError::Runtime(message));
                 }
                 if let Some(outcome) = self
                     .block_plan_clarification_response_if_needed(
@@ -1908,12 +1978,22 @@ impl AgentRuntime {
             let mut validated_calls: Vec<EngineCall> = Vec::new();
 
             for call in tool_calls {
-                let dynamic_factory_disallowed = is_dynamic_factory_tool_name(&call.name)
-                    && !dynamic_factory_execution_allowed(
-                        &call.name,
-                        &task_compilation,
-                        &self.config.dynamic_tool_policy,
-                    );
+                let dynamic_tool_definition = exposed_tools
+                    .iter()
+                    .find(|tool| tool.name == call.name)
+                    .or_else(|| {
+                        round_exposed_tools
+                            .iter()
+                            .find(|tool| tool.name == call.name)
+                    });
+                let dynamic_factory_disallowed = dynamic_tool_definition.is_some_and(|tool| {
+                    is_dynamic_tool_management_tool(tool)
+                        && !dynamic_factory_execution_allowed(
+                            tool,
+                            &task_compilation,
+                            &self.config.dynamic_tool_policy,
+                        )
+                });
 
                 match validate_tool_call_for_dispatch(ToolCallValidationInput {
                     call: &call,
@@ -2350,6 +2430,7 @@ impl AgentRuntime {
                 );
                 completion_evidence.record_tool_result(&call, &round_exposed_tools, &result);
                 if result.is_success() {
+                    model_loop_retries.clear_tool_invalid_input_repair_pending();
                     self.advance_plan_step_after_tool(
                         &run_id,
                         &request.session_id,
@@ -2359,6 +2440,45 @@ impl AgentRuntime {
                         &result,
                     )
                     .await?;
+                }
+
+                if tool_result_is_invalid_input(&result)
+                    && model_loop_retries.begin_tool_invalid_input_repair_retry()
+                {
+                    let summary = result.error_message().unwrap_or(result.output_text());
+                    self.emit(
+                        &run_id,
+                        &request.session_id,
+                        &mut sequence,
+                        EventPayload::AgentStatus(agent_status_payload(AgentStatusPayloadInput {
+                            phase: AgentStatusPhase::RecoverableInterrupted,
+                            summary: format!(
+                                "Tool `{}` rejected its arguments; retrying with schema guidance.",
+                                call.name
+                            ),
+                            recoverable: true,
+                            source: AgentStatusSource::Runtime,
+                            stage: Some("tool_input_repair".to_owned()),
+                            run_id: Some(&run_id),
+                            session_id: Some(&request.session_id),
+                            elapsed_ms: None,
+                            details: Some(trim_activity_detail(summary)),
+                        })),
+                    )
+                    .await?;
+                    let repair_message = tool_invalid_input_repair_followup_message(
+                        tool_definition
+                            .expect("validated tool call should have an exposed definition"),
+                        summary,
+                    );
+                    messages.push(repair_message.clone());
+                    self.sessions
+                        .append_message(
+                            request.session_id.clone(),
+                            session_message(redacted_message(repair_message)),
+                        )
+                        .await?;
+                    continue 'run;
                 }
 
                 if let Some(circuit_breaker) =
@@ -2878,6 +2998,9 @@ impl AgentRuntime {
         else {
             return Ok(fallback);
         };
+        if !task_plan_model_output_matches_request_language(user_request, &model_plan) {
+            return Ok(fallback);
+        }
         let steps = model_plan
             .steps
             .into_iter()
@@ -3332,29 +3455,56 @@ impl AgentRuntime {
             dynamic_policy: &self.config.dynamic_tool_policy,
         };
         if should_use_intent_compiler(&input) {
-            let model_outcome = match self
-                .resolve_control_model_result(
-                    compile.run_id,
-                    compile.session_id,
-                    compile.sequence,
-                    crate::try_compile_intent_with_model(
-                        self.model.clone(),
-                        ModelCallContext::new(
-                            compile.session_id.clone(),
-                            compile.run_id.clone(),
-                            "opend-core::intent_compiler",
-                            ModelCallPurpose::IntentCompile,
-                        ),
-                        input.clone(),
-                        compile.cancellation.clone(),
+            let model_result = crate::try_compile_intent_with_model(
+                self.model.clone(),
+                ModelCallContext::new(
+                    compile.session_id.clone(),
+                    compile.run_id.clone(),
+                    "opend-core::intent_compiler",
+                    ModelCallPurpose::IntentCompile,
+                ),
+                input.clone(),
+                compile.cancellation.clone(),
+            )
+            .await;
+            let model_outcome = match model_result {
+                Ok(outcome) => outcome,
+                Err(ModelError::Cancelled) => {
+                    return self
+                        .cancelled(compile.run_id, compile.session_id, compile.sequence)
+                        .await
+                        .map(|outcome| ControlModelResult::RunFinished(Box::new(outcome)));
+                }
+                Err(error) => {
+                    self.emit_recoverable_status_for_model_error(
+                        compile.run_id,
+                        compile.session_id,
+                        compile.sequence,
+                        &error,
                     )
-                    .await,
-                )
-                .await?
-            {
-                ControlModelResult::Value(outcome) => outcome,
-                ControlModelResult::RunFinished(outcome) => {
-                    return Ok(ControlModelResult::RunFinished(outcome));
+                    .await?;
+                    let fallback_reason = format!("intent compiler model error: {error}");
+                    if let Some(intent) = deterministic_compiled_intent(input.clone()) {
+                        let decision = validate_compiled_intent(input, &intent);
+                        return Ok(ControlModelResult::Value(IntentCompilationOutcome {
+                            task: decision.task,
+                            intent: Some(intent),
+                            used_model: true,
+                            fallback_reason: Some(
+                                decision
+                                    .reasons
+                                    .into_iter()
+                                    .next()
+                                    .unwrap_or(fallback_reason),
+                            ),
+                        }));
+                    }
+                    return Ok(ControlModelResult::Value(IntentCompilationOutcome {
+                        task: input.baseline.clone(),
+                        intent: None,
+                        used_model: true,
+                        fallback_reason: Some(fallback_reason),
+                    }));
                 }
             };
             if model_outcome.intent.is_some() {
@@ -3441,28 +3591,12 @@ impl AgentRuntime {
             sequence,
             cancellation,
         } = input;
-        let Some(tool) = tools
-            .iter()
-            .find(|tool| tool.name == "web_research")
-            .or_else(|| tools.iter().find(|tool| tool.name == "web_search"))
-        else {
+        let Some(tool) = Self::select_web_evidence_tool(tools) else {
             return Ok(Some(EngineResult::fail(
-                "needs_web_research=true but no web_research or web_search tool is registered",
+                "needs_web_research=true but no read-only web evidence capability is registered",
             )));
         };
-        let arguments = if tool.name == "web_research" {
-            json!({
-                "task": user_request,
-                "query": user_request,
-                "max_sources": 5,
-                "max_pages": 8
-            })
-        } else {
-            json!({
-                "query": user_request,
-                "top_k": 5
-            })
-        };
+        let arguments = Self::web_evidence_arguments_for_schema(tool, user_request);
         let call = EngineCall {
             id: ToolCallId::new(),
             name: tool.name.clone(),
@@ -3539,6 +3673,85 @@ impl AgentRuntime {
             .await?;
 
         Ok(Some(result))
+    }
+
+    fn select_web_evidence_tool(
+        tools: &[EngineActionDefinition],
+    ) -> Option<&EngineActionDefinition> {
+        tools
+            .iter()
+            .filter(|tool| {
+                tool.permission_level == PermissionLevel::Read
+                    && tool.capability_tags.iter().any(|tag| {
+                        matches!(
+                            tag.as_str(),
+                            capability_tag::WEB_SEARCH
+                                | capability_tag::WEB_FETCH
+                                | capability_tag::WEB_FETCH_BROWSER
+                        )
+                    })
+            })
+            .max_by_key(|tool| Self::web_evidence_tool_rank(tool))
+    }
+
+    fn web_evidence_arguments_for_schema(
+        tool: &EngineActionDefinition,
+        user_request: &str,
+    ) -> Value {
+        let mut arguments = serde_json::Map::new();
+        if Self::schema_has_property(&tool.input_schema, "task") {
+            arguments.insert("task".to_owned(), json!(user_request));
+        }
+        if Self::schema_has_property(&tool.input_schema, "query")
+            || !Self::schema_has_property(&tool.input_schema, "task")
+        {
+            arguments.insert("query".to_owned(), json!(user_request));
+        }
+        if Self::schema_has_property(&tool.input_schema, "max_sources") {
+            arguments.insert("max_sources".to_owned(), json!(5));
+        }
+        if Self::schema_has_property(&tool.input_schema, "max_pages") {
+            arguments.insert("max_pages".to_owned(), json!(8));
+        }
+        if Self::schema_has_property(&tool.input_schema, "top_k") {
+            arguments.insert("top_k".to_owned(), json!(5));
+        }
+        Value::Object(arguments)
+    }
+
+    fn web_evidence_tool_rank(tool: &EngineActionDefinition) -> u8 {
+        let capability_rank = if tool
+            .capability_tags
+            .iter()
+            .any(|tag| tag == capability_tag::WEB_SEARCH)
+        {
+            20
+        } else if tool
+            .capability_tags
+            .iter()
+            .any(|tag| tag == capability_tag::WEB_FETCH_BROWSER)
+        {
+            10
+        } else {
+            5
+        };
+        let schema_rank = if Self::schema_has_property(&tool.input_schema, "task")
+            && Self::schema_has_property(&tool.input_schema, "max_sources")
+        {
+            2
+        } else if Self::schema_has_property(&tool.input_schema, "task") {
+            1
+        } else {
+            0
+        };
+        capability_rank + schema_rank
+    }
+
+    fn schema_has_property(schema: &Value, property: &str) -> bool {
+        schema
+            .get("properties")
+            .and_then(Value::as_object)
+            .is_some_and(|properties| properties.contains_key(property))
     }
 
     async fn run_orchestration_graph(
@@ -4839,7 +5052,8 @@ impl AgentRuntime {
         &self,
         input: ExecutionGraphRunInput<'_>,
     ) -> CoreResult<ExecutionGraphRunOutput> {
-        let needs_web_research = input.intent.is_some_and(|intent| intent.needs_web_research);
+        let needs_web_research = input.intent.is_some_and(|intent| intent.needs_web_research)
+            || task_needs_web_research(input.task);
         let needs_tool_draft = input.intent.is_some_and(|intent| intent.needs_tool_draft);
         let needs_skill_draft = input.intent.is_some_and(|intent| intent.needs_skill_draft);
         let graph_runtime_config = ExecutionGraphRuntimeConfig {
@@ -4892,6 +5106,7 @@ impl AgentRuntime {
                 state,
                 research: None,
                 web_research_result: None,
+                web_research_tool_message: None,
                 validation,
             });
         }
@@ -4901,6 +5116,7 @@ impl AgentRuntime {
             .map_err(CoreError::Runtime)?;
         let mut research = None;
         let mut web_research_result = None;
+        let mut web_research_tool_message = None;
         for node in &graph.nodes {
             if state.budgets_left.nodes == 0 {
                 let blocker = BlockerRecord {
@@ -5050,6 +5266,14 @@ impl AgentRuntime {
                         error,
                         false,
                     ));
+                    web_research_tool_message = Some(Message {
+                        role: MessageRole::System,
+                        content: Some(engine_result_for_model(&result)),
+                        reasoning_content: None,
+                        attachments: Vec::new(),
+                        tool_calls: Vec::new(),
+                        engine_call_id: None,
+                    });
                     web_research_result = Some(result);
                 }
                 GraphNodeKind::DecisionGate => {
@@ -5207,6 +5431,7 @@ impl AgentRuntime {
             state,
             research,
             web_research_result,
+            web_research_tool_message,
             validation,
         })
     }
@@ -5818,9 +6043,20 @@ mod tests {
     impl ModelProvider for MockModel {
         async fn stream_chat(
             &self,
-            _request: ModelRequest,
+            request: ModelRequest,
             _cancellation: CancellationToken,
         ) -> opend_model::ModelResult<ModelEventStream> {
+            if request.tools.is_empty()
+                && request
+                    .messages
+                    .first()
+                    .and_then(|message| message.content.as_deref())
+                    .is_some_and(|content| content.contains("Intent Compiler"))
+            {
+                return Ok(Box::pin(stream::iter(vec![Ok(ModelEvent::Done(
+                    completion("not a compiled intent", "stop", Vec::new()),
+                ))])));
+            }
             let events = self.runs.lock().unwrap().remove(0);
             Ok(Box::pin(stream::iter(events.into_iter().map(Ok))))
         }
@@ -5887,6 +6123,11 @@ mod tests {
             request: ModelRequest,
             _cancellation: CancellationToken,
         ) -> opend_model::ModelResult<ModelEventStream> {
+            if is_intent_compiler_request(&request)
+                && !queued_run_contains_compiled_intent(&self.runs)
+            {
+                return Ok(invalid_intent_stream());
+            }
             self.requests.lock().unwrap().push(request);
             let events = self.runs.lock().unwrap().remove(0);
             Ok(Box::pin(stream::iter(events.into_iter().map(Ok))))
@@ -5906,10 +6147,48 @@ mod tests {
             _request: ModelRequest,
             _cancellation: CancellationToken,
         ) -> opend_model::ModelResult<ModelEventStream> {
+            if context.purpose == ModelCallPurpose::IntentCompile
+                && !queued_run_contains_compiled_intent(&self.runs)
+            {
+                return Ok(invalid_intent_stream());
+            }
             self.contexts.lock().unwrap().push(context);
             let events = self.runs.lock().unwrap().remove(0);
             Ok(Box::pin(stream::iter(events.into_iter().map(Ok))))
         }
+    }
+
+    fn is_intent_compiler_request(request: &ModelRequest) -> bool {
+        request.tools.is_empty()
+            && request
+                .messages
+                .first()
+                .and_then(|message| message.content.as_deref())
+                .is_some_and(|content| content.contains("Intent Compiler"))
+    }
+
+    fn queued_run_contains_compiled_intent(runs: &Mutex<Vec<Vec<ModelEvent>>>) -> bool {
+        runs.lock()
+            .unwrap()
+            .first()
+            .is_some_and(|events| events_contain_compiled_intent(events))
+    }
+
+    fn events_contain_compiled_intent(events: &[ModelEvent]) -> bool {
+        events.iter().any(|event| match event {
+            ModelEvent::Done(done) => done.message.content.as_deref().is_some_and(|content| {
+                opend_decision_engine::parse_compiled_intent(content).is_ok()
+            }),
+            _ => false,
+        })
+    }
+
+    fn invalid_intent_stream() -> ModelEventStream {
+        Box::pin(stream::iter(vec![Ok(ModelEvent::Done(completion(
+            "not a compiled intent",
+            "stop",
+            Vec::new(),
+        )))]))
     }
 
     struct TimeoutModel;
@@ -5925,6 +6204,40 @@ mod tests {
         }
     }
 
+    struct AgentTimeoutAfterIntentFallbackModel;
+
+    #[async_trait]
+    impl ModelProvider for AgentTimeoutAfterIntentFallbackModel {
+        async fn stream_chat(
+            &self,
+            request: ModelRequest,
+            _cancellation: CancellationToken,
+        ) -> opend_model::ModelResult<ModelEventStream> {
+            if is_intent_compiler_request(&request) {
+                return Ok(invalid_intent_stream());
+            }
+            Err(ModelError::Timeout)
+        }
+    }
+
+    struct IntentTimeoutThenAnswerModel;
+
+    #[async_trait]
+    impl ModelProvider for IntentTimeoutThenAnswerModel {
+        async fn stream_chat(
+            &self,
+            request: ModelRequest,
+            _cancellation: CancellationToken,
+        ) -> opend_model::ModelResult<ModelEventStream> {
+            if is_intent_compiler_request(&request) {
+                return Err(ModelError::Timeout);
+            }
+            Ok(Box::pin(stream::iter(vec![Ok(ModelEvent::Done(
+                completion("已根据网页证据整理近期招聘信息。", "stop", Vec::new()),
+            ))])))
+        }
+    }
+
     struct CancelledModel;
 
     #[async_trait]
@@ -5934,6 +6247,22 @@ mod tests {
             _request: ModelRequest,
             _cancellation: CancellationToken,
         ) -> opend_model::ModelResult<ModelEventStream> {
+            Err(ModelError::Cancelled)
+        }
+    }
+
+    struct AgentCancelledAfterIntentFallbackModel;
+
+    #[async_trait]
+    impl ModelProvider for AgentCancelledAfterIntentFallbackModel {
+        async fn stream_chat(
+            &self,
+            request: ModelRequest,
+            _cancellation: CancellationToken,
+        ) -> opend_model::ModelResult<ModelEventStream> {
+            if is_intent_compiler_request(&request) {
+                return Ok(invalid_intent_stream());
+            }
             Err(ModelError::Cancelled)
         }
     }
@@ -6572,12 +6901,21 @@ mod tests {
             vec![EngineActionDefinition {
                 name: "web_research".to_owned(),
                 description: "Research the web".to_owned(),
-                input_schema: json!({"type": "object"}),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "task": {"type": "string"},
+                        "query": {"type": "string"},
+                        "max_sources": {"type": "integer"},
+                        "max_pages": {"type": "integer"}
+                    },
+                    "required": ["task"]
+                }),
                 permission_level: opend_protocol::PermissionLevel::Read,
                 output_schema: serde_json::json!({"type": "object"}),
                 visibility: opend_protocol::EngineActionVisibility::User,
                 side_effects: Vec::new(),
-                capability_tags: Vec::new(),
+                capability_tags: vec![opend_protocol::capability_tag::WEB_SEARCH.to_owned()],
                 engine_id: None,
             }]
         }
@@ -6598,6 +6936,77 @@ mod tests {
                         "evidence": [{"kind": "quote", "text": "example"}]
                     }
                 ]
+            }))
+        }
+    }
+
+    struct CountingWebSearchTools {
+        calls: Arc<Mutex<Vec<Value>>>,
+    }
+
+    #[async_trait]
+    impl ToolRegistry for CountingWebSearchTools {
+        fn list_tools(&self) -> Vec<EngineActionDefinition> {
+            WebSearchTools.list_tools()
+        }
+
+        async fn execute(&self, _ctx: EngineContext, call: EngineCall) -> EngineResult {
+            assert_eq!(call.name, "web_research");
+            self.calls.lock().unwrap().push(call.arguments.clone());
+            EngineResult::ok(
+                "web research selected 1 source(s), 1 evidence item(s), stop_reason=completed",
+            )
+            .with_data(json!({
+                "tool": "web_research",
+                "sources": [
+                    {
+                        "source_id": "S1",
+                        "title": "official commercial terms",
+                        "url": "https://example.com/commercial",
+                        "source_state": "fetched",
+                        "freshness": "verified",
+                        "evidence": [{"kind": "quote", "text": "commercial evidence"}]
+                    }
+                ]
+            }))
+        }
+    }
+
+    struct FetchOnlyWebTools {
+        calls: Arc<Mutex<Vec<Value>>>,
+    }
+
+    #[async_trait]
+    impl ToolRegistry for FetchOnlyWebTools {
+        fn list_tools(&self) -> Vec<EngineActionDefinition> {
+            vec![EngineActionDefinition {
+                name: "web_fetch_evidence".to_owned(),
+                description: "Read-only web evidence fetch".to_owned(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "query": {"type": "string"}
+                    },
+                    "required": ["query"]
+                }),
+                permission_level: opend_protocol::PermissionLevel::Read,
+                output_schema: serde_json::json!({"type": "object"}),
+                visibility: opend_protocol::EngineActionVisibility::User,
+                side_effects: Vec::new(),
+                capability_tags: vec![opend_protocol::capability_tag::WEB_FETCH.to_owned()],
+                engine_id: None,
+            }]
+        }
+
+        async fn execute(&self, _ctx: EngineContext, call: EngineCall) -> EngineResult {
+            assert_eq!(call.name, "web_fetch_evidence");
+            self.calls.lock().unwrap().push(call.arguments.clone());
+            EngineResult::fail(
+                "general search provider is not configured; direct fetch needs a URL",
+            )
+            .with_data(json!({
+                "tool": "web_fetch_evidence",
+                "error_kind": "provider_limitation"
             }))
         }
     }
@@ -7038,6 +7447,68 @@ mod tests {
         }
     }
 
+    struct InvalidThenValidMutationTools {
+        calls: Arc<Mutex<Vec<EngineCall>>>,
+    }
+
+    #[async_trait]
+    impl ToolRegistry for InvalidThenValidMutationTools {
+        fn list_tools(&self) -> Vec<EngineActionDefinition> {
+            vec![EngineActionDefinition {
+                name: "apply_mutation".to_owned(),
+                description: "Apply a mutation".to_owned(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "kind": {"type": "string"},
+                        "patch": {"type": "string"},
+                        "content": {"type": "string"},
+                        "old_text": {"type": "string"},
+                        "new_text": {"type": "string"},
+                        "expected_hash": {"type": "string"}
+                    },
+                    "required": ["path", "kind"]
+                }),
+                permission_level: opend_protocol::PermissionLevel::Write,
+                output_schema: serde_json::json!({"type": "object"}),
+                visibility: opend_protocol::EngineActionVisibility::User,
+                side_effects: Vec::new(),
+                capability_tags: vec![opend_protocol::capability_tag::PROJECT_WRITE.to_owned()],
+                engine_id: None,
+            }]
+        }
+
+        async fn execute(&self, _ctx: EngineContext, call: EngineCall) -> EngineResult {
+            self.calls.lock().unwrap().push(call.clone());
+            if call.arguments.get("kind").and_then(Value::as_str).is_none() {
+                return EngineResult::fail("invalid mutation request: missing field `kind`")
+                    .with_data(json!({"error_kind": "invalid_input"}));
+            }
+            if call.arguments.get("kind").and_then(Value::as_str) == Some("patch")
+                && call
+                    .arguments
+                    .get("patch")
+                    .and_then(Value::as_str)
+                    .is_none()
+            {
+                return EngineResult::fail(
+                    "invalid mutation request: missing field `patch` for patch mutation",
+                )
+                .with_data(json!({"error_kind": "invalid_input"}));
+            }
+            EngineResult::ok("applied").with_file_change(FileChange {
+                id: ChangeId::from("change-1"),
+                path: "src/main.rs".to_owned(),
+                before_hash: Some("before".to_owned()),
+                after_hash: Some("after".to_owned()),
+                diff: Some("@@ -1 +1 @@\n-old\n+new".to_owned()),
+                diff_ref: None,
+                diff_truncated: false,
+            })
+        }
+    }
+
     struct DynamicFactoryTools;
 
     #[async_trait]
@@ -7063,7 +7534,10 @@ mod tests {
                     output_schema: serde_json::json!({"type": "object"}),
                     visibility: opend_protocol::EngineActionVisibility::User,
                     side_effects: Vec::new(),
-                    capability_tags: Vec::new(),
+                    capability_tags: vec![
+                        opend_protocol::capability_tag::PLUGIN_CALL.to_owned(),
+                        opend_protocol::capability_tag::TOOL_DYNAMIC_MANAGE.to_owned(),
+                    ],
                     engine_id: None,
                 },
                 EngineActionDefinition {
@@ -7074,7 +7548,10 @@ mod tests {
                     output_schema: serde_json::json!({"type": "object"}),
                     visibility: opend_protocol::EngineActionVisibility::User,
                     side_effects: Vec::new(),
-                    capability_tags: Vec::new(),
+                    capability_tags: vec![
+                        opend_protocol::capability_tag::PLUGIN_CALL.to_owned(),
+                        opend_protocol::capability_tag::TOOL_DYNAMIC_MANAGE.to_owned(),
+                    ],
                     engine_id: None,
                 },
                 EngineActionDefinition {
@@ -7085,7 +7562,10 @@ mod tests {
                     output_schema: serde_json::json!({"type": "object"}),
                     visibility: opend_protocol::EngineActionVisibility::User,
                     side_effects: Vec::new(),
-                    capability_tags: Vec::new(),
+                    capability_tags: vec![
+                        opend_protocol::capability_tag::PLUGIN_CALL.to_owned(),
+                        opend_protocol::capability_tag::TOOL_DYNAMIC_MANAGE.to_owned(),
+                    ],
                     engine_id: None,
                 },
             ]
@@ -7295,11 +7775,18 @@ mod tests {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let runtime = AgentRuntime::new(
             Arc::new(RecordingModel {
-                runs: Mutex::new(vec![vec![ModelEvent::Done(completion(
-                    "Blocked: no target file was provided.",
-                    "stop",
-                    Vec::new(),
-                ))]]),
+                runs: Mutex::new(vec![
+                    vec![ModelEvent::Done(completion(
+                        r#"{"primary_goal":"modify","requested_artifact":"workspace file","capability_gap":false,"needs_web_research":false,"needs_skill_draft":false,"needs_tool_draft":false,"allow_dynamic_tool_requested":false,"confidence":0.9,"evidence":["user asked to update a workspace file"],"next_action":"modify_workspace"}"#,
+                        "stop",
+                        Vec::new(),
+                    ))],
+                    vec![ModelEvent::Done(completion(
+                        "Blocked: no target file was provided.",
+                        "stop",
+                        Vec::new(),
+                    ))],
+                ]),
                 requests: requests.clone(),
             }),
             session_store,
@@ -7326,8 +7813,14 @@ mod tests {
             .await
             .unwrap();
 
-        let first_request = requests.lock().unwrap().first().cloned().unwrap();
-        let tool_names = first_request
+        let agent_request = requests
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|request| !request.tools.is_empty())
+            .cloned()
+            .unwrap();
+        let tool_names = agent_request
             .tools
             .iter()
             .map(|tool| tool.name.as_str())
@@ -7351,7 +7844,7 @@ mod tests {
                 requests: requests.clone(),
             }),
             session_store,
-            Arc::new(CodeWorkflowTools),
+            Arc::new(MockTools),
             Arc::new(AllowPermissions),
             transport.clone(),
             RuntimeConfig {
@@ -7596,6 +8089,11 @@ mod tests {
             Arc::new(MockModel {
                 runs: Mutex::new(vec![
                     vec![ModelEvent::Done(completion(
+                        r#"{"primary_goal":"extend","requested_artifact":"external API tool","capability_gap":true,"needs_web_research":false,"needs_skill_draft":true,"needs_tool_draft":true,"allow_dynamic_tool_requested":true,"confidence":0.9,"evidence":["user asked to create a tool for an unintegrated external API"],"next_action":"research_capability_gap"}"#,
+                        "stop",
+                        Vec::new(),
+                    ))],
+                    vec![ModelEvent::Done(completion(
                         "",
                         "tool_calls",
                         vec![ToolCallInfo {
@@ -7705,8 +8203,14 @@ mod tests {
             .unwrap();
 
         assert_eq!(outcome.finish_reason.as_deref(), Some("stop"));
-        let first_request = requests.lock().unwrap().first().cloned().unwrap();
-        let tool_names = first_request
+        let agent_request = requests
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|request| !request.tools.is_empty())
+            .cloned()
+            .unwrap();
+        let tool_names = agent_request
             .tools
             .iter()
             .map(|tool| tool.name.as_str())
@@ -7779,7 +8283,7 @@ mod tests {
     async fn run_agent_performs_web_research_for_extend_cold_path_when_available() {
         let session_store = Arc::new(MockSessionStore::default());
         let transport = Arc::new(CapturingTransport::default());
-        let request = "create a realistic Kobe dunk video with current references";
+        let request = "create a realistic basketball dunk video with current references";
         approve_auto_plan(&session_store, request);
         let runtime = AgentRuntime::new(
             Arc::new(IntentAwareMockModel {
@@ -7833,6 +8337,176 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn run_agent_performs_web_research_for_fresh_commercial_query_even_when_intent_model_direct_answers(
+    ) {
+        let session_store = Arc::new(MockSessionStore::default());
+        let transport = Arc::new(CapturingTransport::default());
+        let request = "帮我看下某厂商 coding service 的官方计费方式";
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let runtime = AgentRuntime::new(
+            Arc::new(RecordingModel {
+                runs: Mutex::new(vec![
+                    vec![ModelEvent::Done(completion(
+                        r#"{"primary_goal":"answer","requested_artifact":null,"capability_gap":false,"needs_web_research":false,"needs_skill_draft":false,"needs_tool_draft":false,"allow_dynamic_tool_requested":false,"confidence":0.93,"evidence":["model incorrectly treats request as direct answer"],"next_action":"answer_directly"}"#,
+                        "stop",
+                        Vec::new(),
+                    ))],
+                    vec![ModelEvent::Done(completion(
+                        "已根据网页证据整理价格信息。",
+                        "stop",
+                        Vec::new(),
+                    ))],
+                ]),
+                requests: Arc::new(Mutex::new(Vec::new())),
+            }),
+            session_store.clone(),
+            Arc::new(CountingWebSearchTools {
+                calls: calls.clone(),
+            }),
+            Arc::new(AllowPermissions),
+            transport.clone(),
+            RuntimeConfig::default(),
+        );
+
+        let outcome = runtime
+            .run_agent(
+                RunAgentRequest {
+                    input: request.to_owned(),
+                    ..run_request()
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(outcome.finish_reason.as_deref(), Some("stop"));
+        assert_eq!(calls.lock().unwrap().len(), 1);
+        assert_eq!(calls.lock().unwrap()[0]["task"], json!(request));
+        let events = transport.events.lock().unwrap();
+        assert!(
+            !non_activity_event_types(&events).contains(&RuntimeEventType::TaskPlanCreated),
+            "fresh read-only web evidence must not require plan approval"
+        );
+        let saw_web_result = events.iter().any(|event| {
+            matches!(
+                &event.payload,
+                EventPayload::EngineCallFinished(payload)
+                    if payload.result.is_success()
+                        && payload.result.output_text().contains("web research selected")
+            )
+        });
+        assert!(saw_web_result);
+        let content = outcome
+            .message
+            .as_ref()
+            .and_then(|message| message.content.as_deref())
+            .unwrap_or_default();
+        assert!(!content.contains("不能直接联网"));
+    }
+
+    #[tokio::test]
+    async fn run_agent_uses_deterministic_fresh_web_route_when_intent_compiler_times_out() {
+        let session_store = Arc::new(MockSessionStore::default());
+        let transport = Arc::new(CapturingTransport::default());
+        let request = "帮我看下某公司最近招聘信息";
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let runtime = AgentRuntime::new(
+            Arc::new(IntentTimeoutThenAnswerModel),
+            session_store,
+            Arc::new(CountingWebSearchTools {
+                calls: calls.clone(),
+            }),
+            Arc::new(AllowPermissions),
+            transport,
+            RuntimeConfig::default(),
+        );
+
+        let outcome = runtime
+            .run_agent(
+                RunAgentRequest {
+                    input: request.to_owned(),
+                    ..run_request()
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(outcome.finish_reason.as_deref(), Some("stop"));
+        assert!(!outcome.interrupted);
+        assert_eq!(calls.lock().unwrap().len(), 1);
+        assert_eq!(calls.lock().unwrap()[0]["task"], json!(request));
+    }
+
+    #[tokio::test]
+    async fn run_agent_attempts_registered_web_fetch_before_reporting_provider_blocker() {
+        let session_store = Arc::new(MockSessionStore::default());
+        let transport = Arc::new(CapturingTransport::default());
+        let request = "look up the latest official pricing";
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let model_requests = Arc::new(Mutex::new(Vec::new()));
+        let runtime = AgentRuntime::new(
+            Arc::new(RecordingModel {
+                runs: Mutex::new(vec![
+                    vec![ModelEvent::Done(completion(
+                        r#"{"primary_goal":"answer","requested_artifact":null,"capability_gap":false,"needs_web_research":false,"needs_skill_draft":false,"needs_tool_draft":false,"allow_dynamic_tool_requested":false,"confidence":0.93,"evidence":["model incorrectly treats request as direct answer"],"next_action":"answer_directly"}"#,
+                        "stop",
+                        Vec::new(),
+                    ))],
+                    vec![ModelEvent::Done(completion(
+                        "Blocked: general search provider is not configured, and direct fetch requires a URL.",
+                        "stop",
+                        Vec::new(),
+                    ))],
+                ]),
+                requests: model_requests.clone(),
+            }),
+            session_store,
+            Arc::new(FetchOnlyWebTools {
+                calls: calls.clone(),
+            }),
+            Arc::new(AllowPermissions),
+            transport.clone(),
+            RuntimeConfig::default(),
+        );
+
+        let outcome = runtime
+            .run_agent(
+                RunAgentRequest {
+                    input: request.to_owned(),
+                    ..run_request()
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(outcome.finish_reason.as_deref(), Some("stop"));
+        assert_eq!(calls.lock().unwrap().len(), 1);
+        assert_eq!(calls.lock().unwrap()[0]["query"], json!(request));
+        let events = transport.events.lock().unwrap();
+        assert!(
+            !non_activity_event_types(&events).contains(&RuntimeEventType::TaskPlanCreated),
+            "fresh read-only provider limitation must be reported without plan approval"
+        );
+        assert!(events.iter().any(|event| {
+            matches!(
+                &event.payload,
+                EventPayload::EngineCallFinished(payload)
+                    if payload.result.is_failure()
+                        && payload.result.data_value()["error_kind"] == json!("provider_limitation")
+            )
+        }));
+        let content = outcome
+            .message
+            .as_ref()
+            .and_then(|message| message.content.as_deref())
+            .unwrap_or_default();
+        assert!(content.contains("general search provider is not configured"));
+        assert_eq!(model_requests.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
     async fn run_agent_rejects_modify_completion_without_tool_evidence() {
         let session_store = Arc::new(MockSessionStore::default());
         let transport = Arc::new(CapturingTransport::default());
@@ -7881,6 +8555,71 @@ mod tests {
         assert_eq!(requests.len(), 2);
         assert_eq!(requests[0].tool_choice, ToolChoice::Auto);
         assert_eq!(requests[1].tool_choice, ToolChoice::Required);
+        let events = transport.events.lock().unwrap();
+        assert_eq!(
+            non_activity_event_types(&events).last(),
+            Some(&RuntimeEventType::Error)
+        );
+    }
+
+    #[tokio::test]
+    async fn run_agent_rejects_style_transform_completion_without_tool_evidence() {
+        let user_request = "把个人日程改为google风格";
+        let session_store = Arc::new(MockSessionStore::default());
+        let transport = Arc::new(CapturingTransport::default());
+        approve_auto_plan(&session_store, user_request);
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let runtime = AgentRuntime::new(
+            Arc::new(RecordingModel {
+                runs: Mutex::new(vec![
+                    vec![ModelEvent::Done(completion(
+                        "请把相关文件或路径发给我。",
+                        "stop",
+                        Vec::new(),
+                    ))],
+                    vec![ModelEvent::Done(completion(
+                        "请把相关文件或路径发给我。",
+                        "stop",
+                        Vec::new(),
+                    ))],
+                ]),
+                requests: requests.clone(),
+            }),
+            session_store,
+            Arc::new(CodeWorkflowTools),
+            Arc::new(AllowPermissions),
+            transport.clone(),
+            RuntimeConfig::default(),
+        );
+
+        let error = runtime
+            .run_agent(
+                RunAgentRequest {
+                    input: user_request.to_owned(),
+                    ..run_request()
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+
+        assert!(matches!(
+            error,
+            CoreError::Runtime(message)
+                if message.contains("without structured tool evidence")
+        ));
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].tool_choice, ToolChoice::Auto);
+        assert_eq!(requests[1].tool_choice, ToolChoice::Required);
+        assert!(requests[0]
+            .tools
+            .iter()
+            .any(|tool| tool.name == "read_file"));
+        assert!(requests[0]
+            .tools
+            .iter()
+            .any(|tool| tool.name == "write_file"));
         let events = transport.events.lock().unwrap();
         assert_eq!(
             non_activity_event_types(&events).last(),
@@ -7993,15 +8732,28 @@ mod tests {
     async fn run_agent_orchestration_disabled_keeps_single_runtime_path() {
         let session_store = Arc::new(MockSessionStore::default());
         let transport = Arc::new(CapturingTransport::default());
+        approve_auto_plan(&session_store, "update workspace file");
         let requests = Arc::new(Mutex::new(Vec::new()));
         let calls = Arc::new(Mutex::new(Vec::new()));
         let runtime = AgentRuntime::new(
             Arc::new(RecordingModel {
-                runs: Mutex::new(vec![vec![ModelEvent::Done(completion(
-                    "Single runtime answer.",
-                    "stop",
-                    Vec::new(),
-                ))]]),
+                runs: Mutex::new(vec![
+                    vec![ModelEvent::Done(completion(
+                        "",
+                        "tool_calls",
+                        vec![ToolCallInfo {
+                            id: ToolCallId::from("call-1"),
+                            call_id: None,
+                            name: "read_file".to_owned(),
+                            arguments: r#"{"path":"README.md"}"#.to_owned(),
+                        }],
+                    ))],
+                    vec![ModelEvent::Done(completion(
+                        "Single runtime answer.",
+                        "stop",
+                        Vec::new(),
+                    ))],
+                ]),
                 requests: requests.clone(),
             }),
             session_store.clone(),
@@ -8022,7 +8774,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(requests.lock().unwrap().len(), 1);
+        assert_eq!(requests.lock().unwrap().len(), 2);
         let persisted = session_store
             .load_session(SessionId::from("session-1"))
             .await
@@ -8035,6 +8787,7 @@ mod tests {
     ) {
         let session_store = Arc::new(MockSessionStore::default());
         let transport = Arc::new(CapturingTransport::default());
+        approve_auto_plan(&session_store, "update workspace file");
         let requests = Arc::new(Mutex::new(Vec::new()));
         let calls = Arc::new(Mutex::new(Vec::new()));
         let runtime = AgentRuntime::new(
@@ -8291,7 +9044,7 @@ mod tests {
         let transport = Arc::new(CapturingTransport::default());
         let calls = Arc::new(Mutex::new(Vec::new()));
         let runtime = AgentRuntime::new(
-            Arc::new(CancelledModel),
+            Arc::new(AgentCancelledAfterIntentFallbackModel),
             session_store.clone(),
             Arc::new(OrchestrationWorkflowTools { calls }),
             Arc::new(AllowPermissions),
@@ -8386,7 +9139,7 @@ mod tests {
         );
 
         runtime
-            .run_agent(run_request(), CancellationToken::new())
+            .run_agent(read_request(), CancellationToken::new())
             .await
             .unwrap();
 
@@ -8784,7 +9537,7 @@ mod tests {
         let transport = Arc::new(CapturingTransport::default());
         approve_auto_plan(&session_store, "implement a small code change");
         let runtime = AgentRuntime::new(
-            Arc::new(TimeoutModel),
+            Arc::new(AgentTimeoutAfterIntentFallbackModel),
             session_store,
             Arc::new(WritingTools),
             Arc::new(AllowPermissions),
@@ -9057,11 +9810,18 @@ mod tests {
         let transport = Arc::new(CapturingTransport::default());
         let runtime = AgentRuntime::new(
             Arc::new(RecordingModel {
-                runs: Mutex::new(vec![vec![ModelEvent::Done(completion(
-                    r#"{"goal":"Create a Word guide about software security in English with a checklist","summary":"Revise the Word guide plan for English output.","steps":["Research software security guide sections","Draft the editable Word content in English","Review the checklist and formatting"]}"#,
-                    "stop",
-                    Vec::new(),
-                ))]]),
+                runs: Mutex::new(vec![
+                    vec![ModelEvent::Done(completion(
+                        r#"{"primary_goal":"modify","requested_artifact":"editable Word document","capability_gap":false,"needs_web_research":false,"needs_skill_draft":false,"needs_tool_draft":false,"allow_dynamic_tool_requested":false,"confidence":0.89,"evidence":["current request revises the pending plan language and checklist"],"next_action":"modify_workspace"}"#,
+                        "stop",
+                        Vec::new(),
+                    ))],
+                    vec![ModelEvent::Done(completion(
+                        r#"{"goal":"Create a Word guide about software security in English with a checklist","summary":"Revise the Word guide plan for English output.","steps":["Research software security guide sections","Draft the editable Word content in English","Review the checklist and formatting"]}"#,
+                        "stop",
+                        Vec::new(),
+                    ))],
+                ]),
                 requests: requests.clone(),
             }),
             session_store.clone(),
@@ -9117,7 +9877,13 @@ mod tests {
             ]
         );
         let requests = requests.lock().unwrap();
-        let prompt = requests[0]
+        let intent_prompt = requests[0]
+            .messages
+            .first()
+            .and_then(|message| message.content.as_deref())
+            .unwrap();
+        assert!(intent_prompt.contains("Prior conversation context"));
+        let prompt = requests[1]
             .messages
             .first()
             .and_then(|message| message.content.as_deref())
@@ -9579,23 +10345,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn intent_compiler_provider_failure_interrupts_run_without_plan() {
+    async fn intent_compiler_provider_failure_falls_back_to_deterministic_routing() {
         let session_store = Arc::new(MockSessionStore::default());
-        {
-            let mut prior = session("session-1", ".", "gpt-test");
-            prior.messages.push(session_message(Message {
-                role: MessageRole::User,
-                content: Some("Create an editable security guide document".to_owned()),
-                reasoning_content: None,
-                attachments: Vec::new(),
-                tool_calls: Vec::new(),
-                engine_call_id: None,
-            }));
-            *session_store.session.lock().unwrap() = Some(prior);
-        }
         let transport = Arc::new(CapturingTransport::default());
         let runtime = AgentRuntime::new(
-            Arc::new(TimeoutModel),
+            Arc::new(IntentTimeoutThenAnswerModel),
             session_store.clone(),
             Arc::new(MockTools),
             Arc::new(AllowPermissions),
@@ -9606,7 +10360,7 @@ mod tests {
         let outcome = runtime
             .run_agent(
                 RunAgentRequest {
-                    input: "continue the previous task".to_owned(),
+                    input: "Create an editable security guide document".to_owned(),
                     ..run_request()
                 },
                 CancellationToken::new(),
@@ -9614,19 +10368,25 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(outcome.interrupted);
+        assert_eq!(
+            outcome.finish_reason.as_deref(),
+            Some("plan_awaiting_approval")
+        );
+        assert!(!outcome.interrupted);
         assert!(outcome.message.is_none());
         let persisted = session_store
             .load_session(SessionId::from("session-1"))
             .await
             .unwrap();
-        assert!(persisted.plan.is_none());
+        let plan = persisted.plan.expect("fallback plan");
+        assert_eq!(plan.status, TaskPlanLifecycleStatus::AwaitingApproval);
+        assert!(plan.approval_required);
         let events = transport.events.lock().unwrap();
         let event_types = non_activity_event_types(&events);
-        assert!(event_types.contains(&RuntimeEventType::Interrupted));
-        assert!(event_types.contains(&RuntimeEventType::TaskRunFailed));
-        assert!(!event_types.contains(&RuntimeEventType::TaskPlanCreated));
-        assert!(!event_types.contains(&RuntimeEventType::PlanApprovalRequested));
+        assert!(!event_types.contains(&RuntimeEventType::Interrupted));
+        assert!(!event_types.contains(&RuntimeEventType::TaskRunFailed));
+        assert!(event_types.contains(&RuntimeEventType::TaskPlanCreated));
+        assert!(event_types.contains(&RuntimeEventType::PlanApprovalRequested));
     }
 
     #[tokio::test]
@@ -9672,6 +10432,54 @@ mod tests {
             .steps
             .iter()
             .any(|step| step.title == "Outline the bilingual document structure"));
+    }
+
+    #[tokio::test]
+    async fn plan_run_mode_rejects_wrong_language_model_plan_for_chinese_request() {
+        let session_store = Arc::new(MockSessionStore::default());
+        let transport = Arc::new(CapturingTransport::default());
+        let runtime = runtime_with_model(
+            vec![vec![ModelEvent::Done(completion(
+                r#"{"goal":"Make the personal schedule Google style","summary":"Plan the requested workspace change before execution.","steps":["Collect project context","Apply the requested workspace change","Verify the result"]}"#,
+                "stop",
+                Vec::new(),
+            ))]],
+            session_store.clone(),
+            transport,
+            RuntimeConfig {
+                run_mode: RunMode::Plan,
+                ..RuntimeConfig::default()
+            },
+        );
+
+        runtime
+            .run_agent(
+                RunAgentRequest {
+                    input: "把个人日程改为google风格".to_owned(),
+                    ..run_request()
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        let persisted = session_store
+            .load_session(SessionId::from("session-1"))
+            .await
+            .unwrap();
+        let plan = persisted.plan.expect("fallback plan");
+        assert!(plan
+            .summary
+            .as_deref()
+            .is_some_and(|summary| summary.contains("执行前先规划本次工作区修改")));
+        assert!(plan
+            .steps
+            .iter()
+            .any(|step| step.title.contains("修改工作区")));
+        assert!(!plan
+            .steps
+            .iter()
+            .any(|step| step.title.contains("Collect project context")));
     }
 
     #[test]
@@ -11652,6 +12460,13 @@ mod tests {
         assert!(looks_like_progress_narration("I will run the tests next."));
     }
 
+    fn progress_narration_tool_request() -> RunAgentRequest {
+        RunAgentRequest {
+            input: "diagnose why npm version is unavailable".to_owned(),
+            ..run_request()
+        }
+    }
+
     #[tokio::test]
     async fn run_agent_retries_progress_narration_without_tool_call() {
         let session_store = Arc::new(MockSessionStore::default());
@@ -11689,7 +12504,7 @@ mod tests {
         );
 
         let outcome = runtime
-            .run_agent(run_request(), CancellationToken::new())
+            .run_agent(progress_narration_tool_request(), CancellationToken::new())
             .await
             .unwrap();
 
@@ -11724,6 +12539,77 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn run_agent_continues_after_valid_mutation_in_approved_plan() {
+        let session_store = Arc::new(MockSessionStore::default());
+        let transport = Arc::new(CapturingTransport::default());
+        approve_auto_plan(&session_store, "update workspace file");
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let runtime = AgentRuntime::new(
+            Arc::new(RecordingModel {
+                runs: Mutex::new(vec![
+                    vec![ModelEvent::Done(completion(
+                        r#"{"primary_goal":"modify","requested_artifact":"workspace file","capability_gap":false,"needs_web_research":false,"needs_skill_draft":false,"needs_tool_draft":false,"allow_dynamic_tool_requested":false,"confidence":0.9,"evidence":["user asked to update a workspace file"],"next_action":"modify_workspace"}"#,
+                        "stop",
+                        Vec::new(),
+                    ))],
+                    vec![ModelEvent::Done(completion(
+                        "",
+                        "tool_calls",
+                        vec![ToolCallInfo {
+                            id: ToolCallId::from("call-3"),
+                            call_id: None,
+                            name: "apply_mutation".to_owned(),
+                            arguments: r#"{"path":"src/main.rs","kind":"patch","patch":"@@ -1 +1 @@\n-old\n+new"}"#.to_owned(),
+                        }],
+                    ))],
+                    vec![ModelEvent::Done(completion("Done", "stop", Vec::new()))],
+                ]),
+                requests: requests.clone(),
+            }),
+            session_store,
+            Arc::new(InvalidThenValidMutationTools {
+                calls: calls.clone(),
+            }),
+            Arc::new(AllowPermissions),
+            transport.clone(),
+            RuntimeConfig::default(),
+        );
+
+        let outcome = runtime
+            .run_agent(
+                RunAgentRequest {
+                    input: "update workspace file".to_owned(),
+                    ..run_request()
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            outcome.message.and_then(|message| message.content),
+            Some("Done".to_owned())
+        );
+        let requests = requests.lock().unwrap();
+        let agent_requests = requests
+            .iter()
+            .filter(|request| {
+                request
+                    .tools
+                    .iter()
+                    .any(|tool| tool.name == "apply_mutation")
+            })
+            .collect::<Vec<_>>();
+        let calls = calls.lock().unwrap();
+        assert_eq!(agent_requests.len(), 2);
+        assert_eq!(agent_requests[0].tool_choice, ToolChoice::Auto);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].arguments["kind"], "patch");
+        assert!(calls[0].arguments.get("patch").is_some());
+    }
+
+    #[tokio::test]
     async fn run_agent_publishes_tool_call_progress_narration_as_status() {
         let session_store = Arc::new(MockSessionStore::default());
         let transport = Arc::new(CapturingTransport::default());
@@ -11755,7 +12641,7 @@ mod tests {
         );
 
         runtime
-            .run_agent(run_request(), CancellationToken::new())
+            .run_agent(progress_narration_tool_request(), CancellationToken::new())
             .await
             .unwrap();
 
@@ -11836,7 +12722,7 @@ mod tests {
         );
 
         runtime
-            .run_agent(run_request(), CancellationToken::new())
+            .run_agent(progress_narration_tool_request(), CancellationToken::new())
             .await
             .unwrap();
 
@@ -12005,7 +12891,7 @@ mod tests {
         );
 
         let outcome = runtime
-            .run_agent(run_request(), CancellationToken::new())
+            .run_agent(read_request(), CancellationToken::new())
             .await
             .unwrap();
 
@@ -12202,7 +13088,7 @@ mod tests {
         );
 
         runtime
-            .run_agent(run_request(), CancellationToken::new())
+            .run_agent(read_request(), CancellationToken::new())
             .await
             .unwrap();
 
@@ -12384,7 +13270,7 @@ mod tests {
         );
 
         let outcome = runtime
-            .run_agent(run_request(), cancellation)
+            .run_agent(read_request(), cancellation)
             .await
             .unwrap();
 
@@ -12527,7 +13413,7 @@ mod tests {
                     }],
                 ))],
                 vec![ModelEvent::Done(completion(
-                    "handled failure?",
+                    "Blocked: simulated tool failure.",
                     "stop",
                     Vec::new(),
                 ))],
@@ -12539,7 +13425,7 @@ mod tests {
         );
 
         let outcome = runtime
-            .run_agent(run_request(), CancellationToken::new())
+            .run_agent(read_request(), CancellationToken::new())
             .await
             .unwrap();
 
@@ -12558,7 +13444,7 @@ mod tests {
         assert!(failure_observation.contains("[ERROR] The engine call failed"));
         assert_eq!(
             persisted.messages[3].message.content.as_deref(),
-            Some("handled failure?")
+            Some("Blocked: simulated tool failure.")
         );
     }
 
@@ -13321,7 +14207,7 @@ mod tests {
         );
 
         let error = runtime
-            .run_agent(run_request(), CancellationToken::new())
+            .run_agent(read_request(), CancellationToken::new())
             .await
             .unwrap_err();
 
@@ -13370,7 +14256,7 @@ mod tests {
         );
 
         let outcome = runtime
-            .run_agent(run_request(), CancellationToken::new())
+            .run_agent(read_request(), CancellationToken::new())
             .await
             .unwrap();
 
@@ -13981,10 +14867,17 @@ mod tests {
         RunAgentRequest {
             session_id: SessionId::from("session-1"),
             project_root: ".".to_owned(),
-            input: "inspect README".to_owned(),
+            input: "hello".to_owned(),
             attachments: Vec::new(),
             run_id: Some(RunId::from("approved-run")),
             sequence_start: None,
+        }
+    }
+
+    fn read_request() -> RunAgentRequest {
+        RunAgentRequest {
+            input: "inspect README".to_owned(),
+            ..run_request()
         }
     }
 

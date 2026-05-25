@@ -3,7 +3,6 @@ import { Fragment, useMemo, useState } from "react";
 import { t } from "../../i18n";
 import { AgentAvatar, ChatMessage } from "./ChatMessage";
 import { ChatComposer } from "./ChatComposer";
-import { MessageBookmarks } from "./MessageBookmarks";
 import { PlanApprovalCard } from "./PlanApprovalCard";
 import { PlanProgressPanel } from "./PlanProgressPanel";
 import { RuntimeDocumentPanel } from "./RuntimeDocumentPanel";
@@ -152,7 +151,6 @@ export function OverviewView({
 }) {
   const runSummary =
     projectedRunSummaryViewState ?? fallbackRunSummaryViewState(runView);
-  const hasMessageBookmarks = messages.length > 0;
   const traceBindings = runTraceMessageViewState.traceBindings;
   const showSeparateStreamingAnswer =
     runTraceMessageViewState.showSeparateStreamingAnswer;
@@ -180,9 +178,7 @@ export function OverviewView({
   }
 
   return (
-    <div
-      className={`codex-chat overview-shell ${hasMessageBookmarks ? "has-message-bookmarks" : ""}`}
-    >
+    <div className="codex-chat overview-shell">
       <RunSummaryDetails
         runView={runView}
         runSummary={runSummary}
@@ -209,6 +205,9 @@ export function OverviewView({
           planCard={runPlanViewState.progressPlanCard}
           collapsed={planProgressCollapsed}
           onToggleCollapsed={togglePlanProgressCollapsed}
+          busy={busy}
+          runInProgress={runInProgress}
+          onApprovePlan={onApprovePlan}
         />
       ) : null}
 
@@ -250,7 +249,6 @@ export function OverviewView({
           </div>
         ) : (
           <div className="msg-bookmarks-layout">
-            <MessageBookmarks messages={messages} />
             <div
               className="msg-bookmarks-content"
               ref={chatScrollRef}
@@ -334,7 +332,7 @@ export function OverviewView({
 
       {!clarificationInputActive ? (
         <ChatComposer
-          hasMessageBookmarks={hasMessageBookmarks}
+          hasMessageBookmarks={false}
           composerValue={composerValue}
           busy={busy}
           pendingAttachments={pendingAttachments}

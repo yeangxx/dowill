@@ -1,5 +1,4 @@
 use opend_config::{load_project_config, AppConfig, ConfigLoader};
-use opend_search::config::provider_source_registry_metadata;
 use opend_search::{
     provider_diagnosis, provider_effective_class, provider_general_search_capable, provider_ready,
     provider_tier, SearchBudget, SearchFilters, SearchMode, SearchOrchestrator, SearchOutputPolicy,
@@ -403,13 +402,12 @@ fn provider_status(config: &LoadedSearchServiceConfig) -> Value {
             json!({
                 "provider_id": id,
                 "enabled": provider.enabled,
-                "configured": provider.api_key.as_deref().is_some_and(|value| !value.trim().is_empty()) || provider.base_url.is_some() || id == "catalog" || id == "duckduckgo_html",
+                "configured": provider.api_key.as_deref().is_some_and(|value| !value.trim().is_empty()) || provider.base_url.is_some() || id == "duckduckgo_html",
                 "ready": provider_ready(id, provider),
                 "diagnosis": provider_diagnosis(id, provider),
                 "tier": provider_tier(id, provider),
                 "provider_class": provider_effective_class(id, provider),
                 "general_search_capable": provider_general_search_capable(id, provider),
-                "source_registry": provider_source_registry_metadata(id, provider),
                 "has_api_key": provider.api_key.as_deref().is_some_and(|value| !value.trim().is_empty()),
                 "base_url_configured": provider.base_url.is_some()
             })
@@ -485,25 +483,12 @@ mod tests {
 
         let status_value = provider_status(&config);
         let status = status_value.to_string();
-        let catalog = status_value["providers"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|provider| provider["provider_id"] == "catalog")
-            .unwrap();
 
         assert!(status.contains("\"has_api_key\":true"));
         assert!(status.contains("\"service_mode\":\"default_config\""));
         assert!(status.contains("\"tier\":\"commercial_provider\""));
-        assert_eq!(catalog["source_registry"]["id"], "builtin-catalog");
-        assert_eq!(
-            catalog["source_registry"]["freshness"],
-            "static_bootstrap_not_fresh"
-        );
-        assert_eq!(
-            catalog["source_registry"]["requires_open_before_citation"],
-            true
-        );
+        assert!(!status.contains("source_registry"));
+        assert!(!status.contains("\"provider_id\":\"catalog\""));
         assert!(!status.contains("secret-key"));
     }
 

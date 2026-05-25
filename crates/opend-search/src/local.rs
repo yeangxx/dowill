@@ -230,23 +230,14 @@ impl LocalIndexedCandidate {
 
 fn seed_urls(query: &crate::engine::SearchQuerySpec, configured_seed: Option<&str>) -> Vec<String> {
     let mut seeds = Vec::new();
-    let mut explicit_seed = false;
     if let Some(seed) = configured_seed {
         add_seed(&mut seeds, seed);
-        explicit_seed = true;
     }
     for domain in &query.must_open_domains {
         add_domain_seed(&mut seeds, domain);
-        explicit_seed = true;
     }
     for url in extract_urls(&query.query) {
         add_seed(&mut seeds, &url);
-        explicit_seed = true;
-    }
-    if !explicit_seed {
-        for seed in known_official_seeds(&query.query) {
-            add_seed(&mut seeds, seed);
-        }
     }
     dedupe_preserve_order(seeds)
         .into_iter()
@@ -285,38 +276,6 @@ fn extract_urls(text: &str) -> Vec<String> {
         .find_iter(text)
         .map(|match_| match_.as_str().trim_end_matches(['.', ',', ';']).to_owned())
         .collect()
-}
-
-fn known_official_seeds(query: &str) -> Vec<&'static str> {
-    let lower = query.to_ascii_lowercase();
-    let mut seeds = Vec::new();
-    if lower.contains("z.ai")
-        || lower.contains("zhipu")
-        || lower.contains("bigmodel")
-        || lower.contains("glm")
-        || query.contains("智谱")
-        || query.contains("智普")
-    {
-        seeds.extend([
-            "https://docs.z.ai/devpack/overview",
-            "https://docs.z.ai/devpack/usage-policy",
-            "https://docs.z.ai/devpack/transition",
-            "https://docs.z.ai/",
-            "https://z.ai/",
-            "https://bigmodel.cn/",
-            "https://docs.bigmodel.cn/",
-        ]);
-    }
-    if lower.contains("github") {
-        seeds.push("https://github.com/");
-    }
-    if lower.contains("npm") || lower.contains("javascript package") {
-        seeds.push("https://www.npmjs.com/");
-    }
-    if lower.contains("pypi") || lower.contains("python package") {
-        seeds.push("https://pypi.org/");
-    }
-    seeds
 }
 
 fn sitemap_urls(body: &str) -> Vec<String> {
@@ -445,7 +404,6 @@ fn url_intent_score(url: &str, query: &str) -> f64 {
         ("plans", 4.0),
         ("plan", 3.0),
         ("docs", 2.0),
-        ("devpack", 3.0),
         ("usage", 2.0),
         ("transition", 1.5),
         ("api", 1.5),

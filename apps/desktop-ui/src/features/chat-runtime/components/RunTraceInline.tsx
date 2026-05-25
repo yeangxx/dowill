@@ -1,5 +1,10 @@
 import { t } from "../../../i18n";
-import type { RunTraceView } from "../domain/run-trace";
+import type {
+  RunTraceStep,
+  RunTraceStepKind,
+  RunTraceStepStatus,
+  RunTraceView,
+} from "../domain/run-trace";
 import { RunTraceDetails } from "./RunTraceDetails";
 
 export interface RunTraceInlineProps {
@@ -30,6 +35,9 @@ export function RunTraceInline({
     trace.summary.detail,
     countText(trace.summary.count),
   ]).join(" - ");
+  const stages = traceStages(trace, progressStreamingText).filter(
+    (stage) => stage.status !== "idle",
+  );
 
   return (
     <div
@@ -49,6 +57,16 @@ export function RunTraceInline({
                 </span>
               ) : null}
             </span>
+            <span className="run-trace-stage-strip" aria-label={t("activityTimeline")}>
+              {stages.map((stage) => (
+                <span
+                  key={stage.key}
+                  className={`run-trace-stage run-trace-stage-${stage.status}`}
+                >
+                  {stage.label}
+                </span>
+              ))}
+            </span>
           </summary>
           <RunTraceDetails
             trace={trace}
@@ -65,6 +83,66 @@ export function RunTraceInline({
       )}
     </div>
   );
+}
+
+type TraceStageKey =
+  | "thinking"
+  | "reading"
+  | "editing"
+  | "running"
+  | "verifying"
+  | "permission"
+  | "complete";
+
+function traceStages(trace: RunTraceView, progressStreamingText: string) {
+  const steps = [
+    ...trace.steps,
+    ...trace.permissions,
+    ...(trace.finalStep ? [trace.finalStep] : []),
+  ];
+  return stageDefinitions().map((stage) => ({
+    ...stage,
+    status: stageStatus(stage.key, stage.kinds, steps, trace, progressStreamingText),
+  }));
+}
+
+function stageDefinitions(): Array<{
+  key: TraceStageKey;
+  label: string;
+  kinds: RunTraceStepKind[];
+}> {
+  return [
+    { key: "thinking", label: t("runTraceThinking"), kinds: ["thinking", "plan", "worker"] },
+    { key: "reading", label: t("runTraceRead"), kinds: ["read", "search", "web"] },
+    { key: "editing", label: t("runTraceEdit"), kinds: ["edit", "write", "checkpoint"] },
+    { key: "running", label: t("runTraceCommand"), kinds: ["command"] },
+    { key: "verifying", label: t("runTraceVerify"), kinds: ["verify"] },
+    { key: "permission", label: t("runTracePermission"), kinds: ["permission"] },
+    { key: "complete", label: t("complete"), kinds: ["final"] },
+  ];
+}
+
+function stageStatus(
+  key: TraceStageKey,
+  kinds: RunTraceStepKind[],
+  steps: RunTraceStep[],
+  trace: RunTraceView,
+  progressStreamingText: string,
+): RunTraceStepStatus | "idle" {
+  if (key === "thinking" && trace.active && progressStreamingText.trim()) {
+    return "running";
+  }
+  if (key === "complete" && !trace.active && trace.summary.status === "done") {
+    return "done";
+  }
+  const matches = steps.filter((step) => kinds.includes(step.kind));
+  if (matches.some((step) => step.status === "failed")) return "failed";
+  if (matches.some((step) => step.status === "blocked")) return "blocked";
+  if (matches.some((step) => step.status === "running")) return "running";
+  if (matches.some((step) => step.status === "queued")) return "queued";
+  if (matches.some((step) => step.status === "done")) return "done";
+  if (matches.some((step) => step.status === "cancelled")) return "cancelled";
+  return "idle";
 }
 
 function summaryTitle(trace: RunTraceView) {

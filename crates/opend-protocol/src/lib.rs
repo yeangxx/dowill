@@ -57,15 +57,15 @@ pub use session::{
     WorkerRunStatus,
 };
 pub use tool::{
-    ArtifactRef, CapabilityGapReport, CleanupReport, CommandOutput, EngineActionDefinition,
-    EngineActionSideEffect, EngineActionVisibility, EngineArtifact, EngineCall, EngineContext,
-    EngineEffect, EngineResult, EngineResultError, EngineResultStatus, FileChange,
-    GeneratedToolInstallStatus, GeneratedToolKind, GeneratedToolManifest, GeneratedToolMetadata,
-    GeneratedToolRiskLevel, GeneratedToolSourceType, GeneratedToolStatus, GeneratedToolTestCase,
-    GeneratedToolTests, GeneratedToolValidationStatus, GeneratedToolsLoadMode,
-    MutationApplyRequest, MutationApplyResult, MutationOperation, MutationPreview, PermissionLevel,
-    ReuseDecisionReport, ReuseRecommendedAction, ToolAcquisitionStrategy, ToolDiscoveryCandidate,
-    ToolDiscoveryCandidateType, ToolDiscoverySource, ToolProposal, ValidationReport,
-    ENGINE_RESULT_PROTOCOL_VERSION,
+    capability_tag, ArtifactRef, CapabilityGapReport, CleanupReport, CommandOutput,
+    EngineActionDefinition, EngineActionSideEffect, EngineActionVisibility, EngineArtifact,
+    EngineCall, EngineContext, EngineEffect, EngineResult, EngineResultError, EngineResultStatus,
+    FileChange, GeneratedToolInstallStatus, GeneratedToolKind, GeneratedToolManifest,
+    GeneratedToolMetadata, GeneratedToolRiskLevel, GeneratedToolSourceType, GeneratedToolStatus,
+    GeneratedToolTestCase, GeneratedToolTests, GeneratedToolValidationStatus,
+    GeneratedToolsLoadMode, MutationApplyRequest, MutationApplyResult, MutationOperation,
+    MutationPreview, PermissionLevel, ReuseDecisionReport, ReuseRecommendedAction,
+    ToolAcquisitionStrategy, ToolDiscoveryCandidate, ToolDiscoveryCandidateType,
+    ToolDiscoverySource, ToolProposal, ValidationReport, ENGINE_RESULT_PROTOCOL_VERSION,
 };
 pub use usage::TokenUsage;

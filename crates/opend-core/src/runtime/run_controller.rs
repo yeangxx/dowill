@@ -1,11 +1,11 @@
 use crate::{TaskCompilation, TaskTargetKind};
 use opend_protocol::{
-    EngineActionDefinition, EngineCall, EngineResult, EventPayload, PermissionLevel,
-    PlanApprovalRequestedPayload, PlanClarificationRequestedPayload, PlanId, PlanStepStatusPayload,
-    ReplanRequestedPayload, RunId, Session, TaskPlan, TaskPlanCheckpointPolicy,
-    TaskPlanClarification, TaskPlanLifecycleStatus, TaskPlanPayload, TaskPlanReplanRecord,
-    TaskPlanStatus, TaskPlanStep, TaskPlanStepKind, TaskPlanStepRisk, TaskRunStatus,
-    TaskRunStatusChangedPayload, TaskRunTerminalPayload,
+    capability_tag, EngineActionDefinition, EngineCall, EngineResult, EventPayload,
+    PermissionLevel, PlanApprovalRequestedPayload, PlanClarificationRequestedPayload, PlanId,
+    PlanStepStatusPayload, ReplanRequestedPayload, RunId, Session, TaskPlan,
+    TaskPlanCheckpointPolicy, TaskPlanClarification, TaskPlanLifecycleStatus, TaskPlanPayload,
+    TaskPlanReplanRecord, TaskPlanStatus, TaskPlanStep, TaskPlanStepKind, TaskPlanStepRisk,
+    TaskRunStatus, TaskRunStatusChangedPayload, TaskRunTerminalPayload,
 };
 
 pub(crate) use crate::planning_control::{
@@ -341,6 +341,9 @@ impl RunController {
             .iter()
             .filter(|tool| {
                 let has_capability_tags = !tool.capability_tags.is_empty();
+                let capability_policy_active = has_capability_tags
+                    && (!context.allowed_capability_tags.is_empty()
+                        || !context.forbidden_capability_tags.is_empty());
                 let capability_allowed = context.allowed_capability_tags.is_empty()
                     || !has_capability_tags
                     || tool.capability_tags.iter().any(|tag| {
@@ -356,17 +359,29 @@ impl RunController {
                             .iter()
                             .any(|forbidden| forbidden == tag)
                     });
-                let group = tool_group(tool);
-                let allowed = context.allowed_tool_groups.is_empty()
-                    || context
-                        .allowed_tool_groups
+                let legacy_group_allowed = if capability_policy_active {
+                    true
+                } else {
+                    let group = legacy_tool_group(tool);
+                    context.allowed_tool_groups.is_empty()
+                        || context
+                            .allowed_tool_groups
+                            .iter()
+                            .any(|allowed| allowed == group)
+                };
+                let legacy_group_forbidden = if capability_policy_active {
+                    false
+                } else {
+                    let group = legacy_tool_group(tool);
+                    context
+                        .forbidden_tool_groups
                         .iter()
-                        .any(|allowed| allowed == group);
-                let forbidden = context
-                    .forbidden_tool_groups
-                    .iter()
-                    .any(|forbidden| forbidden == group);
-                capability_allowed && allowed && !capability_forbidden && !forbidden
+                        .any(|forbidden| forbidden == group)
+                };
+                capability_allowed
+                    && legacy_group_allowed
+                    && !capability_forbidden
+                    && !legacy_group_forbidden
             })
             .cloned()
             .collect()
@@ -1084,29 +1099,32 @@ fn default_allowed_capability_tags(kind: TaskPlanStepKind) -> Vec<String> {
         TaskPlanStepKind::Clarify | TaskPlanStepKind::Report => Vec::new(),
         TaskPlanStepKind::Inspect | TaskPlanStepKind::Plan => {
             vec![
-                "project.read".to_owned(),
-                "web.search".to_owned(),
-                "web.fetch".to_owned(),
-                "document.read".to_owned(),
-                "data.refine".to_owned(),
+                capability_tag::PROJECT_READ.to_owned(),
+                capability_tag::WEB_SEARCH.to_owned(),
+                capability_tag::WEB_FETCH.to_owned(),
+                capability_tag::WEB_FETCH_BROWSER.to_owned(),
+                capability_tag::DOCUMENT_READ.to_owned(),
+                capability_tag::DATA_REFINE.to_owned(),
             ]
         }
         TaskPlanStepKind::Modify => vec![
-            "project.read".to_owned(),
-            "web.search".to_owned(),
-            "web.fetch".to_owned(),
-            "document.read".to_owned(),
-            "data.refine".to_owned(),
-            "project.write.preview".to_owned(),
-            "project.write".to_owned(),
+            capability_tag::PROJECT_READ.to_owned(),
+            capability_tag::WEB_SEARCH.to_owned(),
+            capability_tag::WEB_FETCH.to_owned(),
+            capability_tag::WEB_FETCH_BROWSER.to_owned(),
+            capability_tag::DOCUMENT_READ.to_owned(),
+            capability_tag::DATA_REFINE.to_owned(),
+            capability_tag::PROJECT_WRITE_PREVIEW.to_owned(),
+            capability_tag::PROJECT_WRITE.to_owned(),
         ],
         TaskPlanStepKind::Command | TaskPlanStepKind::Verify => vec![
-            "project.read".to_owned(),
-            "web.search".to_owned(),
-            "web.fetch".to_owned(),
-            "document.read".to_owned(),
-            "data.refine".to_owned(),
-            "command.execute".to_owned(),
+            capability_tag::PROJECT_READ.to_owned(),
+            capability_tag::WEB_SEARCH.to_owned(),
+            capability_tag::WEB_FETCH.to_owned(),
+            capability_tag::WEB_FETCH_BROWSER.to_owned(),
+            capability_tag::DOCUMENT_READ.to_owned(),
+            capability_tag::DATA_REFINE.to_owned(),
+            capability_tag::COMMAND_EXECUTE.to_owned(),
         ],
         TaskPlanStepKind::Other => Vec::new(),
     }
@@ -1116,9 +1134,9 @@ fn default_forbidden_capability_tags(kind: TaskPlanStepKind) -> Vec<String> {
     match kind {
         TaskPlanStepKind::Clarify | TaskPlanStepKind::Report | TaskPlanStepKind::Inspect => {
             vec![
-                "project.write".to_owned(),
-                "command.execute".to_owned(),
-                "plugin.call".to_owned(),
+                capability_tag::PROJECT_WRITE.to_owned(),
+                capability_tag::COMMAND_EXECUTE.to_owned(),
+                capability_tag::PLUGIN_CALL.to_owned(),
             ]
         }
         _ => Vec::new(),
@@ -1167,9 +1185,9 @@ fn default_done_when(kind: TaskPlanStepKind, task: &TaskCompilation) -> Vec<Stri
     }
 }
 
-// COMPAT(U1 Phase 2): keep legacy group inference for built-in and older
-// generated tools until every EngineActionDefinition carries capability tags.
-fn tool_group(tool: &EngineActionDefinition) -> &'static str {
+// COMPAT(U1 Phase 2): legacy groups are only a fallback for untagged or
+// group-only plan steps. Tagged tools should be governed by capability tags.
+fn legacy_tool_group(tool: &EngineActionDefinition) -> &'static str {
     let name = tool.name.to_ascii_lowercase();
     if name.contains("git") {
         return "git";
@@ -1414,6 +1432,33 @@ mod tests {
                 .map(|tool| tool.name.as_str())
                 .collect::<Vec<_>>(),
             vec!["legacy_read"]
+        );
+    }
+
+    #[test]
+    fn filter_tools_for_step_does_not_legacy_block_tagged_read_capabilities() {
+        let controller = RunController::default();
+        let mut context = context();
+        context.kind = TaskPlanStepKind::Inspect;
+        apply_default_constraints(&mut context);
+        let tools = vec![
+            tool("network_fetch", PermissionLevel::Execute, &["web.fetch"]),
+            EngineActionDefinition::new(
+                "legacy_command",
+                "",
+                json!({"type": "object"}),
+                PermissionLevel::Execute,
+            ),
+        ];
+
+        let filtered = controller.filter_tools_for_step(&tools, Some(&context));
+
+        assert_eq!(
+            filtered
+                .iter()
+                .map(|tool| tool.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["network_fetch"]
         );
     }
 

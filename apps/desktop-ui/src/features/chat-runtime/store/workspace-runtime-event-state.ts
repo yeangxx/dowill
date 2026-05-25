@@ -14,6 +14,7 @@ import {
   eventEndsRun,
   eventStartsToolPhase,
   isRunActivityEvent,
+  runtimeEventPreservesStreamingText,
   runtimeEventRunId,
 } from "../domain/runtime-event";
 import { buildRuntimeProjection } from "./build-runtime-projection";
@@ -235,6 +236,9 @@ export function applyRuntimeEventToWorkspaceState<T extends RuntimeWorkspaceEven
   if (event.type === "interrupted" && terminalForCurrentRun) {
     next.pendingPermission = undefined;
     next.pendingAssistantDraft = "";
+    if (!runtimeEventPreservesStreamingText(event)) {
+      next.streamingText = "";
+    }
     next.runActive = false;
     next.submittedMessage = undefined;
     const payload = event.payload as {
@@ -306,6 +310,9 @@ export function applyRuntimeEventToWorkspaceState<T extends RuntimeWorkspaceEven
   if (event.type === "error" && terminalForCurrentRun) {
     next.pendingPermission = undefined;
     next.pendingAssistantDraft = "";
+    if (!runtimeEventPreservesStreamingText(event)) {
+      next.streamingText = "";
+    }
     next.runActive = false;
     next.submittedMessage = undefined;
     const payload = event.payload as {

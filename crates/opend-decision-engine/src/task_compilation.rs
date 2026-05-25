@@ -1,5 +1,7 @@
 //! Deterministic task compilation for the su1 execution contract.
 
+use crate::intent_signals::{RequestActionSignals, RequestSignals};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PrimaryGoal {
     Modify,
@@ -77,6 +79,7 @@ pub struct TaskCompilation {
     pub target: TaskTarget,
     pub constraints: Vec<TaskConstraint>,
     pub missing_context: Vec<MissingContext>,
+    pub evidence_requirements: Vec<crate::EvidenceRequirementKind>,
     pub next_action: NextAction,
     pub allow_dynamic_tool: bool,
     pub done_when: DoneWhen,
@@ -86,7 +89,7 @@ pub struct TaskCompilation {
 
 pub fn compile_task(user_request: impl AsRef<str>) -> TaskCompilation {
     let original = user_request.as_ref().trim();
-    let normalized = normalize(original);
+    let signals = RequestSignals::analyze(original);
     let mut evidence = Vec::new();
     let mut constraints = vec![
         TaskConstraint {
@@ -102,27 +105,7 @@ pub fn compile_task(user_request: impl AsRef<str>) -> TaskCompilation {
         },
     ];
 
-    let no_modification = contains_any(
-        &normalized,
-        &[
-            "不要改",
-            "不要修改",
-            "不要动代码",
-            "不改代码",
-            "不修改代码",
-            "只讨论",
-            "只分析",
-            "只回答",
-            "不要执行",
-            "do not edit",
-            "don't edit",
-            "do not modify",
-            "don't modify",
-            "no changes",
-            "explain only",
-            "discussion only",
-        ],
-    );
+    let no_modification = signals.no_modification;
     if no_modification {
         constraints.push(TaskConstraint {
             kind: TaskConstraintKind::NoModification,
@@ -132,10 +115,13 @@ pub fn compile_task(user_request: impl AsRef<str>) -> TaskCompilation {
         evidence.push(hit("constraint.no_modification", original));
     }
 
-    let extend_signal = has_real_capability_gap(&normalized);
-    let analysis_signal = has_analysis_signal(&normalized);
-    let mutation_signal = has_mutation_signal(&normalized);
-    let answer_signal = has_answer_signal(&normalized);
+    let action_signals = signals.action;
+    let extend_signal = signals.real_capability_gap();
+    let workspace_inspection_signal = signals.workspace_inspection;
+    let diagnostic_signal = signals.diagnostic;
+    let analysis_signal = signals.analysis();
+    let mutation_signal = action_signals.is_workspace_mutation();
+    let answer_signal = signals.answer;
 
     let primary_goal = if extend_signal {
         evidence.push(hit("goal.extend.real_capability_gap", original));
@@ -149,6 +135,12 @@ pub fn compile_task(user_request: impl AsRef<str>) -> TaskCompilation {
     } else if mutation_signal {
         evidence.push(hit("goal.modify.mutation_request", original));
         PrimaryGoal::Modify
+    } else if workspace_inspection_signal {
+        evidence.push(hit(
+            "goal.understand.workspace_inspection_request",
+            original,
+        ));
+        PrimaryGoal::Understand
     } else if analysis_signal {
         evidence.push(hit("goal.understand.analysis_request", original));
         PrimaryGoal::Understand
@@ -160,7 +152,7 @@ pub fn compile_task(user_request: impl AsRef<str>) -> TaskCompilation {
         PrimaryGoal::Answer
     };
 
-    let target = infer_target(&normalized, primary_goal);
+    let target = infer_target(&signals, primary_goal, action_signals);
     let mut missing_context = Vec::new();
     if primary_goal == PrimaryGoal::Modify && target.kind == TaskTargetKind::Unknown {
         missing_context.push(MissingContext {
@@ -169,30 +161,31 @@ pub fn compile_task(user_request: impl AsRef<str>) -> TaskCompilation {
     }
 
     let allow_dynamic_tool = primary_goal == PrimaryGoal::Extend;
-    let next_action = next_action(primary_goal, target.kind, missing_context.is_empty());
+    let next_action = next_action(
+        primary_goal,
+        target.kind,
+        missing_context.is_empty(),
+        diagnostic_signal,
+    );
     let done_when = done_when(primary_goal);
     let confidence = confidence(primary_goal, &evidence, target.kind);
 
-    TaskCompilation {
+    let mut task = TaskCompilation {
         primary_goal,
         target,
         constraints,
         missing_context,
+        evidence_requirements: Vec::new(),
         next_action,
         allow_dynamic_tool,
         done_when,
         confidence,
         evidence,
+    };
+    for requirement in crate::evidence_requirements_for_request(original, &task) {
+        crate::apply_evidence_requirement(&mut task, requirement, original);
     }
-}
-
-fn normalize(input: &str) -> String {
-    input
-        .replace("\r\n", "\n")
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_ascii_lowercase()
+    task
 }
 
 fn hit(rule: &str, excerpt: &str) -> TaskCompilationEvidence {
@@ -202,262 +195,52 @@ fn hit(rule: &str, excerpt: &str) -> TaskCompilationEvidence {
     }
 }
 
-fn contains_any(text: &str, needles: &[&str]) -> bool {
-    needles.iter().any(|needle| text.contains(needle))
-}
-
-fn has_real_capability_gap(text: &str) -> bool {
-    let creation = contains_any(
-        text,
-        &[
-            "skill_creator",
-            "创建 skill",
-            "创建skill",
-            "创建一个 skill",
-            "创建一个skill",
-            "创建工具",
-            "创建一个工具",
-            "新工具",
-            "专用工具",
-            "generate tool",
-            "create tool",
-            "create a tool",
-            "new tool",
-            "new skill",
-            "capability",
-        ],
-    );
-    let real_gap = contains_any(
-        text,
-        &[
-            "未接入",
-            "没有接入",
-            "外部 api",
-            "外部服务",
-            "调用外部",
-            "发送邮件",
-            "发送消息",
-            "制作视频",
-            "生成视频",
-            "格式转换",
-            "转换文件格式",
-            "当前系统没有",
-            "当前工具没有",
-            "not integrated",
-            "external api",
-            "external service",
-            "send email",
-            "send message",
-            "make video",
-            "generate video",
-            "format conversion",
-        ],
-    );
-
-    creation && real_gap
-}
-
-fn has_mutation_signal(text: &str) -> bool {
-    contains_any(
-        text,
-        &[
-            "修改",
-            "改代码",
-            "改这个",
-            "修 bug",
-            "修bug",
-            "修复",
-            "实现",
-            "新增",
-            "添加",
-            "补测试",
-            "重构",
-            "写成文档",
-            "生成文档",
-            "生成完善的开发计划",
-            "生成一个word",
-            "生成 word",
-            "生成word",
-            "创建一个word",
-            "创建 word",
-            "做一个word",
-            "制作一个word",
-            "写一个word",
-            "写一份word",
-            "生成ppt",
-            "生成 ppt",
-            "创建ppt",
-            "创建 ppt",
-            "做ppt",
-            "做个ppt",
-            "做一个ppt",
-            "制作ppt",
-            "制作 ppt",
-            "写一个ppt",
-            "换成ppt",
-            "换成 ppt",
-            "改成ppt",
-            "改成 ppt",
-            "pptx",
-            "slide deck",
-            "写入",
-            "创建文档",
-            "可编辑",
-            "配置",
-            "fix",
-            "modify",
-            "edit",
-            "implement",
-            "add ",
-            "add a",
-            "write ",
-            "create ",
-            "generate ",
-            "refactor",
-            "update",
-            "configure",
-        ],
-    )
-}
-
-fn has_analysis_signal(text: &str) -> bool {
-    contains_any(
-        text,
-        &[
-            "分析",
-            "诊断",
-            "定位",
-            "排查",
-            "为什么",
-            "原因",
-            "影响范围",
-            "调用链",
-            "看一下",
-            "确认",
-            "review",
-            "diagnose",
-            "analyze",
-            "analyse",
-            "why",
-            "root cause",
-            "trace",
-            "inspect",
-        ],
-    )
-}
-
-fn has_answer_signal(text: &str) -> bool {
-    contains_any(
-        text,
-        &[
-            "解释",
-            "是什么",
-            "什么是",
-            "建议",
-            "方案",
-            "对比",
-            "只回答",
-            "explain",
-            "what is",
-            "advice",
-            "compare",
-            "proposal",
-            "plan",
-        ],
-    )
-}
-
-fn infer_target(text: &str, primary_goal: PrimaryGoal) -> TaskTarget {
+fn infer_target(
+    signals: &RequestSignals,
+    primary_goal: PrimaryGoal,
+    action_signals: RequestActionSignals,
+) -> TaskTarget {
     if primary_goal == PrimaryGoal::Extend {
         return TaskTarget {
             kind: TaskTargetKind::ExternalCapability,
             description: "External or currently unavailable capability.".to_owned(),
         };
     }
-    if contains_any(
-        text,
-        &[
-            ".ppt",
-            ".pptx",
-            "ppt",
-            "powerpoint",
-            "slide deck",
-            "slides",
-            "幻灯片",
-            "演示文稿",
-        ],
-    ) {
+    if signals.presentation_target {
         return TaskTarget {
             kind: TaskTargetKind::Document,
             description: "Presentation or slide deck artifact.".to_owned(),
         };
     }
-    if contains_any(
-        text,
-        &[
-            ".md", ".txt", ".doc", ".docx", "document", "guide", "manual",
-        ],
-    ) {
+    if signals.document_target {
         return TaskTarget {
             kind: TaskTargetKind::Document,
             description: "Document or planning artifact.".to_owned(),
         };
     }
-    if contains_any(
-        text,
-        &[
-            ".md",
-            ".txt",
-            ".doc",
-            ".docx",
-            "文档",
-            "计划",
-            "word要",
-            "word 文档",
-            "word文档",
-            "可编辑",
-            "指南",
-        ],
-    ) {
+    if signals.file_target {
         return TaskTarget {
-            kind: TaskTargetKind::Document,
-            description: "Document or planning artifact.".to_owned(),
+            kind: TaskTargetKind::File,
+            description: "Workspace file or directory.".to_owned(),
         };
     }
-    if contains_any(
-        text,
-        &[
-            ".rs",
-            ".ts",
-            ".tsx",
-            ".js",
-            ".jsx",
-            ".py",
-            ".java",
-            ".go",
-            ".cs",
-            ".cpp",
-            ".c",
-            "代码",
-            "bug",
-            "测试",
-            "函数",
-            "模块",
-            "component",
-            "function",
-            "module",
-            "code",
-        ],
-    ) {
+    if signals.code_target {
         return TaskTarget {
             kind: TaskTargetKind::Code,
             description: "Code or test artifact.".to_owned(),
         };
     }
-    if contains_any(text, &["项目", "仓库", "repo", "project"]) {
+    if signals.project_target {
         return TaskTarget {
             kind: TaskTargetKind::Project,
             description: "Current project.".to_owned(),
+        };
+    }
+    if primary_goal == PrimaryGoal::Modify && action_signals.has_implicit_workspace_target() {
+        return TaskTarget {
+            kind: TaskTargetKind::Project,
+            description: "Current project inferred from a workspace transformation request."
+                .to_owned(),
         };
     }
     if primary_goal == PrimaryGoal::Answer {
@@ -476,6 +259,7 @@ fn next_action(
     primary_goal: PrimaryGoal,
     target: TaskTargetKind,
     has_required_context: bool,
+    diagnostic_signal: bool,
 ) -> NextAction {
     let (kind, description) = match primary_goal {
         PrimaryGoal::Modify if !has_required_context => (
@@ -486,9 +270,13 @@ fn next_action(
             NextActionKind::ModifyWorkspace,
             "Use existing workspace capabilities to make the requested change.",
         ),
-        PrimaryGoal::Understand => (
+        PrimaryGoal::Understand if diagnostic_signal => (
             NextActionKind::Diagnose,
             "Use the minimum read-only context needed to produce the diagnosis.",
+        ),
+        PrimaryGoal::Understand => (
+            NextActionKind::InspectWorkspace,
+            "Inspect the minimum workspace or reference context needed before answering.",
         ),
         PrimaryGoal::Answer => (
             NextActionKind::AnswerDirectly,
@@ -604,9 +392,53 @@ mod tests {
             "补测试",
             "please fix this parser bug",
             "implement the missing config option",
+            "帮我改这个 bug",
         ] {
             let compiled = compile_task(input);
             assert_eq!(compiled.primary_goal, PrimaryGoal::Modify, "{input}");
+            assert!(!compiled.allow_dynamic_tool, "{input}");
+        }
+    }
+
+    #[test]
+    fn task_compilation_classifies_style_transform_as_modify() {
+        let compiled = compile_task("把个人日程改为google风格");
+
+        assert_eq!(compiled.primary_goal, PrimaryGoal::Modify);
+        assert_eq!(compiled.next_action.kind, NextActionKind::ModifyWorkspace);
+        assert!(!compiled.allow_dynamic_tool);
+    }
+
+    #[test]
+    fn task_compilation_keeps_transform_questions_as_answers() {
+        for input in [
+            "解释把个人日程改为google风格是什么意思",
+            "what does make the page compact mean?",
+        ] {
+            let compiled = compile_task(input);
+            assert_ne!(compiled.primary_goal, PrimaryGoal::Modify, "{input}");
+            assert_eq!(
+                compiled.next_action.kind,
+                NextActionKind::AnswerDirectly,
+                "{input}"
+            );
+        }
+    }
+
+    #[test]
+    fn task_compilation_routes_explicit_chinese_search_to_workspace_inspection() {
+        for input in [
+            "搜一下这个仓库里 RuntimeWorkbench 在哪里",
+            "搜索 docs 并总结",
+            "查找 apply_patch 的实现位置",
+        ] {
+            let compiled = compile_task(input);
+            assert_eq!(compiled.primary_goal, PrimaryGoal::Understand, "{input}");
+            assert_eq!(
+                compiled.next_action.kind,
+                NextActionKind::InspectWorkspace,
+                "{input}"
+            );
             assert!(!compiled.allow_dynamic_tool, "{input}");
         }
     }
@@ -616,6 +448,7 @@ mod tests {
         let compiled = compile_task("分析为什么 Faster 不快，不要改代码");
 
         assert_eq!(compiled.primary_goal, PrimaryGoal::Understand);
+        assert_eq!(compiled.next_action.kind, NextActionKind::Diagnose);
         assert!(!compiled.allow_dynamic_tool);
         assert!(compiled
             .constraints

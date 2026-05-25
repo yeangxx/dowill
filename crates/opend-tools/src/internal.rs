@@ -3500,6 +3500,16 @@ fn command_failure_hint(exit_code: Option<i32>, stdout: &str, stderr: &str) -> S
         None => "command failed".to_owned(),
     };
     let detail = first_non_empty_line(stderr).or_else(|| first_non_empty_line(stdout));
+    #[cfg(windows)]
+    if exit_code == Some(9009) {
+        let base = format!(
+            "{prefix}: Windows could not find the executable. Check that the command is installed or retry with a platform-appropriate launcher and an argv array."
+        );
+        return match detail {
+            Some(line) => format!("{base} {}", trim_tool_error_detail(line)),
+            None => base,
+        };
+    }
     match detail {
         Some(line) => format!("{prefix}: {}", trim_tool_error_detail(line)),
         None => prefix,
@@ -3713,7 +3723,11 @@ console.log(JSON.stringify({{ jsonrpc: "2.0", id: request.id, result: {{ output:
     #[test]
     fn broad_web_search_tools_are_marked_unavailable_without_general_provider() {
         let dir = tempdir().unwrap();
-        let registry = registry(dir.path());
+        let mut config = ToolRuntimeConfig::new(dir.path());
+        for provider in config.web.providers.values_mut() {
+            provider.enabled = false;
+        }
+        let registry = BuiltInToolRegistry::new(config).unwrap();
         let definitions = registry.list_tools();
         let web_research = definitions
             .iter()
@@ -3800,6 +3814,20 @@ console.log(JSON.stringify({{ jsonrpc: "2.0", id: request.id, result: {{ output:
         assert!(result
             .error_message()
             .is_some_and(|error| error.contains("POSIX shell heredoc")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn command_failure_hint_explains_windows_command_not_found() {
+        let hint = command_failure_hint(
+            Some(9009),
+            "",
+            "'python3' is not recognized as an internal or external command",
+        );
+
+        assert!(hint.contains("Windows could not find the executable"));
+        assert!(hint.contains("platform-appropriate launcher"));
+        assert!(hint.contains("python3"));
     }
 
     #[tokio::test]

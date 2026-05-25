@@ -228,6 +228,14 @@ fn task_plan_summary(
         return document_plan_summary(user_request, task);
     }
     let request = user_request.trim();
+    if contains_cjk(user_request) {
+        return match task.primary_goal {
+            PrimaryGoal::Modify => format!("执行前先规划本次工作区修改：{request}。"),
+            PrimaryGoal::Understand => format!("检查相关项目上下文并给出结论：{request}。"),
+            PrimaryGoal::Answer => format!("基于已有上下文准备直接回答：{request}。"),
+            PrimaryGoal::Extend => format!("评估所需能力路径和审批边界：{request}。"),
+        };
+    }
     match task.primary_goal {
         PrimaryGoal::Modify => {
             format!("Plan the requested workspace change before execution: {request}.")
@@ -254,42 +262,142 @@ fn task_plan_steps(
     {
         return document_plan_steps(user_request, task, runtime_decision);
     }
-    let mut titles = Vec::new();
+    let cjk = contains_cjk(user_request);
+    let mut steps = Vec::<(String, TaskPlanStepKind)>::new();
     if !task.missing_context.is_empty()
         || task.next_action.kind == crate::NextActionKind::AskClarification
     {
-        titles.push("Clarify missing target or acceptance criteria".to_owned());
+        steps.push((
+            if cjk {
+                "确认缺失的目标或验收条件".to_owned()
+            } else {
+                "Clarify missing target or acceptance criteria".to_owned()
+            },
+            TaskPlanStepKind::Clarify,
+        ));
     } else {
-        titles.push("Collect the minimum required context".to_owned());
+        steps.push((
+            if cjk {
+                "读取最小必要项目上下文".to_owned()
+            } else {
+                "Collect the minimum required context".to_owned()
+            },
+            TaskPlanStepKind::Inspect,
+        ));
     }
     match task.primary_goal {
-        PrimaryGoal::Modify => titles.push("Apply the requested workspace change".to_owned()),
-        PrimaryGoal::Understand => {
-            titles.push("Inspect and diagnose the relevant context".to_owned())
-        }
-        PrimaryGoal::Answer => titles.push("Prepare the answer from available context".to_owned()),
-        PrimaryGoal::Extend => {
-            titles.push("Research the capability gap before dynamic creation".to_owned())
-        }
+        PrimaryGoal::Modify => steps.push((
+            if cjk {
+                "按请求修改工作区".to_owned()
+            } else {
+                "Apply the requested workspace change".to_owned()
+            },
+            TaskPlanStepKind::Modify,
+        )),
+        PrimaryGoal::Understand => steps.push((
+            if cjk {
+                "定位并诊断相关代码或上下文".to_owned()
+            } else {
+                "Inspect and diagnose the relevant context".to_owned()
+            },
+            TaskPlanStepKind::Inspect,
+        )),
+        PrimaryGoal::Answer => steps.push((
+            if cjk {
+                "基于已有上下文准备回答".to_owned()
+            } else {
+                "Prepare the answer from available context".to_owned()
+            },
+            TaskPlanStepKind::Report,
+        )),
+        PrimaryGoal::Extend => steps.push((
+            if cjk {
+                "评估真实能力缺口和审批边界".to_owned()
+            } else {
+                "Research the capability gap before dynamic creation".to_owned()
+            },
+            TaskPlanStepKind::Plan,
+        )),
     }
     if runtime_decision.execution_graph.should_enter {
-        titles.push("Validate the multi-step capability path".to_owned());
+        steps.push((
+            if cjk {
+                "验证多步骤能力路径".to_owned()
+            } else {
+                "Validate the multi-step capability path".to_owned()
+            },
+            TaskPlanStepKind::Plan,
+        ));
     } else if runtime_decision.code_step.should_enter || task.primary_goal == PrimaryGoal::Modify {
-        titles.push("Verify the result with focused checks where possible".to_owned());
+        steps.push((
+            if cjk {
+                "用聚焦检查验证结果".to_owned()
+            } else {
+                "Verify the result with focused checks where possible".to_owned()
+            },
+            TaskPlanStepKind::Verify,
+        ));
     } else {
-        titles.push("Summarize the result and any remaining blocker".to_owned());
+        steps.push((
+            if cjk {
+                "总结结果和剩余阻塞".to_owned()
+            } else {
+                "Summarize the result and any remaining blocker".to_owned()
+            },
+            TaskPlanStepKind::Report,
+        ));
     }
-    titles
+    steps
         .into_iter()
         .enumerate()
-        .map(|(index, title)| {
+        .map(|(index, (title, kind))| {
+            let mut step = TaskPlanStep::new(index as u64 + 1, title, TaskPlanStatus::Pending);
+            step.kind = kind;
+            localize_fallback_plan_step(&mut step, task, cjk);
             crate::runtime::run_controller::RunController::default().enrich_step(
-                TaskPlanStep::new(index as u64 + 1, title, TaskPlanStatus::Pending),
+                step,
                 task,
                 runtime_decision,
             )
         })
         .collect()
+}
+
+fn localize_fallback_plan_step(step: &mut TaskPlanStep, task: &crate::TaskCompilation, cjk: bool) {
+    if !cjk {
+        return;
+    }
+    step.target_refs = vec!["本次请求涉及的工作区".to_owned()];
+    match step.kind {
+        TaskPlanStepKind::Clarify => {
+            step.expected_effects = vec!["补齐继续执行所需的目标或验收条件".to_owned()];
+            step.done_when = vec!["缺失信息已明确".to_owned()];
+        }
+        TaskPlanStepKind::Inspect => {
+            step.expected_effects = vec!["已读取与请求相关的最小上下文".to_owned()];
+            step.done_when = vec!["运行具备继续执行所需上下文".to_owned()];
+        }
+        TaskPlanStepKind::Modify => {
+            step.expected_effects = vec![match task.primary_goal {
+                PrimaryGoal::Modify => "按请求完成工作区变更".to_owned(),
+                _ => "完成当前步骤要求的工作区操作".to_owned(),
+            }];
+            step.done_when = vec!["变更已写入并可验证".to_owned()];
+        }
+        TaskPlanStepKind::Plan => {
+            step.expected_effects = vec!["形成可审计的执行路径".to_owned()];
+            step.done_when = vec!["能力路径和阻塞条件已说明".to_owned()];
+        }
+        TaskPlanStepKind::Command | TaskPlanStepKind::Verify => {
+            step.expected_effects = vec!["记录验证证据".to_owned()];
+            step.done_when = vec!["验证结果已捕获".to_owned()];
+        }
+        TaskPlanStepKind::Report => {
+            step.expected_effects = vec!["准备面向用户的最终结论".to_owned()];
+            step.done_when = vec!["结果和剩余阻塞已说明".to_owned()];
+        }
+        TaskPlanStepKind::Other => {}
+    }
 }
 
 fn document_plan_summary(user_request: &str, task: &crate::TaskCompilation) -> String {
@@ -839,6 +947,40 @@ pub(crate) fn parse_task_plan_model_output(text: &str) -> Option<TaskPlanModelOu
         return parse_task_plan_json_output(value);
     }
     parse_task_plan_text_output(text)
+}
+
+pub(crate) fn task_plan_model_output_matches_request_language(
+    user_request: &str,
+    output: &TaskPlanModelOutput,
+) -> bool {
+    if !contains_cjk(user_request) {
+        return true;
+    }
+    task_plan_core_user_visible_fields(output)
+        .into_iter()
+        .all(contains_cjk)
+}
+
+fn task_plan_core_user_visible_fields(output: &TaskPlanModelOutput) -> Vec<&str> {
+    let mut fields = Vec::new();
+    if let Some(goal) = output
+        .goal
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+    {
+        fields.push(goal);
+    }
+    if !output.summary.trim().is_empty() {
+        fields.push(output.summary.as_str());
+    }
+    fields.extend(
+        output
+            .steps
+            .iter()
+            .map(|step| step.title.as_str())
+            .filter(|title| !title.trim().is_empty()),
+    );
+    fields
 }
 
 pub(crate) fn task_plan_context(plan: &TaskPlan) -> String {
@@ -1851,5 +1993,90 @@ mod tests {
 
         assert!(clarification_prompt.contains("Broad web search is unavailable"));
         assert!(clarification_prompt.contains("enable/configure a provider"));
+    }
+
+    #[test]
+    fn fallback_plan_uses_user_language_for_chinese_workspace_change() {
+        let user_request = "把个人日程改为google风格";
+        let task = crate::compile_task(user_request);
+        let decision = runtime_decision_with_hidden_broad_web_search(&task);
+        let plan = build_task_plan(
+            user_request,
+            &task,
+            &decision,
+            PlanBuildOptions {
+                mode: RunMode::Plan,
+                status: TaskPlanLifecycleStatus::AwaitingApproval,
+                approval_required: true,
+                run_id: Some(RunId::from("run-zh-plan")),
+                revision: 1,
+                clarification: None,
+                planning_context: None,
+            },
+        );
+
+        let summary = plan.summary.as_deref().unwrap_or_default();
+        assert!(summary.contains("执行前先规划本次工作区修改"));
+        assert!(!summary.contains("Plan the requested workspace change"));
+        assert!(plan
+            .steps
+            .iter()
+            .any(|step| step.title.contains("修改工作区")));
+        assert!(plan
+            .steps
+            .iter()
+            .all(|step| !step.title.contains("Collect the minimum required context")));
+        assert!(plan
+            .steps
+            .iter()
+            .flat_map(|step| step.done_when.iter())
+            .any(|done_when| done_when.contains("验证结果已捕获")));
+    }
+
+    #[test]
+    fn chinese_plan_rejects_model_output_with_english_summary_or_step_titles() {
+        let mixed = TaskPlanModelOutput {
+            goal: Some("把个人日程改为 google 风格".to_owned()),
+            summary: "Plan the workspace change before execution.".to_owned(),
+            steps: vec![TaskPlanModelStepOutput {
+                title: "Inspect calendar files".to_owned(),
+                kind: Some(TaskPlanStepKind::Inspect),
+                risk: Some(TaskPlanStepRisk::Low),
+                target_refs: Vec::new(),
+                allowed_tool_groups: Vec::new(),
+                forbidden_tool_groups: Vec::new(),
+                allowed_capability_tags: Vec::new(),
+                forbidden_capability_tags: Vec::new(),
+                expected_effects: Vec::new(),
+                checkpoint_policy: Some(TaskPlanCheckpointPolicy::NotNeeded),
+                done_when: Vec::new(),
+            }],
+        };
+        let localized = TaskPlanModelOutput {
+            goal: Some("把个人日程改为 google 风格".to_owned()),
+            summary: "执行前先规划个人日程界面调整。".to_owned(),
+            steps: vec![TaskPlanModelStepOutput {
+                title: "检查个人日程相关文件".to_owned(),
+                kind: Some(TaskPlanStepKind::Inspect),
+                risk: Some(TaskPlanStepRisk::Low),
+                target_refs: Vec::new(),
+                allowed_tool_groups: Vec::new(),
+                forbidden_tool_groups: Vec::new(),
+                allowed_capability_tags: Vec::new(),
+                forbidden_capability_tags: Vec::new(),
+                expected_effects: Vec::new(),
+                checkpoint_policy: Some(TaskPlanCheckpointPolicy::NotNeeded),
+                done_when: Vec::new(),
+            }],
+        };
+
+        assert!(!task_plan_model_output_matches_request_language(
+            "把个人日程改为google风格",
+            &mixed
+        ));
+        assert!(task_plan_model_output_matches_request_language(
+            "把个人日程改为google风格",
+            &localized
+        ));
     }
 }

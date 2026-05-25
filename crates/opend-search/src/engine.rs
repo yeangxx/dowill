@@ -673,9 +673,9 @@ impl WebSearchEngine {
                 telemetry.stop_reason = "all_providers_failed".to_owned();
             } else {
                 failures.push(WebFailure::new(
-                    WebErrorKind::NoGeneralProviderConfigured,
-                    "no general web search provider is configured; only local discovery or catalog sources were available",
-                ));
+                WebErrorKind::NoGeneralProviderConfigured,
+                "no general web search provider is configured; only explicit local discovery or direct source fetch candidates were available",
+            ));
                 telemetry.stop_reason = "no_general_provider_configured".to_owned();
             }
         } else if !failures.is_empty() {
@@ -736,12 +736,6 @@ impl WebSearchEngine {
                 self.config.clone(),
                 provider_weight(&self.config, "duckduckgo_html"),
             )));
-        }
-        if provider_enabled(&self.config, "catalog") {
-            providers.push(Box::new(CatalogSearchProvider::new(provider_weight(
-                &self.config,
-                "catalog",
-            ))));
         }
         providers
     }
@@ -840,8 +834,9 @@ impl SearchProvider for CatalogSearchProvider {
     }
 
     async fn search(&self, request: ProviderSearchRequest) -> ProviderSearchResult {
+        let _ = (request, self.weight);
         ProviderSearchResult {
-            candidates: catalog_candidates(&request.query, request.top_k, self.weight),
+            candidates: Vec::new(),
             failure: None,
         }
     }
@@ -1879,30 +1874,6 @@ pub fn plan_queries(
         avoid_domains: request.blocked_domains.clone(),
     });
     let max_queries = max_queries_for_mode(request.mode);
-    let lower = base.to_ascii_lowercase();
-    if specs.len() < max_queries
-        && (lower.contains("official")
-            || lower.contains("docs")
-            || lower.contains("documentation")
-            || lower.contains("api")
-            || lower.contains("pricing")
-            || base.contains("官方")
-            || base.contains("文档")
-            || base.contains("价格"))
-    {
-        specs.push(SearchQuerySpec {
-            query: apply_site_filters(
-                &format!("{base} official docs pricing"),
-                &request.allowed_domains,
-            ),
-            intent: "official_source".to_owned(),
-            language: language.clone(),
-            region: region.clone(),
-            freshness: freshness.clone(),
-            must_open_domains: request.allowed_domains.clone(),
-            avoid_domains: request.blocked_domains.clone(),
-        });
-    }
     if request.mode == SearchMode::DiscoverProjects && specs.len() < max_queries {
         specs.push(SearchQuerySpec {
             query: apply_site_filters(
@@ -2252,144 +2223,6 @@ fn provider_candidates(
         .collect()
 }
 
-struct CatalogSourceDefinition {
-    title: &'static str,
-    url: &'static str,
-    snippet: &'static str,
-    keywords: &'static [&'static str],
-    generic_pricing: bool,
-}
-
-const CATALOG_SOURCE_DEFINITIONS: &[CatalogSourceDefinition] = &[
-    CatalogSourceDefinition {
-        title: "OpenAI API pricing",
-        url: "https://openai.com/api/pricing/",
-        snippet: "Official OpenAI API pricing and token billing reference.",
-        keywords: &["openai", "api", "pricing", "price", "token", "model"],
-        generic_pricing: true,
-    },
-    CatalogSourceDefinition {
-        title: "OpenAI API documentation",
-        url: "https://platform.openai.com/docs/",
-        snippet: "Official OpenAI platform API documentation.",
-        keywords: &["openai", "api", "docs", "responses", "authentication"],
-        generic_pricing: false,
-    },
-    CatalogSourceDefinition {
-        title: "Tauri documentation",
-        url: "https://tauri.app/start/",
-        snippet: "Official Tauri application framework documentation.",
-        keywords: &["tauri", "docs", "command", "invoke"],
-        generic_pricing: false,
-    },
-    CatalogSourceDefinition {
-        title: "Rust reqwest documentation",
-        url: "https://docs.rs/reqwest/latest/reqwest/",
-        snippet: "Official docs.rs documentation for reqwest.",
-        keywords: &["rust", "reqwest", "timeout", "docs"],
-        generic_pricing: false,
-    },
-    CatalogSourceDefinition {
-        title: "GitHub Actions cache documentation",
-        url: "https://docs.github.com/actions/using-workflows/caching-dependencies-to-speed-up-workflows",
-        snippet: "Official GitHub Actions dependency caching documentation.",
-        keywords: &["github", "actions", "cache", "v4", "deprecation"],
-        generic_pricing: false,
-    },
-    CatalogSourceDefinition {
-        title: "Alibaba Cloud Codeup documentation",
-        url: "https://help.aliyun.com/zh/yunxiao/user-guide/codeup",
-        snippet: "Official Alibaba Cloud Yunxiao Codeup documentation.",
-        keywords: &["aliyun", "alibaba", "codeup", "云效", "代码管理", "文档"],
-        generic_pricing: false,
-    },
-    CatalogSourceDefinition {
-        title: "Alibaba Cloud Model Studio models",
-        url: "https://help.aliyun.com/zh/model-studio/models",
-        snippet: "Official Alibaba Cloud Model Studio model list and billing reference.",
-        keywords: &["qwen", "通义", "百炼", "aliyun", "dashscope", "价格", "计费"],
-        generic_pricing: true,
-    },
-];
-
-fn catalog_candidates(
-    query: &SearchQuerySpec,
-    top_k: usize,
-    weight: f64,
-) -> Vec<ProviderCandidate> {
-    let generic_pricing = looks_like_model_pricing_query(&query.query);
-    let mut matched = CATALOG_SOURCE_DEFINITIONS
-        .iter()
-        .filter_map(|source| {
-            let score = catalog_source_match_score(&query.query, source);
-            if score == 0 && !(generic_pricing && source.generic_pricing) {
-                return None;
-            }
-            let url = canonicalize_http_url(source.url)?;
-            Some((
-                score + usize::from(generic_pricing && source.generic_pricing),
-                source,
-                url,
-            ))
-        })
-        .collect::<Vec<_>>();
-    matched.sort_by(|left, right| {
-        right
-            .0
-            .cmp(&left.0)
-            .then_with(|| left.1.title.cmp(right.1.title))
-    });
-    matched
-        .into_iter()
-        .take(top_k)
-        .enumerate()
-        .map(|(index, (_, source, url))| ProviderCandidate {
-            title: source.title.to_owned(),
-            url,
-            snippet: source.snippet.to_owned(),
-            rank: index + 1,
-            provider_id: "catalog".to_owned(),
-            provider_weight: weight,
-        })
-        .collect()
-}
-
-fn catalog_source_match_score(query: &str, source: &CatalogSourceDefinition) -> usize {
-    source
-        .keywords
-        .iter()
-        .filter(|keyword| text_contains_keyword(query, keyword))
-        .count()
-}
-
-fn text_contains_keyword(text: &str, keyword: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    let keyword_lower = keyword.to_ascii_lowercase();
-    lower.contains(&keyword_lower) || text.contains(keyword)
-}
-
-fn looks_like_model_pricing_query(query: &str) -> bool {
-    let lower = query.to_ascii_lowercase();
-    let has_pricing_intent = lower.contains("price")
-        || lower.contains("pricing")
-        || lower.contains("billing")
-        || lower.contains("token")
-        || query.contains("价格")
-        || query.contains("计费")
-        || query.contains("费用")
-        || query.contains("套餐");
-    let has_model_intent = lower.contains("model")
-        || lower.contains("api")
-        || lower.contains("coding")
-        || lower.contains("code")
-        || query.contains("模型")
-        || query.contains("大模型")
-        || query.contains("代码")
-        || query.contains("编程")
-        || query.contains("国内");
-    has_pricing_intent && has_model_intent
-}
-
 fn merge_candidates(
     candidates: Vec<ProviderCandidate>,
     request: &WebResearchRequest,
@@ -2521,16 +2354,11 @@ fn candidate_fallback_sources(
 }
 
 fn candidate_fallback_signals(candidate: &ProviderCandidate) -> Vec<String> {
-    let mut signals = vec!["candidate_only".to_owned()];
-    if candidate.provider_id == "catalog" {
-        signals.extend([
-            "source_registry:builtin-catalog".to_owned(),
-            "source_type:curated_catalog".to_owned(),
-            "freshness:static_bootstrap_not_fresh".to_owned(),
-            "requires_open_before_citation".to_owned(),
-        ]);
-    }
-    signals
+    let _ = candidate;
+    vec![
+        "candidate_only".to_owned(),
+        "requires_open_before_citation".to_owned(),
+    ]
 }
 
 async fn fetch_page_for_research(
@@ -2895,14 +2723,8 @@ fn infer_intent(query: &str) -> String {
         || lower.contains("documentation")
         || lower.contains("guide")
         || lower.contains("help")
-        || lower.contains("codeup")
-        || lower.contains("coding plan")
-        || lower.contains("model studio")
-        || lower.contains("yunxiao")
         || query.contains("文档")
         || query.contains("帮助")
-        || query.contains("云效")
-        || query.contains("百炼")
         || query.contains("代码管理")
     {
         "documentation".to_owned()
@@ -2971,15 +2793,7 @@ fn infer_language(query: &str) -> Option<String> {
 }
 
 fn infer_region(query: &str) -> Option<String> {
-    let lower = query.to_ascii_lowercase();
-    if contains_cjk(query)
-        || lower.contains("aliyun")
-        || lower.contains("alibaba cloud")
-        || lower.contains("tencent")
-        || lower.contains("baidu")
-        || lower.contains("volcengine")
-        || lower.contains("zhipu")
-    {
+    if contains_cjk(query) {
         Some("CN".to_owned())
     } else {
         None

@@ -1,7 +1,7 @@
 //! Runtime tool exposure policy for the su1 execution contract.
 
 use crate::{CapabilityMap, NextActionKind, PrimaryGoal, TaskCompilation};
-use opend_protocol::{EngineActionDefinition, PermissionLevel};
+use opend_protocol::{capability_tag, EngineActionDefinition, PermissionLevel};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HiddenToolReason {
@@ -27,6 +27,7 @@ pub struct ToolExposureInput<'a> {
     pub tools: &'a [EngineActionDefinition],
     pub task: &'a TaskCompilation,
     pub capability_map: &'a CapabilityMap,
+    pub needs_web_research: bool,
 }
 
 pub fn exposed_tools_for_task(input: ToolExposureInput<'_>) -> ToolExposure {
@@ -43,16 +44,13 @@ pub fn exposed_tools_for_task(input: ToolExposureInput<'_>) -> ToolExposure {
     );
 
     for tool in input.tools {
-        if is_dynamic_factory_tool_name(&tool.name) {
-            if can_expose_dynamic_tool(&tool.name, input.task, input.capability_map) {
+        if is_dynamic_tool_management_tool(tool) {
+            if can_expose_dynamic_tool(tool, input.task, input.capability_map) {
                 exposed.push(tool.clone());
             } else {
                 hidden.push(HiddenTool {
                     name: tool.name.clone(),
-                    reason: if matches!(
-                        tool.name.as_str(),
-                        "tool_factory_install" | "tool_registry_invoke"
-                    ) {
+                    reason: if tool.permission_level != PermissionLevel::Read {
                         HiddenToolReason::DynamicToolExecutionDeferred
                     } else {
                         HiddenToolReason::DynamicToolNotEligible
@@ -62,7 +60,9 @@ pub fn exposed_tools_for_task(input: ToolExposureInput<'_>) -> ToolExposure {
             continue;
         }
 
-        if is_broad_web_search_unavailable_tool(tool) {
+        if is_broad_web_search_unavailable_tool(tool)
+            && !(input.needs_web_research && exposes_read_capability(tool))
+        {
             hidden.push(HiddenTool {
                 name: tool.name.clone(),
                 reason: HiddenToolReason::BroadWebSearchUnavailable,
@@ -84,18 +84,8 @@ pub fn exposed_tools_for_task(input: ToolExposureInput<'_>) -> ToolExposure {
     }
 }
 
-pub fn is_dynamic_factory_tool_name(name: &str) -> bool {
-    matches!(
-        name,
-        "tool_discovery_analysis"
-            | "tool_factory_install"
-            | "tool_registry_list"
-            | "tool_registry_invoke"
-    )
-}
-
 fn can_expose_dynamic_tool(
-    name: &str,
+    tool: &EngineActionDefinition,
     task: &TaskCompilation,
     capability_map: &CapabilityMap,
 ) -> bool {
@@ -106,7 +96,13 @@ fn can_expose_dynamic_tool(
         return false;
     }
 
-    is_dynamic_factory_tool_name(name)
+    is_dynamic_tool_management_tool(tool)
+}
+
+pub fn is_dynamic_tool_management_tool(tool: &EngineActionDefinition) -> bool {
+    tool.capability_tags
+        .iter()
+        .any(|tag| tag == capability_tag::TOOL_DYNAMIC_MANAGE)
 }
 
 fn exposes_read_capability(tool: &EngineActionDefinition) -> bool {
@@ -131,14 +127,14 @@ fn has_read_capability_tag(tool: &EngineActionDefinition) -> bool {
     tool.capability_tags.iter().any(|tag| {
         matches!(
             tag.as_str(),
-            "project.read"
-                | "project.write.preview"
-                | "web.search"
-                | "web.fetch"
-                | "web.fetch.browser"
-                | "data.refine"
-                | "document.read"
-                | "session.memory"
+            capability_tag::PROJECT_READ
+                | capability_tag::PROJECT_WRITE_PREVIEW
+                | capability_tag::WEB_SEARCH
+                | capability_tag::WEB_FETCH
+                | capability_tag::WEB_FETCH_BROWSER
+                | capability_tag::DATA_REFINE
+                | capability_tag::DOCUMENT_READ
+                | capability_tag::SESSION_MEMORY
         )
     })
 }
@@ -146,20 +142,22 @@ fn has_read_capability_tag(tool: &EngineActionDefinition) -> bool {
 fn is_broad_web_search_unavailable_tool(tool: &EngineActionDefinition) -> bool {
     tool.capability_tags
         .iter()
-        .any(|tag| tag == "web.search.unavailable")
+        .any(|tag| tag == capability_tag::WEB_SEARCH_UNAVAILABLE)
 }
 
 fn has_execute_capability_tag(tool: &EngineActionDefinition) -> bool {
     tool.capability_tags
         .iter()
-        .any(|tag| tag == "command.execute")
+        .any(|tag| tag == capability_tag::COMMAND_EXECUTE)
 }
 
 fn has_write_capability_tag(tool: &EngineActionDefinition) -> bool {
     tool.capability_tags.iter().any(|tag| {
         matches!(
             tag.as_str(),
-            "project.write" | "document.generate" | "image.generate"
+            capability_tag::PROJECT_WRITE
+                | capability_tag::DOCUMENT_GENERATE
+                | capability_tag::IMAGE_GENERATE
         )
     })
 }
@@ -171,14 +169,17 @@ fn has_mutating_capability_tag(tool: &EngineActionDefinition) -> bool {
 }
 
 fn has_plugin_capability_tag(tool: &EngineActionDefinition) -> bool {
-    tool.capability_tags.iter().any(|tag| tag == "plugin.call")
+    tool.capability_tags
+        .iter()
+        .any(|tag| tag == capability_tag::PLUGIN_CALL)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{
-        build_capability_map, compile_task, CapabilityMapInput, DynamicToolPolicyInput, PrimaryGoal,
+        build_capability_map, compile_task, CapabilityMapInput, DynamicToolPolicyInput,
+        PrimaryGoal, TaskTargetKind,
     };
     use opend_protocol::{EngineActionDefinition, PermissionLevel};
     use serde_json::json;
@@ -205,13 +206,21 @@ mod tests {
         tool(name, permission_level).with_capability_tags(tags.iter().copied())
     }
 
+    fn dynamic_tool(name: &str, permission_level: PermissionLevel) -> EngineActionDefinition {
+        tagged_tool(
+            name,
+            permission_level,
+            &["plugin.call", "tool.dynamic.manage"],
+        )
+    }
+
     #[test]
     fn tool_exposure_hides_dynamic_factory_tools_for_modify_tasks() {
         let tools = vec![
             tool("read_file", PermissionLevel::Read),
-            tool("tool_discovery_analysis", PermissionLevel::Read),
-            tool("tool_factory_install", PermissionLevel::Execute),
-            tool("tool_registry_invoke", PermissionLevel::Execute),
+            dynamic_tool("tool_discovery_analysis", PermissionLevel::Read),
+            dynamic_tool("tool_factory_install", PermissionLevel::Execute),
+            dynamic_tool("tool_registry_invoke", PermissionLevel::Execute),
         ];
         let mut task = compile_task("implement the config change");
         task.primary_goal = PrimaryGoal::Modify;
@@ -232,6 +241,7 @@ mod tests {
             tools: &tools,
             task: &task,
             capability_map: &capability_map,
+            needs_web_research: false,
         });
 
         assert_eq!(
@@ -264,6 +274,7 @@ mod tests {
             tools: &tools,
             task: &task,
             capability_map: &capability_map,
+            needs_web_research: false,
         });
 
         assert!(exposure.tools.is_empty());
@@ -289,6 +300,7 @@ mod tests {
             tools: &tools,
             task: &task,
             capability_map: &capability_map,
+            needs_web_research: false,
         });
 
         assert_eq!(
@@ -298,6 +310,81 @@ mod tests {
                 .map(|tool| tool.name.as_str())
                 .collect::<Vec<_>>(),
             vec!["read_file", "run_command"]
+        );
+    }
+
+    #[test]
+    fn tool_exposure_allows_read_tools_for_explicit_workspace_search() {
+        let tools = vec![
+            tagged_tool("read_file", PermissionLevel::Read, &["project.read"]),
+            tagged_tool(
+                "search_local_index",
+                PermissionLevel::Read,
+                &["project.read", "search.local"],
+            ),
+            tagged_tool("write_file", PermissionLevel::Write, &["project.write"]),
+            tagged_tool(
+                "run_command",
+                PermissionLevel::Execute,
+                &["command.execute"],
+            ),
+        ];
+        let task = compile_task("搜一下这个仓库里 RuntimeWorkbench 在哪里");
+        let policy = DynamicToolPolicyInput::default();
+        let capability_map = build_capability_map(CapabilityMapInput {
+            tools: &tools,
+            dynamic_policy: &policy,
+            project_root: None,
+            task: &task,
+        });
+
+        let exposure = exposed_tools_for_task(ToolExposureInput {
+            tools: &tools,
+            task: &task,
+            capability_map: &capability_map,
+            needs_web_research: false,
+        });
+
+        assert_eq!(
+            exposure
+                .tools
+                .iter()
+                .map(|tool| tool.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["read_file", "search_local_index"]
+        );
+    }
+
+    #[test]
+    fn tool_exposure_allows_registered_write_tools_for_explicit_modify() {
+        let tools = vec![
+            tagged_tool("read_file", PermissionLevel::Read, &["project.read"]),
+            tagged_tool("write_file", PermissionLevel::Write, &["project.write"]),
+            tagged_tool("apply_patch", PermissionLevel::Write, &["project.write"]),
+        ];
+        let task = compile_task("帮我改这个 bug");
+        let policy = DynamicToolPolicyInput::default();
+        let capability_map = build_capability_map(CapabilityMapInput {
+            tools: &tools,
+            dynamic_policy: &policy,
+            project_root: None,
+            task: &task,
+        });
+
+        let exposure = exposed_tools_for_task(ToolExposureInput {
+            tools: &tools,
+            task: &task,
+            capability_map: &capability_map,
+            needs_web_research: false,
+        });
+
+        assert_eq!(
+            exposure
+                .tools
+                .iter()
+                .map(|tool| tool.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["read_file", "write_file", "apply_patch"]
         );
     }
 
@@ -331,6 +418,7 @@ mod tests {
             tools: &tools,
             task: &task,
             capability_map: &capability_map,
+            needs_web_research: false,
         });
 
         assert_eq!(
@@ -376,6 +464,7 @@ mod tests {
             tools: &tools,
             task: &task,
             capability_map: &capability_map,
+            needs_web_research: false,
         });
 
         assert_eq!(
@@ -400,12 +489,58 @@ mod tests {
     }
 
     #[test]
+    fn tool_exposure_keeps_broad_search_for_explicit_fresh_web_research() {
+        let tools = vec![
+            tagged_tool(
+                "web_research",
+                PermissionLevel::Read,
+                &["web.search", "web.search.unavailable"],
+            ),
+            tagged_tool("web_open_page", PermissionLevel::Read, &["web.fetch"]),
+            tagged_tool(
+                "search_local_index",
+                PermissionLevel::Read,
+                &["project.read", "search.local"],
+            ),
+            tagged_tool("write_file", PermissionLevel::Write, &["project.write"]),
+        ];
+        let mut task = compile_task("current external source evidence");
+        task.primary_goal = PrimaryGoal::Understand;
+        task.next_action.kind = NextActionKind::InspectWorkspace;
+        task.target.kind = TaskTargetKind::ExternalCapability;
+        let policy = DynamicToolPolicyInput::default();
+        let capability_map = build_capability_map(CapabilityMapInput {
+            tools: &tools,
+            dynamic_policy: &policy,
+            project_root: None,
+            task: &task,
+        });
+
+        let exposure = exposed_tools_for_task(ToolExposureInput {
+            tools: &tools,
+            task: &task,
+            capability_map: &capability_map,
+            needs_web_research: true,
+        });
+
+        assert_eq!(
+            exposure
+                .tools
+                .iter()
+                .map(|tool| tool.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["web_research", "web_open_page", "search_local_index"]
+        );
+        assert!(exposure.hidden_tools.is_empty());
+    }
+
+    #[test]
     fn tool_exposure_allows_dynamic_tools_only_for_eligible_extend_tasks() {
         let tools = vec![
             tool("read_file", PermissionLevel::Read),
-            tool("tool_discovery_analysis", PermissionLevel::Read),
-            tool("tool_factory_install", PermissionLevel::Execute),
-            tool("tool_registry_invoke", PermissionLevel::Execute),
+            dynamic_tool("tool_discovery_analysis", PermissionLevel::Read),
+            dynamic_tool("tool_factory_install", PermissionLevel::Execute),
+            dynamic_tool("tool_registry_invoke", PermissionLevel::Execute),
         ];
         let mut task = compile_task("create a tool for a not integrated external api");
         task.primary_goal = PrimaryGoal::Extend;
@@ -425,6 +560,7 @@ mod tests {
             tools: &tools,
             task: &task,
             capability_map: &capability_map,
+            needs_web_research: false,
         });
 
         assert_eq!(
