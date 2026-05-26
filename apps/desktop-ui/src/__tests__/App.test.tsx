@@ -704,9 +704,6 @@ describe("App", () => {
       screen.getByRole("heading", { name: /DoWill assistant/ }),
     ).toBeInTheDocument();
     expect(
-      screen.getByRole("heading", { name: /Actions/ }),
-    ).toBeInTheDocument();
-    expect(
       screen.getByRole("heading", { name: /Context/ }),
     ).toBeInTheDocument();
     expect(screen.getByText(/Repository/)).toBeInTheDocument();
@@ -4366,9 +4363,11 @@ describe("App", () => {
     });
     expect(within(progressPanel).getByText("Ship the v1 workbench")).toBeInTheDocument();
     expect(within(progressPanel).getByText("Draft plan")).toBeInTheDocument();
+    expect(within(progressPanel).getByText("Awaiting approval")).toBeInTheDocument();
+    expect(within(progressPanel).queryByText("awaiting_approval")).not.toBeInTheDocument();
     expect(
-      within(progressPanel).queryByRole("button", { name: /Start execution/ }),
-    ).not.toBeInTheDocument();
+      within(progressPanel).getByRole("button", { name: /Start execution/ }),
+    ).toBeInTheDocument();
     const planCard = await waitFor(() => {
       const card = document.querySelector(".plan-approval-card");
       expect(card).toBeTruthy();
@@ -4393,7 +4392,7 @@ describe("App", () => {
     expect(api.sendMessage).not.toHaveBeenCalledWith("test", [], "session-1");
   });
 
-  it("sends clarification option responses from a blocked plan card", async () => {
+  it("selects clarification options from a blocked plan card through run actions", async () => {
     const api = createApi({
       getSessionSnapshot: vi.fn().mockResolvedValue({
         session_id: "session-1",
@@ -4444,12 +4443,11 @@ describe("App", () => {
 
     await waitFor(() =>
       expect(api.submitTaskRunAction).toHaveBeenCalledWith("session-1", "run-1", {
-        type: "submit_clarification",
+        type: "select_option",
         plan_id: "plan-1",
         revision: 1,
         clarification_id: "clarification-1",
-        response: "Please inspect the workspace first and infer the target before planning.",
-        responses: [],
+        option_label: "Inspect first",
       }),
     );
     expect(api.submitClarification).not.toHaveBeenCalled();
@@ -4504,14 +4502,113 @@ describe("App", () => {
 
     await waitFor(() =>
       expect(api.submitTaskRunAction).toHaveBeenCalledWith("session-1", "run-1", {
-        type: "submit_clarification",
+        type: "select_option",
         plan_id: "plan-active",
         revision: 1,
         clarification_id: "clarify-active",
-        response: "Audience: engineering team.",
-        responses: [],
+        option_label: "Engineering",
       }),
     );
+  });
+
+  it("retries failed plan steps through run actions", async () => {
+    const api = createApi({
+      getSessionSnapshot: vi.fn().mockResolvedValue({
+        session_id: "session-1",
+        messages: [],
+        checkpoints: [],
+        events: [],
+        plan: {
+          session_id: "session-1",
+          id: "plan-failed",
+          run_id: "run-failed",
+          revision: 2,
+          goal: "Fix the failed setup",
+          status: "failed",
+          approval_required: false,
+          updated_at: "2026-05-01T00:00:00Z",
+          steps: [
+            { id: 1, step_id: "inspect", title: "Inspect setup", status: "done" },
+            { id: 2, step_id: "apply", title: "Apply changes", status: "failed" },
+          ],
+        },
+      }),
+    });
+    render(<App api={api} listenRuntimeEvent={async () => () => undefined} />);
+
+    fireEvent.click(await screen.findByRole("button", { name: /Fix issues/ }));
+
+    await waitFor(() =>
+      expect(api.submitTaskRunAction).toHaveBeenCalledWith("session-1", "run-failed", {
+        type: "retry_failed_step",
+        plan_id: "plan-failed",
+        revision: 2,
+        step_id: "apply",
+        reason: "retry_failed_step",
+      }),
+    );
+    expect(api.resumeTaskPlan).not.toHaveBeenCalled();
+    expect(api.sendMessage).not.toHaveBeenCalled();
+  });
+
+  it("resumes approved plans through run actions", async () => {
+    const api = createApi({
+      getSessionSnapshot: vi.fn().mockResolvedValue({
+        session_id: "session-1",
+        messages: [],
+        checkpoints: [],
+        events: [],
+        plan: {
+          session_id: "session-1",
+          id: "plan-approved",
+          run_id: "run-approved",
+          revision: 3,
+          goal: "Continue approved work",
+          status: "approved",
+          approval_required: false,
+          approved_by_user: true,
+          updated_at: "2026-05-01T00:00:00Z",
+          steps: [{ id: 1, step_id: "implement", title: "Implement", status: "pending" }],
+        },
+      }),
+      submitTaskRunAction: vi.fn().mockResolvedValue({
+        session_id: "session-1",
+        run_id: "run-approved",
+        plan: {
+          session_id: "session-1",
+          id: "plan-approved",
+          run_id: "run-approved",
+          revision: 3,
+          goal: "Continue approved work",
+          status: "approved",
+          approval_required: false,
+          approved_by_user: true,
+          updated_at: "2026-05-01T00:00:00Z",
+          steps: [{ id: 1, step_id: "implement", title: "Implement", status: "pending" }],
+        },
+      }),
+    });
+    render(<App api={api} listenRuntimeEvent={async () => () => undefined} />);
+
+    const planCard = await waitFor(() => {
+      const card = document.querySelector(".plan-approval-card");
+      expect(card).toBeTruthy();
+      return card as HTMLElement;
+    });
+    fireEvent.click(
+      within(planCard).getByRole("button", { name: /Start execution/ }),
+    );
+
+    await waitFor(() =>
+      expect(api.submitTaskRunAction).toHaveBeenCalledWith("session-1", "run-approved", {
+        type: "resume_plan",
+        plan_id: "plan-approved",
+        revision: 3,
+      }),
+    );
+    expect(api.approveTaskPlan).not.toHaveBeenCalled();
+    expect(api.resumeTaskPlan).not.toHaveBeenCalled();
+    expect(api.sendMessage).not.toHaveBeenCalled();
   });
 
   it("shows identity-incomplete plans as read-only progress until a new message is pending", async () => {
@@ -4657,9 +4754,10 @@ describe("App", () => {
     expect(within(planPanel).getByText("same request")).toBeInTheDocument();
     expect(within(planPanel).getByText("Second plan")).toBeInTheDocument();
     expect(within(planPanel).queryByText("First plan")).not.toBeInTheDocument();
-    expect(
-      within(planPanel).queryByRole("button", { name: /Start execution/ }),
-    ).not.toBeInTheDocument();
+    const progressApproveButton = within(planPanel).getByRole("button", {
+      name: /Start execution/,
+    });
+    expect(progressApproveButton).toBeInTheDocument();
 
     const planCards = await waitFor(() => {
       const cards = document.querySelectorAll(".plan-approval-card");
@@ -4672,9 +4770,7 @@ describe("App", () => {
     ).not.toBeInTheDocument();
     expect(within(planCards[1]).getByText("Second plan")).toBeInTheDocument();
 
-    fireEvent.click(
-      within(planCards[1]).getByRole("button", { name: /Start execution/ }),
-    );
+    fireEvent.click(progressApproveButton);
 
     await waitFor(() =>
       expect(api.submitTaskRunAction).toHaveBeenCalledWith("session-1", "run-2", {
@@ -4855,8 +4951,8 @@ describe("App", () => {
     });
     expect(within(planPanel).getByText("live plan")).toBeInTheDocument();
     expect(
-      within(planPanel).queryByRole("button", { name: /Start execution/ }),
-    ).not.toBeInTheDocument();
+      within(planPanel).getByRole("button", { name: /Start execution/ }),
+    ).toBeInTheDocument();
     const planCard = await waitFor(() => {
       const card = document.querySelector(".plan-approval-card");
       expect(card).toBeTruthy();
@@ -4927,7 +5023,7 @@ describe("App", () => {
       expect(card).toBeTruthy();
       return card as HTMLElement;
     });
-    expect(within(planCard).getAllByText("done").length).toBeGreaterThan(0);
+    expect(within(planCard).getAllByText(/Done|已完成/).length).toBeGreaterThan(0);
     expect(
       within(planCard).queryByRole("button", { name: /Start execution/ }),
     ).not.toBeInTheDocument();
@@ -5882,7 +5978,7 @@ describe("App", () => {
     });
   });
 
-  it("hides the floating plan progress panel immediately when stopping a run", async () => {
+  it("cancels a stable plan run through run actions when stopping", async () => {
     const api = createApi({
       getAppState: vi.fn().mockResolvedValue({
         ...appState,
@@ -5923,17 +6019,28 @@ describe("App", () => {
 
     fireEvent.click(await screen.findByRole("button", { name: /Stop|停止/ }));
 
-    await waitFor(() => expect(api.stopGeneration).toHaveBeenCalledWith("session-1"));
+    await waitFor(() =>
+      expect(api.submitTaskRunAction).toHaveBeenCalledWith("session-1", "run-stop", {
+        type: "cancel_run",
+        plan_id: "plan-stop",
+        revision: 1,
+        reason: "stop",
+      }),
+    );
+    expect(api.stopGeneration).not.toHaveBeenCalled();
     await waitFor(() => {
       expect(document.querySelector(".plan-progress-panel")).toBeNull();
     });
   });
 
   it("waits for stop persistence before sending the next ordinary message", async () => {
-    let resolveStop: () => void = () => {};
-    const stopGeneration = vi.fn(
-      () => new Promise<void>((resolve) => {
-        resolveStop = resolve;
+    type SubmitTaskRunActionResult = Awaited<
+      ReturnType<ApiClient["submitTaskRunAction"]>
+    >;
+    let resolveCancel: (value: SubmitTaskRunActionResult) => void = () => {};
+    const submitTaskRunAction = vi.fn(
+      () => new Promise<SubmitTaskRunActionResult>((resolve) => {
+        resolveCancel = resolve;
       }),
     );
     const api = createApi({
@@ -5970,12 +6077,20 @@ describe("App", () => {
           ],
         },
       }),
-      stopGeneration,
+      submitTaskRunAction,
     });
     render(<App api={api} listenRuntimeEvent={async () => () => undefined} />);
 
     fireEvent.click(await screen.findByRole("button", { name: /Stop|鍋滄/ }));
-    await waitFor(() => expect(api.stopGeneration).toHaveBeenCalledWith("session-1"));
+    await waitFor(() =>
+      expect(api.submitTaskRunAction).toHaveBeenCalledWith("session-1", "run-stop", {
+        type: "cancel_run",
+        plan_id: "plan-stop",
+        revision: 1,
+        reason: "stop",
+      }),
+    );
+    expect(api.stopGeneration).not.toHaveBeenCalled();
 
     const composer = await screen.findByRole("textbox", { name: /Ask DoWill/ });
     fireEvent.change(composer, { target: { value: "hi" } });
@@ -5985,7 +6100,10 @@ describe("App", () => {
     expect(composer).toHaveValue("hi");
 
     await act(async () => {
-      resolveStop();
+      resolveCancel({
+        session_id: "session-1",
+        run_id: "run-stop",
+      });
     });
 
     await waitFor(() =>
@@ -6259,143 +6377,16 @@ describe("App", () => {
     });
   });
 
-  it("turns right-rail actions into real agent requests", async () => {
+  it("keeps the right rail as a status drawer without prompt shortcuts", async () => {
     const api = createApi();
     render(<App api={api} listenRuntimeEvent={async () => () => undefined} />);
 
     fireEvent.click(await screen.findByRole("button", { name: /^DoWill$/ }));
-    fireEvent.click(await screen.findByRole("button", { name: /Run tests/ }));
 
-    await waitFor(() =>
-      expect(api.sendMessage).toHaveBeenCalledWith(
-        expect.stringContaining("verification gates"),
-        [],
-        "session-1",
-      ),
-    );
-    expect(api.getSessionSnapshot).toHaveBeenCalledTimes(2);
-  });
-
-  it("activates the selected project before running a right-rail action", async () => {
-    const openProject = vi.fn().mockResolvedValue({
-      app_name: "OpenD",
-      app_version: "0.1.0",
-      app_identifier: "dev.opend",
-      project_path: "F:/workspace/home/next",
-      current_session_id: "session-2",
-      active_run: false,
-      model: "gpt-next",
-      permission_mode: "ask",
-      logs_dir: "logs",
-      crash_dir: "crashes",
-    });
-    const newSession = vi.fn().mockResolvedValue("session-2");
-    const sendMessage = vi.fn().mockResolvedValue(undefined);
-    const api = createApi({
-      openProject,
-      newSession,
-      sendMessage,
-      listProjectSessions: vi.fn().mockResolvedValue([
-        {
-          id: "next-session",
-          updated_at: "2026-05-01T00:00:00Z",
-          project_path: "F:/workspace/home/next",
-          message_count: 1,
-          model_name: "gpt-next",
-          total_tokens: 20,
-          cost_usd: 0.001,
-          first_message: "Set up next project",
-        },
-      ]),
-      getAppState: vi
-        .fn()
-        .mockResolvedValueOnce({
-          app_name: "OpenD",
-          app_version: "0.1.0",
-          app_identifier: "dev.opend",
-          project_path: "F:/workspace/home/doWill",
-          model: "gpt-test",
-          permission_mode: "ask",
-          logs_dir: "logs",
-          crash_dir: "crashes",
-        })
-        .mockResolvedValue({
-          app_name: "OpenD",
-          app_version: "0.1.0",
-          app_identifier: "dev.opend",
-          project_path: "F:/workspace/home/next",
-          current_session_id: "session-2",
-          active_run: false,
-          model: "gpt-next",
-          permission_mode: "ask",
-          logs_dir: "logs",
-          crash_dir: "crashes",
-        }),
-    });
-    render(<App api={api} listenRuntimeEvent={async () => () => undefined} />);
-
-    fireEvent.click(
-      await screen.findByRole("button", { name: /Open project|打开项目/ }),
-    );
-    const dialog = await screen.findByRole("dialog", {
-      name: /Open project|打开项目/,
-    });
-    fireEvent.change(
-      await screen.findByRole("textbox", { name: /Project path|项目路径/ }),
-      { target: { value: "F:/workspace/home/next" } },
-    );
-    fireEvent.click(
-      within(dialog).getByRole("button", { name: /Add project|添加项目/ }),
-    );
-    await waitFor(() =>
-      expect(api.listProjectSessions).toHaveBeenCalledWith(
-        "F:/workspace/home/next",
-      ),
-    );
-
-    fireEvent.click(
-      await screen.findByRole("button", { name: /New task home\/next/ }),
-    );
-    fireEvent.click(await screen.findByRole("button", { name: /^DoWill$/ }));
-    fireEvent.click(await screen.findByRole("button", { name: /Run tests/ }));
-
-    await waitFor(() =>
-      expect(api.openProject).toHaveBeenCalledWith("F:/workspace/home/next"),
-    );
-    expect(api.newSession).toHaveBeenCalledTimes(1);
-    expect(api.sendMessage).toHaveBeenCalledWith(
-      expect.stringContaining("verification gates"),
-      [],
-      "session-2",
-    );
-    expect(openProject.mock.invocationCallOrder[0]).toBeLessThan(
-      newSession.mock.invocationCallOrder[0],
-    );
-    expect(newSession.mock.invocationCallOrder[0]).toBeLessThan(
-      sendMessage.mock.invocationCallOrder[0],
-    );
-  });
-
-  it("disables right-rail actions while an action request is running", async () => {
-    let resolveSend: (() => void) | undefined;
-    const api = createApi({
-      sendMessage: vi.fn().mockImplementation(
-        () =>
-          new Promise<void>((resolve) => {
-            resolveSend = resolve;
-          }),
-      ),
-    });
-    render(<App api={api} listenRuntimeEvent={async () => () => undefined} />);
-
-    fireEvent.click(await screen.findByRole("button", { name: /^DoWill$/ }));
-    const runTests = await screen.findByRole("button", { name: /Run tests/ });
-    fireEvent.click(runTests);
-
-    await waitFor(() => expect(runTests).toBeDisabled());
-    await act(async () => {
-      resolveSend?.();
-    });
+    const rightRail = screen.getByLabelText(/DoWill panel/);
+    expect(within(rightRail).getByText(/Active model/)).toBeInTheDocument();
+    expect(within(rightRail).queryByRole("button", { name: /Run tests/ })).toBeNull();
+    expect(api.sendMessage).not.toHaveBeenCalled();
   });
 
   it("previews and saves a reviewed file with the expected hash", async () => {

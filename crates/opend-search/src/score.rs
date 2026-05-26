@@ -11,14 +11,89 @@ pub struct ScoredLink {
 }
 
 pub fn task_keywords(task: &str) -> Vec<String> {
-    let mut keywords = task
-        .split(|ch: char| !ch.is_alphanumeric())
-        .map(|item| item.trim().to_ascii_lowercase())
-        .filter(|item| item.len() >= 3)
-        .collect::<Vec<_>>();
+    let mut keywords = Vec::new();
+    let mut current = String::new();
+    let mut current_kind = TokenKind::Other;
+    for ch in task.chars() {
+        let kind = token_kind(ch);
+        if kind != current_kind {
+            push_keyword_token(&mut keywords, &current);
+            current.clear();
+            current_kind = kind;
+        }
+        match kind {
+            TokenKind::Ascii => current.push(ch.to_ascii_lowercase()),
+            TokenKind::Cjk => current.push(ch),
+            TokenKind::Other => {
+                push_keyword_token(&mut keywords, &current);
+                current.clear();
+                current_kind = TokenKind::Other;
+            }
+        }
+    }
+    push_keyword_token(&mut keywords, &current);
     keywords.sort();
     keywords.dedup();
     keywords
+}
+
+fn push_keyword_token(keywords: &mut Vec<String>, token: &str) {
+    let token = token.trim();
+    if token.is_empty() {
+        return;
+    }
+    if token.chars().all(is_cjk) {
+        push_cjk_keywords(keywords, token);
+    } else if token.len() >= 3 {
+        keywords.push(token.to_owned());
+    }
+}
+
+fn push_cjk_keywords(keywords: &mut Vec<String>, token: &str) {
+    let chars = token.chars().collect::<Vec<_>>();
+    if chars.len() < 2 {
+        return;
+    }
+    keywords.push(token.to_owned());
+    for window_len in [2, 3] {
+        if chars.len() < window_len {
+            continue;
+        }
+        for window in chars.windows(window_len) {
+            if window.iter().any(|ch| is_cjk_stop_char(*ch)) {
+                continue;
+            }
+            keywords.push(window.iter().collect());
+        }
+    }
+}
+
+fn is_cjk(ch: char) -> bool {
+    ('\u{4e00}'..='\u{9fff}').contains(&ch)
+}
+
+fn is_cjk_stop_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '的' | '了' | '和' | '与' | '或' | '在' | '是' | '有' | '也' | '就' | '都' | '很' | '更'
+    )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TokenKind {
+    Ascii,
+    Cjk,
+    Other,
+}
+
+fn token_kind(ch: char) -> TokenKind {
+    if ch.is_ascii_alphanumeric() {
+        TokenKind::Ascii
+    } else if is_cjk(ch) {
+        TokenKind::Cjk
+    } else {
+        TokenKind::Other
+    }
 }
 
 pub fn score_page(page: &WebPage, task: &str) -> (f64, Vec<String>) {

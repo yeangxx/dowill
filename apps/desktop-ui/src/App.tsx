@@ -245,6 +245,7 @@ export function App({ api = defaultApi, listenRuntimeEvent }: AppProps) {
     respondPermission,
     approvePlan,
     sendPlanClarification,
+    retryFailedPlanStep,
     restoreCheckpoint,
     gitAdd,
     gitUnstage,
@@ -392,6 +393,7 @@ export function App({ api = defaultApi, listenRuntimeEvent }: AppProps) {
           onDropAttachments={handleDroppedAttachments}
           onApprovePlan={approvePlan}
           onPlanClarification={sendPlanClarification}
+          onRetryFailedStep={retryFailedPlanStep}
           composerRef={composerRef}
           draftTask={draftTask}
           chatScrollRef={chatScrollRef}

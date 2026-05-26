@@ -16,12 +16,16 @@ use opend_protocol::{
     UsageUpdatedPayload,
 };
 use serde_json::Value;
-use std::sync::Arc;
+use std::{sync::Arc, time::Instant};
 use tokio::sync::{Mutex, MutexGuard};
 
 #[derive(Clone)]
 pub(crate) struct RunEventSequencer {
     sequence: Arc<Mutex<u64>>,
+}
+
+pub(crate) fn elapsed_millis(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
 impl RunEventSequencer {
@@ -1193,6 +1197,13 @@ mod tests {
         assert_eq!(status.run_id.as_ref(), Some(&run_id));
         assert_eq!(status.session_id.as_ref(), Some(&session_id));
         assert_eq!(status.stage.as_deref(), Some("model_streaming"));
+    }
+
+    #[test]
+    fn elapsed_millis_reports_recent_instant_as_bounded_duration() {
+        let elapsed = elapsed_millis(Instant::now());
+
+        assert!(elapsed < 1_000);
     }
 
     #[test]

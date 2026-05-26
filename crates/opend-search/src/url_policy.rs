@@ -30,7 +30,7 @@ pub fn validate_fetch_url(
     url: &str,
     allow_private_network: bool,
 ) -> Result<String, UrlPolicyError> {
-    let canonical = canonicalize_http_url(url).ok_or(UrlPolicyError::InvalidUrl)?;
+    let canonical = canonicalize_fetch_url(url).ok_or(UrlPolicyError::InvalidUrl)?;
     let parsed = Url::parse(&canonical).map_err(|_| UrlPolicyError::InvalidUrl)?;
     if !matches!(parsed.scheme(), "http" | "https") {
         return Err(UrlPolicyError::UnsupportedUrlScheme);
@@ -41,6 +41,19 @@ pub fn validate_fetch_url(
     } else {
         Err(decision.error.unwrap_or(UrlPolicyError::InvalidUrl))
     }
+}
+
+fn canonicalize_fetch_url(url: &str) -> Option<String> {
+    let url = url.trim();
+    if url.is_empty() || url.starts_with("//") {
+        return None;
+    }
+    let mut parsed = Url::parse(url).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return None;
+    }
+    parsed.set_fragment(None);
+    Some(parsed.to_string())
 }
 
 pub fn classify_url_policy(url: &Url, allow_private_network: bool) -> NetworkPolicyDecision {

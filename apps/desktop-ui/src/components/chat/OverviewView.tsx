@@ -87,6 +87,7 @@ export function OverviewView({
   onDropAttachments,
   onApprovePlan,
   onPlanClarification,
+  onRetryFailedStep,
   composerRef,
   draftTask,
   chatScrollRef,
@@ -132,6 +133,7 @@ export function OverviewView({
     responses?: PlanClarificationResponseItem[],
     options?: { allowEmpty?: boolean },
   ) => void | Promise<void>;
+  onRetryFailedStep?: (planRef: PlanActionRef, stepId: string) => void;
   composerRef: React.RefObject<HTMLTextAreaElement | null>;
   draftTask: boolean;
   chatScrollRef: React.RefObject<HTMLDivElement | null>;
@@ -232,6 +234,7 @@ export function OverviewView({
                   runInProgress={runInProgress}
                   onApprovePlan={onApprovePlan}
                   onPlanClarification={onPlanClarification}
+                  onRetryFailedStep={onRetryFailedStep}
                 />
               ))}
               <div className="codex-chat-empty">
@@ -298,6 +301,7 @@ export function OverviewView({
                           runInProgress={runInProgress}
                           onApprovePlan={onApprovePlan}
                           onPlanClarification={onPlanClarification}
+                          onRetryFailedStep={onRetryFailedStep}
                         />
                       ))}
                     </Fragment>

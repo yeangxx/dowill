@@ -13,6 +13,16 @@ pub(crate) fn plan_execution_exposed_tools(
         .collect()
 }
 
+pub(crate) fn plan_execution_exposed_tools_for_contract(
+    tools: &[EngineActionDefinition],
+    contract: &crate::RuntimeIntentContract,
+) -> Vec<EngineActionDefinition> {
+    plan_execution_exposed_tools(tools)
+        .into_iter()
+        .filter(|tool| !tool_forbidden_by_contract(tool, contract))
+        .collect()
+}
+
 pub(crate) fn dynamic_factory_execution_allowed(
     tool: &EngineActionDefinition,
     task: &crate::TaskCompilation,
@@ -33,9 +43,38 @@ fn broad_web_search_unavailable(tool: &EngineActionDefinition) -> bool {
         .any(|tag| tag == capability_tag::WEB_SEARCH_UNAVAILABLE)
 }
 
+fn tool_forbidden_by_contract(
+    tool: &EngineActionDefinition,
+    contract: &crate::RuntimeIntentContract,
+) -> bool {
+    if tool.capability_tags.iter().any(|tag| {
+        contract
+            .forbidden_capability_tags
+            .iter()
+            .any(|forbidden| forbidden == tag)
+    }) {
+        return true;
+    }
+    if tool.capability_tags.is_empty() {
+        return match tool.permission_level {
+            opend_protocol::PermissionLevel::Write => contract
+                .forbidden_capability_tags
+                .iter()
+                .any(|tag| tag == capability_tag::PROJECT_WRITE),
+            opend_protocol::PermissionLevel::Execute => contract
+                .forbidden_capability_tags
+                .iter()
+                .any(|tag| tag == capability_tag::COMMAND_EXECUTE),
+            opend_protocol::PermissionLevel::Read => false,
+        };
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{compile_runtime_intent_contract, compile_task};
     use opend_protocol::PermissionLevel;
     use serde_json::json;
 
@@ -70,5 +109,25 @@ mod tests {
                 "search_local_index"
             ]
         );
+    }
+
+    #[test]
+    fn plan_execution_exposure_applies_runtime_contract_forbidden_tags() {
+        let tools = vec![
+            tool("read_file", &["project.read"]),
+            tool(
+                "tool_factory_install",
+                &["plugin.call", "tool.dynamic.manage"],
+            ),
+        ];
+        let task = compile_task("implement a small code change");
+        let contract = compile_runtime_intent_contract(&task, None);
+
+        let exposed = plan_execution_exposed_tools_for_contract(&tools, &contract)
+            .into_iter()
+            .map(|tool| tool.name)
+            .collect::<Vec<_>>();
+
+        assert_eq!(exposed, vec!["read_file"]);
     }
 }

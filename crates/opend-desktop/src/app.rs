@@ -1205,6 +1205,21 @@ pub enum TaskRunActionInput {
         #[serde(default)]
         responses: Vec<PlanClarificationResponseItemInput>,
     },
+    SelectOption {
+        plan_id: String,
+        revision: u64,
+        clarification_id: String,
+        #[serde(default)]
+        item_id: Option<String>,
+        option_label: String,
+    },
+    RetryFailedStep {
+        plan_id: String,
+        revision: u64,
+        step_id: String,
+        #[serde(default)]
+        reason: Option<String>,
+    },
     ResumePlan {
         plan_id: String,
         revision: u64,
@@ -1285,6 +1300,30 @@ impl TaskRunActionInput {
                     .into_iter()
                     .map(PlanClarificationResponseItemInput::into_protocol)
                     .collect(),
+            },
+            TaskRunActionInput::SelectOption {
+                plan_id,
+                revision,
+                clarification_id,
+                item_id,
+                option_label,
+            } => SharedTaskRunAction::SelectOption {
+                plan_id,
+                revision,
+                clarification_id,
+                item_id,
+                option_label,
+            },
+            TaskRunActionInput::RetryFailedStep {
+                plan_id,
+                revision,
+                step_id,
+                reason,
+            } => SharedTaskRunAction::RetryFailedStep {
+                plan_id,
+                revision,
+                step_id,
+                reason,
             },
             TaskRunActionInput::ResumePlan { plan_id, revision } => {
                 SharedTaskRunAction::ResumePlan { plan_id, revision }
@@ -4213,6 +4252,15 @@ impl DesktopState {
                     failure_prefix: Some("failed to resume clarified plan"),
                 })
             }
+            TaskRunActionInput::SelectOption { option_label, .. } => {
+                Some(RuntimeResumeIntent::Message {
+                    message: option_label.trim().to_owned(),
+                    failure_prefix: Some("failed to resume clarified plan"),
+                })
+            }
+            TaskRunActionInput::RetryFailedStep { .. } => Some(RuntimeResumeIntent::PlanGoal {
+                failure_prefix: Some("failed to retry plan step"),
+            }),
             TaskRunActionInput::ResumePlan { .. } => Some(RuntimeResumeIntent::PlanGoal {
                 failure_prefix: None,
             }),
@@ -9068,8 +9116,13 @@ model:
                 .iter()
                 .any(|provider| provider["provider_id"] == "searxng")
         }));
+        assert!(report["providers"].as_array().is_some_and(|providers| {
+            providers
+                .iter()
+                .any(|provider| provider["provider_id"] == "bing_html" && provider["ready"] == true)
+        }));
         assert!(report["diagnostics"].as_array().is_some_and(|diagnostics| {
-            diagnostics
+            !diagnostics
                 .iter()
                 .any(|diagnostic| diagnostic["code"] == "no_general_provider_configured")
         }));

@@ -25,7 +25,7 @@ use crate::runtime::event_budget::{
 };
 use crate::runtime::events::{
     agent_status_payload, assistant_message_completed_payload, checkpoint_activity_payload,
-    checkpoint_created_payload, done_payload, done_payload_with_final_result,
+    checkpoint_created_payload, done_payload, done_payload_with_final_result, elapsed_millis,
     engine_call_delta_payload, engine_call_finished_payload, engine_call_started_payload,
     redacted_event, redacted_message, request_activity_payload, run_started_payload,
     session_message, task_run_created_payload, task_run_status_changed_payload,
@@ -39,28 +39,57 @@ use crate::runtime::evidence::{
     engine_result_evidence_packet, EngineResultEvidenceInput,
 };
 use crate::runtime::finalization::{
-    extend_cold_path_answer, final_response_activity_payload, plan_verification_activity_payload,
+    apply_structured_final_disclosures, extend_cold_path_answer, final_response_activity_payload,
+    plan_verification_activity_payload, web_research_blocker_answer,
 };
 use crate::runtime::intake::{
     build_context_messages, continuation_task_goal_for_run, resolve_message_attachment_paths,
     turn_intent_context_for_run, SUMMARY_MAX_MESSAGES, SYSTEM_PROMPT,
 };
+use crate::runtime::intent_gate::runtime_intent_contract_status_payload;
 #[cfg(test)]
 use crate::runtime::model_loop::looks_like_progress_narration;
 use crate::runtime::model_loop::{
+    append_model_stream_metrics_diagnostics, model_stream_has_user_visible_progress,
     model_tool_calls_or_repair, model_turn_request, progress_narration_followup_message,
     progress_status_summary, semantic_progress_marker, should_retry_progress_narration,
     tool_call_progress_narration_summary, tool_invalid_input_repair_followup_message,
-    ModelLoopRetryState, ModelStreamEventAction, ModelStreamMetrics, ModelStreamRound,
-    ModelToolCallResult, ModelTurnRequestConfig, ModelTurnRequestInput,
-    PROGRESS_NARRATION_RETRY_LIMIT,
+    tool_result_is_invalid_input, ModelLoopRetryState, ModelStreamEventAction, ModelStreamMetrics,
+    ModelStreamRound, ModelToolCallResult, ModelTurnRequestConfig, ModelTurnRequestInput,
+    PROGRESS_NARRATION_RETRY_LIMIT, TRANSIENT_MODEL_RETRY_LIMIT,
 };
 use crate::runtime::orchestration_adapter::{
-    apply_worker_execution, blocked_worker_execution, deterministic_orchestration_answer,
-    find_node, orchestration_activity_payload, orchestration_diagnostics,
-    orchestration_evidence_kind, orchestration_has_cancelled, orchestration_runtime_state,
-    orchestration_worker_prompt, worker_allowed_tool_definitions, worker_execution_from_parts,
-    OrchestrationActivityPayloadInput, WorkerExecution,
+    apply_orchestration_final_run_application, apply_orchestration_validation_result,
+    apply_orchestration_wave_cancellation, apply_orchestration_wave_completion,
+    apply_proposal_tool_call, apply_proposals_execution_start,
+    apply_proposals_worker_execution_from_state, apply_worker_execution_with_synthesis_decision,
+    apply_worker_executions_with_synthesis_text, build_orchestration_plan,
+    collect_orchestration_worker_stream, deterministic_orchestration_answer,
+    initial_apply_proposal_execution_state, initial_orchestration_state,
+    initial_worker_loop_execution_start, mark_orchestration_running,
+    orchestration_activity_payload, orchestration_diagnostics,
+    orchestration_final_response_activity_status, orchestration_node_execution_start,
+    orchestration_plan_uses_multi_worker, orchestration_plan_verification_evidence,
+    orchestration_runtime_config, orchestration_runtime_state,
+    orchestration_schedule_execution_mode, orchestration_schedule_nodes,
+    orchestration_serial_node_execution_start, orchestration_should_complete_task_plan,
+    orchestration_tool_cancelled_before_execution_blocker, orchestration_worker_activity_id,
+    orchestration_worker_model_turn_start, orchestration_worker_result_activity_status,
+    permission_denied_orchestration_tool_blocker,
+    record_apply_proposal_tool_execution_state_application,
+    record_forbidden_worker_tool_call_state_application,
+    record_worker_tool_execution_state_application, start_worker_state_tool_round,
+    validate_orchestration_plan, worker_cancelled_execution,
+    worker_iteration_budget_exceeded_execution, worker_model_request_error_application,
+    worker_stream_round_application, worker_text_completion_round_execution_from_state,
+    worker_tool_call_admission, worker_tool_round_blocked_execution_from_state,
+    ApplyProposalExecutionStart, ApplyProposalResultApplication, ForbiddenWorkerToolApplication,
+    OrchestrationActivityPayloadInput, OrchestrationNodeExecutionStart, OrchestrationPlanInput,
+    OrchestrationScheduleExecutionMode, OrchestrationSerialNodeExecutionStart,
+    OrchestrationValidationApplication, OrchestrationWaveCompletionApplication, WorkerExecution,
+    WorkerExecutionApplication, WorkerLoopExecutionStart, WorkerModelRequestErrorApplication,
+    WorkerModelTurnStart, WorkerStreamCompletionApplication, WorkerToolCallAdmission,
+    WorkerToolExecutionStateApplication,
 };
 use crate::runtime::permissions::{
     build_permission_request, permission_activity_payload,
@@ -82,7 +111,9 @@ use crate::runtime::planning::{
     task_plan_model_output_matches_request_language, task_plan_model_request, task_plan_payload,
     PlanBuildOptions, PlanModelContext, TaskPlanModelOutput,
 };
-use crate::runtime::run_gate::{dynamic_factory_execution_allowed, plan_execution_exposed_tools};
+use crate::runtime::run_gate::{
+    dynamic_factory_execution_allowed, plan_execution_exposed_tools_for_contract,
+};
 use crate::runtime::synthesis::{
     final_result_diagnostics, synthesize_final_result, ResultSynthesisInput,
 };
@@ -96,8 +127,9 @@ use crate::runtime::tool_dispatch::{
     ResponseHookRequest, ToolCallHistory, ToolCallValidation, ToolCallValidationInput,
     ToolExecutionRequest, ToolHookRequest,
 };
+use crate::runtime::web_research::{select_web_evidence_tool, web_evidence_arguments_for_schema};
 use crate::{
-    compile_task, completion_decision, deterministic_compiled_intent, evidence_record,
+    compile_task, completion_decision_for_contract, deterministic_compiled_intent, evidence_record,
     final_guard_decision, final_guard_outcome_name, graph_error_code_name, guard_final_answer,
     is_dynamic_tool_management_tool, missing_evidence_error_message, node_result,
     research_capability_gap, should_include_turn_context, should_use_intent_compiler,
@@ -115,51 +147,34 @@ use async_trait::async_trait;
 use chrono::Utc;
 use futures_util::{future::join_all, StreamExt};
 use opend_context::ContextAssemblerOptions;
+#[cfg(test)]
+use opend_model::ToolChoice;
 use opend_model::{
     ModelCallContext, ModelCallPurpose, ModelCompletion, ModelError, ModelEvent, ModelGateway,
-    ModelRequest, ModelResult, ToolChoice,
+    ModelRequest, ModelResult,
 };
 use opend_orchestration_engine::{
-    blocker as orchestration_blocker, evidence_record as orchestration_evidence_record,
-    final_decision as orchestration_final_decision, patch_proposal_from_preview,
-    NodeExecutionResult, NodeExecutionStatus, OrchestrationBlocker, OrchestrationBlockerCode,
-    OrchestrationEngine, OrchestrationEvidenceKind, OrchestrationFinalOutcome, OrchestrationInput,
-    OrchestrationMode, OrchestrationPlan, OrchestrationRuntimeConfig, OrchestrationRuntimeMode,
-    OrchestrationState, OrchestrationStatus, PatchProposalStatus, ScheduleParallelism, TaskNode,
-    TaskNodeKind, WorkerKind, WorkerResult, WorkerResultStatus, WorkerSpec,
+    OrchestrationBlocker, OrchestrationPlan, OrchestrationState, TaskNode, WorkerSpec,
 };
 use opend_protocol::{
-    capability_tag, Action, AgentStatusPhase, AgentStatusSource, ArtifactRef, CreateSession,
+    Action, AgentStatusPhase, AgentStatusSource, ArtifactRef, CreateSession,
     EngineActionDefinition, EngineCall, EngineContext, EngineResult, ErrorCode, EventPayload,
     Message, MessageAttachment, MessageRole, PermissionContext, PermissionDecision,
     PermissionDecisionRecord, PermissionLevel, PermissionMode, PermissionRequest,
     PermissionRuleScope, RemoteEndpoint, RemoteEventTransportKind, RunActivityPayload,
     RunActivityStatus, RunActivityVisibility, RunDiagnostics, RunId, RunMode, RuntimeEvent,
     Session, SessionId, SessionMessage, SessionQuery, SessionSummary, TaskPlan,
-    TaskPlanClarification, TaskPlanLifecycleStatus, TaskPlanStatus, TaskPlanStep, TaskPlanStepKind,
-    TaskRunSource, TaskRunStatus, ToolCallId, ToolProviderKind,
+    TaskPlanClarification, TaskPlanLifecycleStatus, TaskPlanPayload, TaskPlanStatus, TaskPlanStep,
+    TaskPlanStepKind, TaskRunSource, TaskRunStatus, ToolCallId, ToolProviderKind,
 };
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Instant;
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 
 pub type CoreResult<T> = Result<T, CoreError>;
-
-fn elapsed_millis(started: Instant) -> u64 {
-    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
-}
-
-fn tool_result_is_invalid_input(result: &EngineResult) -> bool {
-    result.is_failure()
-        && result
-            .data_value()
-            .get("error_kind")
-            .and_then(Value::as_str)
-            == Some("invalid_input")
-}
 
 #[derive(Debug, Error)]
 pub enum CoreError {
@@ -675,18 +690,6 @@ enum ControlModelResult<T> {
     RunFinished(Box<RunOutcome>),
 }
 
-fn append_model_stream_metrics_diagnostics(
-    diagnostics: &mut RunDiagnostics,
-    metrics: &ModelStreamMetrics,
-) {
-    if metrics.dropped_noop_tool_call_delta_count > 0 {
-        diagnostics.reasons.push(format!(
-            "dropped_noop_engine_call_delta:{}",
-            metrics.dropped_noop_tool_call_delta_count
-        ));
-    }
-}
-
 impl AgentRuntime {
     pub fn new(
         model: Arc<dyn ModelGateway>,
@@ -778,18 +781,24 @@ impl AgentRuntime {
                 .await?;
         }
         let restored_code_task_goal = restored_code_task_goal_for_run(&session, &run_id);
+        let explicit_plan_goal = explicit_execution_plan
+            .as_ref()
+            .map(|plan| plan.goal.as_str());
         let continued_task_goal = continuation_task_goal_for_run(&session, &run_id, &request.input);
         let task_request = restored_code_task_goal
+            .or(explicit_plan_goal)
             .or(continued_task_goal.as_deref())
             .unwrap_or(&request.input);
         let baseline_task_compilation = compile_task(task_request);
         let available_tools = self.tools.list_tools();
-        let intent_user_request =
-            if restored_code_task_goal.is_some() || continued_task_goal.is_some() {
-                task_request
-            } else {
-                request.input.as_str()
-            };
+        let intent_user_request = if restored_code_task_goal.is_some()
+            || explicit_plan_goal.is_some()
+            || continued_task_goal.is_some()
+        {
+            task_request
+        } else {
+            request.input.as_str()
+        };
         let turn_context_candidate = if options.include_current_plan_context {
             None
         } else {
@@ -844,7 +853,10 @@ impl AgentRuntime {
         {
             tool_exposure.tools
         } else if explicit_execution_plan.is_some() || restored_code_task_goal.is_some() {
-            plan_execution_exposed_tools(&available_tools)
+            plan_execution_exposed_tools_for_contract(
+                &available_tools,
+                &runtime_decision.intent_contract,
+            )
         } else {
             tool_exposure.tools
         };
@@ -895,12 +907,18 @@ impl AgentRuntime {
             request_activity_payload(&run_id, vec![run_started_event.id.clone()]),
         )
         .await?;
-        eprintln!(
-            "[opend-core] runtime.started session={} run_id={}",
-            request.session_id.as_str(),
-            run_id.as_str()
-        );
-
+        self.emit(
+            &run_id,
+            &request.session_id,
+            &mut sequence,
+            runtime_intent_contract_status_payload(
+                &run_id,
+                &request.session_id,
+                &task_compilation,
+                &runtime_decision,
+            ),
+        )
+        .await?;
         if let Some(outcome) = self
             .apply_run_control(RunControlInput {
                 run_id: &run_id,
@@ -917,9 +935,9 @@ impl AgentRuntime {
             return Ok(outcome);
         }
 
-        let orchestration_config = self.orchestration_runtime_config();
+        let orchestration_config = orchestration_runtime_config(&self.config.capability_runtime);
         if orchestration_config.enabled_for_multi_worker() {
-            let orchestration_plan = OrchestrationEngine::new().plan(OrchestrationInput {
+            let orchestration_plan = build_orchestration_plan(OrchestrationPlanInput {
                 user_request: task_request,
                 task: &task_compilation,
                 runtime_decision: &runtime_decision,
@@ -929,7 +947,7 @@ impl AgentRuntime {
                 dynamic_policy: &self.config.dynamic_tool_policy,
                 runtime_config: orchestration_config,
             });
-            if orchestration_plan.mode == OrchestrationMode::MultiWorker {
+            if orchestration_plan_uses_multi_worker(&orchestration_plan) {
                 return Box::pin(self.run_orchestration_graph(OrchestrationRunInput {
                     run_id: &run_id,
                     session_id: &request.session_id,
@@ -984,11 +1002,144 @@ impl AgentRuntime {
                 .await?;
             if finish_reason == "web_research" {
                 if let Some(result) = graph_output.web_research_result.as_ref() {
-                    completion_evidence.completed_tool_calls += 1;
-                    if result.is_success() {
-                        completion_evidence.successful_tool_calls += 1;
-                    } else {
-                        completion_evidence.failed_tool_calls += 1;
+                    let web_research_call = EngineCall {
+                        id: opend_protocol::ToolCallId::from("call-web-research-cold-path"),
+                        name: result
+                            .data
+                            .get("tool")
+                            .and_then(Value::as_str)
+                            .unwrap_or("web_research")
+                            .to_owned(),
+                        arguments: json!({ "task": task_request }),
+                    };
+                    let evidence_packet =
+                        engine_result_evidence_packet(EngineResultEvidenceInput {
+                            run_id: &run_id,
+                            plan_id: None,
+                            step_id: None,
+                            engine_id: None,
+                            call: &web_research_call,
+                            result,
+                            event_id: None,
+                        });
+                    let verification =
+                        verify_engine_result_acceptance(&evidence_packet, &PermissionLevel::Read);
+                    completion_evidence.record_verification(&verification);
+                    completion_evidence.record_tool_result(
+                        &web_research_call,
+                        &available_tools,
+                        result,
+                    );
+                    evidence_packet_ids.push(evidence_packet.id.clone());
+                    verification_results.push(verification);
+                    if result.is_failure() {
+                        let content = web_research_blocker_answer(task_request, result);
+                        let final_message = Message {
+                            role: MessageRole::Assistant,
+                            content: Some(content.clone()),
+                            reasoning_content: None,
+                            attachments: Vec::new(),
+                            tool_calls: Vec::new(),
+                            engine_call_id: None,
+                        };
+                        self.emit_buffered_text_delta(
+                            &run_id,
+                            &request.session_id,
+                            &mut sequence,
+                            &content,
+                        )
+                        .await?;
+                        self.run_pre_response_hooks(ResponseHookRequest {
+                            run_id: &run_id,
+                            session_id: &request.session_id,
+                            project_root: &request.project_root,
+                            sequence: &mut sequence,
+                            message: &final_message,
+                            finish_reason: Some(finish_reason),
+                            cancellation: cancellation.clone(),
+                        })
+                        .await?;
+                        self.sessions
+                            .append_message(
+                                request.session_id.clone(),
+                                session_message(redacted_message(final_message.clone())),
+                            )
+                            .await?;
+                        let completion = ModelCompletion {
+                            message: final_message.clone(),
+                            finish_reason: Some(finish_reason.to_owned()),
+                            usage: None,
+                        };
+                        self.emit_completion(
+                            &run_id,
+                            &request.session_id,
+                            &mut sequence,
+                            &completion,
+                        )
+                        .await?;
+                        {
+                            let mut hook_request = ResponseHookRequest {
+                                run_id: &run_id,
+                                session_id: &request.session_id,
+                                project_root: &request.project_root,
+                                sequence: &mut sequence,
+                                message: &final_message,
+                                finish_reason: Some(finish_reason),
+                                cancellation: cancellation.clone(),
+                            };
+                            self.run_response_hooks(HookPhase::PostResponse, &mut hook_request)
+                                .await?;
+                        }
+                        let done_event = self
+                            .emit(
+                                &run_id,
+                                &request.session_id,
+                                &mut sequence,
+                                EventPayload::Done(done_payload(
+                                    Some(final_message.clone()),
+                                    None,
+                                    Some(finish_reason.to_owned()),
+                                )),
+                            )
+                            .await?;
+                        self.emit_run_activity(
+                            &run_id,
+                            &request.session_id,
+                            &mut sequence,
+                            final_response_activity_payload(
+                                &run_id,
+                                RunActivityStatus::Blocked,
+                                "Web research unavailable",
+                                Some("web_research_provider_blocker".to_owned()),
+                                vec![done_event.id.clone()],
+                                None,
+                            ),
+                        )
+                        .await?;
+                        self.complete_task_plan_if_running(
+                            &run_id,
+                            &request.session_id,
+                            &mut sequence,
+                            crate::runtime::run_controller::PlanVerificationEvidence {
+                                has_tool_evidence: completion_evidence.successful_tool_calls > 0,
+                                has_mutation_evidence: false,
+                                completed_tool_calls: completion_evidence.completed_tool_calls,
+                                satisfied_criteria: completion_evidence.satisfied_criteria.clone(),
+                                intent_contract: Some(runtime_decision.intent_contract.clone()),
+                                is_explicit_blocker: true,
+                                final_response: Some(content.clone()),
+                                notes: vec!["web_research_provider_blocker".to_owned()],
+                            },
+                        )
+                        .await?;
+                        return Ok(RunOutcome {
+                            run_id,
+                            session_id: request.session_id,
+                            message: Some(final_message),
+                            finish_reason: Some(finish_reason.to_owned()),
+                            cancelled: false,
+                            interrupted: false,
+                        });
                     }
                 }
                 if let Some(tool_message) = graph_output.web_research_tool_message {
@@ -1089,12 +1240,8 @@ impl AgentRuntime {
                     &mut sequence,
                     final_response_activity_payload(
                         &run_id,
-                        RunActivityStatus::Succeeded,
-                        if finish_reason == "web_research" {
-                            "Web research handled"
-                        } else {
-                            "Capability gap handled"
-                        },
+                        RunActivityStatus::Blocked,
+                        "Capability gap reported",
                         Some(
                             if finish_reason == "web_research" {
                                 "web_research_evidence_path"
@@ -1113,10 +1260,14 @@ impl AgentRuntime {
                     &request.session_id,
                     &mut sequence,
                     crate::runtime::run_controller::PlanVerificationEvidence {
-                        has_tool_evidence: true,
-                        has_mutation_evidence: true,
+                        has_tool_evidence: completion_evidence.successful_tool_calls > 0,
+                        has_mutation_evidence: false,
+                        completed_tool_calls: completion_evidence.completed_tool_calls,
+                        satisfied_criteria: completion_evidence.satisfied_criteria.clone(),
+                        intent_contract: Some(runtime_decision.intent_contract.clone()),
+                        is_explicit_blocker: true,
                         final_response: Some(content.clone()),
-                        notes: vec!["capability_gap_path_completed".to_owned()],
+                        notes: vec!["capability_gap_path_reported".to_owned()],
                     },
                 )
                 .await?;
@@ -1198,6 +1349,7 @@ impl AgentRuntime {
         let mut tool_rounds = 0usize;
         let mut semantic_no_progress_rounds = 0usize;
         let mut model_stream_metrics = ModelStreamMetrics::default();
+        let mut transient_model_retries = 0usize;
         'run: loop {
             if tool_rounds >= self.config.max_iterations {
                 break 'run;
@@ -1307,6 +1459,18 @@ impl AgentRuntime {
                         .await;
                 }
                 Err(error) => {
+                    if self
+                        .retry_transient_model_turn(
+                            &run_id,
+                            &request.session_id,
+                            &mut sequence,
+                            &mut transient_model_retries,
+                            &error,
+                        )
+                        .await?
+                    {
+                        continue 'run;
+                    }
                     self.emit_recoverable_status_for_model_error(
                         &run_id,
                         &request.session_id,
@@ -1433,6 +1597,19 @@ impl AgentRuntime {
                             .await;
                     }
                     Err(error) => {
+                        if !model_stream_has_user_visible_progress(&model_stream_round)
+                            && self
+                                .retry_transient_model_turn(
+                                    &run_id,
+                                    &request.session_id,
+                                    &mut sequence,
+                                    &mut transient_model_retries,
+                                    &error,
+                                )
+                                .await?
+                        {
+                            continue 'run;
+                        }
                         self.emit_recoverable_status_for_model_error(
                             &run_id,
                             &request.session_id,
@@ -1637,8 +1814,8 @@ impl AgentRuntime {
                     .await?;
                     return Err(CoreError::Runtime(message));
                 }
-                let completion_decision = completion_decision(
-                    &task_compilation,
+                let completion_decision = completion_decision_for_contract(
+                    &runtime_decision.intent_contract,
                     &completion_evidence,
                     final_message.content.as_deref(),
                 );
@@ -1657,6 +1834,36 @@ impl AgentRuntime {
                         continue 'run;
                     }
                     CompletionDecision::NeedsToolEvidence => {
+                        if plan_step_context.is_some() {
+                            self.complete_task_plan_if_running(
+                                &run_id,
+                                &request.session_id,
+                                &mut sequence,
+                                crate::runtime::run_controller::PlanVerificationEvidence {
+                                    has_tool_evidence: completion_evidence.successful_tool_calls
+                                        > 0,
+                                    has_mutation_evidence: completion_evidence
+                                        .has_modify_evidence(),
+                                    completed_tool_calls: completion_evidence.completed_tool_calls,
+                                    satisfied_criteria: completion_evidence
+                                        .satisfied_criteria
+                                        .clone(),
+                                    intent_contract: Some(runtime_decision.intent_contract.clone()),
+                                    is_explicit_blocker: false,
+                                    final_response: final_message.content.clone(),
+                                    notes: vec!["missing_final_evidence".to_owned()],
+                                },
+                            )
+                            .await?;
+                            return Ok(RunOutcome {
+                                run_id,
+                                session_id: request.session_id,
+                                message: None,
+                                finish_reason: Some("missing_evidence".to_owned()),
+                                cancelled: false,
+                                interrupted: false,
+                            });
+                        }
                         let message = missing_evidence_error_message(&task_compilation);
                         let error_event = self
                             .emit(
@@ -1763,6 +1970,10 @@ impl AgentRuntime {
                 {
                     return Ok(outcome);
                 }
+                final_message.content = apply_structured_final_disclosures(
+                    final_message.content.clone(),
+                    &mut verification_results,
+                );
                 if model_stream_round.text().is_empty() {
                     self.emit_buffered_text_delta(
                         &run_id,
@@ -1925,6 +2136,15 @@ impl AgentRuntime {
                     crate::runtime::run_controller::PlanVerificationEvidence {
                         has_tool_evidence: completion_evidence.successful_tool_calls > 0,
                         has_mutation_evidence: has_verified_mutation_evidence,
+                        completed_tool_calls: completion_evidence.completed_tool_calls,
+                        satisfied_criteria: final_verification
+                            .map(|verification| verification.satisfied_criteria.clone())
+                            .unwrap_or_default(),
+                        intent_contract: Some(runtime_decision.intent_contract.clone()),
+                        is_explicit_blocker: matches!(
+                            completion_decision,
+                            CompletionDecision::ExplicitBlocker
+                        ),
                         final_response: final_message.content.clone(),
                         notes: vec!["final_response_ready".to_owned()],
                     },
@@ -1998,7 +2218,7 @@ impl AgentRuntime {
                 match validate_tool_call_for_dispatch(ToolCallValidationInput {
                     call: &call,
                     round_exposed_tools: &round_exposed_tools,
-                    all_exposed_tools: &exposed_tools,
+                    all_exposed_tools: &available_tools,
                     has_plan_step_context: plan_step_context.is_some(),
                     dynamic_factory_disallowed,
                 }) {
@@ -2055,6 +2275,11 @@ impl AgentRuntime {
                             call.arguments.clone(),
                             false,
                             dispatch.history_permission_level,
+                        );
+                        completion_evidence.record_tool_result(
+                            &call,
+                            &round_exposed_tools,
+                            &dispatch.result,
                         );
                         let tool_message = dispatch.tool_message;
                         messages.push(tool_message.clone());
@@ -2355,6 +2580,7 @@ impl AgentRuntime {
                 let result = attach_evidence_packet_diagnostics(result, &evidence_packet);
                 let verification =
                     verify_engine_result_acceptance(&evidence_packet, &call_permission_level);
+                completion_evidence.record_verification(&verification);
                 let result = attach_acceptance_verification_diagnostics(result, &verification);
                 evidence_packet_ids.push(evidence_packet.id.clone());
                 verification_results.push(verification);
@@ -3342,6 +3568,47 @@ impl AgentRuntime {
         {
             self.emit(run_id, session_id, sequence, payload).await?;
         }
+        let session = self.sessions.load_session(session_id.clone()).await?;
+        let Some(plan) = session.plan else {
+            return Ok(());
+        };
+        if evidence.is_explicit_blocker {
+            let mut blocked_plan = plan.clone();
+            blocked_plan.status = TaskPlanLifecycleStatus::Blocked;
+            self.emit(
+                run_id,
+                session_id,
+                sequence,
+                EventPayload::TaskPlanUpdated(TaskPlanPayload { plan: blocked_plan }),
+            )
+            .await?;
+            self.emit_run_activity(
+                run_id,
+                session_id,
+                sequence,
+                plan_verification_activity_payload(
+                    run_id,
+                    RunActivityStatus::Blocked,
+                    "Verification found blocker",
+                    Some("plan_completion_blocked".to_owned()),
+                    Some(plan.goal.clone()),
+                ),
+            )
+            .await?;
+            self.emit(
+                run_id,
+                session_id,
+                sequence,
+                EventPayload::TaskRunStatusChanged(task_run_status_changed_payload(
+                    run_id,
+                    TaskRunStatus::Verifying,
+                    TaskRunStatus::Blocked,
+                    Some("explicit_blocker".to_owned()),
+                )),
+            )
+            .await?;
+            return Ok(());
+        }
         self.emit_run_activity(
             run_id,
             session_id,
@@ -3552,32 +3819,6 @@ impl AgentRuntime {
         .await
     }
 
-    fn orchestration_runtime_config(&self) -> OrchestrationRuntimeConfig {
-        let runtime_mode = match self.config.capability_runtime.runtime_mode {
-            crate::CapabilityRuntimeMode::Off => OrchestrationRuntimeMode::Off,
-            crate::CapabilityRuntimeMode::Observe => OrchestrationRuntimeMode::Observe,
-            crate::CapabilityRuntimeMode::Assist => OrchestrationRuntimeMode::Assist,
-            crate::CapabilityRuntimeMode::Orchestrate => OrchestrationRuntimeMode::Orchestrate,
-        };
-        let max_workers_per_run =
-            if self.config.capability_runtime.max_generated_agents_per_run == 0 {
-                opend_orchestration_engine::DEFAULT_MAX_WORKERS_PER_RUN
-            } else {
-                self.config.capability_runtime.max_generated_agents_per_run
-            };
-        OrchestrationRuntimeConfig {
-            enabled: self.config.capability_runtime.enabled,
-            runtime_mode,
-            budgets: opend_orchestration_engine::OrchestrationBudgets {
-                max_workers_per_run,
-                max_parallel_read_workers:
-                    opend_orchestration_engine::DEFAULT_MAX_PARALLEL_READ_WORKERS,
-                max_worker_iterations: opend_orchestration_engine::DEFAULT_MAX_WORKER_ITERATIONS,
-                max_retries_per_worker: opend_orchestration_engine::DEFAULT_MAX_RETRIES_PER_WORKER,
-            },
-        }
-    }
-
     async fn run_extend_web_research(
         &self,
         input: ExtendWebResearchInput<'_>,
@@ -3591,12 +3832,12 @@ impl AgentRuntime {
             sequence,
             cancellation,
         } = input;
-        let Some(tool) = Self::select_web_evidence_tool(tools) else {
+        let Some(tool) = select_web_evidence_tool(tools) else {
             return Ok(Some(EngineResult::fail(
                 "needs_web_research=true but no read-only web evidence capability is registered",
             )));
         };
-        let arguments = Self::web_evidence_arguments_for_schema(tool, user_request);
+        let arguments = web_evidence_arguments_for_schema(tool, user_request);
         let call = EngineCall {
             id: ToolCallId::new(),
             name: tool.name.clone(),
@@ -3675,92 +3916,12 @@ impl AgentRuntime {
         Ok(Some(result))
     }
 
-    fn select_web_evidence_tool(
-        tools: &[EngineActionDefinition],
-    ) -> Option<&EngineActionDefinition> {
-        tools
-            .iter()
-            .filter(|tool| {
-                tool.permission_level == PermissionLevel::Read
-                    && tool.capability_tags.iter().any(|tag| {
-                        matches!(
-                            tag.as_str(),
-                            capability_tag::WEB_SEARCH
-                                | capability_tag::WEB_FETCH
-                                | capability_tag::WEB_FETCH_BROWSER
-                        )
-                    })
-            })
-            .max_by_key(|tool| Self::web_evidence_tool_rank(tool))
-    }
-
-    fn web_evidence_arguments_for_schema(
-        tool: &EngineActionDefinition,
-        user_request: &str,
-    ) -> Value {
-        let mut arguments = serde_json::Map::new();
-        if Self::schema_has_property(&tool.input_schema, "task") {
-            arguments.insert("task".to_owned(), json!(user_request));
-        }
-        if Self::schema_has_property(&tool.input_schema, "query")
-            || !Self::schema_has_property(&tool.input_schema, "task")
-        {
-            arguments.insert("query".to_owned(), json!(user_request));
-        }
-        if Self::schema_has_property(&tool.input_schema, "max_sources") {
-            arguments.insert("max_sources".to_owned(), json!(5));
-        }
-        if Self::schema_has_property(&tool.input_schema, "max_pages") {
-            arguments.insert("max_pages".to_owned(), json!(8));
-        }
-        if Self::schema_has_property(&tool.input_schema, "top_k") {
-            arguments.insert("top_k".to_owned(), json!(5));
-        }
-        Value::Object(arguments)
-    }
-
-    fn web_evidence_tool_rank(tool: &EngineActionDefinition) -> u8 {
-        let capability_rank = if tool
-            .capability_tags
-            .iter()
-            .any(|tag| tag == capability_tag::WEB_SEARCH)
-        {
-            20
-        } else if tool
-            .capability_tags
-            .iter()
-            .any(|tag| tag == capability_tag::WEB_FETCH_BROWSER)
-        {
-            10
-        } else {
-            5
-        };
-        let schema_rank = if Self::schema_has_property(&tool.input_schema, "task")
-            && Self::schema_has_property(&tool.input_schema, "max_sources")
-        {
-            2
-        } else if Self::schema_has_property(&tool.input_schema, "task") {
-            1
-        } else {
-            0
-        };
-        capability_rank + schema_rank
-    }
-
-    fn schema_has_property(schema: &Value, property: &str) -> bool {
-        schema
-            .get("properties")
-            .and_then(Value::as_object)
-            .is_some_and(|properties| properties.contains_key(property))
-    }
-
     async fn run_orchestration_graph(
         &self,
         input: OrchestrationRunInput<'_>,
     ) -> CoreResult<RunOutcome> {
-        let engine = OrchestrationEngine::new();
-        let runtime_config = self.orchestration_runtime_config();
-        let plan = engine.plan(OrchestrationInput {
+        let runtime_config = orchestration_runtime_config(&self.config.capability_runtime);
+        let plan = build_orchestration_plan(OrchestrationPlanInput {
             user_request: input.user_request,
             task: input.task,
             runtime_decision: input.runtime_decision,
@@ -3770,8 +3931,8 @@ impl AgentRuntime {
             dynamic_policy: &self.config.dynamic_tool_policy,
             runtime_config,
         });
-        let validation = engine.validate(&plan, input.tools);
-        let mut state = engine.initial_state(&plan, input.run_id.as_str().to_owned());
+        let validation = validate_orchestration_plan(&plan, input.tools);
+        let mut state = initial_orchestration_state(&plan, input.run_id.as_str().to_owned());
         let sequencer = RunEventSequencer::new(*input.sequence);
 
         self.emit_orchestration_activity(OrchestrationActivityRequest {
@@ -3787,19 +3948,11 @@ impl AgentRuntime {
         })
         .await?;
 
-        if validation.valid {
-            state
-                .transition(OrchestrationStatus::Validated)
-                .map_err(CoreError::Runtime)?;
-        } else {
-            for error in validation.errors {
-                state.add_blocker(orchestration_blocker(
-                    error.code,
-                    error.message,
-                    error.node_id.unwrap_or_else(|| "validator".to_owned()),
-                ));
-            }
-            state.status = OrchestrationStatus::Blocked;
+        if matches!(
+            apply_orchestration_validation_result(&mut state, validation)
+                .map_err(CoreError::Runtime)?,
+            OrchestrationValidationApplication::Blocked
+        ) {
             self.create_orchestration_checkpoint(OrchestrationCheckpointRequest {
                 run_id: input.run_id,
                 session_id: input.session_id,
@@ -3819,9 +3972,7 @@ impl AgentRuntime {
                 .await;
         }
 
-        state
-            .transition(OrchestrationStatus::Running)
-            .map_err(CoreError::Runtime)?;
+        mark_orchestration_running(&mut state).map_err(CoreError::Runtime)?;
         self.create_orchestration_checkpoint(OrchestrationCheckpointRequest {
             run_id: input.run_id,
             session_id: input.session_id,
@@ -3837,13 +3988,11 @@ impl AgentRuntime {
 
         let mut synthesis_text = None;
         for wave in &plan.schedules {
-            if input.cancellation.is_cancelled() {
-                state.status = OrchestrationStatus::Cancelled;
-                state.add_blocker(orchestration_blocker(
-                    OrchestrationBlockerCode::Cancelled,
-                    "orchestration cancelled",
-                    format!("wave-{}", wave.id),
-                ));
+            if apply_orchestration_wave_cancellation(
+                &mut state,
+                wave,
+                input.cancellation.is_cancelled(),
+            ) {
                 self.create_orchestration_checkpoint(OrchestrationCheckpointRequest {
                     run_id: input.run_id,
                     session_id: input.session_id,
@@ -3862,12 +4011,11 @@ impl AgentRuntime {
                     .await;
             }
 
-            match wave.parallelism {
-                ScheduleParallelism::ParallelRead => {
+            match orchestration_schedule_execution_mode(wave) {
+                OrchestrationScheduleExecutionMode::ParallelRead => {
                     let futures =
-                        wave.node_ids
-                            .iter()
-                            .filter_map(|node_id| find_node(&plan, node_id))
+                        orchestration_schedule_nodes(&plan, wave)
+                            .into_iter()
                             .map(|node| {
                                 Box::pin(self.run_orchestration_node(
                                     &input, &plan, &state, node, &sequencer,
@@ -3875,48 +4023,49 @@ impl AgentRuntime {
                             })
                             .collect::<Vec<_>>();
                     let results = join_all(futures).await;
+                    let mut executions = Vec::with_capacity(results.len());
                     for result in results {
-                        let execution = result?;
-                        if let Some(text) = execution.final_text.clone() {
-                            synthesis_text = Some(text);
-                        }
-                        apply_worker_execution(&mut state, execution);
+                        executions.push(result?);
                     }
+                    apply_worker_executions_with_synthesis_text(
+                        &mut state,
+                        &mut synthesis_text,
+                        executions,
+                    );
                 }
-                ScheduleParallelism::Serial => {
-                    for node_id in &wave.node_ids {
-                        let Some(node) = find_node(&plan, node_id) else {
-                            continue;
-                        };
-                        let execution = match node.kind {
-                            TaskNodeKind::ApplyProposals => {
-                                Box::pin(self.apply_orchestration_patch_proposals(
-                                    &input, &mut state, node, &sequencer,
-                                ))
-                                .await?
-                            }
-                            TaskNodeKind::ValidationGate => {
-                                self.run_orchestration_validation_gate(node, None, &state)
-                            }
-                            TaskNodeKind::Worker => {
-                                Box::pin(self.run_orchestration_node(
-                                    &input, &plan, &state, node, &sequencer,
-                                ))
-                                .await?
-                            }
-                        };
-                        if let Some(text) = execution.final_text.clone() {
-                            synthesis_text = Some(text);
-                        }
-                        apply_worker_execution(&mut state, execution);
-                        if !state.blockers.is_empty() {
+                OrchestrationScheduleExecutionMode::Serial => {
+                    for node in orchestration_schedule_nodes(&plan, wave) {
+                        let execution =
+                            match orchestration_serial_node_execution_start(node, &state) {
+                                OrchestrationSerialNodeExecutionStart::ApplyProposals => {
+                                    Box::pin(self.apply_orchestration_patch_proposals(
+                                        &input, &mut state, node, &sequencer,
+                                    ))
+                                    .await?
+                                }
+                                OrchestrationSerialNodeExecutionStart::Completed(execution) => {
+                                    *execution
+                                }
+                                OrchestrationSerialNodeExecutionStart::Worker => {
+                                    Box::pin(self.run_orchestration_node(
+                                        &input, &plan, &state, node, &sequencer,
+                                    ))
+                                    .await?
+                                }
+                            };
+                        if apply_worker_execution_with_synthesis_decision(
+                            &mut state,
+                            &mut synthesis_text,
+                            execution,
+                        ) == WorkerExecutionApplication::Stop
+                        {
                             break;
                         }
                     }
                 }
             }
-            if orchestration_has_cancelled(&state) {
-                state.status = OrchestrationStatus::Cancelled;
+            let wave_completion = apply_orchestration_wave_completion(&mut state);
+            if wave_completion == OrchestrationWaveCompletionApplication::Cancelled {
                 self.create_orchestration_checkpoint(OrchestrationCheckpointRequest {
                     run_id: input.run_id,
                     session_id: input.session_id,
@@ -3946,17 +4095,17 @@ impl AgentRuntime {
                 tools: input.tools,
             })
             .await?;
-            if !state.blockers.is_empty() {
+            if wave_completion == OrchestrationWaveCompletionApplication::Blocked {
                 break;
             }
         }
 
-        let final_decision = orchestration_final_decision(input.task, &state);
-        state.status = match final_decision.outcome {
-            OrchestrationFinalOutcome::Complete => OrchestrationStatus::Completed,
-            OrchestrationFinalOutcome::Blocked => OrchestrationStatus::Blocked,
-            OrchestrationFinalOutcome::Incomplete => OrchestrationStatus::Failed,
-        };
+        let final_application = apply_orchestration_final_run_application(
+            input.task,
+            &plan,
+            &mut state,
+            synthesis_text.as_deref(),
+        );
         self.create_orchestration_checkpoint(OrchestrationCheckpointRequest {
             run_id: input.run_id,
             session_id: input.session_id,
@@ -3971,19 +4120,13 @@ impl AgentRuntime {
         .await?;
         sequencer.sync_back(input.sequence).await;
 
-        let finish_reason = match final_decision.outcome {
-            OrchestrationFinalOutcome::Complete => "orchestrated",
-            OrchestrationFinalOutcome::Blocked => "orchestration_blocked",
-            OrchestrationFinalOutcome::Incomplete => "orchestration_incomplete",
-        };
-        let content = deterministic_orchestration_answer(
-            input.task,
-            &plan,
-            &state,
-            synthesis_text.as_deref(),
-        );
-        self.finish_orchestration_run(input, state, finish_reason, content)
-            .await
+        self.finish_orchestration_run(
+            input,
+            state,
+            final_application.finish_reason,
+            final_application.content,
+        )
+        .await
     }
 
     async fn run_orchestration_node(
@@ -3994,24 +4137,12 @@ impl AgentRuntime {
         node: &TaskNode,
         sequencer: &RunEventSequencer,
     ) -> CoreResult<WorkerExecution> {
-        let Some(worker) = node
-            .worker_id
-            .as_deref()
-            .and_then(|worker_id| plan.workers.iter().find(|worker| worker.id == worker_id))
-        else {
-            let blocker = orchestration_blocker(
-                OrchestrationBlockerCode::InvalidPlan,
-                format!("node '{}' has no worker", node.id),
-                node.id.clone(),
-            );
-            return Ok(blocked_worker_execution(node, None, blocker));
+        let worker = match orchestration_node_execution_start(plan, state, node) {
+            OrchestrationNodeExecutionStart::Worker(worker) => worker,
+            OrchestrationNodeExecutionStart::Completed(execution) => return Ok(*execution),
         };
 
-        if worker.kind == WorkerKind::ValidationGate {
-            return Ok(self.run_orchestration_validation_gate(node, Some(worker), state));
-        }
-
-        let activity_id = format!("orchestration:worker:{}", worker.id);
+        let activity_id = orchestration_worker_activity_id(worker);
         self.emit_orchestration_activity(OrchestrationActivityRequest {
             run_id: input.run_id,
             session_id: input.session_id,
@@ -4039,11 +4170,7 @@ impl AgentRuntime {
             cancellation: input.cancellation.clone(),
         };
         let execution = Box::pin(self.run_orchestration_worker_loop(ctx, state, node)).await?;
-        let status = if execution.worker_result.status == WorkerResultStatus::Success {
-            RunActivityStatus::Succeeded
-        } else {
-            RunActivityStatus::Blocked
-        };
+        let status = orchestration_worker_result_activity_status(execution.worker_result.status);
         self.emit_orchestration_activity(OrchestrationActivityRequest {
             run_id: input.run_id,
             session_id: input.session_id,
@@ -4065,150 +4192,76 @@ impl AgentRuntime {
         state: &OrchestrationState,
         node: &TaskNode,
     ) -> CoreResult<WorkerExecution> {
-        let allowed_tools = worker_allowed_tool_definitions(ctx.worker, ctx.tools);
-        let mut messages = vec![
-            Message {
-                role: MessageRole::System,
-                content: Some(SYSTEM_PROMPT.to_owned()),
-                reasoning_content: None,
-                attachments: Vec::new(),
-                tool_calls: Vec::new(),
-                engine_call_id: None,
-            },
-            Message {
-                role: MessageRole::System,
-                content: Some(orchestration_worker_prompt(
-                    ctx.worker,
-                    ctx.task,
-                    ctx.plan,
-                    state,
-                    &allowed_tools,
-                )),
-                reasoning_content: None,
-                attachments: Vec::new(),
-                tool_calls: Vec::new(),
-                engine_call_id: None,
-            },
-            Message {
-                role: MessageRole::User,
-                content: Some(ctx.user_request.to_owned()),
-                reasoning_content: None,
-                attachments: Vec::new(),
-                tool_calls: Vec::new(),
-                engine_call_id: None,
-            },
-        ];
-        let mut worker_results = Vec::new();
-        let mut evidence = Vec::new();
-        let mut blockers = Vec::new();
-        let mut patch_proposals = Vec::new();
+        let WorkerLoopExecutionStart {
+            allowed_tools,
+            state: mut worker_state,
+        } = initial_worker_loop_execution_start(
+            SYSTEM_PROMPT,
+            ctx.worker,
+            ctx.task,
+            ctx.plan,
+            state,
+            ctx.tools,
+            ctx.user_request,
+        );
         let mut attempts = 0u32;
         let mut forbidden_failures = 0u32;
-        let mut final_text = None;
 
         while attempts <= ctx.worker.retry_budget {
             attempts += 1;
             for iteration in 0..ctx.worker.max_iterations {
                 if ctx.cancellation.is_cancelled() {
-                    let blocker = orchestration_blocker(
-                        OrchestrationBlockerCode::Cancelled,
-                        "worker cancelled",
-                        ctx.worker.id.clone(),
-                    );
-                    return Ok(blocked_worker_execution(node, Some(ctx.worker), blocker));
+                    return Ok(worker_cancelled_execution(node, ctx.worker));
                 }
 
-                let request = ModelRequest {
-                    messages: messages.clone(),
-                    tools: allowed_tools.clone(),
-                    temperature: self.config.temperature,
-                    max_tokens: self.config.max_tokens,
-                    tool_choice: ToolChoice::Auto,
-                };
-                let mut stream = match self
+                let WorkerModelTurnStart { context, request } =
+                    orchestration_worker_model_turn_start(
+                        ctx.session_id,
+                        ctx.run_id,
+                        ctx.worker,
+                        &worker_state.messages,
+                        &allowed_tools,
+                        self.config.temperature,
+                        self.config.max_tokens,
+                    );
+                let stream = match self
                     .model
-                    .stream_model(
-                        ModelCallContext::new(
-                            ctx.session_id.clone(),
-                            ctx.run_id.clone(),
-                            format!("opend-core::orchestration_worker:{}", ctx.worker.id),
-                            ModelCallPurpose::Evaluation,
-                        ),
-                        request,
-                        ctx.cancellation.clone(),
-                    )
+                    .stream_model(context, request, ctx.cancellation.clone())
                     .await
                 {
                     Ok(stream) => stream,
-                    Err(ModelError::Cancelled) => {
-                        let blocker = orchestration_blocker(
-                            OrchestrationBlockerCode::Cancelled,
-                            "worker model request was cancelled",
-                            ctx.worker.id.clone(),
-                        );
-                        return Ok(blocked_worker_execution(node, Some(ctx.worker), blocker));
-                    }
-                    Err(error) if error.is_transient() && attempts <= ctx.worker.retry_budget => {
-                        continue;
-                    }
                     Err(error) => {
-                        let blocker = orchestration_blocker(
-                            OrchestrationBlockerCode::ModelError,
-                            error.to_string(),
-                            ctx.worker.id.clone(),
-                        );
-                        return Ok(blocked_worker_execution(node, Some(ctx.worker), blocker));
+                        match worker_model_request_error_application(
+                            node,
+                            ctx.worker,
+                            &error,
+                            attempts,
+                            ctx.worker.retry_budget,
+                        ) {
+                            WorkerModelRequestErrorApplication::Retry => continue,
+                            WorkerModelRequestErrorApplication::Complete(execution) => {
+                                return Ok(*execution);
+                            }
+                        }
                     }
                 };
 
-                let mut completion = None;
-                let mut round_text = String::new();
-                let mut round_usage = None;
-                while let Some(event) = stream.next().await {
-                    match event {
-                        Ok(ModelEvent::TextDelta(text)) => round_text.push_str(&text),
-                        Ok(ModelEvent::Usage(usage)) => {
-                            round_usage = Some(usage);
-                        }
-                        Ok(ModelEvent::Done(done)) => {
-                            completion = Some(done);
-                            break;
-                        }
-                        Ok(ModelEvent::ToolCallDelta(_)) | Ok(ModelEvent::ToolCallCompleted(_)) => {
-                        }
-                        Err(ModelError::Cancelled) => {
-                            let blocker = orchestration_blocker(
-                                OrchestrationBlockerCode::Cancelled,
-                                "worker model stream was cancelled",
-                                ctx.worker.id.clone(),
-                            );
-                            return Ok(blocked_worker_execution(node, Some(ctx.worker), blocker));
-                        }
-                        Err(error)
-                            if error.is_transient() && attempts <= ctx.worker.retry_budget =>
-                        {
-                            continue;
-                        }
-                        Err(error) => {
-                            let blocker = orchestration_blocker(
-                                OrchestrationBlockerCode::ModelError,
-                                error.to_string(),
-                                ctx.worker.id.clone(),
-                            );
-                            return Ok(blocked_worker_execution(node, Some(ctx.worker), blocker));
-                        }
-                    }
-                }
+                let stream_round =
+                    collect_orchestration_worker_stream(stream, attempts, ctx.worker.retry_budget)
+                        .await;
 
-                let Some(completion) = completion else {
-                    let blocker = orchestration_blocker(
-                        OrchestrationBlockerCode::ModelError,
-                        "worker model stream ended without completion",
-                        ctx.worker.id.clone(),
-                    );
-                    return Ok(blocked_worker_execution(node, Some(ctx.worker), blocker));
-                };
-                if let Some(usage) = completion.usage.clone().or(round_usage) {
+                let completion_round =
+                    match worker_stream_round_application(node, ctx.worker, stream_round)
+                        .map_err(|error| CoreError::Model(error.to_string()))?
+                    {
+                        WorkerStreamCompletionApplication::Continue(completion_round) => {
+                            *completion_round
+                        }
+                        WorkerStreamCompletionApplication::Complete(execution) => {
+                            return Ok(*execution);
+                        }
+                    };
+                if let Some(usage) = completion_round.usage.clone() {
                     self.record_orchestration_usage(
                         ctx.run_id,
                         ctx.session_id,
@@ -4219,105 +4272,45 @@ impl AgentRuntime {
                     .await?;
                 }
 
-                let tool_calls = completion
-                    .tool_calls_as_calls()
-                    .map_err(|error| CoreError::Model(error.to_string()))?;
-                let call_id_lookup: std::collections::HashMap<_, _> = completion
-                    .message
-                    .tool_calls
-                    .iter()
-                    .map(|info| (info.id.clone(), info.call_id.clone()))
-                    .collect();
-
-                if tool_calls.is_empty() {
-                    let text = completion
-                        .message
-                        .content
-                        .as_deref()
-                        .filter(|content| !content.trim().is_empty())
-                        .unwrap_or(round_text.as_str());
-                    let guarded = guard_final_answer(text);
-                    final_text = Some(guarded.answer.clone());
-                    let kind = orchestration_evidence_kind(ctx.worker.kind);
-                    let evidence_id =
-                        format!("orch-evidence-{}-{}", ctx.worker.id, evidence.len() + 1);
-                    evidence.push(orchestration_evidence_record(
-                        evidence_id.clone(),
-                        kind,
-                        ctx.worker.id.clone(),
-                        json!({
-                            "summary": guarded.answer,
-                            "iteration": iteration,
-                        }),
-                    ));
-                    if ctx.worker.kind == WorkerKind::PatchProposalWorker
-                        && patch_proposals.is_empty()
-                    {
-                        blockers.push(orchestration_blocker(
-                            OrchestrationBlockerCode::InsufficientEvidence,
-                            "patch proposal worker completed without preview_mutation evidence",
-                            ctx.worker.id.clone(),
-                        ));
-                    }
-                    worker_results.push(WorkerResult {
-                        worker_id: ctx.worker.id.clone(),
-                        kind: ctx.worker.kind,
-                        status: if blockers.is_empty() {
-                            WorkerResultStatus::Success
-                        } else {
-                            WorkerResultStatus::Blocked
-                        },
-                        summary: final_text.clone().unwrap_or_default(),
-                        tool_results: Vec::new(),
-                        evidence_refs: vec![evidence_id],
-                        attempts,
-                    });
-                    return Ok(worker_execution_from_parts(
+                if completion_round.tool_calls.is_empty() {
+                    return Ok(worker_text_completion_round_execution_from_state(
                         node,
                         ctx.worker,
-                        worker_results,
-                        evidence,
-                        blockers,
-                        patch_proposals,
-                        final_text,
+                        &completion_round,
+                        worker_state,
+                        attempts,
+                        iteration,
                     ));
                 }
 
-                messages.push(completion.message.clone());
-                let allowed_tool_names = allowed_tools
-                    .iter()
-                    .map(|tool| tool.name.as_str())
-                    .collect::<BTreeSet<_>>();
-                let mut tool_values = Vec::new();
-                let mut evidence_refs = Vec::new();
-                for call in tool_calls {
-                    if !allowed_tool_names.contains(call.name.as_str()) {
-                        forbidden_failures += 1;
-                        let error_msg = format!(
-                            "worker '{}' attempted forbidden tool '{}'",
-                            ctx.worker.id, call.name
-                        );
-                        let result = EngineResult::fail(&error_msg);
-                        messages.push(Message {
-                            role: MessageRole::Tool,
-                            content: Some(engine_result_for_model(&result)),
-                            reasoning_content: None,
-                            attachments: Vec::new(),
-                            tool_calls: Vec::new(),
-                            engine_call_id: Some(call.id.clone()),
-                        });
-                        if forbidden_failures > ctx.worker.retry_budget {
-                            let blocker = orchestration_blocker(
-                                OrchestrationBlockerCode::ForbiddenTool,
-                                error_msg,
-                                ctx.worker.id.clone(),
-                            );
-                            return Ok(blocked_worker_execution(node, Some(ctx.worker), blocker));
+                let mut tool_round =
+                    start_worker_state_tool_round(&completion_round, &mut worker_state);
+                for call in completion_round.tool_calls {
+                    match worker_tool_call_admission(
+                        ctx.worker,
+                        &allowed_tools,
+                        &call,
+                        &mut forbidden_failures,
+                    ) {
+                        WorkerToolCallAdmission::Allowed => {}
+                        WorkerToolCallAdmission::Forbidden(attempt) => {
+                            match record_forbidden_worker_tool_call_state_application(
+                                node,
+                                ctx.worker,
+                                &call,
+                                *attempt,
+                                engine_result_for_model,
+                                &mut worker_state.messages,
+                            ) {
+                                ForbiddenWorkerToolApplication::Continue => continue,
+                                ForbiddenWorkerToolApplication::Complete(execution) => {
+                                    return Ok(*execution);
+                                }
+                            }
                         }
-                        continue;
                     }
 
-                    let result = match Box::pin(self.execute_orchestration_tool_call(
+                    let tool_execution_result = Box::pin(self.execute_orchestration_tool_call(
                         OrchestrationToolExecutionRequest {
                             run_id: ctx.run_id,
                             session_id: ctx.session_id,
@@ -4328,149 +4321,42 @@ impl AgentRuntime {
                             cancellation: ctx.cancellation.clone(),
                         },
                     ))
-                    .await?
-                    {
-                        Ok(result) => result,
-                        Err(blocker) => {
-                            return Ok(blocked_worker_execution(node, Some(ctx.worker), blocker));
-                        }
-                    };
-                    let result_value = serde_json::to_value(&result).unwrap_or(Value::Null);
-                    tool_values.push(result_value.clone());
-                    let evidence_id =
-                        format!("orch-evidence-{}-{}", ctx.worker.id, evidence.len() + 1);
-                    let kind = if ctx.worker.kind == WorkerKind::PatchProposalWorker
-                        && call.name == "preview_mutation"
-                        && result.is_success()
-                    {
-                        OrchestrationEvidenceKind::PatchPreview
-                    } else {
-                        orchestration_evidence_kind(ctx.worker.kind)
-                    };
-                    evidence.push(orchestration_evidence_record(
-                        evidence_id.clone(),
-                        kind,
-                        ctx.worker.id.clone(),
-                        json!({
-                            "tool": call.name,
-                            "success": result.is_success(),
-                            "result": result_value,
-                        }),
-                    ));
-                    evidence_refs.push(evidence_id);
-                    if ctx.worker.kind == WorkerKind::PatchProposalWorker
-                        && call.name == "preview_mutation"
-                        && result.is_success()
-                    {
-                        patch_proposals.push(patch_proposal_from_preview(
-                            &ctx.worker.id,
-                            call.id.as_str(),
-                            call.arguments.clone(),
-                            result.data.clone(),
-                        ));
-                    }
-                    if result.is_failure() {
-                        blockers.push(orchestration_blocker(
-                            OrchestrationBlockerCode::ToolError,
-                            result
-                                .error_message()
-                                .map(ToOwned::to_owned)
-                                .unwrap_or_else(|| format!("tool '{}' failed", call.name)),
-                            ctx.worker.id.clone(),
-                        ));
-                    }
-                    messages.push(tool_result_message_for_model(
-                        &call,
-                        &result,
-                        &call_id_lookup,
-                    ));
-                }
-
-                if !blockers.is_empty() {
-                    return Ok(worker_execution_from_parts(
+                    .await?;
+                    match record_worker_tool_execution_state_application(
                         node,
                         ctx.worker,
-                        vec![WorkerResult {
-                            worker_id: ctx.worker.id.clone(),
-                            kind: ctx.worker.kind,
-                            status: WorkerResultStatus::Blocked,
-                            summary: blockers
-                                .iter()
-                                .map(|blocker| blocker.message.clone())
-                                .collect::<Vec<_>>()
-                                .join("; "),
-                            tool_results: tool_values,
-                            evidence_refs,
-                            attempts,
-                        }],
-                        evidence,
-                        blockers,
-                        patch_proposals,
-                        final_text,
-                    ));
+                        &call,
+                        tool_execution_result,
+                        |result| {
+                            tool_result_message_for_model(
+                                &call,
+                                result,
+                                &completion_round.call_id_lookup,
+                            )
+                        },
+                        &mut worker_state,
+                        &mut tool_round,
+                    ) {
+                        WorkerToolExecutionStateApplication::Continue => {}
+                        WorkerToolExecutionStateApplication::Complete(execution) => {
+                            return Ok(*execution);
+                        }
+                    }
+                }
+
+                if let Some(execution) = worker_tool_round_blocked_execution_from_state(
+                    node,
+                    ctx.worker,
+                    &mut worker_state,
+                    tool_round,
+                    attempts,
+                ) {
+                    return Ok(execution);
                 }
             }
         }
 
-        let blocker = orchestration_blocker(
-            OrchestrationBlockerCode::BudgetExceeded,
-            format!(
-                "worker '{}' exceeded iteration budget {}",
-                ctx.worker.id, ctx.worker.max_iterations
-            ),
-            ctx.worker.id.clone(),
-        );
-        Ok(blocked_worker_execution(node, Some(ctx.worker), blocker))
-    }
-
-    fn run_orchestration_validation_gate(
-        &self,
-        node: &TaskNode,
-        worker: Option<&WorkerSpec>,
-        state: &OrchestrationState,
-    ) -> WorkerExecution {
-        let worker_id = worker
-            .map(|worker| worker.id.clone())
-            .unwrap_or_else(|| node.id.clone());
-        let worker_kind = worker
-            .map(|worker| worker.kind)
-            .unwrap_or(WorkerKind::ValidationGate);
-        if let Some(blocker) = state.blockers.first().cloned() {
-            return blocked_worker_execution(node, worker, blocker);
-        }
-        let evidence_id = format!("orch-evidence-{}-validation", worker_id);
-        let evidence = orchestration_evidence_record(
-            evidence_id.clone(),
-            OrchestrationEvidenceKind::Verification,
-            worker_id.clone(),
-            json!({
-                "worker_results": state.worker_results.len(),
-                "patch_proposals": state.patch_proposals.len(),
-                "blockers": state.blockers.len(),
-            }),
-        );
-        WorkerExecution {
-            worker_result: WorkerResult {
-                worker_id,
-                kind: worker_kind,
-                status: WorkerResultStatus::Success,
-                summary: "orchestration evidence passed validation gate".to_owned(),
-                tool_results: Vec::new(),
-                evidence_refs: vec![evidence_id.clone()],
-                attempts: 1,
-            },
-            node_result: NodeExecutionResult {
-                node_id: node.id.clone(),
-                status: NodeExecutionStatus::Success,
-                output: json!({"validation": "passed"}),
-                evidence_refs: vec![evidence_id],
-                blocker: None,
-            },
-            evidence: vec![evidence],
-            blockers: Vec::new(),
-            patch_proposals: Vec::new(),
-            final_text: None,
-        }
+        Ok(worker_iteration_budget_exceeded_execution(node, ctx.worker))
     }
 
     async fn apply_orchestration_patch_proposals(
@@ -4480,49 +4366,19 @@ impl AgentRuntime {
         node: &TaskNode,
         sequencer: &RunEventSequencer,
     ) -> CoreResult<WorkerExecution> {
-        let Some(apply_tool) = input
-            .tools
-            .iter()
-            .find(|tool| tool.name == "apply_mutation")
-        else {
-            let blocker = orchestration_blocker(
-                OrchestrationBlockerCode::UnknownTool,
-                "apply_mutation is required to apply orchestration patch proposals",
-                node.id.clone(),
-            );
-            return Ok(blocked_worker_execution(node, None, blocker));
-        };
-        let allowed_tools = vec![apply_tool.clone()];
-        let mut evidence = Vec::new();
-        let mut blockers = Vec::new();
-        let mut tool_results = Vec::new();
-        let mut evidence_refs = Vec::new();
-        let proposal_indices = state
-            .patch_proposals
-            .iter()
-            .enumerate()
-            .filter_map(|(index, proposal)| {
-                (proposal.status == PatchProposalStatus::Proposed).then_some(index)
-            })
-            .collect::<Vec<_>>();
-
-        if proposal_indices.is_empty() {
-            let blocker = orchestration_blocker(
-                OrchestrationBlockerCode::InsufficientEvidence,
-                "no patch proposals were available to apply",
-                node.id.clone(),
-            );
-            return Ok(blocked_worker_execution(node, None, blocker));
-        }
+        let (allowed_tools, proposal_indices) =
+            match apply_proposals_execution_start(node, input.tools, &state.patch_proposals) {
+                ApplyProposalExecutionStart::Ready {
+                    allowed_tools,
+                    proposal_indices,
+                } => (allowed_tools, proposal_indices),
+                ApplyProposalExecutionStart::Blocked(execution) => return Ok(*execution),
+            };
+        let mut apply_state = initial_apply_proposal_execution_state();
 
         for index in proposal_indices {
-            let arguments = state.patch_proposals[index].arguments.clone();
-            let call = EngineCall {
-                id: ToolCallId::new(),
-                name: "apply_mutation".to_owned(),
-                arguments,
-            };
-            let result = match Box::pin(self.execute_orchestration_tool_call(
+            let call = apply_proposal_tool_call(&state.patch_proposals[index]);
+            let tool_execution_result = Box::pin(self.execute_orchestration_tool_call(
                 OrchestrationToolExecutionRequest {
                     run_id: input.run_id,
                     session_id: input.session_id,
@@ -4533,94 +4389,22 @@ impl AgentRuntime {
                     cancellation: input.cancellation.clone(),
                 },
             ))
-            .await?
+            .await?;
+            if record_apply_proposal_tool_execution_state_application(
+                node,
+                &mut state.patch_proposals[index],
+                tool_execution_result,
+                &mut apply_state,
+            ) == ApplyProposalResultApplication::Stop
             {
-                Ok(result) => result,
-                Err(blocker) => {
-                    blockers.push(blocker);
-                    break;
-                }
-            };
-            let result_value = serde_json::to_value(&result).unwrap_or(Value::Null);
-            tool_results.push(result_value.clone());
-            let evidence_id = format!("orch-evidence-apply-{}", evidence.len() + 1);
-            if result.is_success() {
-                state.patch_proposals[index].status = PatchProposalStatus::Applied;
-                evidence.push(orchestration_evidence_record(
-                    evidence_id.clone(),
-                    OrchestrationEvidenceKind::PatchApplied,
-                    node.id.clone(),
-                    json!({
-                        "proposal_id": state.patch_proposals[index].id,
-                        "result": result_value,
-                    }),
-                ));
-            } else {
-                state.patch_proposals[index].status = PatchProposalStatus::Conflict;
-                evidence.push(orchestration_evidence_record(
-                    evidence_id.clone(),
-                    OrchestrationEvidenceKind::Blocker,
-                    node.id.clone(),
-                    json!({
-                        "proposal_id": state.patch_proposals[index].id,
-                        "result": result_value,
-                    }),
-                ));
-                blockers.push(orchestration_blocker(
-                    OrchestrationBlockerCode::MutationConflict,
-                    result
-                        .error_message()
-                        .map(ToOwned::to_owned)
-                        .unwrap_or_else(|| "patch proposal failed to apply".to_owned()),
-                    node.id.clone(),
-                ));
-            }
-            evidence_refs.push(evidence_id);
-            if !blockers.is_empty() {
                 break;
             }
         }
 
-        let status = if blockers.is_empty() {
-            WorkerResultStatus::Success
-        } else {
-            WorkerResultStatus::Blocked
-        };
-        let summary = if blockers.is_empty() {
-            "patch proposals applied through the main runtime".to_owned()
-        } else {
-            blockers
-                .iter()
-                .map(|blocker| blocker.message.clone())
-                .collect::<Vec<_>>()
-                .join("; ")
-        };
-        Ok(WorkerExecution {
-            worker_result: WorkerResult {
-                worker_id: "apply_proposals".to_owned(),
-                kind: WorkerKind::PatchProposalWorker,
-                status,
-                summary: summary.clone(),
-                tool_results,
-                evidence_refs: evidence_refs.clone(),
-                attempts: 1,
-            },
-            node_result: NodeExecutionResult {
-                node_id: node.id.clone(),
-                status: if blockers.is_empty() {
-                    NodeExecutionStatus::Success
-                } else {
-                    NodeExecutionStatus::Blocked
-                },
-                output: json!({"summary": summary}),
-                evidence_refs,
-                blocker: blockers.first().cloned(),
-            },
-            evidence,
-            blockers,
-            patch_proposals: Vec::new(),
-            final_text: None,
-        })
+        Ok(apply_proposals_worker_execution_from_state(
+            node,
+            apply_state,
+        ))
     }
 
     async fn execute_orchestration_tool_call(
@@ -4768,18 +4552,14 @@ impl AgentRuntime {
                 ),
             )
             .await?;
-            return Ok(Err(orchestration_blocker(
-                OrchestrationBlockerCode::PermissionDenied,
-                message,
-                call.name.clone(),
+            return Ok(Err(permission_denied_orchestration_tool_blocker(
+                call, message,
             )));
         }
 
         if cancellation.is_cancelled() {
-            return Ok(Err(orchestration_blocker(
-                OrchestrationBlockerCode::Cancelled,
-                "orchestration cancelled before tool execution",
-                call.name.clone(),
+            return Ok(Err(orchestration_tool_cancelled_before_execution_blocker(
+                call,
             )));
         }
 
@@ -5009,11 +4789,7 @@ impl AgentRuntime {
             input.sequence,
             final_response_activity_payload(
                 input.run_id,
-                if state.status == OrchestrationStatus::Completed {
-                    RunActivityStatus::Succeeded
-                } else {
-                    RunActivityStatus::Blocked
-                },
+                orchestration_final_response_activity_status(input.task, &state),
                 "Orchestrated response ready",
                 Some(finish_reason.to_owned()),
                 vec![done_event.id.clone()],
@@ -5024,17 +4800,12 @@ impl AgentRuntime {
             ),
         )
         .await?;
-        if state.status == OrchestrationStatus::Completed {
+        if orchestration_should_complete_task_plan(&state) {
             self.complete_task_plan_if_running(
                 input.run_id,
                 input.session_id,
                 input.sequence,
-                crate::runtime::run_controller::PlanVerificationEvidence {
-                    has_tool_evidence: true,
-                    has_mutation_evidence: true,
-                    final_response: Some(content.clone()),
-                    notes: vec!["orchestration_completed".to_owned()],
-                },
+                orchestration_plan_verification_evidence(input.task, &state, content.clone()),
             )
             .await?;
         }
@@ -5812,6 +5583,41 @@ impl AgentRuntime {
         Ok(())
     }
 
+    async fn retry_transient_model_turn(
+        &self,
+        run_id: &RunId,
+        session_id: &SessionId,
+        sequence: &mut u64,
+        retries: &mut usize,
+        error: &ModelError,
+    ) -> CoreResult<bool> {
+        if !error.is_transient() || *retries >= TRANSIENT_MODEL_RETRY_LIMIT {
+            return Ok(false);
+        }
+        *retries += 1;
+        self.emit(
+            run_id,
+            session_id,
+            sequence,
+            EventPayload::AgentStatus(agent_status_payload(AgentStatusPayloadInput {
+                phase: AgentStatusPhase::RecoverableInterrupted,
+                summary: format!(
+                    "Model provider temporarily unavailable; retrying ({}/{})",
+                    *retries, TRANSIENT_MODEL_RETRY_LIMIT
+                ),
+                recoverable: true,
+                source: AgentStatusSource::ModelTimeout,
+                stage: Some("model_transient_retry".to_owned()),
+                run_id: Some(run_id),
+                session_id: Some(session_id),
+                elapsed_ms: None,
+                details: Some(trim_activity_detail(&error.to_string())),
+            })),
+        )
+        .await?;
+        Ok(true)
+    }
+
     async fn cancelled(
         &self,
         run_id: &RunId,
@@ -6025,13 +5831,15 @@ mod tests {
     use futures_util::stream;
     use opend_model::{ModelCompletion, ModelEventStream, ModelProvider, ToolCallDelta};
     use opend_protocol::{
-        ChangeId, CheckpointId, CommandOutput, EngineArtifact, EngineResult, FileChange,
-        RunActivityKind, RuntimeEventType, TaskPlanApprovalDecision, TaskPlanApprovalRecord,
-        TaskPlanCheckpointPolicy, TaskPlanClarificationKind, TaskPlanClarificationSubmitMode,
-        TaskPlanStepRisk, TextDeltaPayload, ToolCallId, ToolCallInfo,
+        capability_tag, ChangeId, CheckpointId, CommandOutput, EngineActionSideEffect,
+        EngineArtifact, EngineResult, FileChange, RunActivityKind, RuntimeEventType,
+        TaskPlanApprovalDecision, TaskPlanApprovalRecord, TaskPlanCheckpointPolicy,
+        TaskPlanClarificationKind, TaskPlanClarificationSubmitMode, TaskPlanStepRisk,
+        TextDeltaPayload, ToolCallId, ToolCallInfo,
     };
     use std::{
         fs,
+        future::Future,
         sync::{Arc, Mutex},
     };
 
@@ -6046,13 +5854,7 @@ mod tests {
             request: ModelRequest,
             _cancellation: CancellationToken,
         ) -> opend_model::ModelResult<ModelEventStream> {
-            if request.tools.is_empty()
-                && request
-                    .messages
-                    .first()
-                    .and_then(|message| message.content.as_deref())
-                    .is_some_and(|content| content.contains("Intent Compiler"))
-            {
+            if is_intent_compiler_request(&request) {
                 return Ok(Box::pin(stream::iter(vec![Ok(ModelEvent::Done(
                     completion("not a compiled intent", "stop", Vec::new()),
                 ))])));
@@ -6073,13 +5875,7 @@ mod tests {
             request: ModelRequest,
             _cancellation: CancellationToken,
         ) -> opend_model::ModelResult<ModelEventStream> {
-            if request.tools.is_empty()
-                && request
-                    .messages
-                    .first()
-                    .and_then(|message| message.content.as_deref())
-                    .is_some_and(|content| content.contains("Intent Compiler"))
-            {
+            if is_intent_compiler_request(&request) {
                 return Ok(Box::pin(stream::iter(vec![Ok(ModelEvent::Done(
                     completion(
                         r#"{"primary_goal":"extend","requested_artifact":"video generation","capability_gap":true,"needs_web_research":true,"needs_skill_draft":true,"needs_tool_draft":true,"allow_dynamic_tool_requested":true,"confidence":0.86,"evidence":["video generation needs unavailable capability"],"next_action":"research_capability_gap"}"#,
@@ -6160,11 +5956,12 @@ mod tests {
 
     fn is_intent_compiler_request(request: &ModelRequest) -> bool {
         request.tools.is_empty()
-            && request
-                .messages
-                .first()
-                .and_then(|message| message.content.as_deref())
-                .is_some_and(|content| content.contains("Intent Compiler"))
+            && (request.max_tokens == Some(700)
+                || request
+                    .messages
+                    .iter()
+                    .filter_map(|message| message.content.as_deref())
+                    .any(|content| content.contains("Intent Compiler")))
     }
 
     fn queued_run_contains_compiled_intent(runs: &Mutex<Vec<Vec<ModelEvent>>>) -> bool {
@@ -6220,6 +6017,31 @@ mod tests {
         }
     }
 
+    struct TimeoutThenAnswerModel {
+        timed_out: Mutex<bool>,
+    }
+
+    #[async_trait]
+    impl ModelProvider for TimeoutThenAnswerModel {
+        async fn stream_chat(
+            &self,
+            request: ModelRequest,
+            _cancellation: CancellationToken,
+        ) -> opend_model::ModelResult<ModelEventStream> {
+            if is_intent_compiler_request(&request) {
+                return Ok(invalid_intent_stream());
+            }
+            let mut timed_out = self.timed_out.lock().unwrap();
+            if !*timed_out {
+                *timed_out = true;
+                return Err(ModelError::Timeout);
+            }
+            Ok(Box::pin(stream::iter(vec![Ok(ModelEvent::Done(
+                completion("Recovered after retry.", "stop", Vec::new()),
+            ))])))
+        }
+    }
+
     struct IntentTimeoutThenAnswerModel;
 
     #[async_trait]
@@ -6234,6 +6056,28 @@ mod tests {
             }
             Ok(Box::pin(stream::iter(vec![Ok(ModelEvent::Done(
                 completion("已根据网页证据整理近期招聘信息。", "stop", Vec::new()),
+            ))])))
+        }
+    }
+
+    struct IntentTimeoutThenReleaseAnswerModel;
+
+    #[async_trait]
+    impl ModelProvider for IntentTimeoutThenReleaseAnswerModel {
+        async fn stream_chat(
+            &self,
+            request: ModelRequest,
+            _cancellation: CancellationToken,
+        ) -> opend_model::ModelResult<ModelEventStream> {
+            if is_intent_compiler_request(&request) {
+                return Err(ModelError::Timeout);
+            }
+            Ok(Box::pin(stream::iter(vec![Ok(ModelEvent::Done(
+                completion(
+                    "The retrieved source reports release evidence for the requested latest item.",
+                    "stop",
+                    Vec::new(),
+                ),
             ))])))
         }
     }
@@ -6508,23 +6352,25 @@ mod tests {
                         .as_ref()
                         .is_some_and(|plan_run_id| plan_run_id == &payload.run_id)
                     {
-                        plan.status =
-                            match payload.status {
-                                TaskRunStatus::Completed => TaskPlanLifecycleStatus::Done,
-                                TaskRunStatus::Failed => TaskPlanLifecycleStatus::Failed,
-                                TaskRunStatus::Cancelled => {
-                                    for step in plan.steps.iter_mut().filter(|step| {
-                                        matches!(step.status, TaskPlanStatus::Running)
-                                    }) {
-                                        step.status = TaskPlanStatus::Cancelled;
-                                        if step.evidence.is_empty() {
-                                            step.evidence.push("task_run_cancelled".to_owned());
-                                        }
+                        plan.status = match payload.status {
+                            TaskRunStatus::Completed => TaskPlanLifecycleStatus::Done,
+                            TaskRunStatus::Failed => TaskPlanLifecycleStatus::Failed,
+                            TaskRunStatus::Cancelled => {
+                                for step in plan.steps.iter_mut().filter(|step| {
+                                    matches!(
+                                        step.status,
+                                        TaskPlanStatus::Pending | TaskPlanStatus::Running
+                                    )
+                                }) {
+                                    step.status = TaskPlanStatus::Cancelled;
+                                    if step.evidence.is_empty() {
+                                        step.evidence.push("task_run_cancelled".to_owned());
                                     }
-                                    TaskPlanLifecycleStatus::Cancelled
                                 }
-                                _ => plan.status,
-                            };
+                                TaskPlanLifecycleStatus::Cancelled
+                            }
+                            _ => plan.status,
+                        };
                         plan.approval_required = false;
                         plan.requires_reapproval = false;
                     }
@@ -6858,7 +6704,7 @@ mod tests {
                 output_schema: serde_json::json!({"type": "object"}),
                 visibility: opend_protocol::EngineActionVisibility::User,
                 side_effects: Vec::new(),
-                capability_tags: Vec::new(),
+                capability_tags: vec![capability_tag::PROJECT_READ.to_owned()],
                 engine_id: None,
             }]
         }
@@ -6935,7 +6781,24 @@ mod tests {
                         "url": "https://example.com",
                         "evidence": [{"kind": "quote", "text": "example"}]
                     }
-                ]
+                ],
+                "data_engine": {
+                    "applied": true,
+                    "action": "data.refine"
+                },
+                "data_packet": {
+                    "input_kind": "research_result",
+                    "source_refs": [{
+                        "source_id": "S1",
+                        "uri": "https://example.com",
+                        "source_type": "web_page",
+                        "trust": "untrusted_web",
+                        "source_state": "fetched"
+                    }],
+                    "citations": [{"source_id": "S1"}],
+                    "evidence": [{"source_id": "S1"}],
+                    "truncated": false
+                }
             }))
         }
     }
@@ -6967,7 +6830,109 @@ mod tests {
                         "freshness": "verified",
                         "evidence": [{"kind": "quote", "text": "commercial evidence"}]
                     }
-                ]
+                ],
+                "data_engine": {
+                    "applied": true,
+                    "action": "data.refine"
+                },
+                "data_packet": {
+                    "input_kind": "research_result",
+                    "source_refs": [{
+                        "source_id": "S1",
+                        "uri": "https://example.com/commercial",
+                        "source_type": "web_page",
+                        "trust": "untrusted_web",
+                        "source_state": "fetched"
+                    }],
+                    "citations": [{"source_id": "S1"}],
+                    "evidence": [{"source_id": "S1"}],
+                    "truncated": false
+                }
+            }))
+        }
+    }
+
+    struct FreshnessLimitedWebSearchTools {
+        calls: Arc<Mutex<Vec<Value>>>,
+    }
+
+    #[async_trait]
+    impl ToolRegistry for FreshnessLimitedWebSearchTools {
+        fn list_tools(&self) -> Vec<EngineActionDefinition> {
+            WebSearchTools.list_tools()
+        }
+
+        async fn execute(&self, _ctx: EngineContext, call: EngineCall) -> EngineResult {
+            assert_eq!(call.name, "web_research");
+            self.calls.lock().unwrap().push(call.arguments.clone());
+            EngineResult::ok(
+                "web research selected 1 source(s): fetched=1, candidate_only=0, stale=0, failed=1, freshness=unverified, evidence item(s)=1, stop_reason=partial_success.",
+            )
+            .with_data(json!({
+                "tool": "web_research",
+                "error_kind": "partial_success",
+                "partial_success": true,
+                "sources": [
+                    {
+                        "source_id": "S1",
+                        "title": "official release note",
+                        "url": "https://example.com/release",
+                        "source_state": "fetched",
+                        "freshness": "unverified",
+                        "signals": ["freshness_unverified", "requires_freshness_disclosure"],
+                        "needs_verification": false,
+                        "evidence": [{"kind": "quote", "text": "release evidence"}]
+                    }
+                ],
+                "failures": [
+                    {
+                        "error_kind": "freshness_unverified",
+                        "message": "freshness hint was requested but no freshness-capable provider verified recency"
+                    }
+                ],
+                "telemetry": {
+                    "stop_reason": "partial_success"
+                },
+                "data_engine": {
+                    "applied": true,
+                    "action": "data.refine"
+                },
+                "data_packet": {
+                    "input_kind": "research_result",
+                    "source_refs": [{
+                        "source_id": "S1",
+                        "uri": "https://example.com/release",
+                        "source_type": "web_page",
+                        "trust": "untrusted_web",
+                        "source_state": "fetched"
+                    }],
+                    "citations": [{"source_id": "S1"}],
+                    "evidence": [{"source_id": "S1"}],
+                    "truncated": false
+                }
+            }))
+        }
+    }
+
+    struct FailingWebSearchTools {
+        calls: Arc<Mutex<Vec<Value>>>,
+    }
+
+    #[async_trait]
+    impl ToolRegistry for FailingWebSearchTools {
+        fn list_tools(&self) -> Vec<EngineActionDefinition> {
+            WebSearchTools.list_tools()
+        }
+
+        async fn execute(&self, _ctx: EngineContext, call: EngineCall) -> EngineResult {
+            assert_eq!(call.name, "web_research");
+            self.calls.lock().unwrap().push(call.arguments.clone());
+            EngineResult::fail("all enabled general search providers failed").with_data(json!({
+                "tool": "web_research",
+                "error_kind": "all_providers_failed",
+                "telemetry": {
+                    "stop_reason": "all_providers_failed"
+                }
             }))
         }
     }
@@ -7008,6 +6973,110 @@ mod tests {
                 "tool": "web_fetch_evidence",
                 "error_kind": "provider_limitation"
             }))
+        }
+    }
+
+    struct UnavailableWebWithLocalSearchTools {
+        calls: Arc<Mutex<Vec<Value>>>,
+    }
+
+    #[async_trait]
+    impl ToolRegistry for UnavailableWebWithLocalSearchTools {
+        fn list_tools(&self) -> Vec<EngineActionDefinition> {
+            vec![
+                EngineActionDefinition {
+                    name: "web_research".to_owned(),
+                    description: "Unavailable broad web research".to_owned(),
+                    input_schema: json!({
+                        "type": "object",
+                        "properties": {
+                            "task": {"type": "string"},
+                            "max_sources": {"type": "integer"}
+                        },
+                        "required": ["task"]
+                    }),
+                    permission_level: opend_protocol::PermissionLevel::Read,
+                    output_schema: serde_json::json!({"type": "object"}),
+                    visibility: opend_protocol::EngineActionVisibility::User,
+                    side_effects: Vec::new(),
+                    capability_tags: vec![
+                        opend_protocol::capability_tag::WEB_SEARCH.to_owned(),
+                        opend_protocol::capability_tag::WEB_SEARCH_UNAVAILABLE.to_owned(),
+                    ],
+                    engine_id: None,
+                },
+                EngineActionDefinition {
+                    name: "search_local_index".to_owned(),
+                    description: "Local index search".to_owned(),
+                    input_schema: json!({
+                        "type": "object",
+                        "properties": {
+                            "query": {"type": "string"},
+                            "max_results": {"type": "integer"}
+                        },
+                        "required": ["query"]
+                    }),
+                    permission_level: opend_protocol::PermissionLevel::Read,
+                    output_schema: serde_json::json!({"type": "object"}),
+                    visibility: opend_protocol::EngineActionVisibility::User,
+                    side_effects: Vec::new(),
+                    capability_tags: vec![
+                        opend_protocol::capability_tag::PROJECT_READ.to_owned(),
+                        opend_protocol::capability_tag::SEARCH_LOCAL.to_owned(),
+                    ],
+                    engine_id: None,
+                },
+                EngineActionDefinition {
+                    name: "web_open_page".to_owned(),
+                    description: "URL-only page fetch".to_owned(),
+                    input_schema: json!({
+                        "type": "object",
+                        "properties": {
+                            "url": {"type": "string"}
+                        },
+                        "required": ["url"]
+                    }),
+                    permission_level: opend_protocol::PermissionLevel::Read,
+                    output_schema: serde_json::json!({"type": "object"}),
+                    visibility: opend_protocol::EngineActionVisibility::User,
+                    side_effects: Vec::new(),
+                    capability_tags: vec![opend_protocol::capability_tag::WEB_FETCH.to_owned()],
+                    engine_id: None,
+                },
+            ]
+        }
+
+        async fn execute(&self, _ctx: EngineContext, call: EngineCall) -> EngineResult {
+            self.calls.lock().unwrap().push(call.arguments.clone());
+            match call.name.as_str() {
+                "web_research" => EngineResult::fail(
+                    "no general web search provider is configured",
+                )
+                .with_data(json!({
+                    "tool": "web_research",
+                    "error_kind": "no_general_provider_configured",
+                    "failures": [{
+                        "error_kind": "no_general_provider_configured",
+                        "message": "no general web search provider is configured"
+                    }],
+                    "telemetry": {
+                        "stop_reason": "no_general_provider_configured"
+                    }
+                })),
+                "search_local_index" => EngineResult::blocked(
+                    "local index found no matching local sources for the query",
+                )
+                .with_data(json!({
+                    "tool": "search_local_index",
+                    "error_kind": "no_matching_local_sources",
+                    "sources": [],
+                    "telemetry": {
+                        "returned_sources": 0,
+                        "indexed_sources": 0
+                    }
+                })),
+                other => panic!("unexpected tool call: {other}"),
+            }
         }
     }
 
@@ -7054,11 +7123,17 @@ mod tests {
 
         async fn execute(&self, _ctx: EngineContext, call: EngineCall) -> EngineResult {
             assert_eq!(call.name, "write_file");
+            let path = call
+                .arguments
+                .get("path")
+                .and_then(Value::as_str)
+                .unwrap_or("src/main.rs")
+                .to_owned();
             EngineResult::ok("wrote file")
-                .with_data(json!({"path": "src/main.rs"}))
+                .with_data(json!({"path": path}))
                 .with_file_change(FileChange {
                     id: ChangeId::from("change-1"),
-                    path: "src/main.rs".to_owned(),
+                    path,
                     before_hash: Some("before".to_owned()),
                     after_hash: Some("after".to_owned()),
                     diff: Some("@@ -1 +1 @@\n-old\n+new".to_owned()),
@@ -7163,8 +7238,8 @@ mod tests {
                     permission_level: opend_protocol::PermissionLevel::Read,
                     output_schema: serde_json::json!({"type": "object"}),
                     visibility: opend_protocol::EngineActionVisibility::User,
-                    side_effects: Vec::new(),
-                    capability_tags: Vec::new(),
+                    side_effects: vec![EngineActionSideEffect::Read],
+                    capability_tags: vec![capability_tag::PROJECT_READ.to_owned()],
                     engine_id: None,
                 },
                 EngineActionDefinition {
@@ -7174,8 +7249,8 @@ mod tests {
                     permission_level: opend_protocol::PermissionLevel::Write,
                     output_schema: serde_json::json!({"type": "object"}),
                     visibility: opend_protocol::EngineActionVisibility::User,
-                    side_effects: Vec::new(),
-                    capability_tags: Vec::new(),
+                    side_effects: vec![EngineActionSideEffect::Write],
+                    capability_tags: vec![capability_tag::PROJECT_WRITE.to_owned()],
                     engine_id: None,
                 },
                 EngineActionDefinition {
@@ -7185,8 +7260,8 @@ mod tests {
                     permission_level: opend_protocol::PermissionLevel::Execute,
                     output_schema: serde_json::json!({"type": "object"}),
                     visibility: opend_protocol::EngineActionVisibility::User,
-                    side_effects: Vec::new(),
-                    capability_tags: Vec::new(),
+                    side_effects: vec![EngineActionSideEffect::Execute],
+                    capability_tags: vec![capability_tag::COMMAND_EXECUTE.to_owned()],
                     engine_id: None,
                 },
             ]
@@ -7235,8 +7310,8 @@ mod tests {
                     permission_level: opend_protocol::PermissionLevel::Read,
                     output_schema: serde_json::json!({"type": "object"}),
                     visibility: opend_protocol::EngineActionVisibility::User,
-                    side_effects: Vec::new(),
-                    capability_tags: Vec::new(),
+                    side_effects: vec![EngineActionSideEffect::Read],
+                    capability_tags: vec![capability_tag::PROJECT_READ.to_owned()],
                     engine_id: None,
                 },
                 EngineActionDefinition {
@@ -7246,8 +7321,8 @@ mod tests {
                     permission_level: opend_protocol::PermissionLevel::Read,
                     output_schema: serde_json::json!({"type": "object"}),
                     visibility: opend_protocol::EngineActionVisibility::User,
-                    side_effects: Vec::new(),
-                    capability_tags: Vec::new(),
+                    side_effects: vec![EngineActionSideEffect::Read],
+                    capability_tags: vec![capability_tag::PROJECT_READ.to_owned()],
                     engine_id: None,
                 },
                 EngineActionDefinition {
@@ -7257,8 +7332,11 @@ mod tests {
                     permission_level: opend_protocol::PermissionLevel::Read,
                     output_schema: serde_json::json!({"type": "object"}),
                     visibility: opend_protocol::EngineActionVisibility::User,
-                    side_effects: Vec::new(),
-                    capability_tags: Vec::new(),
+                    side_effects: vec![EngineActionSideEffect::Read],
+                    capability_tags: vec![
+                        capability_tag::WEB_SEARCH.to_owned(),
+                        capability_tag::WEB_FETCH.to_owned(),
+                    ],
                     engine_id: None,
                 },
                 EngineActionDefinition {
@@ -7268,8 +7346,8 @@ mod tests {
                     permission_level: opend_protocol::PermissionLevel::Write,
                     output_schema: serde_json::json!({"type": "object"}),
                     visibility: opend_protocol::EngineActionVisibility::User,
-                    side_effects: Vec::new(),
-                    capability_tags: Vec::new(),
+                    side_effects: vec![EngineActionSideEffect::Read],
+                    capability_tags: vec![capability_tag::PROJECT_WRITE_PREVIEW.to_owned()],
                     engine_id: None,
                 },
                 EngineActionDefinition {
@@ -7279,8 +7357,8 @@ mod tests {
                     permission_level: opend_protocol::PermissionLevel::Write,
                     output_schema: serde_json::json!({"type": "object"}),
                     visibility: opend_protocol::EngineActionVisibility::User,
-                    side_effects: Vec::new(),
-                    capability_tags: Vec::new(),
+                    side_effects: vec![EngineActionSideEffect::Write],
+                    capability_tags: vec![capability_tag::PROJECT_WRITE.to_owned()],
                     engine_id: None,
                 },
                 EngineActionDefinition {
@@ -7290,8 +7368,8 @@ mod tests {
                     permission_level: opend_protocol::PermissionLevel::Execute,
                     output_schema: serde_json::json!({"type": "object"}),
                     visibility: opend_protocol::EngineActionVisibility::User,
-                    side_effects: Vec::new(),
-                    capability_tags: Vec::new(),
+                    side_effects: vec![EngineActionSideEffect::Execute],
+                    capability_tags: vec![capability_tag::COMMAND_EXECUTE.to_owned()],
                     engine_id: None,
                 },
             ]
@@ -7447,6 +7525,39 @@ mod tests {
         }
     }
 
+    struct ReadFileTools {
+        calls: Arc<Mutex<Vec<EngineCall>>>,
+    }
+
+    #[async_trait]
+    impl ToolRegistry for ReadFileTools {
+        fn list_tools(&self) -> Vec<EngineActionDefinition> {
+            vec![EngineActionDefinition {
+                name: "read_file".to_owned(),
+                description: "Read a file".to_owned(),
+                input_schema: json!({
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"}
+                    },
+                    "required": ["path"]
+                }),
+                permission_level: opend_protocol::PermissionLevel::Read,
+                output_schema: serde_json::json!({"type": "object"}),
+                visibility: opend_protocol::EngineActionVisibility::User,
+                side_effects: Vec::new(),
+                capability_tags: vec![opend_protocol::capability_tag::PROJECT_READ.to_owned()],
+                engine_id: None,
+            }]
+        }
+
+        async fn execute(&self, _ctx: EngineContext, call: EngineCall) -> EngineResult {
+            assert_eq!(call.name, "read_file");
+            self.calls.lock().unwrap().push(call);
+            EngineResult::ok("README contents")
+        }
+    }
+
     struct InvalidThenValidMutationTools {
         calls: Arc<Mutex<Vec<EngineCall>>>,
     }
@@ -7571,7 +7682,10 @@ mod tests {
             ]
         }
 
-        async fn execute(&self, _ctx: EngineContext, _call: EngineCall) -> EngineResult {
+        async fn execute(&self, _ctx: EngineContext, call: EngineCall) -> EngineResult {
+            if call.name == "read_file" {
+                return EngineResult::fail("no target file was provided");
+            }
             EngineResult::ok("ok")
         }
     }
@@ -7716,7 +7830,7 @@ mod tests {
     #[tokio::test]
     async fn intent_compiler_model_call_uses_gateway_context() {
         let contexts = Arc::new(Mutex::new(Vec::new()));
-        let baseline = compile_task("create a realistic training video");
+        let baseline = compile_task("update src/main.rs to log startup details");
         let tools = vec![EngineActionDefinition {
             name: "read_file".to_owned(),
             description: "Read a file".to_owned(),
@@ -7733,7 +7847,7 @@ mod tests {
             ..DynamicToolPolicyInput::default()
         };
         let input = IntentCompilerInput {
-            user_request: "create a realistic training video",
+            user_request: "update src/main.rs to log startup details",
             conversation_context: None,
             baseline: &baseline,
             tools: &tools,
@@ -7741,7 +7855,7 @@ mod tests {
         };
         let gateway = Arc::new(RecordingGateway {
             runs: Mutex::new(vec![vec![ModelEvent::Done(completion(
-                r#"{"primary_goal":"extend","requested_artifact":"video generation","capability_gap":true,"needs_web_research":true,"needs_skill_draft":true,"needs_tool_draft":true,"allow_dynamic_tool_requested":true,"confidence":0.86,"evidence":["video generation needs unavailable capability"],"next_action":"research_capability_gap"}"#,
+                r#"{"primary_goal":"modify","requested_artifact":"workspace file","capability_gap":false,"needs_web_research":false,"needs_skill_draft":false,"needs_tool_draft":false,"allow_dynamic_tool_requested":false,"confidence":0.90,"evidence":["user asked to update a workspace file"],"next_action":"modify_workspace"}"#,
                 "stop",
                 Vec::new(),
             ))]]),
@@ -7786,6 +7900,11 @@ mod tests {
                         "stop",
                         Vec::new(),
                     ))],
+                    vec![ModelEvent::Done(completion(
+                        "Blocked: no target file was provided.",
+                        "stop",
+                        Vec::new(),
+                    ))],
                 ]),
                 requests: requests.clone(),
             }),
@@ -7802,7 +7921,7 @@ mod tests {
             },
         );
 
-        runtime
+        let error = runtime
             .run_agent(
                 RunAgentRequest {
                     input: "implement a small code change".to_owned(),
@@ -7811,7 +7930,11 @@ mod tests {
                 CancellationToken::new(),
             )
             .await
-            .unwrap();
+            .unwrap_err();
+
+        assert!(error.to_string().contains(
+            "workspace modification task completed without structured mutation evidence"
+        ));
 
         let agent_request = requests
             .lock()
@@ -8248,7 +8371,7 @@ mod tests {
             session_store.clone(),
             Arc::new(MockTools),
             Arc::new(AllowPermissions),
-            transport,
+            transport.clone(),
             RuntimeConfig::default(),
         );
 
@@ -8277,6 +8400,15 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(persisted.messages.len(), 2);
+        let events = transport.events.lock().unwrap();
+        assert!(events.iter().any(|event| matches!(
+            &event.payload,
+            EventPayload::RunActivity(payload)
+                if payload.kind == RunActivityKind::FinalResponse
+                    && payload.status == RunActivityStatus::Blocked
+                    && payload.title == "Capability gap reported"
+                    && payload.detail.as_deref() == Some("research_and_draft_cold_path")
+        )));
     }
 
     #[tokio::test]
@@ -8396,12 +8528,64 @@ mod tests {
             )
         });
         assert!(saw_web_result);
+    }
+
+    #[tokio::test]
+    async fn run_agent_does_not_block_when_web_research_has_sources_with_freshness_limitation() {
+        let session_store = Arc::new(MockSessionStore::default());
+        let transport = Arc::new(CapturingTransport::default());
+        let request = "look up the latest released song";
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let runtime = AgentRuntime::new(
+            Arc::new(IntentTimeoutThenReleaseAnswerModel),
+            session_store,
+            Arc::new(FreshnessLimitedWebSearchTools {
+                calls: calls.clone(),
+            }),
+            Arc::new(AllowPermissions),
+            transport.clone(),
+            RuntimeConfig::default(),
+        );
+
+        let outcome = runtime
+            .run_agent(
+                RunAgentRequest {
+                    input: request.to_owned(),
+                    ..run_request()
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(outcome.finish_reason.as_deref(), Some("stop"));
+        assert_eq!(calls.lock().unwrap().len(), 1);
         let content = outcome
             .message
             .as_ref()
             .and_then(|message| message.content.as_deref())
             .unwrap_or_default();
-        assert!(!content.contains("不能直接联网"));
+        assert!(content.contains("Freshness limitation:"));
+        assert!(content.contains("The retrieved source reports release evidence"));
+        assert!(!content.contains("Web research is unavailable"));
+        let events = transport.events.lock().unwrap();
+        assert!(events.iter().any(|event| {
+            matches!(
+                &event.payload,
+                EventPayload::EngineCallFinished(payload)
+                    if payload.result.is_success()
+                        && payload.result.data_value()["error_kind"] == json!("partial_success")
+            )
+        }));
+        assert!(!events.iter().any(|event| {
+            matches!(
+                &event.payload,
+                EventPayload::RunActivity(payload)
+                    if payload.kind == RunActivityKind::FinalResponse
+                        && payload.status == RunActivityStatus::Blocked
+                        && payload.title == "Web research unavailable"
+            )
+        }));
     }
 
     #[tokio::test]
@@ -8481,7 +8665,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(outcome.finish_reason.as_deref(), Some("stop"));
+        assert_eq!(outcome.finish_reason.as_deref(), Some("web_research"));
         assert_eq!(calls.lock().unwrap().len(), 1);
         assert_eq!(calls.lock().unwrap()[0]["query"], json!(request));
         let events = transport.events.lock().unwrap();
@@ -8503,7 +8687,133 @@ mod tests {
             .and_then(|message| message.content.as_deref())
             .unwrap_or_default();
         assert!(content.contains("general search provider is not configured"));
-        assert_eq!(model_requests.lock().unwrap().len(), 2);
+        assert_eq!(model_requests.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn run_agent_uses_unavailable_broad_web_search_for_provider_diagnostics() {
+        let session_store = Arc::new(MockSessionStore::default());
+        let transport = Arc::new(CapturingTransport::default());
+        let request = "look up the latest official pricing";
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let model_requests = Arc::new(Mutex::new(Vec::new()));
+        let runtime = AgentRuntime::new(
+            Arc::new(RecordingModel {
+                runs: Mutex::new(vec![vec![ModelEvent::Done(completion(
+                    r#"{"primary_goal":"answer","requested_artifact":null,"capability_gap":false,"needs_web_research":false,"needs_skill_draft":false,"needs_tool_draft":false,"allow_dynamic_tool_requested":false,"confidence":0.93,"evidence":["model incorrectly treats request as direct answer"],"next_action":"answer_directly"}"#,
+                    "stop",
+                    Vec::new(),
+                ))]]),
+                requests: model_requests.clone(),
+            }),
+            session_store,
+            Arc::new(UnavailableWebWithLocalSearchTools {
+                calls: calls.clone(),
+            }),
+            Arc::new(AllowPermissions),
+            transport.clone(),
+            RuntimeConfig::default(),
+        );
+
+        let outcome = runtime
+            .run_agent(
+                RunAgentRequest {
+                    input: request.to_owned(),
+                    ..run_request()
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(outcome.finish_reason.as_deref(), Some("web_research"));
+        assert_eq!(calls.lock().unwrap().len(), 1);
+        assert_eq!(calls.lock().unwrap()[0]["task"], json!(request));
+        assert_eq!(calls.lock().unwrap()[0]["max_sources"], json!(5));
+        assert_eq!(model_requests.lock().unwrap().len(), 1);
+        let content = outcome
+            .message
+            .as_ref()
+            .and_then(|message| message.content.as_deref())
+            .unwrap_or_default();
+        assert!(content.contains("no general web search provider is configured"));
+        assert!(content.contains("no_general_provider_configured"));
+        assert!(!content.contains("no read-only web evidence capability is registered"));
+        let events = transport.events.lock().unwrap();
+        assert!(
+            !non_activity_event_types(&events).contains(&RuntimeEventType::TaskPlanCreated),
+            "fresh read-only provider diagnostics must not require plan approval"
+        );
+        assert!(events.iter().any(|event| {
+            matches!(
+                &event.payload,
+                EventPayload::EngineCallFinished(payload)
+                    if payload.result.is_failure()
+                        && payload.result.data_value()["tool"] == json!("web_research")
+                        && payload.result.data_value()["error_kind"]
+                            == json!("no_general_provider_configured")
+            )
+        }));
+    }
+
+    #[tokio::test]
+    async fn run_agent_reports_web_research_failure_without_second_model_round() {
+        let session_store = Arc::new(MockSessionStore::default());
+        let transport = Arc::new(CapturingTransport::default());
+        let request = "look up the latest released song";
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let model_requests = Arc::new(Mutex::new(Vec::new()));
+        let runtime = AgentRuntime::new(
+            Arc::new(RecordingModel {
+                runs: Mutex::new(vec![vec![ModelEvent::Done(completion(
+                    r#"{"primary_goal":"answer","requested_artifact":null,"capability_gap":false,"needs_web_research":false,"needs_skill_draft":false,"needs_tool_draft":false,"allow_dynamic_tool_requested":false,"confidence":0.93,"evidence":["model incorrectly treats request as direct answer"],"next_action":"answer_directly"}"#,
+                    "stop",
+                    Vec::new(),
+                ))]]),
+                requests: model_requests.clone(),
+            }),
+            session_store,
+            Arc::new(FailingWebSearchTools {
+                calls: calls.clone(),
+            }),
+            Arc::new(AllowPermissions),
+            transport.clone(),
+            RuntimeConfig::default(),
+        );
+
+        let outcome = runtime
+            .run_agent(
+                RunAgentRequest {
+                    input: request.to_owned(),
+                    ..run_request()
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(outcome.finish_reason.as_deref(), Some("web_research"));
+        assert_eq!(calls.lock().unwrap().len(), 1);
+        assert_eq!(model_requests.lock().unwrap().len(), 1);
+        let content = outcome
+            .message
+            .as_ref()
+            .and_then(|message| message.content.as_deref())
+            .unwrap_or_default();
+        assert!(content.contains("Web research is unavailable"));
+        assert!(content.contains("all enabled general search providers failed"));
+        assert!(!content.contains("Capability gap detected"));
+        assert!(!content.contains("Available options"));
+        let events = transport.events.lock().unwrap();
+        assert!(events.iter().any(|event| {
+            matches!(
+                &event.payload,
+                EventPayload::RunActivity(payload)
+                    if payload.kind == RunActivityKind::FinalResponse
+                        && payload.status == RunActivityStatus::Blocked
+                        && payload.title == "Web research unavailable"
+            )
+        }));
     }
 
     #[tokio::test]
@@ -8549,13 +8859,27 @@ mod tests {
         assert!(matches!(
             error,
             CoreError::Runtime(message)
-                if message.contains("without structured tool evidence")
+                if message.contains("without structured mutation evidence")
         ));
         let requests = requests.lock().unwrap();
         assert_eq!(requests.len(), 2);
         assert_eq!(requests[0].tool_choice, ToolChoice::Auto);
         assert_eq!(requests[1].tool_choice, ToolChoice::Required);
         let events = transport.events.lock().unwrap();
+        assert!(events.iter().any(|event| {
+            matches!(
+                &event.payload,
+                EventPayload::AgentStatus(payload)
+                    if payload.stage.as_deref() == Some("runtime_intent_contract")
+                        && payload
+                            .details
+                            .as_deref()
+                            .is_some_and(|details| {
+                                details.contains("completion_gate=NeedsToolEvidence")
+                                    && details.contains("intent_contract:goal:Modify")
+                            })
+            )
+        }));
         assert_eq!(
             non_activity_event_types(&events).last(),
             Some(&RuntimeEventType::Error)
@@ -8563,8 +8887,69 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn run_agent_rejects_project_artifact_location_completion_without_read_evidence() {
+        let user_request = "这个功能那个页面是哪个";
+        let session_store = Arc::new(MockSessionStore::default());
+        let transport = Arc::new(CapturingTransport::default());
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let runtime = AgentRuntime::new(
+            Arc::new(RecordingModel {
+                runs: Mutex::new(vec![
+                    vec![ModelEvent::Done(completion(
+                        "大概率是 app/src/controllers/FeatureController.java。",
+                        "stop",
+                        Vec::new(),
+                    ))],
+                    vec![ModelEvent::Done(completion(
+                        "大概率是 app/src/controllers/FeatureController.java。",
+                        "stop",
+                        Vec::new(),
+                    ))],
+                ]),
+                requests: requests.clone(),
+            }),
+            session_store,
+            Arc::new(MockTools),
+            Arc::new(AllowPermissions),
+            transport.clone(),
+            RuntimeConfig::default(),
+        );
+
+        let error = runtime
+            .run_agent(
+                RunAgentRequest {
+                    input: user_request.to_owned(),
+                    ..run_request()
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+
+        assert!(matches!(
+            error,
+            CoreError::Runtime(message)
+                if message.contains("without structured read evidence")
+        ));
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].tool_choice, ToolChoice::Auto);
+        assert_eq!(requests[1].tool_choice, ToolChoice::Required);
+        assert!(requests[1]
+            .tools
+            .iter()
+            .any(|tool| tool.name == "read_file"));
+        let events = transport.events.lock().unwrap();
+        assert_eq!(
+            non_activity_event_types(&events).last(),
+            Some(&RuntimeEventType::Error)
+        );
+        assert!(!non_activity_event_types(&events).contains(&RuntimeEventType::Done));
+    }
+
+    #[tokio::test]
     async fn run_agent_rejects_style_transform_completion_without_tool_evidence() {
-        let user_request = "把个人日程改为google风格";
+        let user_request = "你可以帮我把用户管理界面改成google样式吗";
         let session_store = Arc::new(MockSessionStore::default());
         let transport = Arc::new(CapturingTransport::default());
         approve_auto_plan(&session_store, user_request);
@@ -8572,6 +8957,11 @@ mod tests {
         let runtime = AgentRuntime::new(
             Arc::new(RecordingModel {
                 runs: Mutex::new(vec![
+                    vec![ModelEvent::Done(completion(
+                        r#"{"primary_goal":"modify","requested_artifact":"workspace UI style change","current_request_requires_action":true,"uses_prior_context":false,"capability_gap":false,"needs_web_research":false,"needs_skill_draft":false,"needs_tool_draft":false,"allow_dynamic_tool_requested":false,"confidence":0.86,"evidence":["request asks the agent to change a workspace interface style"],"next_action":"modify_workspace"}"#,
+                        "stop",
+                        Vec::new(),
+                    ))],
                     vec![ModelEvent::Done(completion(
                         "请把相关文件或路径发给我。",
                         "stop",
@@ -8606,17 +8996,19 @@ mod tests {
         assert!(matches!(
             error,
             CoreError::Runtime(message)
-                if message.contains("without structured tool evidence")
+                if message.contains("without structured mutation evidence")
         ));
         let requests = requests.lock().unwrap();
-        assert_eq!(requests.len(), 2);
+        assert_eq!(requests.len(), 3);
         assert_eq!(requests[0].tool_choice, ToolChoice::Auto);
-        assert_eq!(requests[1].tool_choice, ToolChoice::Required);
-        assert!(requests[0]
+        assert!(requests[0].tools.is_empty());
+        assert_eq!(requests[1].tool_choice, ToolChoice::Auto);
+        assert_eq!(requests[2].tool_choice, ToolChoice::Required);
+        assert!(requests[1]
             .tools
             .iter()
             .any(|tool| tool.name == "read_file"));
-        assert!(requests[0]
+        assert!(requests[1]
             .tools
             .iter()
             .any(|tool| tool.name == "write_file"));
@@ -8729,10 +9121,79 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn run_agent_rejects_diagnose_completion_without_read_evidence() {
+        let session_store = Arc::new(MockSessionStore::default());
+        let transport = Arc::new(CapturingTransport::default());
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let runtime = AgentRuntime::new(
+            Arc::new(RecordingModel {
+                runs: Mutex::new(vec![
+                    vec![ModelEvent::Done(completion(
+                        "",
+                        "tool_calls",
+                        vec![ToolCallInfo {
+                            id: ToolCallId::from("call-1"),
+                            call_id: None,
+                            name: "run_command".to_owned(),
+                            arguments: r#"{"command":"npm --version"}"#.to_owned(),
+                        }],
+                    ))],
+                    vec![ModelEvent::Done(completion(
+                        "npm version: 10.0.0. Anything else?",
+                        "stop",
+                        Vec::new(),
+                    ))],
+                    vec![ModelEvent::Done(completion(
+                        "npm version: 10.0.0. Anything else?",
+                        "stop",
+                        Vec::new(),
+                    ))],
+                ]),
+                requests: Arc::new(Mutex::new(Vec::new())),
+            }),
+            session_store,
+            Arc::new(RunCommandTools {
+                calls: calls.clone(),
+            }),
+            Arc::new(AllowPermissions),
+            transport.clone(),
+            RuntimeConfig::default(),
+        );
+
+        let error = runtime
+            .run_agent(
+                RunAgentRequest {
+                    input: "diagnose why npm version is unavailable".to_owned(),
+                    ..run_request()
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+
+        assert!(matches!(
+            error,
+            CoreError::Runtime(message)
+                if message.contains("without structured read evidence")
+        ));
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].arguments["command"], "npm --version");
+        let events = transport.events.lock().unwrap();
+        assert_eq!(
+            non_activity_event_types(&events).last(),
+            Some(&RuntimeEventType::Error)
+        );
+    }
+
+    #[tokio::test]
     async fn run_agent_orchestration_disabled_keeps_single_runtime_path() {
         let session_store = Arc::new(MockSessionStore::default());
         let transport = Arc::new(CapturingTransport::default());
-        approve_auto_plan(&session_store, "update workspace file");
+        approve_auto_plan(
+            &session_store,
+            "analyze README and search docs without changing code",
+        );
         let requests = Arc::new(Mutex::new(Vec::new()));
         let calls = Arc::new(Mutex::new(Vec::new()));
         let runtime = AgentRuntime::new(
@@ -8782,193 +9243,208 @@ mod tests {
         assert!(persisted.runtime_state.get("orchestration").is_none());
     }
 
-    #[tokio::test]
-    async fn run_agent_orchestration_enabled_runs_restricted_workers_without_persisting_worker_messages(
-    ) {
-        let session_store = Arc::new(MockSessionStore::default());
-        let transport = Arc::new(CapturingTransport::default());
-        approve_auto_plan(&session_store, "update workspace file");
-        let requests = Arc::new(Mutex::new(Vec::new()));
-        let calls = Arc::new(Mutex::new(Vec::new()));
-        let runtime = AgentRuntime::new(
-            Arc::new(RecordingModel {
-                runs: Mutex::new(vec![
-                    vec![ModelEvent::Done(completion(
-                        "context ready",
-                        "stop",
-                        Vec::new(),
-                    ))],
-                    vec![ModelEvent::Done(completion(
-                        "research ready",
-                        "stop",
-                        Vec::new(),
-                    ))],
-                    vec![ModelEvent::Done(completion(
-                        "code surface ready",
-                        "stop",
-                        Vec::new(),
-                    ))],
-                    vec![ModelEvent::Done(completion(
-                        "Synthesized worker evidence.",
-                        "stop",
-                        Vec::new(),
-                    ))],
-                ]),
-                requests: requests.clone(),
-            }),
-            session_store.clone(),
-            Arc::new(OrchestrationWorkflowTools { calls }),
-            Arc::new(AllowPermissions),
-            transport,
-            orchestrate_config(),
-        );
+    #[test]
+    fn run_agent_orchestration_enabled_runs_restricted_workers_without_persisting_worker_messages()
+    {
+        run_orchestration_integration_test(|| async {
+            let session_store = Arc::new(MockSessionStore::default());
+            let transport = Arc::new(CapturingTransport::default());
+            approve_auto_plan(
+                &session_store,
+                "analyze the code and search docs without changing code",
+            );
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let runtime = AgentRuntime::new(
+                Arc::new(RecordingModel {
+                    runs: Mutex::new(vec![
+                        vec![ModelEvent::Done(completion(
+                            "context ready",
+                            "stop",
+                            Vec::new(),
+                        ))],
+                        vec![ModelEvent::Done(completion(
+                            "research ready",
+                            "stop",
+                            Vec::new(),
+                        ))],
+                        vec![ModelEvent::Done(completion(
+                            "code surface ready",
+                            "stop",
+                            Vec::new(),
+                        ))],
+                        vec![ModelEvent::Done(completion(
+                            "Synthesized worker evidence.",
+                            "stop",
+                            Vec::new(),
+                        ))],
+                    ]),
+                    requests: requests.clone(),
+                }),
+                session_store.clone(),
+                Arc::new(OrchestrationWorkflowTools { calls }),
+                Arc::new(AllowPermissions),
+                transport,
+                orchestrate_config(),
+            );
 
-        let outcome = runtime
-            .run_agent(
-                RunAgentRequest {
-                    input: "analyze the code and search docs without changing code".to_owned(),
-                    ..run_request()
-                },
-                CancellationToken::new(),
-            )
-            .await
-            .unwrap();
+            let outcome = runtime
+                .run_agent(
+                    RunAgentRequest {
+                        input: "analyze the code and search docs without changing code".to_owned(),
+                        ..run_request()
+                    },
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap();
 
-        assert_eq!(outcome.finish_reason.as_deref(), Some("orchestrated"));
-        {
-            let requests = requests.lock().unwrap();
-            assert_eq!(requests.len(), 4);
-            assert!(requests.iter().take(3).all(|request| {
-                request
-                    .tools
-                    .iter()
-                    .all(|tool| tool.permission_level == PermissionLevel::Read)
-            }));
-            assert!(requests.last().unwrap().tools.is_empty());
-        }
+            assert_eq!(outcome.finish_reason.as_deref(), Some("orchestrated"));
+            {
+                let requests = requests.lock().unwrap();
+                assert_eq!(requests.len(), 4);
+                assert!(requests.iter().take(3).all(|request| {
+                    request
+                        .tools
+                        .iter()
+                        .all(|tool| tool.permission_level == PermissionLevel::Read)
+                }));
+                assert!(requests.last().unwrap().tools.is_empty());
+            }
 
-        let persisted = session_store
-            .load_session(SessionId::from("session-1"))
-            .await
-            .unwrap();
-        assert_eq!(persisted.messages.len(), 2);
-        assert!(persisted.runtime_state.get("orchestration").is_some());
-        assert!(persisted
-            .runtime_state
-            .get("orchestration_worker_graph")
-            .is_some());
+            let persisted = session_store
+                .load_session(SessionId::from("session-1"))
+                .await
+                .unwrap();
+            assert_eq!(persisted.messages.len(), 2);
+            assert!(persisted.runtime_state.get("orchestration").is_some());
+            assert!(persisted
+                .runtime_state
+                .get("orchestration_worker_graph")
+                .is_some());
+        });
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-    async fn run_agent_orchestration_applies_patch_proposal_through_main_runtime() {
-        let session_store = Arc::new(MockSessionStore::default());
-        let transport = Arc::new(CapturingTransport::default());
-        approve_auto_plan(&session_store, "fix src/main.rs and run tests");
-        let requests = Arc::new(Mutex::new(Vec::new()));
-        let calls = Arc::new(Mutex::new(Vec::new()));
-        let runtime = AgentRuntime::new(
-            Arc::new(RecordingModel {
-                runs: Mutex::new(vec![
-                    vec![ModelEvent::Done(completion("context ready", "stop", Vec::new()))],
-                    vec![ModelEvent::Done(completion("analysis ready", "stop", Vec::new()))],
-                    vec![ModelEvent::Done(completion(
-                        "",
-                        "tool_calls",
-                        vec![ToolCallInfo {
-                            id: ToolCallId::from("preview-call"),
-                            call_id: None,
-                            name: "preview_mutation".to_owned(),
-                            arguments: r#"{"path":"src/main.rs","mutation":{"kind":"replace","old":"old","new":"new"}}"#.to_owned(),
-                        }],
-                    ))],
-                    vec![ModelEvent::Done(completion("patch proposal ready", "stop", Vec::new()))],
-                    vec![ModelEvent::Done(completion(
-                        "",
-                        "tool_calls",
-                        vec![ToolCallInfo {
-                            id: ToolCallId::from("verify-call"),
-                            call_id: None,
-                            name: "run_command".to_owned(),
-                            arguments: r#"{"command":"cargo test -p opend-core"}"#.to_owned(),
-                        }],
-                    ))],
-                    vec![ModelEvent::Done(completion("verification passed", "stop", Vec::new()))],
-                    vec![ModelEvent::Done(completion(
-                        "Applied src/main.rs and verification passed.",
-                        "stop",
-                        Vec::new(),
-                    ))],
-                ]),
-                requests: requests.clone(),
-            }),
-            session_store.clone(),
-            Arc::new(OrchestrationWorkflowTools {
-                calls: calls.clone(),
-            }),
-            Arc::new(AllowPermissions),
-            transport.clone(),
-            orchestrate_config(),
-        );
+    #[test]
+    fn run_agent_orchestration_applies_patch_proposal_through_main_runtime() {
+        run_orchestration_integration_test(|| async {
+            let session_store = Arc::new(MockSessionStore::default());
+            let transport = Arc::new(CapturingTransport::default());
+            approve_auto_plan(&session_store, "fix src/main.rs and run tests");
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let runtime = AgentRuntime::new(
+                Arc::new(RecordingModel {
+                    runs: Mutex::new(vec![
+                        vec![ModelEvent::Done(completion("context ready", "stop", Vec::new()))],
+                        vec![ModelEvent::Done(completion("analysis ready", "stop", Vec::new()))],
+                        vec![ModelEvent::Done(completion(
+                            "",
+                            "tool_calls",
+                            vec![ToolCallInfo {
+                                id: ToolCallId::from("preview-call"),
+                                call_id: None,
+                                name: "preview_mutation".to_owned(),
+                                arguments: r#"{"path":"src/main.rs","mutation":{"kind":"replace","old":"old","new":"new"}}"#.to_owned(),
+                            }],
+                        ))],
+                        vec![ModelEvent::Done(completion(
+                            "patch proposal ready",
+                            "stop",
+                            Vec::new(),
+                        ))],
+                        vec![ModelEvent::Done(completion(
+                            "",
+                            "tool_calls",
+                            vec![ToolCallInfo {
+                                id: ToolCallId::from("verify-call"),
+                                call_id: None,
+                                name: "run_command".to_owned(),
+                                arguments: r#"{"command":"cargo test -p opend-core"}"#.to_owned(),
+                            }],
+                        ))],
+                        vec![ModelEvent::Done(completion(
+                            "verification passed",
+                            "stop",
+                            Vec::new(),
+                        ))],
+                        vec![ModelEvent::Done(completion(
+                            "Applied src/main.rs and verification passed.",
+                            "stop",
+                            Vec::new(),
+                        ))],
+                    ]),
+                    requests: requests.clone(),
+                }),
+                session_store.clone(),
+                Arc::new(OrchestrationWorkflowTools {
+                    calls: calls.clone(),
+                }),
+                Arc::new(AllowPermissions),
+                transport.clone(),
+                orchestrate_config(),
+            );
 
-        let outcome = runtime
-            .run_agent(
-                RunAgentRequest {
-                    input: "fix src/main.rs and run tests".to_owned(),
-                    ..run_request()
-                },
-                CancellationToken::new(),
-            )
-            .await
-            .unwrap();
+            let outcome = runtime
+                .run_agent(
+                    RunAgentRequest {
+                        input: "fix src/main.rs and run tests".to_owned(),
+                        ..run_request()
+                    },
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap();
 
-        assert_eq!(outcome.finish_reason.as_deref(), Some("orchestrated"));
-        let calls = calls.lock().unwrap().clone();
-        assert!(calls.contains(&"preview_mutation".to_owned()));
-        assert!(calls.contains(&"apply_mutation".to_owned()));
-        assert!(calls.contains(&"run_command".to_owned()));
+            assert_eq!(outcome.finish_reason.as_deref(), Some("orchestrated"));
+            let calls = calls.lock().unwrap().clone();
+            assert!(calls.contains(&"preview_mutation".to_owned()));
+            assert!(calls.contains(&"apply_mutation".to_owned()));
+            assert!(calls.contains(&"run_command".to_owned()));
 
-        let patch_request = requests
-            .lock()
-            .unwrap()
-            .iter()
-            .find(|request| {
-                request.messages.iter().any(|message| {
-                    message
-                        .content
-                        .as_deref()
-                        .is_some_and(|content| content.contains("Patch Proposal Worker"))
+            let patch_request = requests
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|request| {
+                    request.messages.iter().any(|message| {
+                        message
+                            .content
+                            .as_deref()
+                            .is_some_and(|content| content.contains("Patch Proposal Worker"))
+                    })
                 })
-            })
-            .cloned()
-            .expect("patch worker request");
-        let patch_tools = patch_request
-            .tools
-            .iter()
-            .map(|tool| tool.name.as_str())
-            .collect::<Vec<_>>();
-        assert!(patch_tools.contains(&"preview_mutation"));
-        assert!(!patch_tools.contains(&"apply_mutation"));
+                .cloned()
+                .expect("patch worker request");
+            let patch_tools = patch_request
+                .tools
+                .iter()
+                .map(|tool| tool.name.as_str())
+                .collect::<Vec<_>>();
+            assert!(patch_tools.contains(&"preview_mutation"));
+            assert!(!patch_tools.contains(&"apply_mutation"));
 
-        let checkpoints = session_store.runtime_checkpoints.lock().unwrap();
-        assert!(checkpoints.iter().any(|checkpoint| {
-            checkpoint["orchestration"]["patch_proposals"]
-                .as_array()
-                .is_some_and(|proposals| {
-                    proposals
+            let checkpoints = session_store.runtime_checkpoints.lock().unwrap();
+            assert!(checkpoints.iter().any(|checkpoint| {
+                checkpoint["orchestration"]["patch_proposals"]
+                    .as_array()
+                    .is_some_and(|proposals| {
+                        proposals
+                            .iter()
+                            .any(|proposal| proposal["status"] == json!("applied"))
+                    })
+            }));
+            let events = transport.events.lock().unwrap();
+            assert!(events.iter().any(|event| matches!(
+                &event.payload,
+                EventPayload::EngineCallFinished(payload)
+                    if payload
+                        .result
+                        .file_changes()
                         .iter()
-                        .any(|proposal| proposal["status"] == json!("applied"))
-                })
-        }));
-        let events = transport.events.lock().unwrap();
-        assert!(events.iter().any(|event| matches!(
-            &event.payload,
-            EventPayload::EngineCallFinished(payload)
-                if payload
-                    .result
-                    .file_changes()
-                    .iter()
-                    .any(|change| change.path == "src/main.rs")
-        )));
+                        .any(|change| change.path == "src/main.rs")
+            )));
+        });
     }
 
     #[tokio::test]
@@ -9708,11 +10184,17 @@ mod tests {
             vec![
                 RuntimeEventType::RunStarted,
                 RuntimeEventType::TaskRunCreated,
+                RuntimeEventType::AgentStatus,
                 RuntimeEventType::TaskRunStatusChanged,
                 RuntimeEventType::TaskPlanCreated,
                 RuntimeEventType::PlanApprovalRequested,
             ]
         );
+        assert!(events.iter().any(|event| matches!(
+            &event.payload,
+            EventPayload::AgentStatus(payload)
+                if payload.stage.as_deref() == Some("runtime_intent_contract")
+        )));
         assert!(events.iter().any(|event| matches!(
             &event.payload,
             EventPayload::RunActivity(payload)
@@ -10455,7 +10937,7 @@ mod tests {
         runtime
             .run_agent(
                 RunAgentRequest {
-                    input: "把个人日程改为google风格".to_owned(),
+                    input: "修改项目个人日程为google风格".to_owned(),
                     ..run_request()
                 },
                 CancellationToken::new(),
@@ -10597,11 +11079,23 @@ mod tests {
             *guard = Some(session);
         }
         let runtime = runtime_with_model(
-            vec![vec![ModelEvent::Done(completion(
-                "approved run executed",
-                "stop",
-                Vec::new(),
-            ))]],
+            vec![
+                vec![ModelEvent::Done(completion(
+                    "",
+                    "tool_calls",
+                    vec![ToolCallInfo {
+                        id: ToolCallId::from("call-1"),
+                        call_id: None,
+                        name: "read_file".to_owned(),
+                        arguments: r#"{"path":"README.md"}"#.to_owned(),
+                    }],
+                ))],
+                vec![ModelEvent::Done(completion(
+                    "approved run executed with read evidence",
+                    "stop",
+                    Vec::new(),
+                ))],
+            ],
             session_store.clone(),
             transport.clone(),
             RuntimeConfig {
@@ -10806,7 +11300,7 @@ mod tests {
                 run_id: Some(RunId::from("run-1")),
                 mode: RunMode::Plan,
                 status: TaskPlanLifecycleStatus::Blocked,
-                goal: "Create an editable document".to_owned(),
+                goal: "Inspect README after clarification".to_owned(),
                 summary: None,
                 steps: vec![clarify, inspect],
                 approval_required: false,
@@ -10843,7 +11337,7 @@ mod tests {
                         plan_revision: 1,
                         clarification_id,
                         responses: Vec::new(),
-                        response: "Audience: engineers. Output: security-guide.docx.".to_owned(),
+                        response: "Scope: README. Output: concise inspection notes.".to_owned(),
                     },
                 ),
             ))
@@ -10933,11 +11427,18 @@ mod tests {
             *guard = Some(session);
         }
         let runtime = runtime_with_model(
-            vec![vec![ModelEvent::Done(completion(
-                "approved run executed",
-                "stop",
-                Vec::new(),
-            ))]],
+            vec![
+                vec![ModelEvent::Done(completion(
+                    "approved run executed",
+                    "stop",
+                    Vec::new(),
+                ))],
+                vec![ModelEvent::Done(completion(
+                    "approved run still has no tool evidence",
+                    "stop",
+                    Vec::new(),
+                ))],
+            ],
             session_store.clone(),
             transport.clone(),
             RuntimeConfig {
@@ -11283,6 +11784,11 @@ mod tests {
                     "stop",
                     Vec::new(),
                 ))],
+                vec![ModelEvent::Done(completion(
+                    "I still have not changed the file.",
+                    "stop",
+                    Vec::new(),
+                ))],
             ],
             session_store.clone(),
             transport.clone(),
@@ -11316,7 +11822,7 @@ mod tests {
         assert!(events.iter().any(|event| matches!(
             &event.payload,
             EventPayload::ReplanRequested(payload)
-                if payload.reason.contains("without required evidence")
+                if payload.reason.contains("required mutation evidence")
         )));
     }
 
@@ -11669,6 +12175,10 @@ mod tests {
                 crate::runtime::run_controller::PlanVerificationEvidence {
                     has_tool_evidence: false,
                     has_mutation_evidence: false,
+                    completed_tool_calls: 0,
+                    satisfied_criteria: Vec::new(),
+                    intent_contract: None,
+                    is_explicit_blocker: false,
                     final_response: None,
                     notes: Vec::new(),
                 },
@@ -11709,6 +12219,126 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn explicit_blocker_verification_marks_run_and_plan_blocked() {
+        let session_store = Arc::new(MockSessionStore::default());
+        let transport = Arc::new(CapturingTransport::default());
+        let run_id = RunId::from("run-1");
+        let session_id = SessionId::from("session-1");
+        let now = Utc::now();
+        {
+            let mut guard = session_store.session.lock().unwrap();
+            let mut session = session("session-1", ".", "gpt-test");
+            session.active_run_id = Some(run_id.clone());
+            session.runs.push(opend_protocol::TaskRun {
+                id: run_id.clone(),
+                session_id: session_id.clone(),
+                mode: RunMode::Plan,
+                status: TaskRunStatus::Executing,
+                source: TaskRunSource::Runtime,
+                active_plan_id: None,
+                approvals: Vec::new(),
+                created_at: now,
+                updated_at: now,
+                last_event_at: Some(now),
+                deadline_at: None,
+                budget_summary: None,
+                worker_graph: None,
+                cancel_requested_at: None,
+                cancel_completed_at: None,
+                cancel_latency_ms: None,
+            });
+            let mut verify = TaskPlanStep::new(2, "Verify result", TaskPlanStatus::Running);
+            verify.kind = TaskPlanStepKind::Verify;
+            session.plan = Some(TaskPlan {
+                id: opend_protocol::PlanId::from("plan-1"),
+                run_id: Some(run_id.clone()),
+                mode: RunMode::Plan,
+                status: TaskPlanLifecycleStatus::Running,
+                goal: "modify workspace".to_owned(),
+                summary: None,
+                steps: vec![
+                    TaskPlanStep::new(1, "Modify workspace", TaskPlanStatus::Done),
+                    verify,
+                ],
+                approval_required: false,
+                parent_revision: None,
+                revision_reason: None,
+                requires_reapproval: false,
+                replans: Vec::new(),
+                approved_at: Some(now),
+                approved_by_user: true,
+                approvals: Vec::new(),
+                revision: 1,
+                clarification: None,
+                updated_at: now,
+            });
+            *guard = Some(session);
+        }
+        let runtime = runtime_with_model(
+            Vec::new(),
+            session_store.clone(),
+            transport.clone(),
+            RuntimeConfig {
+                run_mode: RunMode::Plan,
+                ..RuntimeConfig::default()
+            },
+        );
+        let mut sequence = 1;
+        let task = crate::compile_task("implement a small code change");
+
+        runtime
+            .complete_task_plan_if_running(
+                &run_id,
+                &session_id,
+                &mut sequence,
+                crate::runtime::run_controller::PlanVerificationEvidence {
+                    has_tool_evidence: false,
+                    has_mutation_evidence: false,
+                    completed_tool_calls: 0,
+                    satisfied_criteria: Vec::new(),
+                    intent_contract: Some(crate::compile_runtime_intent_contract(&task, None)),
+                    is_explicit_blocker: true,
+                    final_response: Some(
+                        "Blocked: cannot modify because the target file is missing.".to_owned(),
+                    ),
+                    notes: Vec::new(),
+                },
+            )
+            .await
+            .unwrap();
+
+        let persisted = session_store.load_session(session_id).await.unwrap();
+        assert_eq!(
+            persisted.plan.as_ref().map(|plan| plan.status),
+            Some(TaskPlanLifecycleStatus::Blocked)
+        );
+        assert_eq!(
+            persisted
+                .runs
+                .iter()
+                .find(|run| run.id == run_id)
+                .map(|run| run.status),
+            Some(TaskRunStatus::Blocked)
+        );
+
+        let events = transport.events.lock().unwrap();
+        let event_types = non_activity_event_types(&events);
+        assert!(!event_types.contains(&RuntimeEventType::TaskRunCompleted));
+        assert!(events.iter().any(|event| matches!(
+            &event.payload,
+            EventPayload::TaskRunStatusChanged(payload)
+                if payload.run_id == run_id && payload.status == TaskRunStatus::Blocked
+        )));
+        assert!(events.iter().any(|event| matches!(
+            &event.payload,
+            EventPayload::RunActivity(payload)
+                if payload.kind == RunActivityKind::Verification
+                    && payload.status == RunActivityStatus::Blocked
+                    && payload.detail.as_deref() == Some("plan_completion_blocked")
+        )));
+    }
+
+    #[tokio::test]
     async fn approved_auto_plan_continues_to_execution() {
         let session_store = Arc::new(MockSessionStore::default());
         let transport = Arc::new(CapturingTransport::default());
@@ -11738,11 +12368,23 @@ mod tests {
             *guard = Some(session);
         }
         let runtime = runtime_with_model(
-            vec![vec![ModelEvent::Done(completion(
-                "approved auto run executed",
-                "stop",
-                Vec::new(),
-            ))]],
+            vec![
+                vec![ModelEvent::Done(completion(
+                    "",
+                    "tool_calls",
+                    vec![ToolCallInfo {
+                        id: ToolCallId::from("call-1"),
+                        call_id: None,
+                        name: "read_file".to_owned(),
+                        arguments: r#"{"path":"README.md"}"#.to_owned(),
+                    }],
+                ))],
+                vec![ModelEvent::Done(completion(
+                    "approved auto run executed with read evidence",
+                    "stop",
+                    Vec::new(),
+                ))],
+            ],
             session_store.clone(),
             transport.clone(),
             RuntimeConfig::default(),
@@ -11811,11 +12453,23 @@ mod tests {
             *guard = Some(session);
         }
         let runtime = runtime_with_model(
-            vec![vec![ModelEvent::Done(completion(
-                "approved run executed",
-                "stop",
-                Vec::new(),
-            ))]],
+            vec![
+                vec![ModelEvent::Done(completion(
+                    "",
+                    "tool_calls",
+                    vec![ToolCallInfo {
+                        id: ToolCallId::from("call-1"),
+                        call_id: None,
+                        name: "read_file".to_owned(),
+                        arguments: r#"{"path":"README.md"}"#.to_owned(),
+                    }],
+                ))],
+                vec![ModelEvent::Done(completion(
+                    "approved run executed with read evidence",
+                    "stop",
+                    Vec::new(),
+                ))],
+            ],
             session_store.clone(),
             transport,
             RuntimeConfig {
@@ -12092,6 +12746,7 @@ mod tests {
                 vec![
                     RuntimeEventType::RunStarted,
                     RuntimeEventType::TaskRunCreated,
+                    RuntimeEventType::AgentStatus,
                     RuntimeEventType::TextDelta,
                     RuntimeEventType::AssistantMessageCompleted,
                     RuntimeEventType::Done,
@@ -12154,6 +12809,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn run_agent_retries_transient_model_request_before_interrupting() {
+        let session_store = Arc::new(MockSessionStore::default());
+        let transport = Arc::new(CapturingTransport::default());
+        let runtime = AgentRuntime::new(
+            Arc::new(TimeoutThenAnswerModel {
+                timed_out: Mutex::new(false),
+            }),
+            session_store.clone(),
+            Arc::new(MockTools),
+            Arc::new(AllowPermissions),
+            transport.clone(),
+            RuntimeConfig::default(),
+        );
+
+        let outcome = runtime
+            .run_agent(run_request(), CancellationToken::new())
+            .await
+            .unwrap();
+
+        assert_eq!(outcome.finish_reason.as_deref(), Some("stop"));
+        assert!(!outcome.interrupted);
+        assert_eq!(
+            outcome.message.and_then(|message| message.content),
+            Some("Recovered after retry.".to_owned())
+        );
+        let events = transport.events.lock().unwrap();
+        assert!(events.iter().any(|event| {
+            matches!(
+                &event.payload,
+                EventPayload::AgentStatus(payload)
+                    if payload.stage.as_deref() == Some("model_transient_retry")
+            )
+        }));
+        assert!(!non_activity_event_types(&events).contains(&RuntimeEventType::Interrupted));
+    }
+
+    #[tokio::test]
     async fn run_agent_publishes_text_deltas_before_completion() {
         let session_store = Arc::new(MockSessionStore::default());
         let transport = Arc::new(CapturingTransport::default());
@@ -12180,6 +12872,7 @@ mod tests {
             vec![
                 RuntimeEventType::RunStarted,
                 RuntimeEventType::TaskRunCreated,
+                RuntimeEventType::AgentStatus,
                 RuntimeEventType::TextDelta,
                 RuntimeEventType::TextDelta,
                 RuntimeEventType::AssistantMessageCompleted,
@@ -12462,7 +13155,7 @@ mod tests {
 
     fn progress_narration_tool_request() -> RunAgentRequest {
         RunAgentRequest {
-            input: "diagnose why npm version is unavailable".to_owned(),
+            input: "inspect README.md to understand the npm setup".to_owned(),
             ..run_request()
         }
     }
@@ -12475,7 +13168,7 @@ mod tests {
         let runtime = runtime_with_tools(
             vec![
                 vec![ModelEvent::Done(completion(
-                    "I'll inspect the workspace first by checking npm.",
+                    "I'll inspect README.md first.",
                     "stop",
                     Vec::new(),
                 ))],
@@ -12485,12 +13178,12 @@ mod tests {
                     vec![ToolCallInfo {
                         id: ToolCallId::from("call-1"),
                         call_id: None,
-                        name: "run_command".to_owned(),
-                        arguments: r#"{"command":"npm --version"}"#.to_owned(),
+                        name: "read_file".to_owned(),
+                        arguments: r#"{"path":"README.md"}"#.to_owned(),
                     }],
                 ))],
                 vec![ModelEvent::Done(completion(
-                    "npm version: 10.0.0. Anything else?",
+                    "README.md documents the npm setup. Anything else?",
                     "stop",
                     Vec::new(),
                 ))],
@@ -12498,7 +13191,7 @@ mod tests {
             session_store,
             transport.clone(),
             RuntimeConfig::default(),
-            Arc::new(RunCommandTools {
+            Arc::new(ReadFileTools {
                 calls: calls.clone(),
             }),
         );
@@ -12512,7 +13205,7 @@ mod tests {
         {
             let calls = calls.lock().unwrap();
             assert_eq!(calls.len(), 1);
-            assert_eq!(calls[0].arguments["command"], "npm --version");
+            assert_eq!(calls[0].arguments["path"], "README.md");
         }
         let event_types = {
             let events = transport.events.lock().unwrap();
@@ -12617,17 +13310,17 @@ mod tests {
         let runtime = runtime_with_tools(
             vec![
                 vec![ModelEvent::Done(completion(
-                    "I have confirmed the project layout, next I will run npm --version.",
+                    "I have confirmed the project layout, next I will inspect README.md.",
                     "tool_calls",
                     vec![ToolCallInfo {
                         id: ToolCallId::from("call-1"),
                         call_id: None,
-                        name: "run_command".to_owned(),
-                        arguments: r#"{"command":"npm --version"}"#.to_owned(),
+                        name: "read_file".to_owned(),
+                        arguments: r#"{"path":"README.md"}"#.to_owned(),
                     }],
                 ))],
                 vec![ModelEvent::Done(completion(
-                    "npm version: 10.0.0.",
+                    "README.md documents the npm setup.",
                     "stop",
                     Vec::new(),
                 ))],
@@ -12635,7 +13328,7 @@ mod tests {
             session_store,
             transport.clone(),
             RuntimeConfig::default(),
-            Arc::new(RunCommandTools {
+            Arc::new(ReadFileTools {
                 calls: calls.clone(),
             }),
         );
@@ -12660,7 +13353,7 @@ mod tests {
             .expect("progress narration status");
         assert_eq!(
             narration,
-            "I have confirmed the project layout, next I will run npm --version."
+            "I have confirmed the project layout, next I will inspect README.md."
         );
 
         let status_index = events
@@ -12690,7 +13383,7 @@ mod tests {
             Arc::new(RecordingModel {
                 runs: Mutex::new(vec![
                     vec![ModelEvent::Done(completion(
-                        "I'll inspect the project first by checking npm.",
+                        "I'll inspect README.md first.",
                         "stop",
                         Vec::new(),
                     ))],
@@ -12700,12 +13393,12 @@ mod tests {
                         vec![ToolCallInfo {
                             id: ToolCallId::from("call-1"),
                             call_id: None,
-                            name: "run_command".to_owned(),
-                            arguments: r#"{"command":"npm --version"}"#.to_owned(),
+                            name: "read_file".to_owned(),
+                            arguments: r#"{"path":"README.md"}"#.to_owned(),
                         }],
                     ))],
                     vec![ModelEvent::Done(completion(
-                        "npm version: 10.0.0. Anything else?",
+                        "README.md documents the npm setup. Anything else?",
                         "stop",
                         Vec::new(),
                     ))],
@@ -12713,7 +13406,7 @@ mod tests {
                 requests: requests.clone(),
             }),
             session_store,
-            Arc::new(RunCommandTools {
+            Arc::new(ReadFileTools {
                 calls: calls.clone(),
             }),
             Arc::new(AllowPermissions),
@@ -12762,6 +13455,7 @@ mod tests {
             vec![
                 RuntimeEventType::RunStarted,
                 RuntimeEventType::TaskRunCreated,
+                RuntimeEventType::AgentStatus,
                 RuntimeEventType::TextDelta,
                 RuntimeEventType::AssistantMessageCompleted,
                 RuntimeEventType::Done,
@@ -13145,7 +13839,7 @@ mod tests {
                 run_id: Some(RunId::from("approved-run")),
                 mode: RunMode::Auto,
                 status: TaskPlanLifecycleStatus::Approved,
-                goal: "write src/main.rs".to_owned(),
+                goal: "write generated report".to_owned(),
                 summary: None,
                 steps: vec![modify],
                 approval_required: false,
@@ -13172,11 +13866,12 @@ mod tests {
                         id: ToolCallId::from("call-1"),
                         call_id: None,
                         name: "write_file".to_owned(),
-                        arguments: r#"{"path":"src/main.rs","content":"fn main() {}"}"#.to_owned(),
+                        arguments: r##"{"path":"reports/output.md","content":"# Report"}"##
+                            .to_owned(),
                     }],
                 ))],
                 vec![ModelEvent::Done(completion(
-                    "Updated src/main.rs.",
+                    "Updated reports/output.md.",
                     "stop",
                     Vec::new(),
                 ))],
@@ -13221,7 +13916,7 @@ mod tests {
                     .result
                     .file_changes()
                     .iter()
-                    .any(|change| change.path == "src/main.rs")
+                    .any(|change| change.path == "reports/output.md")
         ));
         let edit_activity = events
             .iter()
@@ -13235,11 +13930,11 @@ mod tests {
                 _ => None,
             })
             .expect("file edit activity");
-        assert_eq!(edit_activity.target.as_deref(), Some("src/main.rs"));
+        assert_eq!(edit_activity.target.as_deref(), Some("reports/output.md"));
         assert!(edit_activity
             .detail
             .as_deref()
-            .is_some_and(|detail| detail.contains("src/main.rs")));
+            .is_some_and(|detail| detail.contains("reports/output.md")));
     }
 
     #[tokio::test]
@@ -13468,11 +14163,23 @@ mod tests {
 
         let transport = Arc::new(CapturingTransport::default());
         let runtime = runtime_with_model(
-            vec![vec![ModelEvent::Done(completion(
-                "done?",
-                "stop",
-                Vec::new(),
-            ))]],
+            vec![
+                vec![ModelEvent::Done(completion(
+                    "",
+                    "tool_calls",
+                    vec![ToolCallInfo {
+                        id: ToolCallId::from("call-compact-read"),
+                        call_id: None,
+                        name: "read_file".to_owned(),
+                        arguments: r#"{"path":"README.md"}"#.to_owned(),
+                    }],
+                ))],
+                vec![ModelEvent::Done(completion(
+                    "done after reading README",
+                    "stop",
+                    Vec::new(),
+                ))],
+            ],
             session_store.clone(),
             transport,
             RuntimeConfig::default(),
@@ -13602,6 +14309,122 @@ mod tests {
         assert_eq!(messages.len(), 3);
         assert_eq!(messages[1].role, MessageRole::Assistant);
         assert_eq!(messages[2].role, MessageRole::Tool);
+    }
+
+    #[test]
+    fn context_messages_drop_duplicate_tool_result_for_same_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = session("session-1", dir.path().display().to_string(), "gpt-test");
+        session.messages.push(session_message(Message {
+            role: MessageRole::Assistant,
+            content: None,
+            reasoning_content: None,
+            tool_calls: vec![ToolCallInfo {
+                id: ToolCallId::from("fc_123"),
+                call_id: Some("call_123".to_owned()),
+                name: "read_file".to_owned(),
+                arguments: r#"{"path":"README.md"}"#.to_owned(),
+            }],
+            engine_call_id: None,
+            attachments: Vec::new(),
+        }));
+        session.messages.push(session_message(Message {
+            role: MessageRole::Tool,
+            content: Some("first result".to_owned()),
+            reasoning_content: None,
+            tool_calls: Vec::new(),
+            engine_call_id: Some(ToolCallId::from("call_123")),
+            attachments: Vec::new(),
+        }));
+        session.messages.push(session_message(Message {
+            role: MessageRole::Tool,
+            content: Some("duplicate result".to_owned()),
+            reasoning_content: None,
+            tool_calls: Vec::new(),
+            engine_call_id: Some(ToolCallId::from("call_123")),
+            attachments: Vec::new(),
+        }));
+        session.messages.push(session_message(Message {
+            role: MessageRole::User,
+            content: Some("continue".to_owned()),
+            reasoning_content: None,
+            tool_calls: Vec::new(),
+            engine_call_id: None,
+            attachments: Vec::new(),
+        }));
+
+        let outcome = build_context_messages(
+            &dir.path().display().to_string(),
+            &session,
+            &ContextAssemblerOptions::default(),
+            None,
+        );
+        let messages = outcome.messages;
+        let tool_results = messages
+            .iter()
+            .filter(|message| message.role == MessageRole::Tool)
+            .collect::<Vec<_>>();
+
+        assert_eq!(tool_results.len(), 1);
+        assert_eq!(tool_results[0].content.as_deref(), Some("first result"));
+        assert_eq!(messages.last().unwrap().role, MessageRole::User);
+    }
+
+    #[test]
+    fn context_messages_drop_non_adjacent_tool_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = session("session-1", dir.path().display().to_string(), "gpt-test");
+        session.messages.push(session_message(Message {
+            role: MessageRole::Assistant,
+            content: None,
+            reasoning_content: None,
+            tool_calls: vec![ToolCallInfo {
+                id: ToolCallId::from("call-1"),
+                call_id: None,
+                name: "read_file".to_owned(),
+                arguments: r#"{"path":"README.md"}"#.to_owned(),
+            }],
+            engine_call_id: None,
+            attachments: Vec::new(),
+        }));
+        session.messages.push(session_message(Message {
+            role: MessageRole::User,
+            content: Some("unrelated interruption".to_owned()),
+            reasoning_content: None,
+            tool_calls: Vec::new(),
+            engine_call_id: None,
+            attachments: Vec::new(),
+        }));
+        session.messages.push(session_message(Message {
+            role: MessageRole::Tool,
+            content: Some("late result".to_owned()),
+            reasoning_content: None,
+            tool_calls: Vec::new(),
+            engine_call_id: Some(ToolCallId::from("call-1")),
+            attachments: Vec::new(),
+        }));
+
+        let outcome = build_context_messages(
+            &dir.path().display().to_string(),
+            &session,
+            &ContextAssemblerOptions::default(),
+            None,
+        );
+        let messages = outcome.messages;
+
+        assert!(messages
+            .iter()
+            .all(|message| message.role != MessageRole::Tool));
+        assert!(
+            messages
+                .iter()
+                .all(|message| message.role != MessageRole::Assistant
+                    || message.tool_calls.is_empty())
+        );
+        assert_eq!(
+            messages.last().unwrap().content.as_deref(),
+            Some("unrelated interruption")
+        );
     }
 
     #[test]
@@ -14768,6 +15591,27 @@ mod tests {
             },
             ..RuntimeConfig::default()
         }
+    }
+
+    fn run_orchestration_integration_test<F, Fut>(test: F)
+    where
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
+        std::thread::Builder::new()
+            .name("opend-orchestration-integration-test".to_owned())
+            .stack_size(32 * 1024 * 1024)
+            .spawn(move || {
+                tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(1)
+                    .enable_all()
+                    .build()
+                    .expect("orchestration integration test runtime")
+                    .block_on(test());
+            })
+            .expect("spawn orchestration integration test thread")
+            .join()
+            .expect("orchestration integration test panicked");
     }
 
     fn approve_auto_plan(session_store: &Arc<MockSessionStore>, goal: impl Into<String>) {

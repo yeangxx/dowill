@@ -8,20 +8,15 @@
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct RequestActionSignals {
     explicit_mutation: bool,
-    transformation: bool,
 }
 
 impl RequestActionSignals {
     pub(crate) fn is_workspace_mutation(self) -> bool {
-        self.explicit_mutation || self.transformation
+        self.explicit_mutation
     }
 
     pub(crate) fn needs_intent_resolution(self) -> bool {
         self.is_workspace_mutation()
-    }
-
-    pub(crate) fn has_implicit_workspace_target(self) -> bool {
-        self.transformation
     }
 }
 
@@ -43,6 +38,7 @@ pub(crate) struct RequestSignals {
     pub(crate) code_scope: bool,
     pub(crate) diagnosis_or_issue: bool,
     pub(crate) location_request: bool,
+    pub(crate) project_artifact_location_request: bool,
     pub(crate) presentation_target: bool,
     pub(crate) document_target: bool,
     pub(crate) file_target: bool,
@@ -60,7 +56,6 @@ pub(crate) struct RequestSignals {
 impl RequestSignals {
     pub(crate) fn analyze(input: &str) -> Self {
         let normalized = normalize(input);
-        let transformation = has_transformation_instruction(&normalized);
         let explicit_mutation = contains_any(&normalized, MUTATION_MARKERS);
         let capability_creation = contains_any(&normalized, CAPABILITY_CREATION_MARKERS);
         let unavailable_capability_context =
@@ -75,13 +70,12 @@ impl RequestSignals {
             external_artifact || contains_any(&normalized, WEB_RESEARCH_MARKERS);
         let references_prior_context =
             contains_any(&normalized, PRIOR_CONTEXT_MARKERS) || prior_context_word(&normalized);
+        let project_artifact_location_request =
+            request_implies_project_artifact_location(&normalized);
 
         Self {
             no_modification: contains_any(&normalized, NO_MODIFICATION_MARKERS),
-            action: RequestActionSignals {
-                explicit_mutation,
-                transformation,
-            },
+            action: RequestActionSignals { explicit_mutation },
             capability_creation,
             unavailable_capability_context,
             workspace_inspection,
@@ -94,7 +88,9 @@ impl RequestSignals {
             workspace_scope: contains_any(&normalized, WORKSPACE_SCOPE_MARKERS),
             code_scope: contains_any(&normalized, CODE_SCOPE_MARKERS),
             diagnosis_or_issue: contains_any(&normalized, DIAGNOSIS_ISSUE_MARKERS),
-            location_request: contains_any(&normalized, LOCATION_REQUEST_MARKERS),
+            location_request: contains_any(&normalized, LOCATION_REQUEST_MARKERS)
+                || project_artifact_location_request,
+            project_artifact_location_request,
             presentation_target: contains_any(&normalized, PRESENTATION_TARGET_MARKERS),
             document_target: contains_any(&normalized, DOCUMENT_TARGET_MARKERS),
             file_target: contains_any(&normalized, FILE_TARGET_MARKERS),
@@ -114,6 +110,7 @@ impl RequestSignals {
     pub(crate) fn analysis(&self) -> bool {
         self.diagnostic
             || self.workspace_inspection
+            || self.project_artifact_location_request
             || contains_any(&self.normalized, REVIEW_MARKERS)
     }
 
@@ -135,51 +132,17 @@ pub(crate) fn contains_any(text: &str, needles: &[&str]) -> bool {
     needles.iter().any(|needle| text.contains(needle))
 }
 
-fn has_transformation_instruction(text: &str) -> bool {
-    has_cjk_transformation_instruction(text) || has_english_transformation_instruction(text)
-}
-
-fn has_cjk_transformation_instruction(text: &str) -> bool {
-    if looks_like_transformation_question(text) {
-        return false;
-    }
-    TRANSFORMATION_CJK_MARKERS
-        .iter()
-        .any(|marker| has_semantic_text_around(text, marker))
-}
-
-fn has_english_transformation_instruction(text: &str) -> bool {
-    if looks_like_transformation_question(text) {
-        return false;
-    }
-    TRANSFORMATION_EN_START_MARKERS
-        .iter()
-        .any(|prefix| text.starts_with(prefix))
-        && contains_any(text, TRANSFORMATION_EN_RELATION_MARKERS)
-}
-
-fn looks_like_transformation_question(text: &str) -> bool {
-    contains_any(text, TRANSFORMATION_QUESTION_MARKERS)
-}
-
-fn has_semantic_text_around(text: &str, marker: &str) -> bool {
-    let Some(index) = text.find(marker) else {
-        return false;
-    };
-    let before = &text[..index];
-    let after = &text[index + marker.len()..];
-    has_semantic_char(before) && has_semantic_char(after)
-}
-
-fn has_semantic_char(text: &str) -> bool {
-    text.chars().any(char::is_alphanumeric)
-}
-
 fn request_implies_external_artifact(text: &str) -> bool {
     contains_any(text, VIDEO_ARTIFACT_MARKERS)
         || contains_any(text, AUDIO_ARTIFACT_MARKERS)
         || contains_any(text, IMAGE_ARTIFACT_MARKERS)
         || contains_any(text, EXTERNAL_ACTION_MARKERS)
+}
+
+fn request_implies_project_artifact_location(text: &str) -> bool {
+    let asks_which_artifact =
+        contains_any(text, PROJECT_ARTIFACT_LOCATION_SELECTORS) || contains_word(text, "which");
+    asks_which_artifact && contains_any(text, PROJECT_ARTIFACT_TARGET_MARKERS)
 }
 
 fn prior_context_word(text: &str) -> bool {
@@ -224,72 +187,14 @@ const NO_MODIFICATION_MARKERS: &[&str] = &[
     "don't edit",
     "do not modify",
     "don't modify",
+    "without changing code",
+    "without modifying code",
+    "without changing files",
+    "without modifications",
+    "read-only",
     "no changes",
     "explain only",
     "discussion only",
-];
-
-const TRANSFORMATION_CJK_MARKERS: &[&str] = &[
-    "改为",
-    "改成",
-    "调整为",
-    "调整成",
-    "变成",
-    "换成",
-    "转成",
-    "转换为",
-    "改造成",
-    "迁移到",
-    "适配成",
-    "统一为",
-    "优化为",
-    "优化成",
-    "做成",
-    "设为",
-];
-
-const TRANSFORMATION_EN_START_MARKERS: &[&str] = &[
-    "make ",
-    "please make ",
-    "turn ",
-    "please turn ",
-    "convert ",
-    "please convert ",
-    "restyle",
-    "re-style",
-    "change ",
-    "update ",
-];
-
-const TRANSFORMATION_EN_RELATION_MARKERS: &[&str] = &[
-    " to ",
-    " into ",
-    " as ",
-    " like ",
-    " look like",
-    " style",
-    " compact",
-    " tighter",
-];
-
-const TRANSFORMATION_QUESTION_MARKERS: &[&str] = &[
-    "解释",
-    "是什么",
-    "什么意思",
-    "为什么",
-    "是否",
-    "会不会",
-    "能不能",
-    "可以吗",
-    "吗",
-    "?",
-    "what ",
-    "what does",
-    "why ",
-    "does ",
-    "is ",
-    "can ",
-    "could ",
 ];
 
 const CAPABILITY_CREATION_MARKERS: &[&str] = &[
@@ -598,6 +503,37 @@ const LOCATION_REQUEST_MARKERS: &[&str] = &[
     "find",
     "location",
     "call chain",
+];
+
+const PROJECT_ARTIFACT_LOCATION_SELECTORS: &[&str] = &["哪个", "哪一个", "哪一"];
+
+const PROJECT_ARTIFACT_TARGET_MARKERS: &[&str] = &[
+    "页面",
+    "界面",
+    "组件",
+    "路由",
+    "文件",
+    "目录",
+    "路径",
+    "模块",
+    "类",
+    "函数",
+    "入口",
+    "菜单",
+    "page",
+    "screen",
+    "view",
+    "component",
+    "route",
+    "file",
+    "folder",
+    "directory",
+    "path",
+    "module",
+    "class",
+    "function",
+    "entrypoint",
+    "menu",
 ];
 
 const PRESENTATION_TARGET_MARKERS: &[&str] = &[

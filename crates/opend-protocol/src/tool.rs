@@ -19,6 +19,7 @@ pub mod capability_tag {
     pub const WEB_SEARCH_UNAVAILABLE: &str = "web.search.unavailable";
     pub const WEB_FETCH: &str = "web.fetch";
     pub const WEB_FETCH_BROWSER: &str = "web.fetch.browser";
+    pub const SEARCH_LOCAL: &str = "search.local";
     pub const COMMAND_EXECUTE: &str = "command.execute";
     pub const DATA_REFINE: &str = "data.refine";
     pub const DOCUMENT_READ: &str = "document.read";

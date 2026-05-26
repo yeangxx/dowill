@@ -25,10 +25,11 @@ pub(crate) fn synthesize_final_result(input: ResultSynthesisInput<'_>) -> FinalR
     let acceptance_criteria = acceptance_criteria(input.task, input.verifications);
     let verification =
         final_result_verification(&acceptance_criteria, &evidence_packet_ids, &input);
+    let status = final_contract_status(input.status, &verification);
     FinalResultContract {
         run_id: input.run_id.clone(),
         plan_id: input.plan_id.cloned(),
-        status: input.status.to_owned(),
+        status,
         summary: bounded_summary(input.final_answer.unwrap_or_default()),
         evidence_packet_ids,
         acceptance_criteria,
@@ -40,6 +41,14 @@ pub(crate) fn synthesize_final_result(input: ResultSynthesisInput<'_>) -> FinalR
             "evidence_packet_count": input.evidence_packet_ids.len(),
             "evidence_packet_refs_truncated": input.evidence_packet_ids.len() > MAX_FINAL_EVIDENCE_IDS,
         }),
+    }
+}
+
+fn final_contract_status(input_status: &str, verification: &VerificationResult) -> String {
+    if input_status == "completed" && verification.status != "passed" {
+        "failed".to_owned()
+    } else {
+        input_status.to_owned()
     }
 }
 
@@ -180,21 +189,20 @@ fn run_level_acceptance_criteria(task: &crate::TaskCompilation) -> Vec<Acceptanc
             ],
             verification: opend_protocol::AcceptanceVerification::Evidence,
         }),
-        crate::PrimaryGoal::Understand | crate::PrimaryGoal::Answer => {
-            criteria.push(AcceptanceCriterion {
-                id: "run_answer_source_bounded".to_owned(),
-                description: "Answer was synthesized from bounded runtime context or evidence."
-                    .to_owned(),
-                required: true,
-                evidence_kinds: vec![
-                    "final_response".to_owned(),
-                    "engine_result".to_owned(),
-                    "read_path".to_owned(),
-                    "web_source".to_owned(),
-                ],
-                verification: opend_protocol::AcceptanceVerification::Evidence,
-            })
-        }
+        crate::PrimaryGoal::Understand => criteria.push(AcceptanceCriterion {
+            id: "run_answer_source_bounded".to_owned(),
+            description: "Answer was synthesized from bounded runtime context or evidence."
+                .to_owned(),
+            required: true,
+            evidence_kinds: vec![
+                "final_response".to_owned(),
+                "engine_result".to_owned(),
+                "read_path".to_owned(),
+                "web_source".to_owned(),
+            ],
+            verification: opend_protocol::AcceptanceVerification::Evidence,
+        }),
+        crate::PrimaryGoal::Answer => {}
     }
     criteria
 }
@@ -273,7 +281,7 @@ fn freshness_disclosure_diagnostics(
         "satisfied": satisfied,
         "unmet": unmet,
         "source": source,
-        "final_answer_disclosed": final_answer_discloses_freshness_limitation(input.final_answer),
+        "satisfaction_source": if satisfied { "structured_verification" } else { "none" },
         "required_by_acceptance_criteria": criterion_required,
         "required_by_tool_verification": required_by_tool_verification,
     })
@@ -338,39 +346,38 @@ fn final_criterion_satisfied(
                     .any(|id| id == "file_change_evidence_present")
         }),
         "run_capability_outcome_traceable" => {
-            input.status == "blocked" || !evidence_packet_ids.is_empty()
+            if input.status == "blocked" {
+                return true;
+            }
+            if artifact_output_required(input.task) {
+                return any_verification_satisfied(input.verifications, "artifact_ref_present");
+            }
+            !evidence_packet_ids.is_empty()
         }
-        "run_answer_source_bounded" => input
-            .final_answer
-            .is_some_and(|answer| !answer.trim().is_empty()),
-        FRESHNESS_DISCLOSURE_CRITERION_ID => {
-            final_answer_discloses_freshness_limitation(input.final_answer)
+        "run_answer_source_bounded" => {
+            input
+                .final_answer
+                .is_some_and(|answer| !answer.trim().is_empty())
+                && input.verifications.iter().any(|verification| {
+                    verification.satisfied_criteria.iter().any(|criterion| {
+                        criterion == "read_evidence_present"
+                            || criterion == "web_citable_source_present"
+                    })
+                })
         }
+        FRESHNESS_DISCLOSURE_CRITERION_ID => false,
         _ => false,
     }
 }
 
-fn final_answer_discloses_freshness_limitation(answer: Option<&str>) -> bool {
-    let Some(answer) = answer else {
-        return false;
-    };
-    let normalized = answer.to_lowercase();
-    normalized.contains("freshness_unverified")
-        || normalized.contains("requires_freshness_disclosure")
-        || ((normalized.contains("freshness")
-            || normalized.contains("recency")
-            || normalized.contains("latest")
-            || normalized.contains("current"))
-            && (normalized.contains("not verified")
-                || normalized.contains("unverified")
-                || normalized.contains("could not verify")
-                || normalized.contains("unable to verify")
-                || normalized.contains("cannot verify")))
-        || ((answer.contains("最新") || answer.contains("时效") || answer.contains("当前"))
-            && (answer.contains("未验证")
-                || answer.contains("无法验证")
-                || answer.contains("不能验证")
-                || answer.contains("没有验证")))
+fn artifact_output_required(task: Option<&crate::TaskCompilation>) -> bool {
+    task.is_some_and(|task| {
+        task.primary_goal == crate::PrimaryGoal::Extend
+            && matches!(
+                task.target.kind,
+                crate::TaskTargetKind::Document | crate::TaskTargetKind::Image
+            )
+    })
 }
 
 fn bounded_summary(text: &str) -> String {
@@ -459,6 +466,29 @@ mod tests {
         }
     }
 
+    fn freshness_disclosure_satisfied_verification() -> VerificationResult {
+        VerificationResult {
+            status: "passed".to_owned(),
+            satisfied_criteria: vec![
+                "engine_result_status_ok".to_owned(),
+                "read_evidence_present".to_owned(),
+                "web_citable_source_present".to_owned(),
+                "web_freshness_limitation_disclosed".to_owned(),
+            ],
+            unmet_criteria: Vec::new(),
+            evidence_packet_ids: vec!["evidence:run-1:call-search".to_owned()],
+            diagnostics: json!({
+                "criteria": [{
+                    "id": "web_freshness_limitation_disclosed",
+                    "description": "Freshness disclosure was recorded as structured verification evidence.",
+                    "required": true,
+                    "evidence_kinds": ["final_response", "web_source"],
+                    "verification": "evidence",
+                }]
+            }),
+        }
+    }
+
     fn task(primary_goal: PrimaryGoal) -> TaskCompilation {
         TaskCompilation {
             primary_goal,
@@ -479,6 +509,38 @@ mod tests {
             },
             confidence: 0.9,
             evidence: Vec::new(),
+        }
+    }
+
+    fn artifact_task(kind: TaskTargetKind) -> TaskCompilation {
+        let mut task = task(PrimaryGoal::Extend);
+        task.target.kind = kind;
+        task.target.description = "generated artifact".to_owned();
+        task.next_action.kind = NextActionKind::ResearchCapabilityGap;
+        task.next_action.description = "generate artifact".to_owned();
+        task.done_when.description = "Artifact is generated and traceable.".to_owned();
+        task
+    }
+
+    fn artifact_verification(with_artifact_ref: bool) -> VerificationResult {
+        let mut satisfied_criteria = vec!["engine_result_status_ok".to_owned()];
+        if with_artifact_ref {
+            satisfied_criteria.push("artifact_ref_present".to_owned());
+        }
+        VerificationResult {
+            status: "passed".to_owned(),
+            satisfied_criteria,
+            unmet_criteria: Vec::new(),
+            evidence_packet_ids: vec!["evidence:run-1:call-artifact".to_owned()],
+            diagnostics: json!({
+                "criteria": [{
+                    "id": "artifact_ref_present",
+                    "description": "Engine result produced an artifact reference.",
+                    "required": false,
+                    "evidence_kinds": ["artifact_ref"],
+                    "verification": "evidence",
+                }]
+            }),
         }
     }
 
@@ -545,7 +607,7 @@ mod tests {
             status: "completed",
             final_answer: Some("Done."),
             evidence_packet_ids: &evidence_ids,
-            verifications: &[verification()],
+            verifications: &[read_verification()],
             finish_reason: Some("stop"),
         });
 
@@ -588,6 +650,7 @@ mod tests {
         let verification = contract.verification.as_ref().expect("verification");
 
         assert_eq!(verification.status, "failed");
+        assert_eq!(contract.status, "failed");
         assert!(verification
             .unmet_criteria
             .contains(&"run_mutation_evidence_traceable".to_owned()));
@@ -616,6 +679,7 @@ mod tests {
         let verification = contract.verification.as_ref().expect("verification");
 
         assert_eq!(verification.status, "passed");
+        assert_eq!(contract.status, "completed");
         assert!(verification
             .satisfied_criteria
             .contains(&"run_mutation_evidence_traceable".to_owned()));
@@ -623,6 +687,132 @@ mod tests {
             .satisfied_criteria
             .contains(&"read_evidence_present".to_owned()));
         assert_eq!(verification.evidence_packet_ids, evidence_ids);
+    }
+
+    #[test]
+    fn final_result_verification_fails_understand_without_bounded_read_or_web_evidence() {
+        let run_id = RunId::from("run-1");
+        let evidence_ids = vec!["evidence:run-1:call-command".to_owned()];
+        let command_only = VerificationResult {
+            status: "passed".to_owned(),
+            satisfied_criteria: vec!["engine_result_status_ok".to_owned()],
+            unmet_criteria: Vec::new(),
+            evidence_packet_ids: evidence_ids.clone(),
+            diagnostics: json!({
+                "criteria": [{
+                    "id": "engine_result_status_ok",
+                    "description": "Engine result completed successfully.",
+                    "required": true,
+                    "evidence_kinds": ["engine_result"],
+                    "verification": "evidence",
+                }]
+            }),
+        };
+
+        let contract = synthesize_final_result(ResultSynthesisInput {
+            run_id: &run_id,
+            plan_id: None,
+            task: Some(&task(PrimaryGoal::Understand)),
+            status: "completed",
+            final_answer: Some("I ran a command and summarized the result."),
+            evidence_packet_ids: &evidence_ids,
+            verifications: &[command_only],
+            finish_reason: Some("stop"),
+        });
+
+        let verification = contract.verification.as_ref().expect("verification");
+        assert_eq!(verification.status, "failed");
+        assert!(verification
+            .unmet_criteria
+            .contains(&"run_answer_source_bounded".to_owned()));
+    }
+
+    #[test]
+    fn final_result_verification_accepts_understand_with_bounded_read_evidence() {
+        let run_id = RunId::from("run-1");
+        let evidence_ids = vec!["evidence:run-1:call-read".to_owned()];
+
+        let contract = synthesize_final_result(ResultSynthesisInput {
+            run_id: &run_id,
+            plan_id: None,
+            task: Some(&task(PrimaryGoal::Understand)),
+            status: "completed",
+            final_answer: Some("I inspected the relevant files and summarized the issue."),
+            evidence_packet_ids: &evidence_ids,
+            verifications: &[read_verification()],
+            finish_reason: Some("stop"),
+        });
+
+        let verification = contract.verification.as_ref().expect("verification");
+        assert_eq!(verification.status, "passed");
+        assert!(verification
+            .satisfied_criteria
+            .contains(&"run_answer_source_bounded".to_owned()));
+    }
+
+    #[test]
+    fn final_result_verification_requires_artifact_ref_for_image_artifact_tasks() {
+        let run_id = RunId::from("run-1");
+        let evidence_ids = vec!["evidence:run-1:call-artifact".to_owned()];
+        let contract = synthesize_final_result(ResultSynthesisInput {
+            run_id: &run_id,
+            plan_id: None,
+            task: Some(&artifact_task(TaskTargetKind::Image)),
+            status: "completed",
+            final_answer: Some("Generated the image."),
+            evidence_packet_ids: &evidence_ids,
+            verifications: &[artifact_verification(false)],
+            finish_reason: Some("stop"),
+        });
+
+        let verification = contract.verification.as_ref().expect("verification");
+        assert_eq!(verification.status, "failed");
+        assert!(verification
+            .unmet_criteria
+            .contains(&"run_capability_outcome_traceable".to_owned()));
+    }
+
+    #[test]
+    fn final_result_verification_accepts_artifact_ref_for_document_artifact_tasks() {
+        let run_id = RunId::from("run-1");
+        let evidence_ids = vec!["evidence:run-1:call-artifact".to_owned()];
+        let contract = synthesize_final_result(ResultSynthesisInput {
+            run_id: &run_id,
+            plan_id: None,
+            task: Some(&artifact_task(TaskTargetKind::Document)),
+            status: "completed",
+            final_answer: Some("Generated the document."),
+            evidence_packet_ids: &evidence_ids,
+            verifications: &[artifact_verification(true)],
+            finish_reason: Some("stop"),
+        });
+
+        let verification = contract.verification.as_ref().expect("verification");
+        assert_eq!(verification.status, "passed");
+        assert!(verification
+            .satisfied_criteria
+            .contains(&"run_capability_outcome_traceable".to_owned()));
+    }
+
+    #[test]
+    fn final_result_verification_keeps_direct_answer_path_for_answer_tasks() {
+        let run_id = RunId::from("run-1");
+        let contract = synthesize_final_result(ResultSynthesisInput {
+            run_id: &run_id,
+            plan_id: None,
+            task: Some(&task(PrimaryGoal::Answer)),
+            status: "completed",
+            final_answer: Some("Paris."),
+            evidence_packet_ids: &[],
+            verifications: &[],
+            finish_reason: Some("stop"),
+        });
+
+        let verification = contract.verification.as_ref().expect("verification");
+        assert_eq!(verification.status, "passed");
+        assert!(!verification
+            .unmet_criteria
+            .contains(&"run_answer_source_bounded".to_owned()));
     }
 
     #[test]
@@ -665,20 +855,21 @@ mod tests {
             json!("tool_verification_unmet")
         );
 
-        let disclosed = synthesize_final_result(ResultSynthesisInput {
+        let structured_disclosure = synthesize_final_result(ResultSynthesisInput {
             run_id: &run_id,
             plan_id: None,
             task: Some(&task(PrimaryGoal::Answer)),
             status: "completed",
-            final_answer: Some(
-                "Freshness was not verified by a freshness-capable provider, so current claims are limited.",
-            ),
+            final_answer: Some("The answer includes the runtime disclosure metadata."),
             evidence_packet_ids: &evidence_ids,
-            verifications: &[freshness_disclosure_verification()],
+            verifications: &[freshness_disclosure_satisfied_verification()],
             finish_reason: Some("stop"),
         });
 
-        let verification = disclosed.verification.as_ref().expect("verification");
+        let verification = structured_disclosure
+            .verification
+            .as_ref()
+            .expect("verification");
         assert_eq!(verification.status, "passed");
         assert!(verification
             .satisfied_criteria
@@ -692,10 +883,10 @@ mod tests {
             json!(true)
         );
         assert_eq!(
-            verification.diagnostics["freshness_disclosure"]["final_answer_disclosed"],
-            json!(true)
+            verification.diagnostics["freshness_disclosure"]["satisfaction_source"],
+            json!("structured_verification")
         );
-        let diagnostics = final_result_diagnostics(&disclosed);
+        let diagnostics = final_result_diagnostics(&structured_disclosure);
         assert!(diagnostics
             .reasons
             .contains(&"freshness_disclosure_required".to_owned()));

@@ -95,10 +95,21 @@ pub fn default_provider_configs() -> BTreeMap<String, SearchProviderConfig> {
     providers.insert(
         "duckduckgo_html".to_owned(),
         SearchProviderConfig {
-            enabled: true,
+            enabled: false,
             api_key: None,
             base_url: None,
             weight: 0.3,
+            timeout: Some(Duration::from_secs(8)),
+            provider_class: Some(ProviderClass::SerpSearch),
+        },
+    );
+    providers.insert(
+        "bing_html".to_owned(),
+        SearchProviderConfig {
+            enabled: true,
+            api_key: None,
+            base_url: None,
+            weight: 0.35,
             timeout: Some(Duration::from_secs(8)),
             provider_class: Some(ProviderClass::SerpSearch),
         },
@@ -183,7 +194,7 @@ pub fn provider_effective_class(
 
 pub fn provider_tier(provider_id: &str, provider: &SearchProviderConfig) -> &'static str {
     match provider_id {
-        "duckduckgo_html" => "html_serp",
+        "duckduckgo_html" | "bing_html" => "html_serp",
         "local_discover" => "local",
         _ => match provider_effective_class(provider_id, provider) {
             Some(ProviderClass::SelfHostedMetasearch) => "self_hosted_metasearch",
@@ -207,6 +218,21 @@ pub fn provider_general_search_capable(provider_id: &str, provider: &SearchProvi
         provider_tier(provider_id, provider),
         "commercial_provider" | "self_hosted_metasearch" | "html_serp"
     )
+}
+
+pub fn provider_configured(provider_id: &str, provider: &SearchProviderConfig) -> bool {
+    match provider_tier(provider_id, provider) {
+        "commercial_provider" => provider
+            .api_key
+            .as_deref()
+            .is_some_and(|value| !value.trim().is_empty()),
+        "self_hosted_metasearch" => provider
+            .base_url
+            .as_deref()
+            .is_some_and(|value| !value.trim().is_empty()),
+        "html_serp" | "local" => provider.enabled,
+        _ => provider.enabled,
+    }
 }
 
 pub fn provider_ready(provider_id: &str, provider: &SearchProviderConfig) -> bool {
@@ -256,7 +282,7 @@ pub fn provider_diagnosis(provider_id: &str, provider: &SearchProviderConfig) ->
 
 fn default_provider_class(provider_id: &str) -> Option<ProviderClass> {
     match provider_id {
-        "duckduckgo_html" => Some(ProviderClass::SerpSearch),
+        "duckduckgo_html" | "bing_html" => Some(ProviderClass::SerpSearch),
         "brave" => Some(ProviderClass::SerpSearch),
         "tavily" => Some(ProviderClass::AgentAnswerSearch),
         "exa" => Some(ProviderClass::SemanticSearch),

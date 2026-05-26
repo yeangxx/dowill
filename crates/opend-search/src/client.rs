@@ -54,6 +54,8 @@ impl WebClient {
     }
 
     pub async fn fetch(&mut self, request: FetchRequest) -> Result<FetchResponse, String> {
+        let started = Instant::now();
+        let timeout_message = format!("request timed out after {} ms", request.timeout.as_millis());
         let safe_url = validate_fetch_url(&request.url, self.config.allow_private_network)
             .map_err(url_policy_error_message)?;
         let parsed = Url::parse(&safe_url).map_err(|error| format!("invalid url: {error}"))?;
@@ -63,10 +65,13 @@ impl WebClient {
         let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
         self.wait_for_host(&host).await;
 
-        let mut last_error = None;
+        let mut last_error = Some(timeout_message.clone());
         for attempt in 0..=DEFAULT_RETRIES {
+            let Some(remaining) = remaining_budget(started, request.timeout) else {
+                break;
+            };
             let result = time::timeout(
-                request.timeout,
+                remaining,
                 self.client
                     .get(parsed.clone())
                     .header(header::ACCEPT, "text/html,application/xhtml+xml,application/json,application/yaml,text/yaml,text/plain;q=0.9,*/*;q=0.5")
@@ -93,14 +98,38 @@ impl WebClient {
                             status = status.as_u16(),
                             "retrying web fetch"
                         );
-                        time::sleep(retry_delay(attempt)).await;
-                        continue;
+                        if sleep_before_retry(started, request.timeout, attempt).await {
+                            continue;
+                        }
                     }
                     if !status.is_success() {
                         return Err(format!("http status {} for {}", status.as_u16(), safe_url));
                     }
-                    let (bytes, body_truncated, bytes_read) =
-                        read_limited_body(response, request.max_bytes).await?;
+                    let Some(remaining) = remaining_budget(started, request.timeout) else {
+                        last_error = Some(timeout_message.clone());
+                        break;
+                    };
+                    let (bytes, body_truncated, bytes_read) = match time::timeout(
+                        remaining,
+                        read_limited_body(response, request.max_bytes),
+                    )
+                    .await
+                    {
+                        Ok(Ok(body)) => body,
+                        Ok(Err(error)) => {
+                            last_error = Some(error);
+                            if attempt < DEFAULT_RETRIES
+                                && sleep_before_retry(started, request.timeout, attempt).await
+                            {
+                                continue;
+                            }
+                            break;
+                        }
+                        Err(_) => {
+                            last_error = Some(timeout_message.clone());
+                            break;
+                        }
+                    };
                     let body = String::from_utf8_lossy(&bytes).to_string();
                     return Ok(FetchResponse {
                         requested_url: safe_url,
@@ -115,22 +144,20 @@ impl WebClient {
                 }
                 Ok(Err(error)) => {
                     last_error = Some(format!("http error: {error}"));
-                    if attempt < DEFAULT_RETRIES {
-                        time::sleep(retry_delay(attempt)).await;
+                    if attempt < DEFAULT_RETRIES
+                        && sleep_before_retry(started, request.timeout, attempt).await
+                    {
+                        continue;
                     }
+                    break;
                 }
                 Err(_) => {
-                    last_error = Some(format!(
-                        "request timed out after {} ms",
-                        request.timeout.as_millis()
-                    ));
-                    if attempt < DEFAULT_RETRIES {
-                        time::sleep(retry_delay(attempt)).await;
-                    }
+                    last_error = Some(timeout_message.clone());
+                    break;
                 }
             }
         }
-        Err(last_error.unwrap_or_else(|| "web fetch failed".to_owned()))
+        Err(last_error.unwrap_or(timeout_message))
     }
 
     async fn wait_for_host(&mut self, host: &str) {
@@ -146,6 +173,12 @@ impl WebClient {
         self.last_access_by_host
             .insert(host.to_owned(), Instant::now());
     }
+}
+
+fn remaining_budget(started: Instant, timeout: Duration) -> Option<Duration> {
+    timeout
+        .checked_sub(started.elapsed())
+        .filter(|value| !value.is_zero())
 }
 
 async fn read_limited_body(
@@ -182,6 +215,18 @@ fn is_retryable_status(status: StatusCode) -> bool {
 
 fn retry_delay(attempt: usize) -> Duration {
     Duration::from_millis(500 * (attempt as u64 + 1))
+}
+
+async fn sleep_before_retry(started: Instant, timeout: Duration, attempt: usize) -> bool {
+    let delay = retry_delay(attempt);
+    let Some(remaining) = remaining_budget(started, timeout) else {
+        return false;
+    };
+    if remaining <= delay {
+        return false;
+    }
+    time::sleep(delay).await;
+    true
 }
 
 fn url_policy_error_message(error: UrlPolicyError) -> String {

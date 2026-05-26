@@ -1,4 +1,6 @@
-use crate::{TaskCompilation, TaskTargetKind};
+use crate::{
+    AllowedFinalMode, RequiredEvidenceKind, RuntimeIntentContract, TaskCompilation, TaskTargetKind,
+};
 use opend_protocol::{
     capability_tag, EngineActionDefinition, EngineCall, EngineResult, EventPayload,
     PermissionLevel, PlanApprovalRequestedPayload, PlanClarificationRequestedPayload, PlanId,
@@ -64,6 +66,10 @@ pub(crate) enum PlanStepTransition {
 pub(crate) struct PlanVerificationEvidence {
     pub has_tool_evidence: bool,
     pub has_mutation_evidence: bool,
+    pub completed_tool_calls: usize,
+    pub satisfied_criteria: Vec<String>,
+    pub intent_contract: Option<RuntimeIntentContract>,
+    pub is_explicit_blocker: bool,
     pub final_response: Option<String>,
     pub notes: Vec<String>,
 }
@@ -341,11 +347,15 @@ impl RunController {
             .iter()
             .filter(|tool| {
                 let has_capability_tags = !tool.capability_tags.is_empty();
-                let capability_policy_active = has_capability_tags
-                    && (!context.allowed_capability_tags.is_empty()
-                        || !context.forbidden_capability_tags.is_empty());
+                let capability_constraints_active = !context.allowed_capability_tags.is_empty()
+                    || !context.forbidden_capability_tags.is_empty();
+                let explicit_legacy_allow = !context.allowed_tool_groups.is_empty();
+                if capability_constraints_active && !has_capability_tags && !explicit_legacy_allow {
+                    return false;
+                }
+                let capability_policy_active = has_capability_tags && capability_constraints_active;
                 let capability_allowed = context.allowed_capability_tags.is_empty()
-                    || !has_capability_tags
+                    || (!has_capability_tags && explicit_legacy_allow)
                     || tool.capability_tags.iter().any(|tag| {
                         context
                             .allowed_capability_tags
@@ -732,23 +742,28 @@ impl RunController {
         if plan.status != TaskPlanLifecycleStatus::Running {
             return PlanVerificationDecision::NotActive;
         }
-        let has_required_evidence = evidence.has_tool_evidence
-            || evidence.has_mutation_evidence
-            || evidence
-                .final_response
-                .as_deref()
-                .is_some_and(|content| !content.trim().is_empty());
+        let has_required_evidence = has_required_verification_evidence(evidence);
         if !has_required_evidence {
             return PlanVerificationDecision::Failed {
-                reason: "verification did not find final response or tool evidence".to_owned(),
+                reason: missing_verification_evidence_reason(evidence),
             };
         }
         if let Some(reason) = unresolved_step_reason(plan, evidence) {
             return PlanVerificationDecision::Failed { reason };
         }
         let mut verification_evidence = evidence.notes.clone();
-        if evidence.has_mutation_evidence {
+        if evidence.is_explicit_blocker {
+            verification_evidence.push("explicit_blocker_verified".to_owned());
+        } else if evidence_has_mutation_acceptance(evidence) {
             verification_evidence.push("mutation_evidence_present".to_owned());
+        } else if evidence_has_artifact_acceptance(evidence) {
+            verification_evidence.push("artifact_ref_present".to_owned());
+        } else if evidence_has_worker_output_acceptance(evidence) {
+            verification_evidence.push("worker_output_present".to_owned());
+        } else if evidence_has_web_acceptance(evidence) {
+            verification_evidence.push("web_evidence_present".to_owned());
+        } else if evidence_has_read_acceptance(evidence) {
+            verification_evidence.push("read_evidence_present".to_owned());
         } else if evidence.has_tool_evidence {
             verification_evidence.push("tool_evidence_present".to_owned());
         }
@@ -908,11 +923,7 @@ fn unresolved_step_reason(plan: &TaskPlan, evidence: &PlanVerificationEvidence) 
     }) {
         match step.kind {
             TaskPlanStepKind::Report if final_response_present => continue,
-            TaskPlanStepKind::Verify
-                if evidence.has_tool_evidence || evidence.has_mutation_evidence =>
-            {
-                continue
-            }
+            TaskPlanStepKind::Verify if verify_step_is_satisfied(evidence) => continue,
             _ => {
                 return Some(format!(
                     "plan step {} ({}) is still {:?} without required evidence",
@@ -922,6 +933,210 @@ fn unresolved_step_reason(plan: &TaskPlan, evidence: &PlanVerificationEvidence) 
         }
     }
     None
+}
+
+fn has_required_verification_evidence(evidence: &PlanVerificationEvidence) -> bool {
+    if let Some(contract) = evidence.intent_contract.as_ref() {
+        let required_evidence = contract
+            .required_evidence_kinds
+            .iter()
+            .copied()
+            .filter(|kind| *kind != RequiredEvidenceKind::ExplicitBlocker)
+            .collect::<Vec<_>>();
+        if required_evidence.is_empty() {
+            return direct_answer_allowed(contract)
+                || (tool_backed_completion_allowed(contract) && evidence.has_tool_evidence)
+                || (evidence.is_explicit_blocker && explicit_blocker_allowed(contract));
+        }
+        if required_evidence
+            .iter()
+            .all(|kind| evidence_satisfies_requirement(evidence, *kind))
+        {
+            return true;
+        }
+        return evidence.is_explicit_blocker
+            && explicit_blocker_allowed(contract)
+            && required_evidence
+                .iter()
+                .all(|kind| blocker_can_satisfy_requirement(evidence, *kind));
+    }
+    evidence.has_tool_evidence
+        || evidence.has_mutation_evidence
+        || evidence
+            .final_response
+            .as_deref()
+            .is_some_and(|content| !content.trim().is_empty())
+}
+
+fn missing_verification_evidence_reason(evidence: &PlanVerificationEvidence) -> String {
+    evidence
+        .intent_contract
+        .as_ref()
+        .map(|contract| {
+            let required = contract
+                .required_evidence_kinds
+                .iter()
+                .filter_map(|kind| match kind {
+                    RequiredEvidenceKind::ProjectRead => Some("read evidence"),
+                    RequiredEvidenceKind::ProjectMutation => Some("mutation evidence"),
+                    RequiredEvidenceKind::CommandResult => Some("command result evidence"),
+                    RequiredEvidenceKind::WebEvidence => Some("web evidence"),
+                    RequiredEvidenceKind::DataRefinement => Some("data refinement evidence"),
+                    RequiredEvidenceKind::DocumentArtifact => Some("document artifact evidence"),
+                    RequiredEvidenceKind::ImageArtifact => Some("image artifact evidence"),
+                    RequiredEvidenceKind::WorkerOutput => Some("worker output evidence"),
+                    RequiredEvidenceKind::VerificationResult => Some("verification result"),
+                    RequiredEvidenceKind::ExplicitBlocker => None,
+                })
+                .collect::<Vec<_>>();
+            if required.is_empty() {
+                "verification did not find final response or required contract evidence".to_owned()
+            } else {
+                format!(
+                    "verification did not find final response or required {}",
+                    required.join(", ")
+                )
+            }
+        })
+        .unwrap_or_else(|| "verification did not find final response or tool evidence".to_owned())
+}
+
+fn verify_step_is_satisfied(evidence: &PlanVerificationEvidence) -> bool {
+    if let Some(contract) = evidence.intent_contract.as_ref() {
+        let required_evidence = contract
+            .required_evidence_kinds
+            .iter()
+            .copied()
+            .filter(|kind| *kind != RequiredEvidenceKind::ExplicitBlocker)
+            .collect::<Vec<_>>();
+        if required_evidence.is_empty() {
+            return direct_answer_allowed(contract)
+                || (tool_backed_completion_allowed(contract) && evidence.has_tool_evidence)
+                || (evidence.is_explicit_blocker && explicit_blocker_allowed(contract));
+        }
+        if required_evidence
+            .iter()
+            .all(|kind| evidence_satisfies_requirement(evidence, *kind))
+        {
+            return true;
+        }
+        return evidence.is_explicit_blocker
+            && explicit_blocker_allowed(contract)
+            && required_evidence
+                .iter()
+                .all(|kind| blocker_can_satisfy_requirement(evidence, *kind));
+    }
+    evidence.has_tool_evidence || evidence.has_mutation_evidence
+}
+
+fn evidence_satisfies_requirement(
+    evidence: &PlanVerificationEvidence,
+    requirement: RequiredEvidenceKind,
+) -> bool {
+    match requirement {
+        RequiredEvidenceKind::ProjectRead => evidence_has_read_acceptance(evidence),
+        RequiredEvidenceKind::ProjectMutation => {
+            evidence_has_mutation_acceptance(evidence) || evidence.has_mutation_evidence
+        }
+        RequiredEvidenceKind::CommandResult => evidence_has_command_acceptance(evidence),
+        RequiredEvidenceKind::WebEvidence => evidence_has_web_acceptance(evidence),
+        RequiredEvidenceKind::DataRefinement => evidence_has_data_refinement_acceptance(evidence),
+        RequiredEvidenceKind::DocumentArtifact | RequiredEvidenceKind::ImageArtifact => {
+            evidence_has_artifact_acceptance(evidence)
+        }
+        RequiredEvidenceKind::WorkerOutput => evidence_has_worker_output_acceptance(evidence),
+        RequiredEvidenceKind::VerificationResult => evidence_has_verification_result(evidence),
+        RequiredEvidenceKind::ExplicitBlocker => evidence.is_explicit_blocker,
+    }
+}
+
+fn blocker_can_satisfy_requirement(
+    evidence: &PlanVerificationEvidence,
+    requirement: RequiredEvidenceKind,
+) -> bool {
+    match requirement {
+        RequiredEvidenceKind::ProjectRead
+        | RequiredEvidenceKind::WebEvidence
+        | RequiredEvidenceKind::DataRefinement
+        | RequiredEvidenceKind::DocumentArtifact
+        | RequiredEvidenceKind::ImageArtifact => {
+            evidence.completed_tool_calls > 0 || evidence.has_tool_evidence
+        }
+        RequiredEvidenceKind::WorkerOutput => true,
+        RequiredEvidenceKind::CommandResult | RequiredEvidenceKind::VerificationResult => true,
+        RequiredEvidenceKind::ProjectMutation | RequiredEvidenceKind::ExplicitBlocker => true,
+    }
+}
+
+fn tool_backed_completion_allowed(contract: &RuntimeIntentContract) -> bool {
+    contract
+        .allowed_final_modes
+        .contains(&AllowedFinalMode::ToolBackedCompletion)
+}
+
+fn evidence_has_read_acceptance(evidence: &PlanVerificationEvidence) -> bool {
+    evidence
+        .satisfied_criteria
+        .iter()
+        .any(|criterion| criterion == "read_evidence_present")
+}
+
+fn evidence_has_web_acceptance(evidence: &PlanVerificationEvidence) -> bool {
+    evidence
+        .satisfied_criteria
+        .iter()
+        .any(|criterion| criterion == "web_citable_source_present")
+}
+
+fn evidence_has_data_refinement_acceptance(evidence: &PlanVerificationEvidence) -> bool {
+    evidence
+        .satisfied_criteria
+        .iter()
+        .any(|criterion| criterion == "data_refinement_present")
+}
+
+fn evidence_has_mutation_acceptance(evidence: &PlanVerificationEvidence) -> bool {
+    evidence.satisfied_criteria.iter().any(|criterion| {
+        criterion == "run_mutation_evidence_traceable"
+            || criterion == "file_change_evidence_present"
+    })
+}
+
+fn evidence_has_command_acceptance(evidence: &PlanVerificationEvidence) -> bool {
+    evidence
+        .satisfied_criteria
+        .iter()
+        .any(|criterion| criterion == "command_output_exit_code_present")
+}
+
+fn evidence_has_artifact_acceptance(evidence: &PlanVerificationEvidence) -> bool {
+    evidence
+        .satisfied_criteria
+        .iter()
+        .any(|criterion| criterion == "artifact_ref_present")
+}
+
+fn evidence_has_worker_output_acceptance(evidence: &PlanVerificationEvidence) -> bool {
+    evidence
+        .satisfied_criteria
+        .iter()
+        .any(|criterion| criterion == "worker_output_present")
+}
+
+fn evidence_has_verification_result(evidence: &PlanVerificationEvidence) -> bool {
+    !evidence.satisfied_criteria.is_empty()
+}
+
+fn direct_answer_allowed(contract: &RuntimeIntentContract) -> bool {
+    contract
+        .allowed_final_modes
+        .contains(&AllowedFinalMode::DirectAnswerWithoutTool)
+}
+
+fn explicit_blocker_allowed(contract: &RuntimeIntentContract) -> bool {
+    contract
+        .allowed_final_modes
+        .contains(&AllowedFinalMode::ExplicitBlocker)
 }
 
 fn verification_replan(previous: &TaskPlan, revision: u64, reason: &str) -> TaskPlan {
@@ -1211,6 +1426,10 @@ fn legacy_tool_group(tool: &EngineActionDefinition) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        compile_runtime_intent_contract, compile_task, DoneWhen, NextAction, NextActionKind,
+        PrimaryGoal, TaskTarget,
+    };
     use serde_json::json;
 
     fn tool(
@@ -1376,6 +1595,61 @@ mod tests {
         }
     }
 
+    fn task(
+        primary_goal: PrimaryGoal,
+        next_action_kind: NextActionKind,
+        target_kind: TaskTargetKind,
+    ) -> TaskCompilation {
+        TaskCompilation {
+            primary_goal,
+            target: TaskTarget {
+                kind: target_kind,
+                description: "workspace".to_owned(),
+            },
+            constraints: Vec::new(),
+            missing_context: Vec::new(),
+            evidence_requirements: Vec::new(),
+            next_action: NextAction {
+                kind: next_action_kind,
+                description: "runtime verification".to_owned(),
+            },
+            allow_dynamic_tool: false,
+            done_when: DoneWhen {
+                description: "Verification evidence is traceable.".to_owned(),
+            },
+            confidence: 0.9,
+            evidence: Vec::new(),
+        }
+    }
+
+    fn running_verification_plan(run_id: RunId) -> TaskPlan {
+        let now = chrono::Utc::now();
+        let mut verify = TaskPlanStep::new(1, "Verify result", TaskPlanStatus::Running);
+        verify.kind = TaskPlanStepKind::Verify;
+        let mut report = TaskPlanStep::new(2, "Report result", TaskPlanStatus::Pending);
+        report.kind = TaskPlanStepKind::Report;
+        TaskPlan {
+            id: PlanId::from("plan-1"),
+            run_id: Some(run_id),
+            mode: opend_protocol::RunMode::Plan,
+            status: TaskPlanLifecycleStatus::Running,
+            goal: "verify completion".to_owned(),
+            summary: None,
+            steps: vec![verify, report],
+            approval_required: false,
+            parent_revision: None,
+            revision_reason: None,
+            requires_reapproval: false,
+            replans: Vec::new(),
+            approved_at: Some(now),
+            approved_by_user: true,
+            approvals: Vec::new(),
+            revision: 1,
+            clarification: None,
+            updated_at: now,
+        }
+    }
+
     #[test]
     fn filter_tools_for_step_prefers_capability_tags() {
         let controller = RunController::default();
@@ -1432,6 +1706,32 @@ mod tests {
                 .map(|tool| tool.name.as_str())
                 .collect::<Vec<_>>(),
             vec!["legacy_read"]
+        );
+    }
+
+    #[test]
+    fn filter_tools_for_step_blocks_untagged_tools_for_capability_only_context() {
+        let controller = RunController::default();
+        let mut context = context();
+        context.allowed_capability_tags = vec!["project.read".to_owned()];
+        let tools = vec![
+            EngineActionDefinition::new(
+                "legacy_read",
+                "",
+                json!({"type": "object"}),
+                PermissionLevel::Read,
+            ),
+            tool("tagged_read", PermissionLevel::Read, &["project.read"]),
+        ];
+
+        let filtered = controller.filter_tools_for_step(&tools, Some(&context));
+
+        assert_eq!(
+            filtered
+                .iter()
+                .map(|tool| tool.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["tagged_read"]
         );
     }
 
@@ -1857,6 +2157,495 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn verify_completion_rejects_modify_without_mutation_acceptance() {
+        let controller = RunController::default();
+        let run_id = RunId::from("run-1");
+        let session = session_with_plan(running_verification_plan(run_id.clone()));
+        let task = task(
+            PrimaryGoal::Modify,
+            NextActionKind::ModifyWorkspace,
+            TaskTargetKind::File,
+        );
+
+        let decision = controller.verify_completion(
+            &session,
+            &run_id,
+            &PlanVerificationEvidence {
+                has_tool_evidence: true,
+                has_mutation_evidence: false,
+                completed_tool_calls: 1,
+                satisfied_criteria: vec!["read_evidence_present".to_owned()],
+                intent_contract: Some(compile_runtime_intent_contract(&task, None)),
+                is_explicit_blocker: false,
+                final_response: Some("I inspected the repo and found the issue.".to_owned()),
+                notes: Vec::new(),
+            },
+        );
+
+        assert!(matches!(
+            decision,
+            PlanVerificationDecision::Failed { reason }
+                if reason.contains("mutation evidence")
+        ));
+    }
+
+    #[test]
+    fn verify_completion_requires_command_acceptance_for_code_modify() {
+        let controller = RunController::default();
+        let run_id = RunId::from("run-1");
+        let session = session_with_plan(running_verification_plan(run_id.clone()));
+        let task = task(
+            PrimaryGoal::Modify,
+            NextActionKind::ModifyWorkspace,
+            TaskTargetKind::Code,
+        );
+
+        let missing_command = controller.verify_completion(
+            &session,
+            &run_id,
+            &PlanVerificationEvidence {
+                has_tool_evidence: true,
+                has_mutation_evidence: true,
+                completed_tool_calls: 1,
+                satisfied_criteria: vec!["file_change_evidence_present".to_owned()],
+                intent_contract: Some(compile_runtime_intent_contract(&task, None)),
+                is_explicit_blocker: false,
+                final_response: Some("I updated the code.".to_owned()),
+                notes: Vec::new(),
+            },
+        );
+        assert!(matches!(
+            missing_command,
+            PlanVerificationDecision::Failed { reason }
+                if reason.contains("command result evidence")
+        ));
+
+        let with_command = controller.verify_completion(
+            &session,
+            &run_id,
+            &PlanVerificationEvidence {
+                has_tool_evidence: true,
+                has_mutation_evidence: true,
+                completed_tool_calls: 2,
+                satisfied_criteria: vec![
+                    "file_change_evidence_present".to_owned(),
+                    "command_output_exit_code_present".to_owned(),
+                ],
+                intent_contract: Some(compile_runtime_intent_contract(&task, None)),
+                is_explicit_blocker: false,
+                final_response: Some("I updated the code and verification passed.".to_owned()),
+                notes: Vec::new(),
+            },
+        );
+        assert!(matches!(
+            with_command,
+            PlanVerificationDecision::Verified { evidence }
+                if evidence.contains(&"mutation_evidence_present".to_owned())
+        ));
+    }
+
+    #[test]
+    fn verify_completion_requires_worker_output_when_contract_requires_it() {
+        let controller = RunController::default();
+        let run_id = RunId::from("run-1");
+        let session = session_with_plan(running_verification_plan(run_id.clone()));
+        let task = task(
+            PrimaryGoal::Understand,
+            NextActionKind::Diagnose,
+            TaskTargetKind::Project,
+        );
+        let mut contract = compile_runtime_intent_contract(&task, None);
+        contract.required_evidence_kinds = vec![
+            RequiredEvidenceKind::WorkerOutput,
+            RequiredEvidenceKind::VerificationResult,
+            RequiredEvidenceKind::ExplicitBlocker,
+        ];
+        contract.allowed_final_modes = vec![
+            AllowedFinalMode::ToolBackedCompletion,
+            AllowedFinalMode::ExplicitBlocker,
+        ];
+
+        let missing_worker = controller.verify_completion(
+            &session,
+            &run_id,
+            &PlanVerificationEvidence {
+                has_tool_evidence: true,
+                has_mutation_evidence: false,
+                completed_tool_calls: 1,
+                satisfied_criteria: vec!["engine_result_status_ok".to_owned()],
+                intent_contract: Some(contract.clone()),
+                is_explicit_blocker: false,
+                final_response: Some("Worker analysis is ready.".to_owned()),
+                notes: Vec::new(),
+            },
+        );
+        assert!(matches!(
+            missing_worker,
+            PlanVerificationDecision::Failed { reason }
+                if reason.contains("worker output evidence")
+        ));
+
+        let with_worker = controller.verify_completion(
+            &session,
+            &run_id,
+            &PlanVerificationEvidence {
+                has_tool_evidence: true,
+                has_mutation_evidence: false,
+                completed_tool_calls: 1,
+                satisfied_criteria: vec![
+                    "worker_output_present".to_owned(),
+                    "engine_result_status_ok".to_owned(),
+                ],
+                intent_contract: Some(contract),
+                is_explicit_blocker: false,
+                final_response: Some("Worker analysis is ready.".to_owned()),
+                notes: Vec::new(),
+            },
+        );
+        assert!(matches!(
+            with_worker,
+            PlanVerificationDecision::Verified { evidence }
+                if evidence.contains(&"worker_output_present".to_owned())
+        ));
+    }
+
+    #[test]
+    fn verify_completion_requires_web_acceptance_for_fresh_external_queries() {
+        let controller = RunController::default();
+        let run_id = RunId::from("run-1");
+        let session = session_with_plan(running_verification_plan(run_id.clone()));
+        let task = task(
+            PrimaryGoal::Understand,
+            NextActionKind::InspectWorkspace,
+            TaskTargetKind::ExternalCapability,
+        );
+
+        let decision = controller.verify_completion(
+            &session,
+            &run_id,
+            &PlanVerificationEvidence {
+                has_tool_evidence: true,
+                has_mutation_evidence: false,
+                completed_tool_calls: 1,
+                satisfied_criteria: vec!["read_evidence_present".to_owned()],
+                intent_contract: Some(compile_runtime_intent_contract(&task, None)),
+                is_explicit_blocker: false,
+                final_response: Some(
+                    "I found a source, but it was not a citable web fetch.".to_owned(),
+                ),
+                notes: Vec::new(),
+            },
+        );
+
+        assert!(matches!(
+            decision,
+            PlanVerificationDecision::Failed { reason }
+                if reason.contains("web evidence")
+        ));
+    }
+
+    #[test]
+    fn verify_completion_requires_data_refinement_for_fresh_external_queries() {
+        let controller = RunController::default();
+        let run_id = RunId::from("run-1");
+        let session = session_with_plan(running_verification_plan(run_id.clone()));
+        let task = task(
+            PrimaryGoal::Understand,
+            NextActionKind::InspectWorkspace,
+            TaskTargetKind::ExternalCapability,
+        );
+
+        let decision = controller.verify_completion(
+            &session,
+            &run_id,
+            &PlanVerificationEvidence {
+                has_tool_evidence: true,
+                has_mutation_evidence: false,
+                completed_tool_calls: 1,
+                satisfied_criteria: vec![
+                    "read_evidence_present".to_owned(),
+                    "web_citable_source_present".to_owned(),
+                    "engine_result_status_ok".to_owned(),
+                ],
+                intent_contract: Some(compile_runtime_intent_contract(&task, None)),
+                is_explicit_blocker: false,
+                final_response: Some("I found current pricing.".to_owned()),
+                notes: Vec::new(),
+            },
+        );
+
+        assert!(matches!(
+            decision,
+            PlanVerificationDecision::Failed { reason }
+                if reason.contains("data refinement evidence")
+        ));
+    }
+
+    #[test]
+    fn verify_completion_requires_read_acceptance_for_project_diagnosis() {
+        let controller = RunController::default();
+        let run_id = RunId::from("run-1");
+        let session = session_with_plan(running_verification_plan(run_id.clone()));
+        let task = task(
+            PrimaryGoal::Understand,
+            NextActionKind::Diagnose,
+            TaskTargetKind::Code,
+        );
+
+        let decision = controller.verify_completion(
+            &session,
+            &run_id,
+            &PlanVerificationEvidence {
+                has_tool_evidence: true,
+                has_mutation_evidence: false,
+                completed_tool_calls: 1,
+                satisfied_criteria: Vec::new(),
+                intent_contract: Some(compile_runtime_intent_contract(&task, None)),
+                is_explicit_blocker: false,
+                final_response: Some(
+                    "I ran a command, but did not inspect the project.".to_owned(),
+                ),
+                notes: Vec::new(),
+            },
+        );
+
+        assert!(matches!(
+            decision,
+            PlanVerificationDecision::Failed { reason }
+                if reason.contains("read evidence")
+        ));
+    }
+
+    #[test]
+    fn verify_completion_accepts_read_acceptance_for_project_diagnosis() {
+        let controller = RunController::default();
+        let run_id = RunId::from("run-1");
+        let session = session_with_plan(running_verification_plan(run_id.clone()));
+        let task = task(
+            PrimaryGoal::Understand,
+            NextActionKind::Diagnose,
+            TaskTargetKind::Code,
+        );
+
+        let decision = controller.verify_completion(
+            &session,
+            &run_id,
+            &PlanVerificationEvidence {
+                has_tool_evidence: true,
+                has_mutation_evidence: false,
+                completed_tool_calls: 1,
+                satisfied_criteria: vec!["read_evidence_present".to_owned()],
+                intent_contract: Some(compile_runtime_intent_contract(&task, None)),
+                is_explicit_blocker: false,
+                final_response: Some("I inspected the relevant project files.".to_owned()),
+                notes: Vec::new(),
+            },
+        );
+
+        assert!(matches!(
+            decision,
+            PlanVerificationDecision::Verified { evidence }
+                if evidence.contains(&"read_evidence_present".to_owned())
+        ));
+    }
+
+    #[test]
+    fn verify_completion_accepts_explicit_blocker_when_contract_allows_it() {
+        let controller = RunController::default();
+        let run_id = RunId::from("run-1");
+        let session = session_with_plan(running_verification_plan(run_id.clone()));
+        let task = task(
+            PrimaryGoal::Modify,
+            NextActionKind::ModifyWorkspace,
+            TaskTargetKind::File,
+        );
+
+        let decision = controller.verify_completion(
+            &session,
+            &run_id,
+            &PlanVerificationEvidence {
+                has_tool_evidence: false,
+                has_mutation_evidence: false,
+                completed_tool_calls: 0,
+                satisfied_criteria: Vec::new(),
+                intent_contract: Some(compile_runtime_intent_contract(&task, None)),
+                is_explicit_blocker: true,
+                final_response: Some(
+                    "Blocked: cannot modify because the target file is missing.".to_owned(),
+                ),
+                notes: Vec::new(),
+            },
+        );
+
+        assert!(matches!(
+            decision,
+            PlanVerificationDecision::Verified { evidence }
+                if evidence.contains(&"explicit_blocker_verified".to_owned())
+        ));
+    }
+
+    #[test]
+    fn verify_completion_rejects_extend_text_without_explicit_blocker_or_direct_answer_mode() {
+        let controller = RunController::default();
+        let run_id = RunId::from("run-1");
+        let session = session_with_plan(running_verification_plan(run_id.clone()));
+        let task = task(
+            PrimaryGoal::Extend,
+            NextActionKind::ResearchCapabilityGap,
+            TaskTargetKind::ExternalCapability,
+        );
+
+        let decision = controller.verify_completion(
+            &session,
+            &run_id,
+            &PlanVerificationEvidence {
+                has_tool_evidence: false,
+                has_mutation_evidence: false,
+                completed_tool_calls: 0,
+                satisfied_criteria: Vec::new(),
+                intent_contract: Some(compile_runtime_intent_contract(&task, None)),
+                is_explicit_blocker: false,
+                final_response: Some("Capability research summary.".to_owned()),
+                notes: Vec::new(),
+            },
+        );
+
+        assert!(matches!(
+            decision,
+            PlanVerificationDecision::Failed { reason }
+                if reason.contains("verification result")
+        ));
+    }
+
+    #[test]
+    fn verify_completion_requires_artifact_acceptance_for_image_generation() {
+        let controller = RunController::default();
+        let run_id = RunId::from("run-1");
+        let session = session_with_plan(running_verification_plan(run_id.clone()));
+        let task = task(
+            PrimaryGoal::Extend,
+            NextActionKind::ResearchCapabilityGap,
+            TaskTargetKind::Image,
+        );
+
+        let decision = controller.verify_completion(
+            &session,
+            &run_id,
+            &PlanVerificationEvidence {
+                has_tool_evidence: true,
+                has_mutation_evidence: false,
+                completed_tool_calls: 1,
+                satisfied_criteria: Vec::new(),
+                intent_contract: Some(compile_runtime_intent_contract(&task, None)),
+                is_explicit_blocker: false,
+                final_response: Some("Generated the image.".to_owned()),
+                notes: Vec::new(),
+            },
+        );
+
+        assert!(matches!(
+            decision,
+            PlanVerificationDecision::Failed { reason }
+                if reason.contains("image artifact evidence")
+        ));
+    }
+
+    #[test]
+    fn verify_completion_accepts_artifact_acceptance_for_image_generation() {
+        let controller = RunController::default();
+        let run_id = RunId::from("run-1");
+        let session = session_with_plan(running_verification_plan(run_id.clone()));
+        let task = task(
+            PrimaryGoal::Extend,
+            NextActionKind::ResearchCapabilityGap,
+            TaskTargetKind::Image,
+        );
+
+        let decision = controller.verify_completion(
+            &session,
+            &run_id,
+            &PlanVerificationEvidence {
+                has_tool_evidence: true,
+                has_mutation_evidence: false,
+                completed_tool_calls: 1,
+                satisfied_criteria: vec!["artifact_ref_present".to_owned()],
+                intent_contract: Some(compile_runtime_intent_contract(&task, None)),
+                is_explicit_blocker: false,
+                final_response: Some("Generated the image.".to_owned()),
+                notes: Vec::new(),
+            },
+        );
+
+        assert!(matches!(
+            decision,
+            PlanVerificationDecision::Verified { evidence }
+                if evidence.contains(&"artifact_ref_present".to_owned())
+        ));
+    }
+
+    #[test]
+    fn verify_completion_accepts_tool_evidence_for_generic_extend() {
+        let controller = RunController::default();
+        let run_id = RunId::from("run-1");
+        let session = session_with_plan(running_verification_plan(run_id.clone()));
+        let task = compile_task("create a tool for a not integrated external api");
+
+        let decision = controller.verify_completion(
+            &session,
+            &run_id,
+            &PlanVerificationEvidence {
+                has_tool_evidence: true,
+                has_mutation_evidence: false,
+                completed_tool_calls: 1,
+                satisfied_criteria: vec!["engine_result_status_ok".to_owned()],
+                intent_contract: Some(compile_runtime_intent_contract(&task, None)),
+                is_explicit_blocker: false,
+                final_response: Some(
+                    "Dynamic tool draft was handled by the controlled path.".to_owned(),
+                ),
+                notes: Vec::new(),
+            },
+        );
+
+        assert!(matches!(
+            decision,
+            PlanVerificationDecision::Verified { evidence }
+                if evidence.contains(&"tool_evidence_present".to_owned())
+        ));
+    }
+
+    #[test]
+    fn verify_completion_requires_verification_result_for_generic_extend() {
+        let controller = RunController::default();
+        let run_id = RunId::from("run-1");
+        let session = session_with_plan(running_verification_plan(run_id.clone()));
+        let task = compile_task("create a tool for a not integrated external api");
+
+        let decision = controller.verify_completion(
+            &session,
+            &run_id,
+            &PlanVerificationEvidence {
+                has_tool_evidence: true,
+                has_mutation_evidence: false,
+                completed_tool_calls: 1,
+                satisfied_criteria: Vec::new(),
+                intent_contract: Some(compile_runtime_intent_contract(&task, None)),
+                is_explicit_blocker: false,
+                final_response: Some(
+                    "Dynamic tool draft was handled by the controlled path.".to_owned(),
+                ),
+                notes: Vec::new(),
+            },
+        );
+
+        assert!(matches!(
+            decision,
+            PlanVerificationDecision::Failed { reason }
+                if reason.contains("verification result")
+        ));
     }
 
     #[test]

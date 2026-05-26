@@ -1,6 +1,9 @@
 //! Runtime tool exposure policy for the su1 execution contract.
 
-use crate::{CapabilityMap, NextActionKind, PrimaryGoal, TaskCompilation};
+use crate::{
+    compile_runtime_intent_contract, CapabilityMap, NextActionKind, PrimaryGoal,
+    RuntimeIntentContract, TaskCompilation, TaskConstraintKind,
+};
 use opend_protocol::{capability_tag, EngineActionDefinition, PermissionLevel};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,13 +34,30 @@ pub struct ToolExposureInput<'a> {
 }
 
 pub fn exposed_tools_for_task(input: ToolExposureInput<'_>) -> ToolExposure {
+    let contract = compile_runtime_intent_contract(input.task, None);
+    exposed_tools_for_contract(input, &contract)
+}
+
+pub fn exposed_tools_for_contract(
+    input: ToolExposureInput<'_>,
+    contract: &RuntimeIntentContract,
+) -> ToolExposure {
     let mut exposed = Vec::new();
     let mut hidden = Vec::new();
+    let no_modification = input
+        .task
+        .constraints
+        .iter()
+        .any(|constraint| constraint.kind == TaskConstraintKind::NoModification);
     let expose_read_only = matches!(
         input.task.next_action.kind,
         NextActionKind::InspectWorkspace
-    );
-    let expose_read_or_execute = matches!(input.task.next_action.kind, NextActionKind::Diagnose);
+    ) || (matches!(input.task.next_action.kind, NextActionKind::Diagnose)
+        && (no_modification
+            || contract_forbids_capability(contract, capability_tag::COMMAND_EXECUTE)));
+    let expose_read_or_execute = matches!(input.task.next_action.kind, NextActionKind::Diagnose)
+        && !no_modification
+        && !contract_forbids_capability(contract, capability_tag::COMMAND_EXECUTE);
     let expose_all_registered = matches!(
         input.task.next_action.kind,
         NextActionKind::ModifyWorkspace | NextActionKind::ResearchCapabilityGap
@@ -61,7 +81,7 @@ pub fn exposed_tools_for_task(input: ToolExposureInput<'_>) -> ToolExposure {
         }
 
         if is_broad_web_search_unavailable_tool(tool)
-            && !(input.needs_web_research && exposes_read_capability(tool))
+            && !(contract.fresh_external_evidence_required && exposes_read_capability(tool))
         {
             hidden.push(HiddenTool {
                 name: tool.name.clone(),
@@ -70,7 +90,11 @@ pub fn exposed_tools_for_task(input: ToolExposureInput<'_>) -> ToolExposure {
             continue;
         }
 
-        if expose_all_registered
+        if tool_is_forbidden_by_contract(tool, contract) {
+            continue;
+        }
+
+        if (expose_all_registered && tool_is_supported_by_contract(tool, contract))
             || (expose_read_only && exposes_read_capability(tool))
             || (expose_read_or_execute && exposes_read_or_execute_capability(tool))
         {
@@ -97,6 +121,97 @@ fn can_expose_dynamic_tool(
     }
 
     is_dynamic_tool_management_tool(tool)
+}
+
+fn contract_forbids_capability(contract: &RuntimeIntentContract, capability: &str) -> bool {
+    contract
+        .forbidden_capability_tags
+        .iter()
+        .any(|tag| tag == capability)
+}
+
+fn tool_is_forbidden_by_contract(
+    tool: &EngineActionDefinition,
+    contract: &RuntimeIntentContract,
+) -> bool {
+    if tool.capability_tags.iter().any(|tag| {
+        contract
+            .forbidden_capability_tags
+            .iter()
+            .any(|forbidden| forbidden == tag)
+    }) {
+        return true;
+    }
+
+    if tool.capability_tags.is_empty() {
+        return match tool.permission_level {
+            PermissionLevel::Write => {
+                contract_forbids_capability(contract, capability_tag::PROJECT_WRITE)
+                    || contract_forbids_capability(contract, capability_tag::DOCUMENT_GENERATE)
+                    || contract_forbids_capability(contract, capability_tag::IMAGE_GENERATE)
+            }
+            PermissionLevel::Execute => {
+                contract_forbids_capability(contract, capability_tag::COMMAND_EXECUTE)
+            }
+            PermissionLevel::Read => false,
+        };
+    }
+
+    false
+}
+
+fn tool_is_supported_by_contract(
+    tool: &EngineActionDefinition,
+    contract: &RuntimeIntentContract,
+) -> bool {
+    if tool.capability_tags.is_empty() {
+        return true;
+    }
+
+    let contract_requires = |capability: &str| {
+        contract
+            .required_capability_tags
+            .iter()
+            .any(|required| required == capability)
+    };
+
+    for gated in [
+        capability_tag::COMMAND_EXECUTE,
+        capability_tag::PLUGIN_CALL,
+        capability_tag::DOCUMENT_GENERATE,
+        capability_tag::IMAGE_GENERATE,
+    ] {
+        if tool.capability_tags.iter().any(|tag| tag == gated) && !contract_requires(gated) {
+            return false;
+        }
+    }
+
+    if tool.capability_tags.iter().any(|tag| {
+        contract
+            .required_capability_tags
+            .iter()
+            .any(|required| required == tag)
+    }) {
+        return true;
+    }
+
+    tool.capability_tags
+        .iter()
+        .any(|tag| matches_support_capability(tag.as_str()))
+}
+
+fn matches_support_capability(tag: &str) -> bool {
+    matches!(
+        tag,
+        capability_tag::PROJECT_READ
+            | capability_tag::PROJECT_WRITE_PREVIEW
+            | capability_tag::WEB_SEARCH
+            | capability_tag::WEB_FETCH
+            | capability_tag::WEB_FETCH_BROWSER
+            | capability_tag::DATA_REFINE
+            | capability_tag::DOCUMENT_READ
+            | capability_tag::SESSION_MEMORY
+    )
 }
 
 pub fn is_dynamic_tool_management_tool(tool: &EngineActionDefinition) -> bool {
@@ -179,7 +294,7 @@ mod tests {
     use super::*;
     use crate::{
         build_capability_map, compile_task, CapabilityMapInput, DynamicToolPolicyInput,
-        PrimaryGoal, TaskTargetKind,
+        PrimaryGoal, TaskConstraintKind, TaskTargetKind,
     };
     use opend_protocol::{EngineActionDefinition, PermissionLevel};
     use serde_json::json;
@@ -281,13 +396,50 @@ mod tests {
     }
 
     #[test]
-    fn tool_exposure_allows_read_and_execute_tools_for_diagnosis_tasks() {
+    fn tool_exposure_allows_only_read_tools_for_no_modification_diagnosis_tasks() {
         let tools = vec![
             tool("read_file", PermissionLevel::Read),
             tool("write_file", PermissionLevel::Write),
             tool("run_command", PermissionLevel::Execute),
         ];
         let task = compile_task("analyze the project without changing code");
+        let policy = DynamicToolPolicyInput::default();
+        let capability_map = build_capability_map(CapabilityMapInput {
+            tools: &tools,
+            dynamic_policy: &policy,
+            project_root: None,
+            task: &task,
+        });
+
+        let exposure = exposed_tools_for_task(ToolExposureInput {
+            tools: &tools,
+            task: &task,
+            capability_map: &capability_map,
+            needs_web_research: false,
+        });
+
+        assert_eq!(
+            exposure
+                .tools
+                .iter()
+                .map(|tool| tool.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["read_file"]
+        );
+    }
+
+    #[test]
+    fn tool_exposure_allows_read_and_execute_tools_for_unconstrained_diagnosis_tasks() {
+        let tools = vec![
+            tool("read_file", PermissionLevel::Read),
+            tool("write_file", PermissionLevel::Write),
+            tool("run_command", PermissionLevel::Execute),
+        ];
+        let mut task = compile_task("diagnose the failing project tests");
+        task.primary_goal = PrimaryGoal::Understand;
+        task.next_action.kind = NextActionKind::Diagnose;
+        task.constraints
+            .retain(|constraint| constraint.kind != TaskConstraintKind::NoModification);
         let policy = DynamicToolPolicyInput::default();
         let capability_map = build_capability_map(CapabilityMapInput {
             tools: &tools,
@@ -385,6 +537,53 @@ mod tests {
                 .map(|tool| tool.name.as_str())
                 .collect::<Vec<_>>(),
             vec!["read_file", "write_file", "apply_patch"]
+        );
+    }
+
+    #[test]
+    fn tool_exposure_hides_unrequired_command_plugin_and_artifact_tools_for_file_modify() {
+        let tools = vec![
+            tagged_tool("read_file", PermissionLevel::Read, &["project.read"]),
+            tagged_tool("write_file", PermissionLevel::Write, &["project.write"]),
+            tagged_tool(
+                "run_command",
+                PermissionLevel::Execute,
+                &["command.execute"],
+            ),
+            tagged_tool("plugin_reader", PermissionLevel::Read, &["plugin.call"]),
+            tagged_tool(
+                "document_writer",
+                PermissionLevel::Write,
+                &["document.generate"],
+            ),
+            tagged_tool("image_writer", PermissionLevel::Write, &["image.generate"]),
+        ];
+        let mut task = compile_task("update the notes file");
+        task.primary_goal = PrimaryGoal::Modify;
+        task.target.kind = TaskTargetKind::File;
+        task.next_action.kind = NextActionKind::ModifyWorkspace;
+        let policy = DynamicToolPolicyInput::default();
+        let capability_map = build_capability_map(CapabilityMapInput {
+            tools: &tools,
+            dynamic_policy: &policy,
+            project_root: None,
+            task: &task,
+        });
+
+        let exposure = exposed_tools_for_task(ToolExposureInput {
+            tools: &tools,
+            task: &task,
+            capability_map: &capability_map,
+            needs_web_research: false,
+        });
+
+        assert_eq!(
+            exposure
+                .tools
+                .iter()
+                .map(|tool| tool.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["read_file", "write_file"]
         );
     }
 

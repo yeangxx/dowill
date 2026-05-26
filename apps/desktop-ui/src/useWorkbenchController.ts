@@ -61,6 +61,7 @@ import type {
   ModelSettingsScope,
   LocaleMode,
   PlanActionRef,
+  PlanCardView,
   PlanClarificationResponseItem,
   PermissionMode,
   RunMode,
@@ -308,6 +309,59 @@ function planActionRefsMatch(
         !right.clarificationId ||
         left.clarificationId === right.clarificationId),
   );
+}
+
+function planActionRefIsStable(
+  planRef: PlanActionRef | undefined,
+): planRef is PlanActionRef {
+  return Boolean(
+    planRef?.sessionId &&
+      planRef.runId &&
+      planRef.planId &&
+      planRef.revision != null,
+  );
+}
+
+function planCardIsApprovedResumeCandidate(
+  planCard: PlanCardView | undefined,
+  planRef: PlanActionRef | undefined,
+) {
+  return Boolean(
+    planCard?.status === "approved" &&
+      planActionRefsMatch(planCard.actionRef, planRef),
+  );
+}
+
+function selectedTopLevelClarificationOption(
+  planCard: PlanCardView | undefined,
+  planRef: PlanActionRef | undefined,
+  message: string,
+  responses: PlanClarificationResponseItem[],
+) {
+  if (
+    !planCard ||
+    !planRef?.clarificationId ||
+    responses.length > 0 ||
+    !planActionRefsMatch(planCard.actionRef, planRef)
+  ) {
+    return undefined;
+  }
+  const clarification = planCard.clarification;
+  if (
+    !clarification ||
+    clarification.id !== planRef.clarificationId ||
+    (clarification.items?.length ?? 0) > 0
+  ) {
+    return undefined;
+  }
+  const trimmedMessage = message.trim();
+  if (!trimmedMessage) return undefined;
+  const matches = (clarification.options ?? []).filter(
+    (option) =>
+      option.label.trim().length > 0 &&
+      option.response_text.trim() === trimmedMessage,
+  );
+  return matches.length === 1 ? matches[0] : undefined;
 }
 
 function eventRequestId(event: RuntimeEvent): string | undefined {
@@ -2405,6 +2459,12 @@ export function useWorkbenchController({
       workspace.activeRunId ??
       (currentRunView.last_event ? runtimeEventRunId(currentRunView.last_event) : undefined) ??
       workspace.plan?.run_id;
+    const progressPlanRef = visibleRunPlanViewState.progressPlanCard?.actionRef;
+    const cancelPlanRef =
+      planActionRefIsStable(progressPlanRef) &&
+      (!currentRunId || progressPlanRef.runId === currentRunId)
+        ? progressPlanRef
+        : undefined;
     const shouldMarkCancelled =
       Boolean(app?.active_run) ||
       ["running", "planning", "blocked"].includes(currentRunView.status);
@@ -2448,10 +2508,19 @@ export function useWorkbenchController({
       });
     }
     invalidateSnapshot(currentSessionId);
-    const stopPromise = api.stopGeneration(currentSessionId)
+    const stopSessionId = cancelPlanRef?.sessionId ?? currentSessionId;
+    const stopRequest = cancelPlanRef
+      ? api.submitTaskRunAction(cancelPlanRef.sessionId, cancelPlanRef.runId, {
+          type: "cancel_run",
+          plan_id: cancelPlanRef.planId,
+          revision: cancelPlanRef.revision,
+          reason: "stop",
+        })
+      : api.stopGeneration(currentSessionId);
+    const stopPromise = stopRequest
       .then(async () => {
-        invalidateSnapshot(currentSessionId);
-        await refreshRuntimeState(currentSessionId);
+        invalidateSnapshot(stopSessionId);
+        await refreshRuntimeState(stopSessionId);
       })
       .catch(() => {})
       .finally(() => {
@@ -2506,28 +2575,40 @@ export function useWorkbenchController({
     setSubmittingMessage(true);
     scheduleRunConfirmationReconcile(sessionId);
     try {
+      const resumeApprovedPlan =
+        planCardIsApprovedResumeCandidate(
+          visibleRunPlanViewState.actionablePlanCard,
+          planRef,
+        ) ||
+        planCardIsApprovedResumeCandidate(
+          visibleRunPlanViewState.progressPlanCard,
+          planRef,
+        ) ||
+        visiblePlanCards.some((planCard) =>
+          planCardIsApprovedResumeCandidate(planCard, planRef),
+        );
       const result = await api.submitTaskRunAction(sessionId, planRef.runId, {
-        type: "approve_plan",
+        type: resumeApprovedPlan ? "resume_plan" : "approve_plan",
         plan_id: planRef.planId,
         revision: planRef.revision,
       });
-      const approved = result.plan;
-      const approvedSessionId = result.session_id ?? approved?.session_id ?? sessionId;
+      const actionPlan = result.plan;
+      const actionSessionId = result.session_id ?? actionPlan?.session_id ?? sessionId;
       chatStickToBottomRef.current = true;
       dispatch({ type: "clear_error" });
-      const approvedPlanId = approved?.id ?? planRef.planId;
-      const approvedRevision = approved?.revision ?? planRef.revision;
-      if (!approvedPlanId || approvedRevision == null) {
-        throw new Error("Approved plan is missing a stable plan id or revision.");
+      const actionPlanId = actionPlan?.id ?? planRef.planId;
+      const actionRevision = actionPlan?.revision ?? planRef.revision;
+      if (!actionPlanId || actionRevision == null) {
+        throw new Error("Submitted plan action is missing a stable plan id or revision.");
       }
-      const app = await api.getAppState(approvedSessionId);
+      const app = await api.getAppState(actionSessionId);
       dispatch({ type: "set_app", app });
       setRunModeDraft(app.run_mode ?? "auto");
       setPermissionDraft(app.permission_mode);
       setAuthorizationDraft(app.authorization_level);
-      void refreshSnapshot(approvedSessionId).catch(() => {});
-      void hydrateWorkbenchModelProviders(approvedSessionId).catch(() => {});
-      void hydrateRuntimeSurface(approvedSessionId).catch(() => {});
+      void refreshSnapshot(actionSessionId).catch(() => {});
+      void hydrateWorkbenchModelProviders(actionSessionId).catch(() => {});
+      void hydrateRuntimeSurface(actionSessionId).catch(() => {});
     } catch (error) {
       clearRunConfirmationTimer(sessionId);
       if (isActiveRunError(error)) {
@@ -2584,13 +2665,95 @@ export function useWorkbenchController({
     setSubmittingMessage(true);
     try {
       scheduleRunConfirmationReconcile(sessionId);
-      await api.submitTaskRunAction(sessionId, planRef.runId, {
-        type: "submit_clarification",
-        plan_id: planId,
-        revision,
-        clarification_id: clarificationId,
-        response: message,
+      const selectedOption = selectedTopLevelClarificationOption(
+        activeClarificationPlanCard,
+        planRef,
+        message,
         responses,
+      );
+      await api.submitTaskRunAction(
+        sessionId,
+        planRef.runId,
+        selectedOption
+          ? {
+              type: "select_option",
+              plan_id: planId,
+              revision,
+              clarification_id: clarificationId,
+              option_label: selectedOption.label,
+            }
+          : {
+              type: "submit_clarification",
+              plan_id: planId,
+              revision,
+              clarification_id: clarificationId,
+              response: message,
+              responses,
+            },
+      );
+      const app = await api.getAppState(sessionId);
+      dispatch({ type: "set_app", app });
+      setRunModeDraft(app.run_mode ?? "auto");
+      setPermissionDraft(app.permission_mode);
+      setAuthorizationDraft(app.authorization_level);
+      void refreshSnapshot(sessionId).catch(() => {});
+      void hydrateWorkbenchModelProviders(sessionId).catch(() => {});
+      void hydrateRuntimeSurface(sessionId).catch(() => {});
+    } catch (error) {
+      clearRunConfirmationTimer(sessionId);
+      if (isActiveRunError(error)) {
+        await refreshSnapshot(sessionId, { reportError: true });
+        await refreshRuntimeState(sessionId);
+        return;
+      }
+      if (isStalePlanError(error)) {
+        await refreshSnapshot(sessionId, { reportError: true });
+        await refreshRuntimeState(sessionId);
+      }
+      dispatch({ type: "set_error", sessionId, error });
+      await explainError(error);
+    } finally {
+      setSubmittingMessage(false);
+    }
+  }
+
+  async function retryFailedPlanStep(
+    planRef: PlanActionRef | undefined,
+    stepId: string | undefined,
+  ) {
+    const sessionId = planRef?.sessionId;
+    const retryStepId = stepId?.trim();
+    if (
+      !sessionId ||
+      !planRef?.runId ||
+      !planRef.planId ||
+      planRef.revision == null ||
+      !retryStepId
+    ) {
+      const targetSessionId = sessionId ?? selectedSessionId;
+      dispatch({
+        type: "set_error",
+        sessionId: targetSessionId,
+        error: new Error("Plan retry is missing a stable run id, plan id, revision, or step id."),
+      });
+      if (targetSessionId) {
+        await refreshSnapshot(targetSessionId, { reportError: true });
+        await refreshRuntimeState(targetSessionId);
+      }
+      return;
+    }
+    if (submittingMessage || sessionHasActiveRun) return;
+    chatStickToBottomRef.current = true;
+    dispatch({ type: "clear_error" });
+    setSubmittingMessage(true);
+    try {
+      scheduleRunConfirmationReconcile(sessionId);
+      await api.submitTaskRunAction(sessionId, planRef.runId, {
+        type: "retry_failed_step",
+        plan_id: planRef.planId,
+        revision: planRef.revision,
+        step_id: retryStepId,
+        reason: "retry_failed_step",
       });
       const app = await api.getAppState(sessionId);
       dispatch({ type: "set_app", app });
@@ -2965,6 +3128,7 @@ export function useWorkbenchController({
     respondPermission,
     approvePlan,
     sendPlanClarification,
+    retryFailedPlanStep,
     restoreCheckpoint,
     refreshGitStatus,
     gitAdd,

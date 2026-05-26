@@ -1,6 +1,6 @@
 use crate::{
-    compile_task, NextActionKind, PrimaryGoal, RuntimeDecision, TaskCompilation,
-    TaskConstraintKind, TaskTargetKind,
+    compile_task, AllowedFinalMode, NextActionKind, PrimaryGoal, RuntimeDecision,
+    RuntimeIntentContract, TaskCompilation, TaskConstraintKind, TaskTargetKind,
 };
 use opend_protocol::{
     ClarificationId, ClarificationItemId, RunId, RunMode, Session, TaskPlan, TaskPlanClarification,
@@ -52,27 +52,32 @@ impl RunGatePolicy {
         runtime_decision: &RuntimeDecision,
         replanning_pending_plan: bool,
     ) -> RunGateDecision {
+        let intent_contract = &runtime_decision.intent_contract;
         if should_request_clarification(task, runtime_decision) {
             return RunGateDecision::Clarify;
         }
         if is_policy_blocked(task, runtime_decision) {
             return RunGateDecision::Blocked;
         }
-        if replanning_pending_plan || has_plan_gate_effect(task, runtime_decision) {
+        if replanning_pending_plan || has_plan_gate_effect(task, runtime_decision, intent_contract)
+        {
             return RunGateDecision::PlanGate;
         }
-        if is_direct_chat_task(task) {
+        if is_direct_chat_task(task, intent_contract) {
             return RunGateDecision::DirectChat;
         }
-        if is_read_only_task(task) && !read_only_task_needs_plan_gate(runtime_decision) {
+        if is_read_only_task(task, intent_contract)
+            && !read_only_task_needs_plan_gate(runtime_decision, intent_contract)
+        {
             return RunGateDecision::DirectReadOnly;
         }
-        if is_read_only_task(task) {
+        if is_read_only_task(task, intent_contract) {
             return RunGateDecision::DirectReadOnly;
         }
-        if !runtime_decision.capability_map.unknowns.is_empty()
+        if (!runtime_decision.capability_map.unknowns.is_empty()
             || !runtime_decision.capability_map.project.unknowns.is_empty()
-            || task.confidence < 0.7
+            || task.confidence < 0.7)
+            && (intent_contract.requires_plan_gate || intent_contract.requires_user_approval)
         {
             return RunGateDecision::PlanGate;
         }
@@ -270,8 +275,12 @@ fn should_request_clarification(
         && !task.allow_dynamic_tool
 }
 
-fn has_plan_gate_effect(task: &TaskCompilation, runtime_decision: &RuntimeDecision) -> bool {
-    if matches!(task.primary_goal, PrimaryGoal::Modify | PrimaryGoal::Extend) {
+fn has_plan_gate_effect(
+    task: &TaskCompilation,
+    runtime_decision: &RuntimeDecision,
+    intent_contract: &RuntimeIntentContract,
+) -> bool {
+    if intent_contract.requires_plan_gate || intent_contract.requires_user_approval {
         return true;
     }
     if matches!(
@@ -284,14 +293,20 @@ fn has_plan_gate_effect(task: &TaskCompilation, runtime_decision: &RuntimeDecisi
         return true;
     }
     if runtime_decision.execution_graph.should_enter
-        && read_only_task_needs_plan_gate(runtime_decision)
+        && read_only_task_needs_plan_gate(runtime_decision, intent_contract)
     {
         return true;
     }
     false
 }
 
-fn read_only_task_needs_plan_gate(runtime_decision: &RuntimeDecision) -> bool {
+fn read_only_task_needs_plan_gate(
+    runtime_decision: &RuntimeDecision,
+    intent_contract: &RuntimeIntentContract,
+) -> bool {
+    if intent_contract.requires_plan_gate || intent_contract.requires_user_approval {
+        return true;
+    }
     runtime_decision.code_step.should_enter
         || runtime_decision
             .execution_graph
@@ -316,12 +331,15 @@ fn is_policy_blocked(task: &TaskCompilation, runtime_decision: &RuntimeDecision)
         && !runtime_decision.capability_map.dynamic_tool_policy.enabled
 }
 
-fn is_direct_chat_task(task: &TaskCompilation) -> bool {
+fn is_direct_chat_task(task: &TaskCompilation, intent_contract: &RuntimeIntentContract) -> bool {
     task.primary_goal == PrimaryGoal::Answer
         && task.next_action.kind == NextActionKind::AnswerDirectly
+        && intent_contract
+            .allowed_final_modes
+            .contains(&AllowedFinalMode::DirectAnswerWithoutTool)
 }
 
-fn is_read_only_task(task: &TaskCompilation) -> bool {
+fn is_read_only_task(task: &TaskCompilation, intent_contract: &RuntimeIntentContract) -> bool {
     matches!(
         task.primary_goal,
         PrimaryGoal::Answer | PrimaryGoal::Understand
@@ -334,6 +352,8 @@ fn is_read_only_task(task: &TaskCompilation) -> bool {
         .constraints
         .iter()
         .all(|constraint| constraint.kind != TaskConstraintKind::UserSpecified)
+        && !intent_contract.requires_plan_gate
+        && !intent_contract.requires_user_approval
 }
 
 fn next_revision(session: &Session, run_id: &RunId) -> u64 {
@@ -380,6 +400,7 @@ mod tests {
     fn runtime_decision_with_unknowns(task: &TaskCompilation) -> RuntimeDecision {
         RuntimeDecision {
             task: task.clone(),
+            intent_contract: crate::compile_runtime_intent_contract(task, None),
             capability_map: CapabilityMap {
                 groups: vec![CapabilityGroup::Answer],
                 tools: Vec::new(),
@@ -456,6 +477,20 @@ mod tests {
 
         assert_eq!(
             RunGatePolicy::decide(&answer_task, &code_decision, false),
+            RunGateDecision::PlanGate
+        );
+    }
+
+    #[test]
+    fn auto_run_mode_plans_unresolved_modify_after_target_discovery() {
+        let task = compile_task("change the behavior, but I do not know which part owns it");
+        let decision = runtime_decision_with_unknowns(&task);
+
+        assert_eq!(task.primary_goal, PrimaryGoal::Modify);
+        assert_eq!(task.target.kind, TaskTargetKind::Project);
+        assert!(task.missing_context.is_empty());
+        assert_eq!(
+            RunGatePolicy::decide(&task, &decision, false),
             RunGateDecision::PlanGate
         );
     }

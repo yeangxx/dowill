@@ -5,12 +5,13 @@ use opend_protocol::EngineResult;
 use opend_search::{
     allowed_by_domains, api_summary_to_value, classify_fetch_error, extract_api_spec_from_page,
     extract_api_spec_from_url, extract_structured, failure_metadata, normalize_url, parse_page,
-    provider_diagnosis, provider_effective_class, provider_general_search_capable, provider_ready,
-    provider_tier, rank_links, source_id_from_url, truncate, url_from_source_id, ExploreLimits,
-    FetchRequest, FetchResponse, QueueItem, ResearchSourceRecord, ScoredLink, SearchMode,
-    SearchProviderConfig, SearchRuntimeConfig, SearxngSearchProvider, SourceState,
-    StructuredExtractionRequest, VisitRecord, WebClient, WebErrorKind, WebExploreResult,
-    WebExploreState, WebLink, WebPage, WebResearchRequest, WebSearchEngine,
+    provider_configured, provider_diagnosis, provider_effective_class,
+    provider_general_search_capable, provider_ready, provider_tier, rank_links, source_id_from_url,
+    truncate, url_from_source_id, ExploreLimits, FetchRequest, FetchResponse, QueueItem,
+    ResearchSourceRecord, ScoredLink, SearchMode, SearchProviderConfig, SearchRuntimeConfig,
+    SearxngSearchProvider, SourceState, StructuredExtractionRequest, VisitRecord, WebClient,
+    WebErrorKind, WebExploreResult, WebExploreState, WebFailure, WebLink, WebPage,
+    WebResearchRequest, WebSearchEngine,
 };
 use regex::Regex;
 use serde_json::{json, Value};
@@ -133,13 +134,11 @@ pub async fn execute_web_search(config: &WebRuntimeConfig, arguments: &Value) ->
         })
         .collect::<Vec<_>>();
     let has_results = !results.is_empty();
+    let primary_failure = primary_web_failure(&result.failures);
     let error_kind = if has_results && !result.failures.is_empty() {
         Some(WebErrorKind::PartialSuccess.as_str().to_owned())
     } else {
-        result
-            .failures
-            .first()
-            .map(|failure| failure.error_kind.clone())
+        primary_failure.map(|failure| failure.error_kind.clone())
     };
     let mut metadata = json!({
         "tool": "web_search",
@@ -172,7 +171,15 @@ pub async fn execute_web_search(config: &WebRuntimeConfig, arguments: &Value) ->
     } else {
         metadata["research"]["failures"]
             .as_array()
-            .and_then(|failures| failures.first())
+            .and_then(|failures| {
+                failures
+                    .iter()
+                    .find(|failure| {
+                        failure.get("error_kind").and_then(Value::as_str)
+                            != Some(WebErrorKind::FreshnessUnverified.as_str())
+                    })
+                    .or_else(|| failures.first())
+            })
             .and_then(|failure| failure.get("message"))
             .and_then(Value::as_str)
             .map(str::to_owned)
@@ -231,13 +238,11 @@ pub async fn execute_web_research(config: &WebRuntimeConfig, arguments: &Value) 
     let engine = WebSearchEngine::new(config.clone());
     let result = engine.research(request).await;
     let has_sources = !result.sources.is_empty();
+    let primary_failure = primary_web_failure(&result.failures);
     let error_kind = if has_sources && !result.failures.is_empty() {
         Some(WebErrorKind::PartialSuccess.as_str())
     } else {
-        result
-            .failures
-            .first()
-            .map(|failure| failure.error_kind.as_str())
+        primary_failure.map(|failure| failure.error_kind.as_str())
     };
     let source_counts = research_source_counts(&result.sources);
     let failed_sources = source_counts.failed + result.failures.len();
@@ -298,12 +303,23 @@ pub async fn execute_web_research(config: &WebRuntimeConfig, arguments: &Value) 
             Some(
                 result
                     .failures
-                    .first()
+                    .iter()
+                    .find(|failure| {
+                        failure.error_kind != WebErrorKind::FreshnessUnverified.as_str()
+                    })
+                    .or_else(|| result.failures.first())
                     .map(|failure| failure.message.clone())
                     .unwrap_or_else(|| "web research found no usable sources".to_owned()),
             )
         },
     )
+}
+
+fn primary_web_failure(failures: &[WebFailure]) -> Option<&WebFailure> {
+    failures
+        .iter()
+        .find(|failure| failure.error_kind != WebErrorKind::FreshnessUnverified.as_str())
+        .or_else(|| failures.first())
 }
 
 pub async fn execute_web_source_open(config: &WebRuntimeConfig, arguments: &Value) -> EngineResult {
@@ -438,17 +454,7 @@ pub async fn execute_web_provider_status(
         providers.push(json!({
                 "provider_id": id,
                 "enabled": provider.enabled,
-                "configured": match id.as_str() {
-                    "brave" | "tavily" | "exa" | "firecrawl" => provider
-                        .api_key
-                        .as_deref()
-                        .is_some_and(|value| !value.trim().is_empty()),
-                    "searxng" => provider
-                        .base_url
-                        .as_deref()
-                        .is_some_and(|value| !value.trim().is_empty()),
-                    _ => true,
-                },
+                "configured": provider_configured(id, provider),
                 "ready": provider_ready(id, provider),
                 "diagnosis": provider_diagnosis(id, provider),
                 "tier": provider_tier(id, provider),

@@ -1,5 +1,7 @@
 import type React from "react";
+import { useState } from "react";
 import { t } from "../../../i18n";
+import { api as defaultApi } from "../../../ipc";
 import type {
   RunTraceStep,
   RunTraceStepStatus,
@@ -59,14 +61,26 @@ export function RunTraceRow({
         ) : null}
         {metadata.length > 0 ? (
           <span className="run-trace-chip-row" aria-label={t("executionDetails")}>
-            {metadata.map((item, index) => (
-              <span
-                key={`${item.kind}:${item.value}:${index}`}
-                className={`run-trace-chip run-trace-chip-${item.kind}`}
-              >
-                {item.value}
-              </span>
-            ))}
+            {metadata.map((item, index) => {
+              const artifactUri = artifactRefUri(item);
+              const key = `${item.kind}:${item.value}:${index}`;
+              const className = `run-trace-chip run-trace-chip-${item.kind}`;
+              return artifactUri ? (
+                <ArtifactTraceLink
+                  key={key}
+                  className={className}
+                  uri={artifactUri}
+                  value={item.value}
+                />
+              ) : (
+                <span
+                  key={key}
+                  className={className}
+                >
+                  {item.value}
+                </span>
+              );
+            })}
           </span>
         ) : null}
       </span>
@@ -108,6 +122,86 @@ function traceStepMetadata(step: RunTraceStep): Array<{
     ...(step.artifacts ?? []).slice(0, 3).map((value) => ({ kind: "artifact" as const, value })),
     ...(step.diagnostics ?? []).slice(0, 3).map((value) => ({ kind: "diagnostic" as const, value })),
   ].flat();
+}
+
+function ArtifactTraceLink({
+  className,
+  uri,
+  value,
+}: {
+  className: string;
+  uri: string;
+  value: string;
+}) {
+  const [state, setState] = useState<{
+    status: "idle" | "loading" | "loaded" | "failed";
+    text: string;
+  }>({ status: "idle", text: "" });
+
+  async function load(event: React.MouseEvent<HTMLAnchorElement>) {
+    event.preventDefault();
+    if (state.status === "loading") {
+      return;
+    }
+    setState({ status: "loading", text: "" });
+    try {
+      const read = await defaultApi.readArtifact(
+        uri,
+        sessionIdFromArtifactUri(uri),
+        0,
+        1024 * 1024,
+      );
+      const text = decodeArtifactChunk(read.bytes_base64);
+      setState({
+        status: "loaded",
+        text: read.eof ? text : `${text}\n... truncated ...`,
+      });
+    } catch {
+      setState({ status: "failed", text: t("artifactLoadFailed") });
+    }
+  }
+
+  return (
+    <div className="run-trace-artifact-preview">
+      <a
+        className={className}
+        href={uri}
+        title={uri}
+        aria-busy={state.status === "loading"}
+        onClick={(event) => void load(event)}
+      >
+        {state.status === "loading" ? t("loading") : value}
+      </a>
+      {state.status === "loaded" || state.status === "failed" ? (
+        <pre className="artifact-ref-preview">{state.text}</pre>
+      ) : null}
+    </div>
+  );
+}
+
+function artifactRefUri(item: {
+  kind: "engine" | "action" | "effect" | "artifact" | "diagnostic";
+  value: string;
+}): string | undefined {
+  if (item.kind !== "artifact") {
+    return undefined;
+  }
+  const marker = "artifact_ref:";
+  return item.value.startsWith(marker)
+    ? item.value.slice(marker.length).trim()
+    : undefined;
+}
+
+function sessionIdFromArtifactUri(uri: string) {
+  const rest = uri.replace(/^opend-artifact:\/\/session\//, "");
+  const [sessionId] = rest.split("/");
+  return sessionId || undefined;
+}
+
+function decodeArtifactChunk(base64: string) {
+  const binary = atob(base64);
+  const bytes = Uint8Array.from(binary, (char) => char.charCodeAt(0));
+  return new TextDecoder().decode(bytes);
 }
 
 function formatDuration(durationMs?: number) {

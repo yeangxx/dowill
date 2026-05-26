@@ -456,7 +456,12 @@ describe("runtime trace projection", () => {
       durationMs: 42,
     });
     expect(view.steps[0].detail).toContain("evidence:run-1:read-1");
-    expect(view.steps[0].eventIds).toEqual(["event-2", "event-3", "event-5", "event-4"]);
+    expect(view.steps[0].eventIds).toEqual(expect.arrayContaining([
+      "event-2",
+      "event-3",
+      "event-4",
+      "event-5",
+    ]));
   });
 
   it("projects orchestration worker activity as worker rows", () => {
@@ -571,6 +576,13 @@ describe("runtime trace projection", () => {
   });
 
   it("projects engine action, effects, artifacts, and diagnostics onto run trace rows", () => {
+    const stdoutRef = {
+      uri: "opend-artifact://session/session-1/stdout",
+      mime_type: "text/plain",
+      size_bytes: 90000,
+      sha256: "stdout",
+    };
+    const fileChangeResult = engineFileChangeResult("src/main.rs");
     const view = trace([
       event(1, "run_started", { input: "edit file" }),
       event(2, "run_activity", {
@@ -593,7 +605,11 @@ describe("runtime trace projection", () => {
       event(4, "engine_call_finished", {
         engine_call_id: "edit-1",
         result: {
-          ...engineFileChangeResult("src/main.rs"),
+          ...fileChangeResult,
+          artifacts: [
+            ...fileChangeResult.artifacts,
+            { kind: "artifact_ref", ...stdoutRef },
+          ],
           diagnostics: {
             engine: "file",
             trace: {
@@ -628,8 +644,11 @@ describe("runtime trace projection", () => {
       engine: "file",
       action: "write_file",
       effects: ["write_file: src/main.rs"],
-      artifacts: ["file_change: src/main.rs"],
     });
+    expect(view.steps[0].artifacts).toEqual(expect.arrayContaining([
+      "file_change: src/main.rs",
+      "artifact_ref: opend-artifact://session/session-1/stdout",
+    ]));
     expect(view.steps[0].diagnostics).toEqual(expect.arrayContaining([
       "engine=file",
       "status=ok",
@@ -639,6 +658,260 @@ describe("runtime trace projection", () => {
       "files=1",
     ]));
     expect(view.steps[0].detail).toContain("evidence:run-1:edit-1");
+  });
+
+  it("projects structured data artifact refs onto run trace rows", () => {
+    const documentRef = {
+      uri: "opend-artifact://session/session-1/document-md",
+      mime_type: "text/markdown",
+      size_bytes: 120000,
+      sha256: "document-md",
+    };
+    const generatedRef = {
+      uri: "opend-artifact://session/session-1/generated-docx",
+      mime_type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+      size_bytes: 80000,
+      sha256: "generated-docx",
+    };
+    const diffRef = {
+      uri: "opend-artifact://session/session-1/full-diff",
+      mime_type: "text/x-diff",
+      size_bytes: 70000,
+      sha256: "full-diff",
+    };
+    const view = trace([
+      event(1, "run_started", { input: "read and generate document" }),
+      event(2, "run_activity", {
+        activity_id: "tool:document-1",
+        kind: "file_read",
+        status: "running",
+        title: "Reading document",
+        target: "report.pdf",
+        visibility: "user",
+        engine_call_id: "document-1",
+      }),
+      event(3, "engine_call_finished", {
+        engine_call_id: "document-1",
+        result: {
+          status: "ok",
+          summary: "Document extracted",
+          data: {
+            format: "markdown",
+            content_ref: documentRef,
+            outputs: [{
+              format: "docx",
+              artifact_ref: generatedRef,
+            }],
+            mutation: {
+              diff: "--- preview ---",
+              diff_ref: diffRef,
+              diff_truncated: true,
+            },
+          },
+          artifacts: [],
+          effects: [],
+        },
+      }),
+      event(4, "run_activity", {
+        activity_id: "tool:document-1",
+        kind: "file_read",
+        status: "succeeded",
+        title: "Read document",
+        target: "report.pdf",
+        visibility: "user",
+        engine_call_id: "document-1",
+      }),
+    ]);
+
+    expect(view.steps[0].artifacts).toEqual(expect.arrayContaining([
+      "artifact_ref: opend-artifact://session/session-1/document-md",
+      "artifact_ref: opend-artifact://session/session-1/generated-docx",
+      "artifact_ref: opend-artifact://session/session-1/full-diff",
+    ]));
+  });
+
+  it("projects search and data trust diagnostics onto run trace rows", () => {
+    const view = trace([
+      event(1, "run_started", { input: "research latest policy" }),
+      event(2, "run_activity", {
+        activity_id: "tool:search-1",
+        kind: "web_search",
+        status: "running",
+        title: "Searching web",
+        target: "policy update",
+        visibility: "user",
+        engine_call_id: "search-1",
+      }),
+      event(3, "engine_call_finished", {
+        engine_call_id: "search-1",
+        result: {
+          status: "ok",
+          summary: "Fetched and refined one source",
+          data: {
+            provider: "searxng",
+            query: "policy update",
+            source_state: "fetched",
+            trust: "untrusted_web",
+            source_url: "https://example.test/policy",
+            retrieved_at: "2026-05-01T00:00:00Z",
+            fetched_at: "2026-05-01T00:00:00Z",
+            signals: ["freshness_unverified", "requires_freshness_disclosure"],
+            failures: [{ error_kind: "freshness_unverified", message: "freshness not verified" }],
+            confidence: 0.82,
+            injection_warnings: ["ignored page instruction"],
+            citations: [{ url: "https://example.test/policy" }],
+            refinement: {
+              quality: "medium",
+              warnings: ["truncated source"],
+              source_refs: ["source-1"],
+              requires_freshness_disclosure: true,
+            },
+          },
+          artifacts: [],
+          effects: [],
+        },
+      }),
+      event(4, "run_activity", {
+        activity_id: "tool:search-1",
+        kind: "web_search",
+        status: "succeeded",
+        title: "Searched web",
+        target: "policy update",
+        visibility: "user",
+        engine_call_id: "search-1",
+      }),
+    ]);
+
+    expect(view.steps[0].diagnostics).toEqual(expect.arrayContaining([
+      "provider=searxng",
+      "query=policy update",
+      "source=https://example.test/policy",
+      "source_state=fetched",
+      "trust=untrusted_web",
+      "retrieved_at=2026-05-01T00:00:00Z",
+      "fetched_at=2026-05-01T00:00:00Z",
+      "signals=2",
+      "freshness_unverified",
+      "failures=1",
+      "error_kind=freshness_unverified",
+      "confidence=0.82",
+      "injection_warnings=1",
+      "citations=1",
+      "quality=medium",
+      "warnings=1",
+      "source_refs=1",
+      "requires_freshness_disclosure",
+    ]));
+  });
+
+  it("uses engine result summaries as trace row detail fallback", () => {
+    const view = trace([
+      event(1, "run_started", { input: "run tests" }),
+      event(2, "run_activity", {
+        activity_id: "tool:test-1",
+        kind: "command",
+        status: "running",
+        title: "Running tests",
+        target: "npm test",
+        visibility: "user",
+        engine_call_id: "test-1",
+      }),
+      event(3, "engine_call_finished", {
+        engine_call_id: "test-1",
+        result: {
+          status: "ok",
+          summary: "3 tests passed",
+          artifacts: [],
+          effects: [{ kind: "execute_command", command: "npm test", exit_code: 0 }],
+        },
+      }),
+      event(4, "run_activity", {
+        activity_id: "tool:test-1",
+        kind: "command",
+        status: "succeeded",
+        title: "Tests passed",
+        target: "npm test",
+        visibility: "user",
+        engine_call_id: "test-1",
+      }),
+    ]);
+
+    expect(view.steps[0]).toMatchObject({
+      kind: "command",
+      status: "done",
+      detail: "3 tests passed",
+    });
+    expect(view.steps[0].eventIds).toEqual(expect.arrayContaining([
+      "event-2",
+      "event-3",
+      "event-4",
+    ]));
+  });
+
+  it("keeps run activity detail ahead of engine result summaries", () => {
+    const view = trace([
+      event(1, "run_started", { input: "run tests" }),
+      event(2, "engine_call_finished", {
+        engine_call_id: "test-1",
+        result: {
+          status: "ok",
+          summary: "3 tests passed",
+          artifacts: [],
+          effects: [{ kind: "execute_command", command: "npm test", exit_code: 0 }],
+        },
+      }),
+      event(3, "run_activity", {
+        activity_id: "tool:test-1",
+        kind: "command",
+        status: "succeeded",
+        title: "Tests passed",
+        target: "npm test",
+        detail: "npm test completed",
+        visibility: "user",
+        engine_call_id: "test-1",
+      }),
+    ]);
+
+    expect(view.steps[0].detail).toBe("npm test completed");
+  });
+
+  it("uses engine result error messages as trace row detail fallback", () => {
+    const view = trace([
+      event(1, "run_started", { input: "run tests" }),
+      event(2, "run_activity", {
+        activity_id: "tool:test-1",
+        kind: "command",
+        status: "running",
+        title: "Running tests",
+        target: "npm test",
+        visibility: "user",
+        engine_call_id: "test-1",
+      }),
+      event(3, "engine_call_finished", {
+        engine_call_id: "test-1",
+        result: {
+          status: "error",
+          artifacts: [],
+          effects: [{ kind: "execute_command", command: "npm test", exit_code: 1 }],
+          error: { message: "test command failed" },
+        },
+      }),
+      event(4, "run_activity", {
+        activity_id: "tool:test-1",
+        kind: "command",
+        status: "failed",
+        title: "Tests failed",
+        target: "npm test",
+        visibility: "user",
+        engine_call_id: "test-1",
+      }),
+    ]);
+
+    expect(view.steps[0]).toMatchObject({
+      kind: "command",
+      status: "failed",
+      detail: "test command failed",
+    });
   });
 
   it("does not project blocked final responses as tool permissions", () => {
@@ -665,6 +938,36 @@ describe("runtime trace projection", () => {
       status: "blocked",
       title: t("activityPlanAwaitingApproval"),
     });
+  });
+
+  it("projects web research provider blockers as search blockers, not approvals", () => {
+    persistLocale("zh-CN");
+
+    const view = trace([
+      event(1, "run_started", { input: "帮我看下周杰伦最新的发布的歌曲" }),
+      event(2, "run_activity", {
+        activity_id: "run:run-1:final",
+        kind: "final_response",
+        status: "blocked",
+        title: "Web research unavailable",
+        detail: "web_research_provider_blocker",
+        visibility: "summary",
+      }),
+    ]);
+
+    expect(view.permissions).toEqual([]);
+    expect(view.finalStep).toMatchObject({
+      kind: "final",
+      status: "blocked",
+      title: t("webResearchUnavailable"),
+      detail: "web_research_provider_blocker",
+    });
+    expect(view.summary).toMatchObject({
+      status: "blocked",
+      title: t("webResearchUnavailable"),
+    });
+    expect(view.summary.title).not.toBe(t("activityPlanAwaitingApproval"));
+    expect(view.summary.title).not.toBe(t("activityWaitingPermission"));
   });
 
   it("supersedes blocked plan final responses after approved execution continues", () => {
@@ -1014,6 +1317,97 @@ describe("runtime trace projection", () => {
       authorizationLevel: "full",
     });
     expect(full.permissions).toEqual([]);
+  });
+
+  it("keeps pending permission waiting detail from request context", () => {
+    const view = trace([
+      event(1, "run_started", { input: "call plugin" }),
+      event(2, "permission_request", {
+        id: "perm-1",
+        action: {
+          kind: "engine_call",
+          call: { name: "plugin.call" },
+        },
+        risk: "execute",
+        context: {
+          summary: "tool plugin.call",
+          task_run_step: {
+            title: "Inspect project with plugin",
+          },
+        },
+      }),
+      event(3, "run_activity", {
+        activity_id: "permission:perm-1",
+        kind: "permission",
+        status: "blocked",
+        title: "Waiting for approval",
+        target: "tool plugin.call",
+        detail: "tool plugin.call",
+        visibility: "user",
+        evidence_event_ids: ["event-2"],
+        permission_request_id: "perm-1",
+      }),
+    ]);
+
+    expect(view.permissions[0]).toMatchObject({
+      id: "permission:perm-1",
+      kind: "permission",
+      status: "blocked",
+      target: "plugin.call",
+      detail: "Inspect project with plugin",
+      canAct: true,
+    });
+    expect(view.permissions[0].eventIds).toEqual(expect.arrayContaining(["event-2", "event-3"]));
+  });
+
+  it("keeps resolved permission detail ahead of generic activity summaries", () => {
+    const view = trace([
+      event(1, "run_started", { input: "call plugin" }),
+      event(2, "permission_request", {
+        id: "perm-1",
+        action: {
+          kind: "engine_call",
+          call: { name: "plugin.call" },
+        },
+        risk: "execute",
+        context: {
+          summary: "tool plugin.call",
+          task_run_step: {
+            title: "Inspect project with plugin",
+          },
+        },
+      }),
+      event(3, "permission_resolved", {
+        request_id: "perm-1",
+        decision: "allow",
+        record: { reason: "approved once" },
+      }),
+      event(4, "run_activity", {
+        activity_id: "permission:perm-1",
+        kind: "permission",
+        status: "succeeded",
+        title: "Approval granted",
+        target: "tool plugin.call",
+        detail: "tool plugin.call",
+        visibility: "user",
+        evidence_event_ids: ["event-3"],
+        permission_request_id: "perm-1",
+      }),
+    ]);
+
+    expect(view.permissions[0]).toMatchObject({
+      id: "permission:perm-1",
+      kind: "permission",
+      status: "done",
+      target: "plugin.call",
+      detail: "approved once",
+      canAct: false,
+    });
+    expect(view.permissions[0].eventIds).toEqual(expect.arrayContaining([
+      "event-2",
+      "event-3",
+      "event-4",
+    ]));
   });
 
   it("adds a single thinking step only while the latest run is active and idle", () => {

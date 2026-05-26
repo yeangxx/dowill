@@ -8,6 +8,7 @@ use serde_json::{json, Map, Value};
 
 const EVIDENCE_SUMMARY_LIMIT_CHARS: usize = 1_000;
 const MAX_EVIDENCE_REFS: usize = 32;
+const MAX_DATA_ARTIFACT_REF_DEPTH: usize = 6;
 
 pub(crate) struct EngineResultEvidenceInput<'a> {
     pub(crate) run_id: &'a RunId,
@@ -90,6 +91,7 @@ fn evidence_refs(input: &EngineResultEvidenceInput<'_>) -> Vec<EvidenceRef> {
             break;
         }
     }
+    collect_data_artifact_refs(&input.result.data, &status, &mut refs, 0);
     refs.truncate(MAX_EVIDENCE_REFS);
     refs
 }
@@ -208,6 +210,79 @@ fn push_artifact_ref(
     });
 }
 
+fn collect_data_artifact_refs(
+    value: &Value,
+    status: &str,
+    refs: &mut Vec<EvidenceRef>,
+    depth: usize,
+) {
+    if refs.len() >= MAX_EVIDENCE_REFS || depth > MAX_DATA_ARTIFACT_REF_DEPTH {
+        return;
+    }
+    match value {
+        Value::Object(map) => {
+            if let Some(uri) = artifact_ref_uri(value, false) {
+                push_data_artifact_ref(refs, uri, status);
+                return;
+            }
+            for (key, nested) in map {
+                if refs.len() >= MAX_EVIDENCE_REFS {
+                    return;
+                }
+                let is_ref_key =
+                    matches!(key.as_str(), "artifact_ref" | "content_ref" | "diff_ref");
+                if let Some(uri) = artifact_ref_uri(nested, is_ref_key) {
+                    push_data_artifact_ref(refs, uri, status);
+                    continue;
+                }
+                if nested.is_object() || nested.is_array() {
+                    collect_data_artifact_refs(nested, status, refs, depth + 1);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                if refs.len() >= MAX_EVIDENCE_REFS {
+                    return;
+                }
+                collect_data_artifact_refs(item, status, refs, depth + 1);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn artifact_ref_uri(value: &Value, allow_string_uri: bool) -> Option<String> {
+    if allow_string_uri {
+        if let Some(uri) = value.as_str().map(str::trim).filter(|uri| !uri.is_empty()) {
+            return Some(uri.to_owned());
+        }
+    }
+    let object = value.as_object()?;
+    if !["uri", "mime_type", "size_bytes", "sha256"]
+        .iter()
+        .all(|key| object.contains_key(*key))
+    {
+        return None;
+    }
+    string_field(value, "uri")
+}
+
+fn push_data_artifact_ref(refs: &mut Vec<EvidenceRef>, uri: String, status: &str) {
+    if refs.iter().any(|reference| {
+        reference.kind == "artifact_ref" && reference.artifact_uri.as_deref() == Some(uri.as_str())
+    }) {
+        return;
+    }
+    refs.push(EvidenceRef {
+        event_id: None,
+        engine_call_id: None,
+        artifact_uri: Some(uri),
+        kind: "artifact_ref".to_owned(),
+        status: status.to_owned(),
+    });
+}
+
 fn evidence_diagnostics(result: &EngineResult) -> Value {
     let mut diagnostics = Map::new();
     diagnostics.insert("artifact_count".to_owned(), json!(result.artifacts.len()));
@@ -219,6 +294,9 @@ fn evidence_diagnostics(result: &EngineResult) -> Value {
     let web_sources = web_source_diagnostics(result);
     if !web_sources.is_empty() {
         diagnostics.insert("web_sources".to_owned(), Value::Array(web_sources));
+    }
+    if let Some(data_refinement) = data_refinement_diagnostics(&result.data) {
+        diagnostics.insert("data_refinement".to_owned(), data_refinement);
     }
     if let Some(command) = result.command_output() {
         diagnostics.insert(
@@ -254,6 +332,34 @@ fn evidence_diagnostics(result: &EngineResult) -> Value {
     Value::Object(diagnostics)
 }
 
+fn data_refinement_diagnostics(data: &Value) -> Option<Value> {
+    let packet = data.get("data_packet")?;
+    Some(json!({
+        "applied": data
+            .get("data_engine")
+            .and_then(|engine| engine.get("applied"))
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
+        "input_kind": string_field(packet, "input_kind").unwrap_or_else(|| "unknown".to_owned()),
+        "source_ref_count": packet
+            .get("source_refs")
+            .and_then(Value::as_array)
+            .map_or(0, |items| items.len()),
+        "citation_count": packet
+            .get("citations")
+            .and_then(Value::as_array)
+            .map_or(0, |items| items.len()),
+        "evidence_count": packet
+            .get("evidence")
+            .and_then(Value::as_array)
+            .map_or(0, |items| items.len()),
+        "truncated": packet
+            .get("truncated")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    }))
+}
+
 fn web_source_diagnostics(result: &EngineResult) -> Vec<Value> {
     let mut sources = result
         .artifacts
@@ -286,8 +392,22 @@ fn web_source_artifact_diagnostic(artifact: &EngineArtifact) -> Option<Value> {
 }
 
 fn web_source_data_diagnostics(data: &Value) -> Vec<Value> {
-    if let Some(items) = data
-        .get("sources")
+    let mut sources = Vec::new();
+    if let Some(items) = primary_web_source_items(data) {
+        append_web_source_diagnostics(&mut sources, items);
+    }
+    if let Some(packet) = data.get("data_packet") {
+        append_data_packet_source_ref_diagnostics(&mut sources, packet);
+    }
+    if !sources.is_empty() {
+        sources.truncate(20);
+        return sources;
+    }
+    web_source_value_diagnostic(data).into_iter().collect()
+}
+
+fn primary_web_source_items(data: &Value) -> Option<&Vec<Value>> {
+    data.get("sources")
         .and_then(Value::as_array)
         .or_else(|| {
             data.get("research")
@@ -295,19 +415,83 @@ fn web_source_data_diagnostics(data: &Value) -> Vec<Value> {
                 .and_then(Value::as_array)
         })
         .or_else(|| data.get("results").and_then(Value::as_array))
-    {
-        return items
-            .iter()
-            .take(20)
-            .filter_map(web_source_value_diagnostic)
-            .collect();
+}
+
+fn append_web_source_diagnostics(output: &mut Vec<Value>, items: &[Value]) {
+    for item in items.iter().take(20) {
+        if let Some(diagnostic) = web_source_value_diagnostic(item) {
+            push_web_source_diagnostic(output, diagnostic);
+            if output.len() >= 20 {
+                return;
+            }
+        }
     }
-    web_source_value_diagnostic(data).into_iter().collect()
+}
+
+fn append_data_packet_source_ref_diagnostics(output: &mut Vec<Value>, packet: &Value) {
+    let Some(items) = packet.get("source_refs").and_then(Value::as_array) else {
+        return;
+    };
+    for item in items.iter().take(20) {
+        let Some(mut diagnostic) = web_source_value_diagnostic(item) else {
+            continue;
+        };
+        annotate_data_packet_source_counts(&mut diagnostic, packet);
+        push_web_source_diagnostic(output, diagnostic);
+        if output.len() >= 20 {
+            return;
+        }
+    }
+}
+
+fn annotate_data_packet_source_counts(diagnostic: &mut Value, packet: &Value) {
+    let Some(source_id) = string_field(diagnostic, "source_id") else {
+        return;
+    };
+    let evidence_count = matching_source_item_count(packet, "evidence", &source_id);
+    let citation_count = matching_source_item_count(packet, "citations", &source_id);
+    if let Some(object) = diagnostic.as_object_mut() {
+        object.insert("evidence_count".to_owned(), json!(evidence_count));
+        object.insert("citation_count".to_owned(), json!(citation_count));
+    }
+}
+
+fn matching_source_item_count(packet: &Value, key: &str, source_id: &str) -> usize {
+    packet
+        .get(key)
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter(|item| string_field(item, "source_id").as_deref() == Some(source_id))
+                .count()
+        })
+        .unwrap_or(0)
+}
+
+fn push_web_source_diagnostic(output: &mut Vec<Value>, diagnostic: Value) {
+    let key = web_source_diagnostic_key(&diagnostic);
+    if key.as_ref().is_some_and(|key| {
+        output
+            .iter()
+            .filter_map(web_source_diagnostic_key)
+            .any(|existing| existing == *key)
+    }) {
+        return;
+    }
+    output.push(diagnostic);
+}
+
+fn web_source_diagnostic_key(source: &Value) -> Option<String> {
+    string_field(source, "source_id")
+        .map(|source_id| format!("source_id:{source_id}"))
+        .or_else(|| string_field(source, "url").map(|url| format!("url:{url}")))
 }
 
 fn web_source_value_diagnostic(source: &Value) -> Option<Value> {
     let source_id = string_field(source, "source_id");
     let url = string_field(source, "url")
+        .or_else(|| string_field(source, "uri"))
         .or_else(|| string_field(source, "source_url"))
         .or_else(|| string_field(source, "final_url"))
         .or_else(|| string_field(source, "canonical_url"));
@@ -336,10 +520,16 @@ fn web_source_value_diagnostic(source: &Value) -> Option<Value> {
         "freshness": string_field(source, "freshness").unwrap_or_else(|| "unknown".to_owned()),
         "signals": string_array_field(source, "signals"),
         "needs_verification": needs_verification,
+        "evidence_count": array_len_field(source, "evidence"),
+        "citation_count": array_len_field(source, "citations"),
         "fetched_at": string_field(source, "fetched_at"),
         "retrieved_at": string_field(source, "retrieved_at"),
         "published_at": string_field(source, "published_at"),
     }))
+}
+
+fn array_len_field(value: &Value, key: &str) -> usize {
+    value.get(key).and_then(Value::as_array).map_or(0, Vec::len)
 }
 
 fn string_array_field(value: &Value, key: &str) -> Vec<String> {
@@ -428,7 +618,8 @@ fn insert_diagnostic_value(diagnostics: &mut Value, key: &str, value: Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use opend_protocol::{ChangeId, FileChange, ToolCallId};
+    use crate::runtime::acceptance::verify_engine_result_acceptance;
+    use opend_protocol::{ChangeId, FileChange, PermissionLevel, ToolCallId};
 
     fn call() -> EngineCall {
         EngineCall {
@@ -556,6 +747,56 @@ mod tests {
     }
 
     #[test]
+    fn evidence_packet_records_structured_data_artifact_refs() {
+        let run_id = RunId::from("run-1");
+        let result = EngineResult::ok("document artifacts").with_data(json!({
+            "content_ref": {
+                "uri": "opend-artifact://session/run-1/document-md",
+                "mime_type": "text/markdown",
+                "size_bytes": 120000,
+                "sha256": "document-md"
+            },
+            "outputs": [{
+                "format": "docx",
+                "artifact_ref": {
+                    "uri": "opend-artifact://session/run-1/generated-docx",
+                    "mime_type": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                    "size_bytes": 80000,
+                    "sha256": "generated-docx"
+                }
+            }],
+            "mutation": {
+                "diff_ref": "opend-artifact://session/run-1/full-diff"
+            }
+        }));
+
+        let packet = engine_result_evidence_packet(EngineResultEvidenceInput {
+            run_id: &run_id,
+            plan_id: None,
+            step_id: None,
+            engine_id: Some("document"),
+            call: &call(),
+            result: &result,
+            event_id: None,
+        });
+
+        for uri in [
+            "opend-artifact://session/run-1/document-md",
+            "opend-artifact://session/run-1/generated-docx",
+            "opend-artifact://session/run-1/full-diff",
+        ] {
+            assert!(packet.refs.iter().any(|reference| {
+                reference.kind == "artifact_ref" && reference.artifact_uri.as_deref() == Some(uri)
+            }));
+        }
+
+        let verification = verify_engine_result_acceptance(&packet, &PermissionLevel::Read);
+        assert!(verification
+            .satisfied_criteria
+            .contains(&"artifact_ref_present".to_owned()));
+    }
+
+    #[test]
     fn evidence_packet_records_web_source_state_and_trust() {
         let run_id = RunId::from("run-1");
         let result = EngineResult::ok("web result").with_artifact(EngineArtifact::WebSource {
@@ -612,6 +853,7 @@ mod tests {
                     "trust": "untrusted_web_source",
                     "source_state": "fetched",
                     "needs_verification": false,
+                    "evidence": [{"kind": "quote", "text": "Report evidence"}],
                     "signals": ["freshness_unverified", "requires_freshness_disclosure"],
                     "retrieved_at": "2026-05-21T00:00:00Z"
                 },
@@ -648,6 +890,10 @@ mod tests {
         assert_eq!(
             packet.diagnostics["web_sources"][0]["signals"],
             json!(["freshness_unverified", "requires_freshness_disclosure"])
+        );
+        assert_eq!(
+            packet.diagnostics["web_sources"][0]["evidence_count"],
+            json!(1)
         );
         assert_eq!(
             packet.diagnostics["web_sources"][1]["source_state"],
@@ -696,5 +942,163 @@ mod tests {
             packet.diagnostics["web_sources"][0]["source_state"],
             json!("fetched")
         );
+    }
+
+    #[test]
+    fn evidence_packet_combines_search_sources_with_data_refinement_source_refs() {
+        let run_id = RunId::from("run-1");
+        let result = EngineResult::ok("# Web Research Evidence").with_data(json!({
+            "tool": "web_research",
+            "sources": [{
+                "source_id": "candidate-1",
+                "url": "https://example.com/lead",
+                "source_state": "candidate_only",
+                "needs_verification": true
+            }],
+            "data_engine": {
+                "applied": true,
+                "action": "data.refine"
+            },
+            "data_packet": {
+                "input_kind": "research_result",
+                "source_refs": [{
+                    "source_id": "source-1",
+                    "uri": "https://example.com/article",
+                    "source_type": "web_page",
+                    "trust": "untrusted_web",
+                    "source_state": "fetched",
+                    "needs_verification": false,
+                    "retrieved_at": "2026-05-21T00:00:00Z"
+                }],
+                "citations": [{"source_id": "source-1"}],
+                "evidence": [{"source_id": "source-1"}],
+                "truncated": false
+            }
+        }));
+
+        let packet = engine_result_evidence_packet(EngineResultEvidenceInput {
+            run_id: &run_id,
+            plan_id: None,
+            step_id: None,
+            engine_id: Some("search"),
+            call: &call(),
+            result: &result,
+            event_id: None,
+        });
+
+        let web_sources = packet.diagnostics["web_sources"]
+            .as_array()
+            .expect("web source diagnostics");
+        assert_eq!(web_sources.len(), 2);
+        assert!(web_sources.iter().any(|source| {
+            source["source_id"] == json!("candidate-1")
+                && source["source_state"] == json!("candidate_only")
+                && source["needs_verification"] == json!(true)
+        }));
+        assert!(web_sources.iter().any(|source| {
+            source["source_id"] == json!("source-1")
+                && source["url"] == json!("https://example.com/article")
+                && source["source_state"] == json!("fetched")
+                && source["needs_verification"] == json!(false)
+                && source["evidence_count"] == json!(1)
+                && source["citation_count"] == json!(1)
+        }));
+        assert_eq!(
+            packet.diagnostics["data_refinement"]["source_ref_count"],
+            json!(1)
+        );
+
+        let verification = verify_engine_result_acceptance(&packet, &PermissionLevel::Read);
+        assert_eq!(verification.status, "passed");
+        assert!(verification
+            .satisfied_criteria
+            .contains(&"data_refinement_present".to_owned()));
+        assert!(verification
+            .satisfied_criteria
+            .contains(&"web_citable_source_present".to_owned()));
+    }
+
+    #[test]
+    fn evidence_packet_records_data_refinement_metadata() {
+        let run_id = RunId::from("run-1");
+        let result = EngineResult::ok("refined summary").with_data(json!({
+            "data_engine": {
+                "applied": true,
+                "action": "data.refine"
+            },
+            "data_packet": {
+                "input_kind": "research_result",
+                "source_refs": [{
+                    "source_id": "source-1",
+                    "uri": "https://example.com/article",
+                    "source_type": "web_page",
+                    "trust": "untrusted_web",
+                    "source_state": "fetched",
+                    "needs_verification": false
+                }],
+                "citations": [{
+                    "source_id": "source-1"
+                }],
+                "evidence": [{
+                    "source_id": "source-1"
+                }],
+                "truncated": false
+            }
+        }));
+
+        let packet = engine_result_evidence_packet(EngineResultEvidenceInput {
+            run_id: &run_id,
+            plan_id: None,
+            step_id: None,
+            engine_id: Some("data"),
+            call: &call(),
+            result: &result,
+            event_id: None,
+        });
+
+        assert_eq!(
+            packet.diagnostics["data_refinement"]["applied"],
+            json!(true)
+        );
+        assert_eq!(
+            packet.diagnostics["data_refinement"]["input_kind"],
+            json!("research_result")
+        );
+        assert_eq!(
+            packet.diagnostics["data_refinement"]["source_ref_count"],
+            json!(1)
+        );
+        assert_eq!(
+            packet.diagnostics["data_refinement"]["citation_count"],
+            json!(1)
+        );
+        assert_eq!(
+            packet.diagnostics["data_refinement"]["evidence_count"],
+            json!(1)
+        );
+        assert_eq!(
+            packet.diagnostics["web_sources"][0]["url"],
+            json!("https://example.com/article")
+        );
+        assert_eq!(
+            packet.diagnostics["web_sources"][0]["source_state"],
+            json!("fetched")
+        );
+        assert_eq!(
+            packet.diagnostics["web_sources"][0]["evidence_count"],
+            json!(1)
+        );
+        assert_eq!(
+            packet.diagnostics["web_sources"][0]["citation_count"],
+            json!(1)
+        );
+
+        let verification = verify_engine_result_acceptance(&packet, &PermissionLevel::Read);
+        assert!(verification
+            .satisfied_criteria
+            .contains(&"data_refinement_present".to_owned()));
+        assert!(verification
+            .satisfied_criteria
+            .contains(&"web_citable_source_present".to_owned()));
     }
 }

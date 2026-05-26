@@ -2138,6 +2138,22 @@
     color: var(--warning);
 }
 
+.run-trace-artifact-preview {
+    display: grid;
+    flex-basis: 100%;
+    gap: 4px;
+    min-width: 0;
+}
+
+.run-trace-artifact-preview .run-trace-chip {
+    justify-self: start;
+}
+
+.run-trace-artifact-preview .artifact-ref-preview {
+    max-width: 100%;
+    font-size: 10px;
+}
+
 .running-operation-text strong {
     display: block;
     min-width: 0;

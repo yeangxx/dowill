@@ -59,6 +59,13 @@ fn engine_result_acceptance_criteria(
         evidence_kinds: vec!["engine_result".to_owned()],
         verification: AcceptanceVerification::Evidence,
     }];
+    criteria.push(AcceptanceCriterion {
+        id: "artifact_ref_present".to_owned(),
+        description: "Engine result produced an artifact reference.".to_owned(),
+        required: false,
+        evidence_kinds: vec!["artifact_ref".to_owned()],
+        verification: AcceptanceVerification::Evidence,
+    });
     match permission_level {
         PermissionLevel::Read => {
             criteria.push(AcceptanceCriterion {
@@ -71,6 +78,14 @@ fn engine_result_acceptance_criteria(
                     "web_source".to_owned(),
                     "artifact_ref".to_owned(),
                 ],
+                verification: AcceptanceVerification::Evidence,
+            });
+            criteria.push(AcceptanceCriterion {
+                id: "data_refinement_present".to_owned(),
+                description: "Read-only action produced structured data refinement output."
+                    .to_owned(),
+                required: false,
+                evidence_kinds: vec!["engine_result".to_owned()],
                 verification: AcceptanceVerification::Evidence,
             });
             if has_web_sources(packet) {
@@ -118,6 +133,10 @@ fn engine_result_acceptance_criteria(
 fn criterion_satisfied(packet: &EvidencePacket, criterion_id: &str) -> bool {
     match criterion_id {
         "engine_result_status_ok" => packet.status == "ok",
+        "artifact_ref_present" => packet
+            .refs
+            .iter()
+            .any(|reference| reference.kind == "artifact_ref"),
         "read_evidence_present" => {
             packet.status == "ok"
                 && (!packet.summary.trim().is_empty()
@@ -127,6 +146,23 @@ fn criterion_satisfied(packet: &EvidencePacket, criterion_id: &str) -> bool {
                             "engine_result" | "read_path" | "web_source" | "artifact_ref"
                         )
                     }))
+        }
+        "data_refinement_present" => {
+            packet.status == "ok"
+                && packet
+                    .diagnostics
+                    .get("data_refinement")
+                    .is_some_and(|refinement| {
+                        refinement
+                            .get("applied")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false)
+                            && refinement
+                                .get("source_ref_count")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0)
+                                > 0
+                    })
         }
         "web_citable_source_present" => web_sources_citable(packet),
         "web_freshness_limitation_disclosed" => false,
@@ -189,6 +225,16 @@ fn web_source_citable(source: &Value) -> bool {
     citable_state
         && !source
             .get("needs_verification")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        && web_source_has_evidence(source)
+}
+
+fn web_source_has_evidence(source: &Value) -> bool {
+    diagnostic_u64(source, "evidence_count").unwrap_or(0) > 0
+        || diagnostic_u64(source, "citation_count").unwrap_or(0) > 0
+        || source
+            .get("has_evidence")
             .and_then(Value::as_bool)
             .unwrap_or(false)
 }
@@ -285,6 +331,43 @@ mod tests {
     }
 
     #[test]
+    fn acceptance_records_artifact_ref_when_present() {
+        let verification = verify_engine_result_acceptance(
+            &packet("artifact_ref", "ok", json!({})),
+            &PermissionLevel::Execute,
+        );
+
+        assert!(verification
+            .satisfied_criteria
+            .contains(&"artifact_ref_present".to_owned()));
+    }
+
+    #[test]
+    fn read_acceptance_records_data_refinement_when_present() {
+        let verification = verify_engine_result_acceptance(
+            &packet(
+                "engine_result",
+                "ok",
+                json!({
+                    "data_refinement": {
+                        "applied": true,
+                        "input_kind": "research_result",
+                        "source_ref_count": 1,
+                        "citation_count": 1,
+                        "evidence_count": 1,
+                        "truncated": false
+                    }
+                }),
+            ),
+            &PermissionLevel::Read,
+        );
+
+        assert!(verification
+            .satisfied_criteria
+            .contains(&"data_refinement_present".to_owned()));
+    }
+
+    #[test]
     fn read_acceptance_requires_citable_web_source_when_web_sources_present() {
         let verification = verify_engine_result_acceptance(
             &packet(
@@ -329,7 +412,8 @@ mod tests {
                         "web_sources": [{
                             "source_id": "source-1",
                             "source_state": source_state,
-                            "needs_verification": false
+                            "needs_verification": false,
+                            "evidence_count": 1
                         }]
                     }),
                 ),
@@ -342,6 +426,30 @@ mod tests {
                 .contains(&"web_citable_source_present".to_owned()));
             assert!(verification.unmet_criteria.is_empty());
         }
+    }
+
+    #[test]
+    fn read_acceptance_rejects_citable_state_without_source_evidence() {
+        let verification = verify_engine_result_acceptance(
+            &packet(
+                "engine_result",
+                "ok",
+                json!({
+                    "web_sources": [{
+                        "source_id": "source-1",
+                        "source_state": "fetched",
+                        "needs_verification": false
+                    }]
+                }),
+            ),
+            &PermissionLevel::Read,
+        );
+
+        assert_eq!(verification.status, "failed");
+        assert_eq!(
+            verification.unmet_criteria,
+            vec!["web_citable_source_present".to_owned()]
+        );
     }
 
     #[test]
@@ -379,6 +487,7 @@ mod tests {
                         "source_id": "source-1",
                         "source_state": "fetched",
                         "needs_verification": false,
+                        "evidence_count": 1,
                         "signals": ["freshness_unverified", "requires_freshness_disclosure"]
                     }]
                 }),

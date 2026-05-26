@@ -5,9 +5,9 @@ use opend_protocol::{
     ApprovalId, EventPayload, PlanApprovedPayload, PlanClarificationReceivedPayload,
     PlanClarificationResponseItem, PlanId, PlanRejectedPayload, RunId, RunMode, RuntimeEvent,
     Session, SessionId, TaskPlan, TaskPlanApprovalDecision, TaskPlanApprovalRecord,
-    TaskPlanClarificationSubmitMode, TaskPlanLifecycleStatus, TaskPlanPayload, TaskPlanStatus,
-    TaskPlanStep, TaskRun, TaskRunPayload, TaskRunSource, TaskRunStatus,
-    TaskRunStatusChangedPayload, TaskRunTerminalPayload,
+    TaskPlanClarification, TaskPlanClarificationSubmitMode, TaskPlanLifecycleStatus,
+    TaskPlanPayload, TaskPlanStatus, TaskPlanStep, TaskRun, TaskRunPayload, TaskRunSource,
+    TaskRunStatus, TaskRunStatusChangedPayload, TaskRunTerminalPayload,
 };
 use opend_session::{ConfiguredSessionStore, SessionEventQuery};
 
@@ -56,6 +56,19 @@ pub enum TaskRunAction {
         clarification_id: String,
         response: String,
         responses: Vec<PlanClarificationResponseItem>,
+    },
+    SelectOption {
+        plan_id: String,
+        revision: u64,
+        clarification_id: String,
+        item_id: Option<String>,
+        option_label: String,
+    },
+    RetryFailedStep {
+        plan_id: String,
+        revision: u64,
+        step_id: String,
+        reason: Option<String>,
     },
     ResumePlan {
         plan_id: String,
@@ -168,6 +181,47 @@ pub fn submit_task_run_action(
                 )?,
             ))
         }
+        TaskRunAction::SelectOption {
+            plan_id,
+            revision,
+            clarification_id,
+            item_id,
+            option_label,
+        } => {
+            validate_task_run_action_identity(
+                session,
+                &input.run_id,
+                &plan_id,
+                revision,
+                "action",
+            )?;
+            Ok(SubmittedTaskRunAction::Append(
+                select_clarification_option_action(
+                    session,
+                    &plan_id,
+                    revision,
+                    &clarification_id,
+                    item_id.as_deref(),
+                    &option_label,
+                )?,
+            ))
+        }
+        TaskRunAction::RetryFailedStep {
+            plan_id,
+            revision,
+            step_id,
+            reason,
+        } => {
+            validate_task_run_action_identity(session, &input.run_id, &plan_id, revision, "retry")?;
+            Ok(SubmittedTaskRunAction::Append(retry_failed_step_action(
+                session,
+                &input.run_id,
+                &plan_id,
+                revision,
+                &step_id,
+                reason,
+            )?))
+        }
         TaskRunAction::ResumePlan { plan_id, revision } => {
             let plan = validate_task_run_action_identity(
                 session,
@@ -209,6 +263,64 @@ pub fn submit_task_run_action(
             )?))
         }
     }
+}
+
+pub fn retry_failed_step_action(
+    session: &Session,
+    run_id: &str,
+    plan_id: &str,
+    revision: u64,
+    step_id: &str,
+    reason: Option<String>,
+) -> Result<PlanAction> {
+    let plan = current_plan(session)?;
+    validate_plan_identity(plan, plan_id, revision, "retry")?;
+    let plan_run_id = plan.run_id.clone().context("task plan has no run_id")?;
+    if plan_run_id.as_str() != run_id {
+        anyhow::bail!(
+            "stale task run retry: expected run {}, found {}",
+            run_id,
+            plan_run_id.as_str()
+        );
+    }
+    let retry_index = plan
+        .steps
+        .iter()
+        .position(|step| step.step_id == step_id)
+        .with_context(|| format!("task plan step {} was not found", step_id))?;
+    if plan.steps[retry_index].status != TaskPlanStatus::Failed {
+        anyhow::bail!(
+            "task plan step {} cannot be retried from status {:?}",
+            step_id,
+            plan.steps[retry_index].status
+        );
+    }
+
+    let mut updated = plan.clone();
+    updated.status = TaskPlanLifecycleStatus::Approved;
+    updated.approval_required = false;
+    updated.requires_reapproval = false;
+    updated.clarification = None;
+    updated.updated_at = Utc::now();
+    for step in updated.steps.iter_mut().skip(retry_index) {
+        if step.status != TaskPlanStatus::Done {
+            step.status = TaskPlanStatus::Pending;
+            step.evidence.clear();
+        }
+    }
+
+    Ok(PlanAction {
+        run_id: plan_run_id.clone(),
+        payloads: vec![
+            EventPayload::TaskRunStatusChanged(TaskRunStatusChangedPayload {
+                run_id: plan_run_id,
+                previous_status: task_run_status_from_plan(plan.status),
+                status: TaskRunStatus::ReadyToExecute,
+                reason: Some(reason.unwrap_or_else(|| "retry_failed_step".to_owned())),
+            }),
+            EventPayload::TaskPlanUpdated(TaskPlanPayload { plan: updated }),
+        ],
+    })
 }
 
 pub fn create_plan_action(session_id: &SessionId, goal: String) -> PlanAction {
@@ -397,6 +509,89 @@ pub fn submit_clarification_action_with_responses(
             }),
         ],
     })
+}
+
+pub fn select_clarification_option_action(
+    session: &Session,
+    plan_id: &str,
+    revision: u64,
+    clarification_id: &str,
+    item_id: Option<&str>,
+    option_label: &str,
+) -> Result<PlanAction> {
+    let plan = current_plan(session)?;
+    validate_plan_identity(plan, plan_id, revision, "clarification option")?;
+    let clarification = plan
+        .clarification
+        .as_ref()
+        .context("task plan is not waiting for clarification")?;
+    if clarification.id.as_str() != clarification_id {
+        anyhow::bail!(
+            "stale task plan clarification: expected clarification {}, found {}",
+            clarification_id,
+            clarification.id.as_str()
+        );
+    }
+    let response = selected_clarification_option_response(clarification, item_id, option_label)?;
+    let responses = item_id
+        .map(|item_id| {
+            vec![PlanClarificationResponseItem {
+                item_id: item_id.into(),
+                response_text: response.clone(),
+            }]
+        })
+        .unwrap_or_default();
+    let response = if responses.is_empty() {
+        response
+    } else {
+        String::new()
+    };
+    submit_clarification_action_with_responses(
+        session,
+        plan_id,
+        revision,
+        clarification_id,
+        response,
+        responses,
+    )
+}
+
+fn selected_clarification_option_response(
+    clarification: &TaskPlanClarification,
+    item_id: Option<&str>,
+    option_label: &str,
+) -> Result<String> {
+    let option_label = option_label.trim();
+    if option_label.is_empty() {
+        anyhow::bail!("clarification option label cannot be empty");
+    }
+    if let Some(item_id) = item_id {
+        let item = clarification
+            .items
+            .iter()
+            .find(|item| item.id.as_str() == item_id)
+            .with_context(|| format!("clarification item {} was not found", item_id))?;
+        let option = item
+            .options
+            .iter()
+            .find(|option| option.label == option_label)
+            .with_context(|| {
+                format!(
+                    "clarification option {} was not found for item {}",
+                    option_label, item_id
+                )
+            })?;
+        return Ok(option.response_text.trim().to_owned());
+    }
+    if !clarification.items.is_empty() {
+        anyhow::bail!("clarification item_id is required to select an item option");
+    }
+    let option = clarification
+        .options
+        .iter()
+        .find(|option| option.label == option_label)
+        .with_context(|| format!("clarification option {} was not found", option_label))?;
+    Ok(option.response_text.trim().to_owned())
 }
 
 fn normalize_clarification_responses(
@@ -785,6 +980,21 @@ mod tests {
         }
     }
 
+    fn choice_clarification() -> TaskPlanClarification {
+        TaskPlanClarification {
+            id: ClarificationId::from("clarification-1"),
+            kind: TaskPlanClarificationKind::Choice,
+            submit_mode: TaskPlanClarificationSubmitMode::AnyOne,
+            question: "How should the plan proceed?".to_owned(),
+            options: vec![opend_protocol::TaskPlanClarificationOption {
+                label: "Proceed".to_owned(),
+                response_text: "Proceed with the current plan".to_owned(),
+            }],
+            allow_free_text: false,
+            items: Vec::new(),
+        }
+    }
+
     #[test]
     fn create_plan_action_binds_run_and_plan_identity() {
         let session_id = SessionId::from("session-1");
@@ -1155,6 +1365,89 @@ mod tests {
                 && payload.response == "Internal engineering team\n\nSecurity basics"
                 && status.status == TaskRunStatus::Planning
         ));
+    }
+
+    #[test]
+    fn submit_task_run_action_routes_selected_option() {
+        let mut plan = task_plan(Some(RunId::from("run-1")), TaskPlanLifecycleStatus::Blocked);
+        plan.clarification = Some(choice_clarification());
+        let session = session_with_plan(plan);
+
+        let SubmittedTaskRunAction::Append(action) = submit_task_run_action(
+            &session,
+            SubmitTaskRunAction {
+                run_id: "run-1".to_owned(),
+                action: TaskRunAction::SelectOption {
+                    plan_id: "plan-1".to_owned(),
+                    revision: 7,
+                    clarification_id: "clarification-1".to_owned(),
+                    item_id: None,
+                    option_label: "Proceed".to_owned(),
+                },
+            },
+        )
+        .unwrap() else {
+            panic!("expected append action");
+        };
+
+        assert_eq!(action.run_id, RunId::from("run-1"));
+        assert!(matches!(
+            action.payloads.as_slice(),
+            [
+                EventPayload::PlanClarificationReceived(payload),
+                EventPayload::TaskRunStatusChanged(status)
+            ] if payload.response == "Proceed with the current plan"
+                && payload.responses.is_empty()
+                && status.status == TaskRunStatus::Planning
+        ));
+    }
+
+    #[test]
+    fn submit_task_run_action_retries_failed_step() {
+        let mut plan = task_plan(Some(RunId::from("run-1")), TaskPlanLifecycleStatus::Failed);
+        plan.approved_by_user = true;
+        plan.steps = vec![
+            TaskPlanStep::new(1, "Inspect files", TaskPlanStatus::Done),
+            TaskPlanStep::new(2, "Apply changes", TaskPlanStatus::Failed),
+            TaskPlanStep::new(3, "Verify result", TaskPlanStatus::Skipped),
+        ];
+        plan.steps[1].evidence = vec!["task_run_failed".to_owned()];
+        plan.steps[2].evidence = vec!["task_run_failed".to_owned()];
+        let session = session_with_plan(plan);
+
+        let SubmittedTaskRunAction::Append(action) = submit_task_run_action(
+            &session,
+            SubmitTaskRunAction {
+                run_id: "run-1".to_owned(),
+                action: TaskRunAction::RetryFailedStep {
+                    plan_id: "plan-1".to_owned(),
+                    revision: 7,
+                    step_id: "step-2".to_owned(),
+                    reason: Some("retry after fixing setup".to_owned()),
+                },
+            },
+        )
+        .unwrap() else {
+            panic!("expected append action");
+        };
+
+        assert_eq!(action.run_id, RunId::from("run-1"));
+        assert!(matches!(
+            &action.payloads[0],
+            EventPayload::TaskRunStatusChanged(payload)
+                if payload.previous_status == TaskRunStatus::Failed
+                    && payload.status == TaskRunStatus::ReadyToExecute
+                    && payload.reason.as_deref() == Some("retry after fixing setup")
+        ));
+        let EventPayload::TaskPlanUpdated(payload) = &action.payloads[1] else {
+            panic!("expected task plan update");
+        };
+        assert_eq!(payload.plan.status, TaskPlanLifecycleStatus::Approved);
+        assert_eq!(payload.plan.steps[0].status, TaskPlanStatus::Done);
+        assert_eq!(payload.plan.steps[1].status, TaskPlanStatus::Pending);
+        assert_eq!(payload.plan.steps[2].status, TaskPlanStatus::Pending);
+        assert!(payload.plan.steps[1].evidence.is_empty());
+        assert!(payload.plan.steps[2].evidence.is_empty());
     }
 
     #[test]

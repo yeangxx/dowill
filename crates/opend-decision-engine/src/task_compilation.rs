@@ -1,6 +1,6 @@
 //! Deterministic task compilation for the su1 execution contract.
 
-use crate::intent_signals::{RequestActionSignals, RequestSignals};
+use crate::intent_signals::RequestSignals;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PrimaryGoal {
@@ -15,6 +15,7 @@ pub enum TaskTargetKind {
     Code,
     File,
     Document,
+    Image,
     ExternalCapability,
     Concept,
     Project,
@@ -116,7 +117,7 @@ pub fn compile_task(user_request: impl AsRef<str>) -> TaskCompilation {
     }
 
     let action_signals = signals.action;
-    let extend_signal = signals.real_capability_gap();
+    let extend_signal = signals.real_capability_gap() || signals.external_artifact;
     let workspace_inspection_signal = signals.workspace_inspection;
     let diagnostic_signal = signals.diagnostic;
     let analysis_signal = signals.analysis();
@@ -124,7 +125,12 @@ pub fn compile_task(user_request: impl AsRef<str>) -> TaskCompilation {
     let answer_signal = signals.answer;
 
     let primary_goal = if extend_signal {
-        evidence.push(hit("goal.extend.real_capability_gap", original));
+        if signals.real_capability_gap() {
+            evidence.push(hit("goal.extend.real_capability_gap", original));
+        }
+        if signals.external_artifact {
+            evidence.push(hit("goal.extend.external_artifact_request", original));
+        }
         PrimaryGoal::Extend
     } else if no_modification && analysis_signal {
         evidence.push(hit("goal.understand.no_modification_analysis", original));
@@ -152,7 +158,7 @@ pub fn compile_task(user_request: impl AsRef<str>) -> TaskCompilation {
         PrimaryGoal::Answer
     };
 
-    let target = infer_target(&signals, primary_goal, action_signals);
+    let target = infer_target(&signals, primary_goal);
     let mut missing_context = Vec::new();
     if primary_goal == PrimaryGoal::Modify && target.kind == TaskTargetKind::Unknown {
         missing_context.push(MissingContext {
@@ -195,12 +201,14 @@ fn hit(rule: &str, excerpt: &str) -> TaskCompilationEvidence {
     }
 }
 
-fn infer_target(
-    signals: &RequestSignals,
-    primary_goal: PrimaryGoal,
-    action_signals: RequestActionSignals,
-) -> TaskTarget {
+fn infer_target(signals: &RequestSignals, primary_goal: PrimaryGoal) -> TaskTarget {
     if primary_goal == PrimaryGoal::Extend {
+        if signals.image_artifact {
+            return TaskTarget {
+                kind: TaskTargetKind::Image,
+                description: "Image generation artifact.".to_owned(),
+            };
+        }
         return TaskTarget {
             kind: TaskTargetKind::ExternalCapability,
             description: "External or currently unavailable capability.".to_owned(),
@@ -234,13 +242,6 @@ fn infer_target(
         return TaskTarget {
             kind: TaskTargetKind::Project,
             description: "Current project.".to_owned(),
-        };
-    }
-    if primary_goal == PrimaryGoal::Modify && action_signals.has_implicit_workspace_target() {
-        return TaskTarget {
-            kind: TaskTargetKind::Project,
-            description: "Current project inferred from a workspace transformation request."
-                .to_owned(),
         };
     }
     if primary_goal == PrimaryGoal::Answer {
@@ -401,11 +402,11 @@ mod tests {
     }
 
     #[test]
-    fn task_compilation_classifies_style_transform_as_modify() {
+    fn task_compilation_leaves_style_transform_for_intent_compiler() {
         let compiled = compile_task("把个人日程改为google风格");
 
-        assert_eq!(compiled.primary_goal, PrimaryGoal::Modify);
-        assert_eq!(compiled.next_action.kind, NextActionKind::ModifyWorkspace);
+        assert_eq!(compiled.primary_goal, PrimaryGoal::Answer);
+        assert_eq!(compiled.next_action.kind, NextActionKind::AnswerDirectly);
         assert!(!compiled.allow_dynamic_tool);
     }
 
@@ -413,6 +414,7 @@ mod tests {
     fn task_compilation_keeps_transform_questions_as_answers() {
         for input in [
             "解释把个人日程改为google风格是什么意思",
+            "把个人日程改为google风格可以吗",
             "what does make the page compact mean?",
         ] {
             let compiled = compile_task(input);
@@ -444,6 +446,19 @@ mod tests {
     }
 
     #[test]
+    fn task_compilation_routes_project_artifact_location_question_to_inspection() {
+        let compiled = compile_task("这个功能那个页面是哪个");
+
+        assert_eq!(compiled.primary_goal, PrimaryGoal::Understand);
+        assert_eq!(compiled.target.kind, TaskTargetKind::Project);
+        assert_eq!(compiled.next_action.kind, NextActionKind::InspectWorkspace);
+        assert!(compiled
+            .evidence_requirements
+            .contains(&crate::EvidenceRequirementKind::ProjectInspection));
+        assert!(!compiled.allow_dynamic_tool);
+    }
+
+    #[test]
     fn task_compilation_classifies_no_edit_diagnosis_as_understand() {
         let compiled = compile_task("分析为什么 Faster 不快，不要改代码");
 
@@ -471,6 +486,32 @@ mod tests {
 
         assert_eq!(compiled.primary_goal, PrimaryGoal::Extend);
         assert_eq!(compiled.target.kind, TaskTargetKind::ExternalCapability);
+        assert!(compiled.allow_dynamic_tool);
+    }
+
+    #[test]
+    fn task_compilation_routes_image_generation_requests_to_extend() {
+        let compiled = compile_task("generate a product hero image for the landing page");
+
+        assert_eq!(compiled.primary_goal, PrimaryGoal::Extend);
+        assert_eq!(compiled.target.kind, TaskTargetKind::Image);
+        assert_eq!(
+            compiled.next_action.kind,
+            NextActionKind::ResearchCapabilityGap
+        );
+        assert!(compiled.allow_dynamic_tool);
+    }
+
+    #[test]
+    fn task_compilation_routes_video_generation_requests_to_external_capability_extend() {
+        let compiled = compile_task("generate a short promo video from this concept");
+
+        assert_eq!(compiled.primary_goal, PrimaryGoal::Extend);
+        assert_eq!(compiled.target.kind, TaskTargetKind::ExternalCapability);
+        assert_eq!(
+            compiled.next_action.kind,
+            NextActionKind::ResearchCapabilityGap
+        );
         assert!(compiled.allow_dynamic_tool);
     }
 

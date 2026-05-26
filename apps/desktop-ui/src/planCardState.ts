@@ -3,10 +3,14 @@ import type { PlanCardView } from "./types";
 export function planCardCanApprove(
   planCard: PlanCardView | undefined,
 ): planCard is PlanCardView & { actionRef: NonNullable<PlanCardView["actionRef"]> } {
+  const canStartPlan = Boolean(
+    planCard &&
+      ((planCard.approvalRequired && planCard.status === "awaiting_approval") ||
+        planCard.status === "approved"),
+  );
   return Boolean(
     planCard?.actionable &&
-      planCard.approvalRequired &&
-      planCard.status === "awaiting_approval" &&
+      canStartPlan &&
       planCard.actionRef?.sessionId &&
       planCard.actionRef?.runId &&
       planCard.actionRef.planId &&

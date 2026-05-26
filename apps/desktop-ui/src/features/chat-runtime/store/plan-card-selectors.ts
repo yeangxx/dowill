@@ -453,11 +453,7 @@ export function selectPlanCardViews(
   const ordered = [...cards.values()].sort(comparePlanCards);
   const latestActionableKey = [...ordered]
     .reverse()
-    .find(
-      (card) =>
-        !planCardStatusIsTerminal(card.status) &&
-        (card.status === "awaiting_approval" || card.clarification),
-    )
+    .find((card) => planCardCanTakeAction(card))
     ?.key;
   return ordered.map(({ order: _order, ...card }) => {
     const missingIdentity =
@@ -465,8 +461,7 @@ export function selectPlanCardViews(
     const superseded =
       Boolean(latestActionableKey) &&
       card.key !== latestActionableKey &&
-      !planCardStatusIsTerminal(card.status) &&
-      (card.status === "awaiting_approval" || Boolean(card.clarification));
+      planCardCanTakeAction(card);
     const staleReason = missingIdentity
       ? t("planIdentityIncomplete")
       : superseded
@@ -517,9 +512,7 @@ export function selectActionablePlanCard(
 ): PlanCardView | undefined {
   if (planCards.length === 0) return undefined;
   return [...planCards].reverse().find(
-    (card) =>
-      card.actionable &&
-      (card.status === "awaiting_approval" || Boolean(card.clarification)),
+    (card) => card.actionable && planCardCanTakeAction(card),
   );
 }
 
@@ -629,6 +622,20 @@ export function planCardCanShowFloatingProgress(
 
 function agentRunStatusIsTerminal(status: AgentRunView["status"]) {
   return status === "complete" || status === "failed" || status === "cancelled";
+}
+
+function planCardCanTakeAction(planCard: PlanCardView) {
+  if (
+    planCard.status === "awaiting_approval" ||
+    planCard.status === "approved" ||
+    Boolean(planCard.clarification)
+  ) {
+    return !planCardStatusIsTerminal(planCard.status);
+  }
+  return (
+    planCard.status === "failed" &&
+    planCard.steps.some((step) => step.status === "failed" && Boolean(step.step_id))
+  );
 }
 
 function parseTime(value: string | undefined): number | undefined {

@@ -1,8 +1,8 @@
 use opend_config::{load_project_config, AppConfig, ConfigLoader};
 use opend_search::{
-    provider_diagnosis, provider_effective_class, provider_general_search_capable, provider_ready,
-    provider_tier, SearchBudget, SearchFilters, SearchMode, SearchOrchestrator, SearchOutputPolicy,
-    SearchRequest, SearchRuntimeConfig,
+    provider_configured, provider_diagnosis, provider_effective_class,
+    provider_general_search_capable, provider_ready, provider_tier, SearchBudget, SearchFilters,
+    SearchMode, SearchOrchestrator, SearchOutputPolicy, SearchRequest, SearchRuntimeConfig,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -402,7 +402,7 @@ fn provider_status(config: &LoadedSearchServiceConfig) -> Value {
             json!({
                 "provider_id": id,
                 "enabled": provider.enabled,
-                "configured": provider.api_key.as_deref().is_some_and(|value| !value.trim().is_empty()) || provider.base_url.is_some() || id == "duckduckgo_html",
+                "configured": provider_configured(id, provider),
                 "ready": provider_ready(id, provider),
                 "diagnosis": provider_diagnosis(id, provider),
                 "tier": provider_tier(id, provider),
@@ -517,6 +517,35 @@ mod tests {
             response.result.unwrap()["service_mode"],
             json!("default_config")
         );
+    }
+
+    #[test]
+    fn default_provider_status_reports_bing_html_as_ready_best_effort_fallback() {
+        let config = LoadedSearchServiceConfig {
+            runtime: opend_search::SearchRuntimeConfig::default(),
+            service_mode: SearchServiceMode::Default,
+            config_path: None,
+        };
+
+        let status = provider_status(&config);
+        let providers = status["providers"].as_array().unwrap();
+        let duckduckgo = providers
+            .iter()
+            .find(|provider| provider["provider_id"] == "duckduckgo_html")
+            .unwrap();
+        assert_eq!(duckduckgo["tier"], "html_serp");
+        assert_eq!(duckduckgo["enabled"], false);
+        assert_eq!(duckduckgo["configured"], false);
+        assert_eq!(duckduckgo["ready"], false);
+        let bing = providers
+            .iter()
+            .find(|provider| provider["provider_id"] == "bing_html")
+            .unwrap();
+        assert_eq!(bing["tier"], "html_serp");
+        assert_eq!(bing["enabled"], true);
+        assert_eq!(bing["configured"], true);
+        assert_eq!(bing["ready"], true);
+        assert_eq!(bing["diagnosis"], "best_effort_html_serp");
     }
 
     #[test]

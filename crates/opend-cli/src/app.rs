@@ -295,6 +295,22 @@ enum PlanCommand {
         clarification_id: String,
         response: String,
     },
+    SelectOption {
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long)]
+        run_id: String,
+        #[arg(long)]
+        plan_id: String,
+        #[arg(long)]
+        revision: u64,
+        #[arg(long)]
+        clarification_id: String,
+        #[arg(long)]
+        item_id: Option<String>,
+        #[arg(long)]
+        option_label: String,
+    },
     Resume {
         #[arg(long)]
         session: Option<String>,
@@ -302,6 +318,20 @@ enum PlanCommand {
         plan_id: String,
         #[arg(long)]
         revision: u64,
+    },
+    RetryFailedStep {
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long)]
+        run_id: String,
+        #[arg(long)]
+        plan_id: String,
+        #[arg(long)]
+        revision: u64,
+        #[arg(long)]
+        step_id: String,
+        #[arg(long)]
+        reason: Option<String>,
     },
     Cancel {
         #[arg(long)]
@@ -1896,6 +1926,67 @@ async fn handle_plan_command(
             let plan = session.plan.as_ref().context("clarified plan missing")?;
             print_task_plan(&session.id, plan, json_output)?;
         }
+        PlanCommand::SelectOption {
+            session,
+            run_id,
+            plan_id,
+            revision,
+            clarification_id,
+            item_id,
+            option_label,
+        } => {
+            let session = resolve_existing_session(&store, project_path, session.as_deref())?;
+            let run_id = append_shared_task_run_action(
+                &store,
+                &session,
+                SharedSubmitTaskRunAction {
+                    run_id,
+                    action: SharedTaskRunAction::SelectOption {
+                        plan_id,
+                        revision,
+                        clarification_id,
+                        item_id,
+                        option_label: option_label.clone(),
+                    },
+                },
+            )
+            .await?;
+            let session_store = Arc::new(store.clone());
+            let tools = Arc::new(build_engine_manager(project_path, config).await?);
+            let model = build_model_gateway(project_path, config).await?;
+            let permissions = Arc::new(CliPermissionEngine::new(
+                config.permissions.authorization_level,
+                config.permissions.auto_allow.clone(),
+                config.permissions.rules.clone(),
+            ));
+            let runtime = AgentRuntime::new(
+                model,
+                session_store,
+                tools,
+                permissions,
+                Arc::new(CliEventTransport),
+                build_runtime_config(config),
+            );
+            let _outcome = runtime
+                .resume_approved_plan(
+                    RunAgentRequest {
+                        session_id: session.id.clone(),
+                        project_root: project_path.display().to_string(),
+                        input: option_label,
+                        attachments: Vec::new(),
+                        run_id: Some(run_id),
+                        sequence_start: None,
+                    },
+                    CancellationToken::new(),
+                )
+                .await?;
+            let session = store.load(&session.id)?;
+            let plan = session
+                .plan
+                .as_ref()
+                .context("clarified option plan missing")?;
+            print_task_plan(&session.id, plan, json_output)?;
+        }
         PlanCommand::Resume {
             session,
             plan_id,
@@ -1914,6 +2005,72 @@ async fn handle_plan_command(
                 },
             )?;
             let plan_goal = plan.goal.clone();
+            let session_store = Arc::new(store.clone());
+            let tools = Arc::new(build_engine_manager(project_path, config).await?);
+            let model = build_model_gateway(project_path, config).await?;
+            let permissions = Arc::new(CliPermissionEngine::new(
+                config.permissions.authorization_level,
+                config.permissions.auto_allow.clone(),
+                config.permissions.rules.clone(),
+            ));
+            let runtime = AgentRuntime::new(
+                model,
+                session_store,
+                tools,
+                permissions,
+                Arc::new(CliEventTransport),
+                build_runtime_config(config),
+            );
+            let outcome = runtime
+                .resume_approved_plan(
+                    RunAgentRequest {
+                        session_id: session.id.clone(),
+                        project_root: project_path.display().to_string(),
+                        input: plan_goal,
+                        attachments: Vec::new(),
+                        run_id: Some(run_id),
+                        sequence_start: None,
+                    },
+                    CancellationToken::new(),
+                )
+                .await?;
+            if json_output {
+                print_json_value(json!({
+                    "session": outcome.session_id.as_str(),
+                    "run_id": outcome.run_id.as_str(),
+                    "finish_reason": outcome.finish_reason,
+                    "cancelled": outcome.cancelled,
+                    "interrupted": outcome.interrupted
+                }))?;
+            }
+        }
+        PlanCommand::RetryFailedStep {
+            session,
+            run_id,
+            plan_id,
+            revision,
+            step_id,
+            reason,
+        } => {
+            let session = resolve_existing_session(&store, project_path, session.as_deref())?;
+            let Some(plan) = session.plan.as_ref() else {
+                anyhow::bail!("no task plan for session {}", session.id.as_str());
+            };
+            let plan_goal = plan.goal.clone();
+            let run_id = append_shared_task_run_action(
+                &store,
+                &session,
+                SharedSubmitTaskRunAction {
+                    run_id,
+                    action: SharedTaskRunAction::RetryFailedStep {
+                        plan_id,
+                        revision,
+                        step_id,
+                        reason,
+                    },
+                },
+            )
+            .await?;
             let session_store = Arc::new(store.clone());
             let tools = Arc::new(build_engine_manager(project_path, config).await?);
             let model = build_model_gateway(project_path, config).await?;
@@ -3125,6 +3282,72 @@ mod tests {
             Some(Command::Errors {
                 action: ErrorsCommand::Explain { .. }
             })
+        ));
+
+        let select_option = Cli::try_parse_from([
+            "opend",
+            "plan",
+            "select-option",
+            "--run-id",
+            "run-1",
+            "--plan-id",
+            "plan-1",
+            "--revision",
+            "1",
+            "--clarification-id",
+            "clarify-1",
+            "--option-label",
+            "Proceed",
+        ])
+        .unwrap();
+        assert!(matches!(
+            select_option.command,
+            Some(Command::Plan {
+                action: PlanCommand::SelectOption {
+                    run_id,
+                    plan_id,
+                    revision: 1,
+                    clarification_id,
+                    option_label,
+                    ..
+                }
+            }) if run_id == "run-1"
+                && plan_id == "plan-1"
+                && clarification_id == "clarify-1"
+                && option_label == "Proceed"
+        ));
+
+        let retry_failed_step = Cli::try_parse_from([
+            "opend",
+            "plan",
+            "retry-failed-step",
+            "--run-id",
+            "run-1",
+            "--plan-id",
+            "plan-1",
+            "--revision",
+            "1",
+            "--step-id",
+            "step-2",
+            "--reason",
+            "retry after fixing setup",
+        ])
+        .unwrap();
+        assert!(matches!(
+            retry_failed_step.command,
+            Some(Command::Plan {
+                action: PlanCommand::RetryFailedStep {
+                    run_id,
+                    plan_id,
+                    revision: 1,
+                    step_id,
+                    reason: Some(reason),
+                    ..
+                }
+            }) if run_id == "run-1"
+                && plan_id == "plan-1"
+                && step_id == "step-2"
+                && reason == "retry after fixing setup"
         ));
 
         let plan = Cli::try_parse_from([

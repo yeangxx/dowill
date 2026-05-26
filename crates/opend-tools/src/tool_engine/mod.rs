@@ -1294,7 +1294,7 @@ fn tool_capability_tags(name: &str, permission_level: &PermissionLevel) -> Vec<&
         "read_file" | "list_directory" | "project_graph" | "find_files" | "search_files"
         | "show_diff" => vec!["project.read"],
         "symbol_search" | "code_index" => vec!["project.read", "code.search", "code.symbols"],
-        "search_local_index" => vec!["project.read", "search.local"],
+        "search_local_index" => vec![capability_tag::PROJECT_READ, capability_tag::SEARCH_LOCAL],
         "preview_mutation" => vec!["project.write.preview"],
         "apply_mutation"
         | "write_file"
@@ -1306,15 +1306,11 @@ fn tool_capability_tags(name: &str, permission_level: &PermissionLevel) -> Vec<&
         | "apply_patch" => {
             vec!["project.write"]
         }
-        "web_research"
-        | "search_research"
-        | "search_crawl_site"
-        | "web_search"
-        | "web_explore"
-        | "web_provider_status"
-        | "search_provider_status" => {
-            vec!["web.search"]
+        "web_research" | "search_research" | "web_search" => {
+            vec![capability_tag::WEB_SEARCH]
         }
+        "search_crawl_site" | "web_explore" => vec![capability_tag::WEB_FETCH],
+        "web_provider_status" | "search_provider_status" => vec!["search.diagnostics"],
         "web_source_open"
         | "search_open_source"
         | "web_open_page"

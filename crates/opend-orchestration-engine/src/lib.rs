@@ -1723,12 +1723,14 @@ mod tests {
             ),
         ];
         let policy = DynamicToolPolicyInput::default();
+        let base_decision = decision(request, &task, &tools, &policy);
         let runtime_decision = RuntimeDecision {
             task: task.clone(),
-            capability_map: decision(request, &task, &tools, &policy).capability_map,
-            tool_exposure: decision(request, &task, &tools, &policy).tool_exposure,
-            execution_graph: decision(request, &task, &tools, &policy).execution_graph,
-            code_step: decision(request, &task, &tools, &policy).code_step,
+            intent_contract: base_decision.intent_contract,
+            capability_map: base_decision.capability_map,
+            tool_exposure: base_decision.tool_exposure,
+            execution_graph: base_decision.execution_graph,
+            code_step: base_decision.code_step,
             completion: CompletionDecision::NeedsToolEvidence,
             reasons: Vec::new(),
         };

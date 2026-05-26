@@ -50,6 +50,9 @@ struct EvidenceSignalProfile {
     code_scope: bool,
     diagnosis_or_issue: bool,
     location_request: bool,
+    project_artifact_location_request: bool,
+    references_prior_context: bool,
+    substantial_user_content: bool,
 }
 
 impl EvidenceSignalProfile {
@@ -69,6 +72,9 @@ impl EvidenceSignalProfile {
             code_scope: baseline.target.kind == TaskTargetKind::Code || signals.code_scope,
             diagnosis_or_issue: signals.diagnosis_or_issue,
             location_request: signals.location_request,
+            project_artifact_location_request: signals.project_artifact_location_request,
+            references_prior_context: signals.references_prior_context,
+            substantial_user_content: signals.substantial_user_content,
         }
     }
 
@@ -93,10 +99,16 @@ impl EvidenceSignalProfile {
     }
 
     fn needs_project_inspection(&self, baseline: &TaskCompilation) -> bool {
-        if baseline.primary_goal == PrimaryGoal::Modify {
+        let unresolved_modification_target =
+            baseline.primary_goal == PrimaryGoal::Modify && !baseline.missing_context.is_empty();
+        if baseline.primary_goal == PrimaryGoal::Modify && !unresolved_modification_target {
             return false;
         }
+        if unresolved_modification_target {
+            return !self.references_prior_context || self.substantial_user_content;
+        }
         self.workspace_inspection
+            || self.project_artifact_location_request
             || (self.diagnostic
                 && (self.workspace_scope
                     || self.code_scope
@@ -208,6 +220,24 @@ fn apply_project_inspection(task: &mut TaskCompilation, user_request: &str) {
     let action = profile
         .project_evidence_action(task)
         .unwrap_or(ProjectEvidenceAction::Inspect);
+    if task.primary_goal == PrimaryGoal::Modify {
+        if !task.missing_context.is_empty() {
+            task.target = TaskTarget {
+                kind: TaskTargetKind::Project,
+                description: "Current project evidence.".to_owned(),
+            };
+            task.next_action = NextAction {
+                kind: NextActionKind::ModifyWorkspace,
+                description:
+                    "Resolve the relevant project target from read-only evidence before modifying."
+                        .to_owned(),
+            };
+            task.allow_dynamic_tool = false;
+            task.missing_context.clear();
+            task.confidence = task.confidence.max(0.8);
+        }
+        return;
+    }
     task.primary_goal = PrimaryGoal::Understand;
     task.target = TaskTarget {
         kind: if signals.code_scope {
@@ -297,5 +327,32 @@ mod tests {
         assert_eq!(task.target.kind, TaskTargetKind::ExternalCapability);
         assert!(task_needs_web_research(&task));
         assert!(!task.allow_dynamic_tool);
+    }
+
+    #[test]
+    fn target_discovery_rewrites_unknown_modification_to_project_inspection() {
+        let task = compile_task("change the behavior, but I do not know which part owns it");
+
+        assert_eq!(task.primary_goal, PrimaryGoal::Modify);
+        assert_eq!(task.target.kind, TaskTargetKind::Project);
+        assert_eq!(task.next_action.kind, NextActionKind::ModifyWorkspace);
+        assert!(task.missing_context.is_empty());
+        assert!(task
+            .evidence_requirements
+            .contains(&EvidenceRequirementKind::ProjectInspection));
+        assert!(!task.allow_dynamic_tool);
+    }
+
+    #[test]
+    fn short_prior_context_modification_keeps_clarification_requirement() {
+        let task = compile_task("fix it");
+
+        assert_eq!(task.primary_goal, PrimaryGoal::Modify);
+        assert_eq!(task.target.kind, TaskTargetKind::Unknown);
+        assert_eq!(task.next_action.kind, NextActionKind::AskClarification);
+        assert!(!task.missing_context.is_empty());
+        assert!(!task
+            .evidence_requirements
+            .contains(&EvidenceRequirementKind::ProjectInspection));
     }
 }

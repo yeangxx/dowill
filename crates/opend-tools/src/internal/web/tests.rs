@@ -2,8 +2,8 @@ use crate::{BuiltInToolRegistry, ProjectToolRegistry, ToolRuntimeConfig};
 use opend_engine::EngineRuntime;
 use opend_search::{
     allowed_by_domains, canonicalize_http_url, classify_fetch_error, extract_api_spec_from_page,
-    parse_duckduckgo_html, parse_page, plan_queries, rank_links, source_id_from_url,
-    url_from_source_id, BraveSearchProvider, ExaSearchProvider, FetchResponse,
+    parse_bing_html, parse_duckduckgo_html, parse_page, plan_queries, rank_links,
+    source_id_from_url, url_from_source_id, BraveSearchProvider, ExaSearchProvider, FetchResponse,
     FirecrawlSearchProvider, SearchMode, SearxngSearchProvider, TavilySearchProvider, WebErrorKind,
     WebPage, WebResearchRequest,
 };
@@ -47,6 +47,25 @@ fn web_search_parses_duckduckgo_fixture() {
     let results = parse_duckduckgo_html(html, 10);
 
     assert_eq!(results.len(), 2);
+    assert_eq!(results[0].url, "https://docs.example.com/webhooks");
+    assert_eq!(results[0].title, "Webhook docs");
+    assert!(results[0].snippet.contains("Verify"));
+}
+
+#[test]
+fn web_search_parses_bing_fixture() {
+    let html = r#"
+      <ol id="b_results">
+        <li class="b_algo">
+          <h2><a href="https://docs.example.com/webhooks?utm_source=bing">Webhook docs</a></h2>
+          <div class="b_caption"><p>Verify webhook signatures.</p></div>
+        </li>
+      </ol>
+    "#;
+
+    let results = parse_bing_html(html, 10);
+
+    assert_eq!(results.len(), 1);
     assert_eq!(results[0].url, "https://docs.example.com/webhooks");
     assert_eq!(results[0].title, "Webhook docs");
     assert!(results[0].snippet.contains("Verify"));
@@ -546,6 +565,7 @@ async fn default_web_providers_do_not_include_static_official_source_provider() 
         .iter()
         .filter_map(|provider| provider["provider_id"].as_str())
         .collect::<Vec<_>>();
+    assert!(provider_ids.contains(&"bing_html"));
     assert!(provider_ids.contains(&"duckduckgo_html"));
     assert!(provider_ids.contains(&"local_discover"));
     assert!(provider_ids.contains(&"tavily"));
@@ -559,8 +579,20 @@ async fn default_web_providers_do_not_include_static_official_source_provider() 
         .find(|provider| provider["provider_id"] == "duckduckgo_html")
         .unwrap();
     assert_eq!(duckduckgo["tier"], "html_serp");
-    assert_eq!(duckduckgo["ready"], true);
+    assert_eq!(duckduckgo["enabled"], false);
+    assert_eq!(duckduckgo["configured"], false);
+    assert_eq!(duckduckgo["ready"], false);
     assert_eq!(duckduckgo["general_search_capable"], true);
+    let bing = providers
+        .iter()
+        .find(|provider| provider["provider_id"] == "bing_html")
+        .unwrap();
+    assert_eq!(bing["tier"], "html_serp");
+    assert_eq!(bing["enabled"], true);
+    assert_eq!(bing["configured"], true);
+    assert_eq!(bing["ready"], true);
+    assert_eq!(bing["general_search_capable"], true);
+    assert_eq!(bing["diagnosis"], "best_effort_html_serp");
     let brave = providers
         .iter()
         .find(|provider| provider["provider_id"] == "brave")
@@ -587,10 +619,10 @@ async fn web_research_reports_structured_failure_when_providers_disabled() {
         .await;
 
     assert!(!result.is_success());
-    assert_eq!(result.data["error_kind"], "provider_disabled");
+    assert_eq!(result.data["error_kind"], "no_general_provider_configured");
     assert_eq!(
         result.data["failures"][0]["error_kind"],
-        "provider_disabled"
+        "no_general_provider_configured"
     );
 }
 
@@ -641,6 +673,55 @@ async fn web_research_builds_compact_evidence_pack_from_provider_and_page() {
     );
     let metadata = serde_json::to_string(&result.data).unwrap();
     assert!(!metadata.contains("brave-secret-test"));
+}
+
+#[tokio::test]
+async fn web_research_treats_freshness_unverified_sources_as_partial_success() {
+    let server = TestWebServer::start().await;
+    let mut config = ToolRuntimeConfig::new(".");
+    config.web.allow_private_network = true;
+    config.web.providers = BTreeMap::new();
+    config.web.providers.insert(
+        "bing_html".to_owned(),
+        super::tool::WebSearchProviderRuntimeConfig {
+            enabled: true,
+            api_key: None,
+            base_url: Some(server.url("/bing-search")),
+            weight: 1.0,
+            timeout: Some(Duration::from_secs(2)),
+            provider_class: None,
+        },
+    );
+    config.web.max_fetch_time = Duration::from_secs(2);
+    config.web.rate_limit = Duration::from_millis(0);
+    let registry = BuiltInToolRegistry::new(config).unwrap();
+
+    let result = registry
+        .execute_named(
+            "web_research",
+            json!({
+                "task": "GLM Coding Plan pricing latest",
+                "query": "GLM Coding Plan pricing latest",
+                "freshness": "month",
+                "max_sources": 1,
+                "max_pages": 1
+            }),
+        )
+        .await;
+
+    assert!(result.is_success(), "{result:?}");
+    assert_eq!(result.data["partial_success"], true);
+    assert_eq!(
+        result.data["error_kind"],
+        WebErrorKind::PartialSuccess.as_str()
+    );
+    assert_eq!(result.data["sources"][0]["source_state"], "fetched");
+    assert!(result.data["failures"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|failure| failure["error_kind"] == WebErrorKind::FreshnessUnverified.as_str()));
+    assert!(result.output_text().contains("freshness=unverified"));
 }
 
 #[tokio::test]
@@ -1487,6 +1568,23 @@ impl TestWebServer {
                             "application/json",
                             format!(
                                 r#"{{"web":{{"results":[{{"title":"OpenD Pricing","url":"http://{addr}/pricing","description":"OpenD pricing plan documentation"}}]}}}}"#
+                            ),
+                        )
+                    } else if path.starts_with("/bing-search") {
+                        (
+                            "200 OK",
+                            "text/html",
+                            format!(
+                                r#"
+                                <html><body>
+                                  <ol id="b_results">
+                                    <li class="b_algo">
+                                      <h2><a href="http://{addr}/pricing">GLM Coding Plan pricing</a></h2>
+                                      <div class="b_caption"><p>Pricing and billing.</p></div>
+                                    </li>
+                                  </ol>
+                                </body></html>
+                                "#
                             ),
                         )
                     } else if path.starts_with("/broken") {

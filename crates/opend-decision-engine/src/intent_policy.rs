@@ -33,6 +33,10 @@ pub struct CompiledIntent {
     #[serde(default)]
     pub requested_artifact: Option<String>,
     #[serde(default)]
+    pub current_request_requires_action: bool,
+    #[serde(default)]
+    pub uses_prior_context: bool,
+    #[serde(default)]
     pub capability_gap: bool,
     #[serde(default)]
     pub needs_web_research: bool,
@@ -93,7 +97,7 @@ pub fn should_use_intent_compiler(input: &IntentCompilerInput<'_>) -> bool {
         return false;
     }
     should_include_turn_context(input)
-        || request_should_bypass_intent_compiler(input.user_request, input.baseline)
+        || request_should_bypass_intent_compiler(input.user_request, input.baseline, input.tools)
             == IntentCompilerBypassDecision::UseCompiler
 }
 
@@ -156,6 +160,7 @@ pub fn validate_compiled_intent(
     ) && !capability_gap;
     let preserve_context_independent_answer = should_preserve_context_independent_answer(
         &input,
+        intent,
         requested_goal,
         capability_gap,
         intent.needs_web_research,
@@ -274,6 +279,9 @@ pub fn deterministic_compiled_intent(input: IntentCompilerInput<'_>) -> Option<C
         return Some(CompiledIntent {
             primary_goal: intent_primary_goal_from_task(task.primary_goal),
             requested_artifact: Some(task.target.description.clone()),
+            current_request_requires_action: task.primary_goal != PrimaryGoal::Answer
+                || task_needs_web_research_for_intent(&task),
+            uses_prior_context: false,
             capability_gap: false,
             needs_web_research: task_needs_web_research_for_intent(&task),
             needs_skill_draft: false,
@@ -292,6 +300,8 @@ pub fn deterministic_compiled_intent(input: IntentCompilerInput<'_>) -> Option<C
         return Some(CompiledIntent {
             primary_goal: IntentPrimaryGoal::Extend,
             requested_artifact: Some(external_artifact_name(&signals)),
+            current_request_requires_action: true,
+            uses_prior_context: false,
             capability_gap: true,
             needs_web_research: signals.web_research_request,
             needs_skill_draft: true,
@@ -358,10 +368,31 @@ fn task_needs_web_research_for_intent(task: &TaskCompilation) -> bool {
 
 fn should_preserve_context_independent_answer(
     input: &IntentCompilerInput<'_>,
+    intent: &CompiledIntent,
     requested_goal: PrimaryGoal,
     capability_gap: bool,
     needs_web_research: bool,
 ) -> bool {
+    if requested_goal == PrimaryGoal::Modify {
+        if input
+            .baseline
+            .constraints
+            .iter()
+            .any(|constraint| constraint.kind == TaskConstraintKind::NoModification)
+        {
+            return true;
+        }
+        let context_independent_answer = input.baseline.primary_goal == PrimaryGoal::Answer
+            && input.baseline.next_action.kind == NextActionKind::AnswerDirectly
+            && input.baseline.target.kind == TaskTargetKind::Concept
+            && !turn_references_prior_context(input.user_request);
+        return context_independent_answer
+            && (!intent.current_request_requires_action
+                || (intent.uses_prior_context
+                    && input
+                        .conversation_context
+                        .is_some_and(|context| !context.trim().is_empty())));
+    }
     requested_goal != PrimaryGoal::Answer
         && (requested_goal != PrimaryGoal::Extend || !capability_gap)
         && !needs_web_research
@@ -458,6 +489,7 @@ enum IntentCompilerBypassDecision {
 fn request_should_bypass_intent_compiler(
     user_request: &str,
     baseline: &TaskCompilation,
+    tools: &[EngineActionDefinition],
 ) -> IntentCompilerBypassDecision {
     if task_has_evidence_requirements(baseline)
         || !evidence_requirements_for_request(user_request, baseline).is_empty()
@@ -471,9 +503,23 @@ fn request_should_bypass_intent_compiler(
         && baseline.target.kind == TaskTargetKind::Concept
         && !signals.substantial_user_content
     {
+        if has_workspace_action_tools(tools) {
+            return IntentCompilerBypassDecision::UseCompiler;
+        }
         return IntentCompilerBypassDecision::BypassDirectAnswer;
     }
     IntentCompilerBypassDecision::UseCompiler
+}
+
+fn has_workspace_action_tools(tools: &[EngineActionDefinition]) -> bool {
+    tools.iter().any(|tool| {
+        matches!(
+            tool.permission_level,
+            opend_protocol::PermissionLevel::Read
+                | opend_protocol::PermissionLevel::Write
+                | opend_protocol::PermissionLevel::Execute
+        )
+    })
 }
 
 fn request_has_any_route_signal(user_request: &str) -> bool {
@@ -591,10 +637,31 @@ mod tests {
         let baseline = compile_task(text);
         let tools = vec![tool("read_file", PermissionLevel::Read)];
         let policy = DynamicToolPolicyInput::default();
+        let intent = CompiledIntent {
+            primary_goal: IntentPrimaryGoal::Answer,
+            requested_artifact: None,
+            current_request_requires_action: false,
+            uses_prior_context: false,
+            capability_gap: false,
+            needs_web_research: false,
+            needs_skill_draft: false,
+            needs_tool_draft: false,
+            allow_dynamic_tool_requested: false,
+            confidence: 0.92,
+            evidence: vec!["request asks for a conceptual explanation".to_owned()],
+            next_action: IntentNextAction::AnswerDirectly,
+        };
 
-        assert!(!should_use_intent_compiler(&input(
+        assert!(should_use_intent_compiler(&input(
             text, &baseline, &tools, &policy
         )));
+        let decision = validate_compiled_intent(input(text, &baseline, &tools, &policy), &intent);
+
+        assert_eq!(decision.task.primary_goal, PrimaryGoal::Answer);
+        assert_eq!(
+            decision.task.next_action.kind,
+            NextActionKind::AnswerDirectly
+        );
         assert!(deterministic_compiled_intent(input(text, &baseline, &tools, &policy)).is_none());
     }
 
@@ -639,10 +706,22 @@ mod tests {
     fn intent_compiler_still_skips_short_direct_answers() {
         let text = "what is rust?";
         let baseline = compile_task(text);
-        let tools = vec![tool("read_file", PermissionLevel::Read)];
+        let tools = Vec::new();
         let policy = DynamicToolPolicyInput::default();
 
         assert!(!should_use_intent_compiler(&input(
+            text, &baseline, &tools, &policy
+        )));
+    }
+
+    #[test]
+    fn intent_compiler_runs_for_short_direct_answer_when_workspace_tools_are_available() {
+        let text = "what is rust?";
+        let baseline = compile_task(text);
+        let tools = vec![tool("read_file", PermissionLevel::Read)];
+        let policy = DynamicToolPolicyInput::default();
+
+        assert!(should_use_intent_compiler(&input(
             text, &baseline, &tools, &policy
         )));
     }
@@ -675,6 +754,8 @@ mod tests {
         let intent = CompiledIntent {
             primary_goal: IntentPrimaryGoal::Understand,
             requested_artifact: Some("current external source evidence".to_owned()),
+            current_request_requires_action: true,
+            uses_prior_context: false,
             capability_gap: false,
             needs_web_research: true,
             needs_skill_draft: false,
@@ -739,6 +820,8 @@ mod tests {
         let intent = CompiledIntent {
             primary_goal: IntentPrimaryGoal::Understand,
             requested_artifact: Some("project issue location".to_owned()),
+            current_request_requires_action: true,
+            uses_prior_context: false,
             capability_gap: false,
             needs_web_research: false,
             needs_skill_draft: false,
@@ -761,35 +844,41 @@ mod tests {
 
     #[test]
     fn intent_compiler_runs_for_short_chinese_style_transform() {
-        let text = "把个人日程改为google风格";
+        let text = "你可以帮我把用户管理界面改成google样式吗";
         let baseline = compile_task(text);
-        let mut direct_answer_baseline = baseline.clone();
-        direct_answer_baseline.primary_goal = PrimaryGoal::Answer;
-        direct_answer_baseline.target = TaskTarget {
-            kind: TaskTargetKind::Concept,
-            description: "Conceptual answer.".to_owned(),
-        };
-        direct_answer_baseline.next_action = NextAction {
-            kind: NextActionKind::AnswerDirectly,
-            description: "Answer directly without executing tools.".to_owned(),
-        };
-        direct_answer_baseline.evidence = vec![TaskCompilationEvidence {
-            rule: "goal.answer.default".to_owned(),
-            excerpt: text.to_owned(),
-        }];
         let tools = vec![
             tool("read_file", PermissionLevel::Read),
             tool("write_file", PermissionLevel::Write),
         ];
         let policy = DynamicToolPolicyInput::default();
 
-        assert_ne!(baseline.next_action.kind, NextActionKind::AnswerDirectly);
         assert!(should_use_intent_compiler(&input(
-            text,
-            &direct_answer_baseline,
-            &tools,
-            &policy
+            text, &baseline, &tools, &policy
         )));
+        let intent = CompiledIntent {
+            primary_goal: IntentPrimaryGoal::Modify,
+            requested_artifact: Some("workspace UI style change".to_owned()),
+            current_request_requires_action: true,
+            uses_prior_context: false,
+            capability_gap: false,
+            needs_web_research: false,
+            needs_skill_draft: false,
+            needs_tool_draft: false,
+            allow_dynamic_tool_requested: false,
+            confidence: 0.86,
+            evidence: vec![
+                "request asks the agent to change a workspace interface style".to_owned(),
+            ],
+            next_action: IntentNextAction::ModifyWorkspace,
+        };
+        let decision = validate_compiled_intent(input(text, &baseline, &tools, &policy), &intent);
+
+        assert_eq!(decision.task.primary_goal, PrimaryGoal::Modify);
+        assert_eq!(
+            decision.task.next_action.kind,
+            NextActionKind::ModifyWorkspace
+        );
+        assert!(!decision.task.allow_dynamic_tool);
     }
 
     #[test]
@@ -806,7 +895,7 @@ mod tests {
             &policy,
         );
 
-        assert!(!should_use_intent_compiler(&input));
+        assert!(should_use_intent_compiler(&input));
         let decision = decide_turn_context(&input);
         assert_eq!(decision.decision, TurnContextDecision::Suppress);
         assert!(decision
@@ -828,7 +917,7 @@ mod tests {
             &policy,
         );
 
-        assert!(!should_use_intent_compiler(&input));
+        assert!(should_use_intent_compiler(&input));
         assert_eq!(
             decide_turn_context(&input).decision,
             TurnContextDecision::Suppress
@@ -862,6 +951,8 @@ mod tests {
         let intent = CompiledIntent {
             primary_goal: IntentPrimaryGoal::Modify,
             requested_artifact: Some("old plan".to_owned()),
+            current_request_requires_action: false,
+            uses_prior_context: true,
             capability_gap: false,
             needs_web_research: false,
             needs_skill_draft: false,
@@ -900,6 +991,8 @@ mod tests {
         let intent = CompiledIntent {
             primary_goal: IntentPrimaryGoal::Modify,
             requested_artifact: Some("editable document".to_owned()),
+            current_request_requires_action: true,
+            uses_prior_context: true,
             capability_gap: false,
             needs_web_research: false,
             needs_skill_draft: false,
@@ -940,6 +1033,8 @@ mod tests {
         let intent = CompiledIntent {
             primary_goal: IntentPrimaryGoal::Extend,
             requested_artifact: Some("code change".to_owned()),
+            current_request_requires_action: true,
+            uses_prior_context: false,
             capability_gap: false,
             needs_web_research: false,
             needs_skill_draft: true,
@@ -972,6 +1067,8 @@ mod tests {
         let intent = CompiledIntent {
             primary_goal: IntentPrimaryGoal::Extend,
             requested_artifact: Some("complex repository search".to_owned()),
+            current_request_requires_action: true,
+            uses_prior_context: false,
             capability_gap: false,
             needs_web_research: false,
             needs_skill_draft: true,
@@ -1021,6 +1118,8 @@ mod tests {
             .unwrap_or(CompiledIntent {
                 primary_goal: IntentPrimaryGoal::Extend,
                 requested_artifact: Some("video".to_owned()),
+                current_request_requires_action: true,
+                uses_prior_context: false,
                 capability_gap: true,
                 needs_web_research: true,
                 needs_skill_draft: true,

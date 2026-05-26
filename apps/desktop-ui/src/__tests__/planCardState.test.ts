@@ -1,6 +1,31 @@
 import { describe, expect, it } from "vitest";
-import { planCardCanSubmitClarification } from "../planCardState";
+import {
+  planCardCanApprove,
+  planCardCanSubmitClarification,
+} from "../planCardState";
 import type { PlanCardView } from "../types";
+
+function approvalCard(overrides: Partial<PlanCardView> = {}): PlanCardView {
+  return {
+    key: "run-approve",
+    sessionId: "session-1",
+    runId: "run-approve",
+    planId: "plan-approve",
+    revision: 1,
+    goal: "Update schedule UI",
+    status: "awaiting_approval",
+    approvalRequired: true,
+    steps: [],
+    actionable: true,
+    actionRef: {
+      sessionId: "session-1",
+      runId: "run-approve",
+      planId: "plan-approve",
+      revision: 1,
+    },
+    ...overrides,
+  };
+}
 
 function clarificationCard(
   overrides: Partial<PlanCardView> = {},
@@ -31,6 +56,34 @@ function clarificationCard(
     ...overrides,
   };
 }
+
+describe("planCardCanApprove", () => {
+  it("allows only the current actionable approval card with stable identity", () => {
+    expect(planCardCanApprove(approvalCard())).toBe(true);
+  });
+
+  it("rejects stale, non-approval, or identity-incomplete approval cards", () => {
+    expect(planCardCanApprove(approvalCard({ actionable: false }))).toBe(false);
+    expect(
+      planCardCanApprove(approvalCard({ status: "running" })),
+    ).toBe(false);
+    expect(
+      planCardCanApprove(approvalCard({ approvalRequired: false })),
+    ).toBe(false);
+    expect(
+      planCardCanApprove(
+        approvalCard({
+          actionRef: {
+            sessionId: "session-1",
+            runId: "run-approve",
+            planId: "plan-approve",
+            revision: undefined as unknown as number,
+          },
+        }),
+      ),
+    ).toBe(false);
+  });
+});
 
 describe("planCardCanSubmitClarification", () => {
   it("allows stable non-terminal clarification cards even when projected status is running", () => {

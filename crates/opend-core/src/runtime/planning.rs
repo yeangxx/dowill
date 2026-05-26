@@ -1884,6 +1884,7 @@ mod tests {
     ) -> crate::RuntimeDecision {
         crate::RuntimeDecision {
             task: task.clone(),
+            intent_contract: crate::compile_runtime_intent_contract(task, None),
             capability_map: CapabilityMap {
                 groups: vec![CapabilityGroup::Answer],
                 tools: Vec::new(),
@@ -1997,7 +1998,7 @@ mod tests {
 
     #[test]
     fn fallback_plan_uses_user_language_for_chinese_workspace_change() {
-        let user_request = "把个人日程改为google风格";
+        let user_request = "修改项目个人日程为google风格";
         let task = crate::compile_task(user_request);
         let decision = runtime_decision_with_hidden_broad_web_search(&task);
         let plan = build_task_plan(

@@ -8,14 +8,15 @@ use opend_model::{
     ModelCompletion, ModelError, ModelEvent, ModelRequest, ToolCallDelta, ToolChoice,
 };
 use opend_protocol::{
-    EngineActionDefinition, EngineCall, Message, MessageRole, TaskPlanStepKind, TokenUsage,
-    ToolCallInfo,
+    EngineActionDefinition, EngineCall, EngineResult, Message, MessageRole, RunDiagnostics,
+    TaskPlanStepKind, TokenUsage, ToolCallInfo,
 };
-use serde_json::json;
+use serde_json::{json, Value};
 
 const PROGRESS_NARRATION_FOLLOWUP: &str = "The previous assistant message was progress narration only. Continue by calling the appropriate tool(s) now. Only finish with plain text when the task is complete, blocked, or needs user confirmation.";
 const TEXT_STREAM_STATUS_CHARS: usize = 160;
 pub(crate) const PROGRESS_NARRATION_RETRY_LIMIT: usize = 4;
+pub(crate) const TRANSIENT_MODEL_RETRY_LIMIT: usize = 2;
 const TOOL_ARGUMENT_REPAIR_RETRY_LIMIT: usize = 1;
 const TOOL_INVALID_INPUT_REPAIR_RETRY_LIMIT: usize = 2;
 
@@ -143,6 +144,7 @@ pub(crate) struct ModelStreamRound {
     text: String,
     text_since_status: usize,
     suppress_text_delta: bool,
+    started_tool_call: bool,
     tool_argument_delta_budget: ToolArgumentDeltaBudget,
     metrics: ModelStreamMetrics,
 }
@@ -158,6 +160,31 @@ impl ModelStreamMetrics {
             .dropped_noop_tool_call_delta_count
             .saturating_add(round.dropped_noop_tool_call_delta_count);
     }
+}
+
+pub(crate) fn append_model_stream_metrics_diagnostics(
+    diagnostics: &mut RunDiagnostics,
+    metrics: &ModelStreamMetrics,
+) {
+    if metrics.dropped_noop_tool_call_delta_count > 0 {
+        diagnostics.reasons.push(format!(
+            "dropped_noop_engine_call_delta:{}",
+            metrics.dropped_noop_tool_call_delta_count
+        ));
+    }
+}
+
+pub(crate) fn model_stream_has_user_visible_progress(round: &ModelStreamRound) -> bool {
+    !round.text().trim().is_empty() || round.has_started_tool_call()
+}
+
+pub(crate) fn tool_result_is_invalid_input(result: &EngineResult) -> bool {
+    result.is_failure()
+        && result
+            .data_value()
+            .get("error_kind")
+            .and_then(Value::as_str)
+            == Some("invalid_input")
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -183,6 +210,7 @@ impl ModelStreamRound {
             text: String::new(),
             text_since_status: 0,
             suppress_text_delta,
+            started_tool_call: false,
             tool_argument_delta_budget: ToolArgumentDeltaBudget::new(argument_delta_limit),
             metrics: ModelStreamMetrics::default(),
         }
@@ -233,6 +261,7 @@ impl ModelStreamRound {
             }
             ModelEvent::ToolCallDelta(delta) => {
                 let is_noop = is_semantic_noop_tool_call_delta(&delta);
+                self.started_tool_call = true;
                 match normalize_tool_call_delta(delta, &mut self.tool_argument_delta_budget) {
                     Some(delta) => Some(ModelStreamEventAction::ToolCallDelta(delta)),
                     None => {
@@ -247,6 +276,7 @@ impl ModelStreamRound {
                 }
             }
             ModelEvent::ToolCallCompleted(tool_call) => {
+                self.started_tool_call = true;
                 Some(ModelStreamEventAction::ToolCallStarted(
                     engine_call_from_completed_tool_call(tool_call),
                 ))
@@ -272,6 +302,10 @@ impl ModelStreamRound {
 
     pub(crate) fn text(&self) -> &str {
         &self.text
+    }
+
+    pub(crate) fn has_started_tool_call(&self) -> bool {
+        self.started_tool_call
     }
 
     pub(crate) fn metrics(&self) -> ModelStreamMetrics {
@@ -930,6 +964,21 @@ mod tests {
     }
 
     #[test]
+    fn model_stream_metrics_diagnostics_records_dropped_noop_deltas() {
+        let mut diagnostics = RunDiagnostics::default();
+        let metrics = ModelStreamMetrics {
+            dropped_noop_tool_call_delta_count: 12,
+        };
+
+        append_model_stream_metrics_diagnostics(&mut diagnostics, &metrics);
+
+        assert_eq!(
+            diagnostics.reasons,
+            vec!["dropped_noop_engine_call_delta:12"]
+        );
+    }
+
+    #[test]
     fn model_tool_calls_or_repair_returns_calls_and_clears_pending_retry() {
         let mut retries = ModelLoopRetryState::default();
         assert!(retries.begin_tool_argument_repair_retry());
@@ -1018,6 +1067,20 @@ mod tests {
         state.clear_tool_invalid_input_repair_pending();
         assert_eq!(state.tool_choice(0, 0, false), ToolChoice::Auto);
         assert!(!state.begin_tool_invalid_input_repair_retry());
+    }
+
+    #[test]
+    fn tool_result_is_invalid_input_requires_failure_and_error_kind() {
+        let invalid_input =
+            EngineResult::fail("invalid input").with_data(json!({"error_kind": "invalid_input"}));
+        let failed_other =
+            EngineResult::fail("other failure").with_data(json!({"error_kind": "timeout"}));
+        let successful_invalid_kind =
+            EngineResult::ok("ok").with_data(json!({"error_kind": "invalid_input"}));
+
+        assert!(tool_result_is_invalid_input(&invalid_input));
+        assert!(!tool_result_is_invalid_input(&failed_other));
+        assert!(!tool_result_is_invalid_input(&successful_invalid_kind));
     }
 
     #[test]

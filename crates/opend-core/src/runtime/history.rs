@@ -1,5 +1,5 @@
-use opend_protocol::{Message, MessageRole, Session, SessionMessage};
-use std::collections::HashSet;
+use opend_protocol::{Message, MessageRole, Session, SessionMessage, ToolCallInfo};
+use std::collections::{HashMap, HashSet};
 
 pub(crate) fn recent_context_history(session: &Session, max_messages: usize) -> Vec<Message> {
     if session.messages.len() <= max_messages {
@@ -65,19 +65,10 @@ fn valid_context_history(messages: &[SessionMessage]) -> Vec<Message> {
         let message = messages[index].message.clone();
         if message.role == MessageRole::Assistant && !message.tool_calls.is_empty() {
             let end = index + 1 + message.tool_calls.len();
-            let has_outputs = messages.get(index + 1..end).is_some_and(|items| {
-                message.tool_calls.iter().all(|call| {
-                    items.iter().any(|entry| {
-                        entry.message.role == MessageRole::Tool
-                            && (entry.message.engine_call_id.as_ref() == Some(&call.id)
-                                || call.call_id.as_ref().is_some_and(|cid| {
-                                    entry.message.engine_call_id.as_ref().map(|id| id.as_str())
-                                        == Some(cid.as_str())
-                                }))
-                    })
-                })
-            });
-            if has_outputs {
+            if messages
+                .get(index + 1..end)
+                .is_some_and(|items| tool_outputs_match_tool_calls(&message.tool_calls, items))
+            {
                 history.push(message);
                 history.extend(
                     messages[index + 1..end]
@@ -112,33 +103,55 @@ fn valid_context_history(messages: &[SessionMessage]) -> Vec<Message> {
             }
             continue;
         }
+        if message.role == MessageRole::Tool {
+            index += 1;
+            continue;
+        }
         history.push(message);
         index += 1;
     }
-    // Safety net: strip any Tool message whose engine_call_id does not
-    // match any Assistant tool_call in the history.  This catches edge
-    // cases such as Tool messages at the start of the history, or Tool
-    // messages that appear between non-tool-call messages.
-    let known_call_ids: HashSet<String> = history
-        .iter()
-        .filter(|m| m.role == MessageRole::Assistant)
-        .flat_map(|m| m.tool_calls.iter())
-        .flat_map(|call| {
-            let mut ids = vec![call.id.as_str().to_owned()];
-            if let Some(cid) = &call.call_id {
-                ids.push(cid.clone());
-            }
-            ids
-        })
-        .collect();
-    history.retain(|m| {
-        if m.role != MessageRole::Tool {
-            return true;
-        }
-        m.engine_call_id
-            .as_ref()
-            .map(|id| known_call_ids.contains(id.as_str()))
-            .unwrap_or(false)
-    });
     history
+}
+
+fn tool_outputs_match_tool_calls(tool_calls: &[ToolCallInfo], outputs: &[SessionMessage]) -> bool {
+    if tool_calls.len() != outputs.len() {
+        return false;
+    }
+
+    let mut call_id_to_index = HashMap::<String, usize>::new();
+    for (index, call) in tool_calls.iter().enumerate() {
+        for call_id in tool_call_context_ids(call) {
+            if call_id_to_index.insert(call_id, index).is_some() {
+                return false;
+            }
+        }
+    }
+
+    let mut matched = HashSet::<usize>::new();
+    for output in outputs {
+        if output.message.role != MessageRole::Tool {
+            return false;
+        }
+        let Some(engine_call_id) = output.message.engine_call_id.as_ref() else {
+            return false;
+        };
+        let Some(call_index) = call_id_to_index.get(engine_call_id.as_str()).copied() else {
+            return false;
+        };
+        if !matched.insert(call_index) {
+            return false;
+        }
+    }
+
+    matched.len() == tool_calls.len()
+}
+
+fn tool_call_context_ids(call: &ToolCallInfo) -> Vec<String> {
+    let mut ids = vec![call.id.as_str().to_owned()];
+    if let Some(call_id) = &call.call_id {
+        if call_id != call.id.as_str() {
+            ids.push(call_id.clone());
+        }
+    }
+    ids
 }

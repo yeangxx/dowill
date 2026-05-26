@@ -152,6 +152,63 @@ describe("ipc api", () => {
     });
   });
 
+  it("submits option selection and failed-step retry actions through the unified IPC command", async () => {
+    invoke
+      .mockResolvedValueOnce({
+        session_id: "session-1",
+        run_id: "run-2",
+      })
+      .mockResolvedValueOnce({
+        session_id: "session-1",
+        run_id: "run-2",
+      });
+    const { api } = await import("../ipc");
+
+    await api.submitTaskRunAction("session-1", "run-2", {
+      type: "select_option",
+      plan_id: "plan-2",
+      revision: 3,
+      clarification_id: "clarification-1",
+      item_id: "scope",
+      option_label: "Focused",
+    });
+    await api.submitTaskRunAction("session-1", "run-2", {
+      type: "retry_failed_step",
+      plan_id: "plan-2",
+      revision: 3,
+      step_id: "step-2",
+      reason: "retry after fixing setup",
+    });
+
+    expect(invoke).toHaveBeenNthCalledWith(1, "submit_task_run_action", {
+      input: {
+        session_id: "session-1",
+        run_id: "run-2",
+        action: {
+          type: "select_option",
+          plan_id: "plan-2",
+          revision: 3,
+          clarification_id: "clarification-1",
+          item_id: "scope",
+          option_label: "Focused",
+        },
+      },
+    });
+    expect(invoke).toHaveBeenNthCalledWith(2, "submit_task_run_action", {
+      input: {
+        session_id: "session-1",
+        run_id: "run-2",
+        action: {
+          type: "retry_failed_step",
+          plan_id: "plan-2",
+          revision: 3,
+          step_id: "step-2",
+          reason: "retry after fixing setup",
+        },
+      },
+    });
+  });
+
   it("uses Tauri direct command argument names for plan reads and stop", async () => {
     invoke.mockResolvedValueOnce(undefined).mockResolvedValueOnce(undefined);
     const { api } = await import("../ipc");

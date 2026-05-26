@@ -60,6 +60,7 @@ export interface RunTraceMessageViewState {
 interface ToolTraceMetadata {
   engine?: string;
   action?: string;
+  summary?: string;
   effects: string[];
   artifacts: string[];
   diagnostics: string[];
@@ -318,14 +319,40 @@ function upsertStep(
   steps[index] = {
     ...previous,
     ...step,
+    target: mergedStepTarget(previous, step),
+    detail: mergedStepDetail(previous, step),
     eventIds: uniqueStrings([...previous.eventIds, ...step.eventIds]),
     actions: step.actions.length > 0 ? step.actions : previous.actions,
+    canAct: mergedStepCanAct(previous, step),
     engine: step.engine ?? previous.engine,
     action: step.action ?? previous.action,
     effects: mergeTraceStrings(previous.effects, step.effects),
     artifacts: mergeTraceStrings(previous.artifacts, step.artifacts),
     diagnostics: mergeTraceStrings(previous.diagnostics, step.diagnostics),
   };
+}
+
+function mergedStepDetail(previous: RunTraceStep, step: RunTraceStep): string {
+  if (previous.kind === "permission" && step.kind === "permission") {
+    if (step.status === "blocked" || previous.status !== "blocked") {
+      return firstNonEmptyString(previous.detail, step.detail, "")!;
+    }
+  }
+  return firstNonEmptyString(step.detail, previous.detail, "")!;
+}
+
+function mergedStepTarget(previous: RunTraceStep, step: RunTraceStep): string {
+  if (previous.kind === "permission" && step.kind === "permission") {
+    return firstNonEmptyString(previous.target, step.target, "")!;
+  }
+  return step.target;
+}
+
+function mergedStepCanAct(previous: RunTraceStep, step: RunTraceStep): boolean {
+  if (previous.kind === "permission" && step.kind === "permission" && step.status === "blocked") {
+    return previous.canAct || step.canAct;
+  }
+  return step.canAct;
 }
 
 function stepFromRunActivity(
@@ -349,7 +376,7 @@ function stepFromRunActivity(
       ? finalRunActivityTitle(payload)
       : titleForStep(kind, payload.title, payload.status, payload.kind),
     target: normalizeText(payload.target),
-    detail: runActivityDetail(payload),
+    detail: runActivityDetail(payload, metadata?.summary),
     timestamp: event.timestamp,
     durationMs: payload.duration_ms,
     eventIds: evidenceIds(event, [
@@ -397,6 +424,10 @@ function toolTraceMetadataFromEvent(event: RuntimeEvent): ToolTraceMetadata {
       stringAt(event.payload, "result.action_name"),
       stringAt(event.payload, "action"),
     ),
+    summary: firstNonEmptyString(
+      stringAt(event.payload, "result.summary"),
+      stringAt(event.payload, "result.error.message"),
+    ),
     effects: effectSummaries(event),
     artifacts: artifactSummaries(event),
     diagnostics: diagnosticsForEngineEvent(event),
@@ -414,6 +445,7 @@ function mergeToolTraceMetadata(
   return {
     engine: next.engine ?? previous?.engine,
     action: next.action ?? previous?.action,
+    summary: next.summary ?? previous?.summary,
     effects: mergeTraceStrings(previous?.effects, next.effects) ?? [],
     artifacts: mergeTraceStrings(previous?.artifacts, next.artifacts) ?? [],
     diagnostics: mergeTraceStrings(previous?.diagnostics, next.diagnostics) ?? [],
@@ -434,6 +466,8 @@ function mergeToolMetadataIntoExistingStep(
   const previous = steps[index];
   steps[index] = {
     ...previous,
+    detail: firstNonEmptyString(previous.detail, metadata.summary, "")!,
+    eventIds: uniqueStrings([...previous.eventIds, ...metadata.eventIds]),
     engine: previous.engine ?? metadata.engine,
     action: previous.action ?? metadata.action,
     effects: mergeTraceStrings(previous.effects, metadata.effects),
@@ -443,9 +477,12 @@ function mergeToolMetadataIntoExistingStep(
   };
 }
 
-function runActivityDetail(payload: Partial<RunActivityPayload>): string {
+function runActivityDetail(
+  payload: Partial<RunActivityPayload>,
+  fallbackSummary?: string,
+): string {
   return [
-    normalizeText(payload.detail),
+    firstNonEmptyString(normalizeText(payload.detail), fallbackSummary),
     evidenceSummaryForActivity(payload),
   ].filter(Boolean).join(" - ");
 }
@@ -487,12 +524,92 @@ function diagnosticsForEngineEvent(event: RuntimeEvent): string[] {
     labeledValue("engine", stringAt(diagnostics, "engine")),
     labeledValue("status", stringAt(trace, "status")),
     labeledValue("failure", stringAt(trace, "failure_kind")),
+    ...dataDiagnostics(valueAt(event.payload, "result.data")),
     labeledNumber("duration", numberAt(trace, "duration_ms"), "ms"),
     labeledNumber("artifacts", numberAt(trace, "artifact_count")),
     labeledNumber("bytes", numberAt(trace, "artifact_size_bytes")),
     booleanAt(trace, "observation_truncated") === true ? "observation_truncated" : undefined,
   ].filter((part): part is string => Boolean(part));
   return uniqueStrings(parts);
+}
+
+function dataDiagnostics(value: unknown, depth = 0): string[] {
+  if (depth > 3) {
+    return [];
+  }
+  if (Array.isArray(value)) {
+    return value.flatMap((item) => dataDiagnostics(item, depth + 1));
+  }
+  const item = objectValue(value);
+  if (!item) {
+    return [];
+  }
+  const parts = [
+    labeledValue("provider", stringAt(item, "provider")),
+    labeledValue("query", stringAt(item, "query")),
+    labeledValue("source", firstNonEmptyString(
+      stringAt(item, "source_url"),
+      stringAt(item, "url"),
+      stringAt(item, "source.url"),
+    )),
+    labeledValue("source_state", stringAt(item, "source_state")),
+    labeledValue("trust", firstNonEmptyString(
+      stringAt(item, "trust"),
+      stringAt(item, "source_trust"),
+      stringAt(item, "source.trust"),
+    )),
+    labeledValue("retrieved_at", stringAt(item, "retrieved_at")),
+    labeledValue("fetched_at", stringAt(item, "fetched_at")),
+    labeledValue("published_at", stringAt(item, "published_at")),
+    labeledValue("error_kind", stringAt(item, "error_kind")),
+    labeledValue("confidence", scalarDiagnosticValue(valueAt(item, "confidence"))),
+    labeledValue("quality", scalarDiagnosticValue(valueAt(item, "quality"))),
+    arrayCountDiagnostic("signals", valueAt(item, "signals")),
+    arrayCountDiagnostic("failures", valueAt(item, "failures")),
+    arrayCountDiagnostic("injection_warnings", valueAt(item, "injection_warnings")),
+    arrayCountDiagnostic("warnings", valueAt(item, "warnings")),
+    arrayCountDiagnostic("citations", valueAt(item, "citations")),
+    arrayCountDiagnostic("source_refs", valueAt(item, "source_refs")),
+    signalDiagnostic(valueAt(item, "signals"), "freshness_unverified"),
+    signalDiagnostic(valueAt(item, "signals"), "requires_freshness_disclosure"),
+    signalDiagnostic(valueAt(item, "signals"), "requires_open_before_citation"),
+    booleanAt(item, "freshness_unverified") === true ? "freshness_unverified" : undefined,
+    booleanAt(item, "requires_freshness_disclosure") === true
+      ? "requires_freshness_disclosure"
+      : undefined,
+    booleanAt(item, "requires_open_before_citation") === true
+      ? "requires_open_before_citation"
+      : undefined,
+    booleanAt(item, "needs_verification") === true ? "needs_verification" : undefined,
+  ].filter((part): part is string => Boolean(part));
+  const nested = Object.entries(item).flatMap(([, nestedValue]) =>
+    typeof nestedValue === "object" && nestedValue !== null
+      ? dataDiagnostics(nestedValue, depth + 1)
+      : [],
+  );
+  return uniqueStrings([...parts, ...nested]);
+}
+
+function scalarDiagnosticValue(value: unknown): string | undefined {
+  if (typeof value === "string") {
+    return value.trim() || undefined;
+  }
+  if (typeof value === "number" && Number.isFinite(value)) {
+    return String(value);
+  }
+  return undefined;
+}
+
+function arrayCountDiagnostic(label: string, value: unknown): string | undefined {
+  return Array.isArray(value) && value.length > 0
+    ? `${label}=${value.length}`
+    : undefined;
+}
+
+function signalDiagnostic(value: unknown, signal: string): string | undefined {
+  return Array.isArray(value) && value.some((item) => item === signal)
+    ? signal
+    : undefined;
 }
 
 function effectSummaries(event: RuntimeEvent): string[] {
@@ -520,9 +637,20 @@ function effectSummary(effect: unknown): string | undefined {
 }
 
 function artifactSummaries(event: RuntimeEvent): string[] {
-  return arrayAt(event.payload, "result.artifacts")
+  const artifactSummaries = arrayAt(event.payload, "result.artifacts")
     .map(artifactSummary)
     .filter((artifact): artifact is string => Boolean(artifact));
+  const artifactRefSummaries = arrayAt(event.payload, "result.artifact_refs")
+    .map((reference) => artifactRefSummary(reference))
+    .filter((artifact): artifact is string => Boolean(artifact));
+  const dataArtifactRefSummaries = artifactRefsFromData(valueAt(event.payload, "result.data"))
+    .map((reference) => artifactRefSummary(reference))
+    .filter((artifact): artifact is string => Boolean(artifact));
+  return uniqueStrings([
+    ...artifactSummaries,
+    ...artifactRefSummaries,
+    ...dataArtifactRefSummaries,
+  ]);
 }
 
 function artifactSummary(artifact: unknown): string | undefined {
@@ -537,9 +665,45 @@ function artifactSummary(artifact: unknown): string | undefined {
     stringAt(item, "label"),
     stringAt(item, "ref.id"),
     stringAt(item, "artifact_ref.id"),
+    stringAt(item, "uri"),
+    stringAt(item, "reference.uri"),
     numberAt(output, "exit_code") !== undefined ? `exit ${numberAt(output, "exit_code")}` : undefined,
   );
   return target ? `${kind}: ${target}` : kind;
+}
+
+function artifactRefSummary(reference: unknown): string | undefined {
+  const item = objectValue(reference);
+  if (!item) return typeof reference === "string" && reference.trim()
+    ? `artifact_ref: ${reference.trim()}`
+    : undefined;
+  const target = firstNonEmptyString(
+    stringAt(item, "uri"),
+    stringAt(item, "id"),
+    stringAt(item, "sha256"),
+  );
+  return target ? `artifact_ref: ${target}` : undefined;
+}
+
+function artifactRefsFromData(value: unknown, depth = 0): unknown[] {
+  if (depth > 6) {
+    return [];
+  }
+  if (Array.isArray(value)) {
+    return value.flatMap((item) => artifactRefsFromData(item, depth + 1));
+  }
+  const item = objectValue(value);
+  if (!item) {
+    return [];
+  }
+  return Object.entries(item).flatMap(([key, nested]) => {
+    if (key === "artifact_ref" || key === "content_ref" || key === "diff_ref") {
+      return [nested];
+    }
+    return typeof nested === "object" && nested !== null
+      ? artifactRefsFromData(nested, depth + 1)
+      : [];
+  });
 }
 
 function activityEvidenceRefs(payload: Partial<RunActivityPayload>): string[] {
@@ -902,11 +1066,7 @@ function permissionStepFromRequest(
     status: "blocked",
     title: t("activityWaitingPermission"),
     target: permissionTarget(event),
-    detail: firstNonEmptyString(
-      stringAt(event.payload, "reason"),
-      stringAt(event.payload, "risk"),
-      "",
-    )!,
+    detail: permissionRequestDetail(event),
     timestamp: event.timestamp,
     eventIds: event.id ? [event.id] : [],
     permissionRequestId: requestId,
@@ -944,6 +1104,7 @@ function permissionStepFromResolution(
         stringAt(event.payload, "record.reason"),
         stringAt(event.payload, "reason"),
         stringAt(request.payload, "reason"),
+        permissionRequestDetail(request),
         "",
       ) ?? "",
     timestamp: event.timestamp,
@@ -1188,6 +1349,9 @@ function finalRunActivityTitle(payload: Partial<RunActivityPayload>): string {
   if (detail === "plan_awaiting_approval") {
     return t("activityPlanAwaitingApproval");
   }
+  if (detail === "web_research_provider_blocker") {
+    return t("webResearchUnavailable");
+  }
   return t("blocked");
 }
 
@@ -1228,15 +1392,37 @@ function permissionTarget(event: RuntimeEvent): string {
       typeof command === "string" ? command : undefined,
       stringAt(action, "path"),
       stringAt(action, "target"),
+      stringAt(action, "name"),
+      stringAt(action, "call.name"),
+      stringAt(event.payload, "context.tool_name"),
       stringAt(action, "kind"),
       "",
     )!;
   }
   return firstNonEmptyString(
+    stringAt(event.payload, "context.tool_name"),
     stringAt(event.payload, "context.summary"),
     stringAt(event.payload, "reason"),
     "",
   )!;
+}
+
+function permissionRequestDetail(event: RuntimeEvent): string {
+  const target = permissionTarget(event);
+  return firstDistinctNonEmptyString(
+    target,
+    stringAt(event.payload, "reason"),
+    stringAt(event.payload, "context.reason"),
+    stringAt(event.payload, "context.task_run_step.title"),
+    stringAt(event.payload, "context.summary"),
+    permissionRiskDetail(event),
+    "",
+  )!;
+}
+
+function permissionRiskDetail(event: RuntimeEvent): string | undefined {
+  const risk = stringAt(event.payload, "risk");
+  return risk ? `${t("risk")}: ${risk}` : undefined;
 }
 
 function latestRunEvents(events: RuntimeEvent[], activeRunId?: string): RuntimeEvent[] {
@@ -1837,6 +2023,20 @@ function firstNonEmptyString(...values: Array<string | undefined>): string | und
   for (const value of values) {
     const trimmed = value?.trim();
     if (trimmed) {
+      return trimmed;
+    }
+  }
+  return undefined;
+}
+
+function firstDistinctNonEmptyString(
+  duplicate: string | undefined,
+  ...values: Array<string | undefined>
+): string | undefined {
+  const normalizedDuplicate = duplicate?.trim();
+  for (const value of values) {
+    const trimmed = value?.trim();
+    if (trimmed && trimmed !== normalizedDuplicate) {
       return trimmed;
     }
   }

@@ -416,7 +416,7 @@ describe("workbench state", () => {
     expect(workspace?.runActive).toBe(false);
   });
 
-  it("commits preserved streamed text before starting the next local run", () => {
+  it("drops interrupted streamed answer text before starting the next local run", () => {
     const initial = workbenchReducer(createInitialState("light"), {
       type: "set_selected_session",
       sessionId: "session-1",
@@ -464,10 +464,10 @@ describe("workbench state", () => {
     expect(submitted.sessionWorkspaces["session-1"]?.streamingText).toBe("");
     expect(
       submitted.sessionWorkspaces["session-1"]?.messages.map((message) => message.content),
-    ).toEqual(["Partial interrupted answer.", "next question"]);
+    ).toEqual(["next question"]);
     expect(
       refreshed.sessionWorkspaces["session-1"]?.messages.map((message) => message.content),
-    ).toEqual(["Partial interrupted answer.", "next question"]);
+    ).toEqual(["next question"]);
   });
 
   it("does not commit streamed tool-call drafts before starting the next local run", () => {
@@ -523,7 +523,7 @@ describe("workbench state", () => {
     ).toEqual(["next question"]);
   });
 
-  it("commits streamed progress narration before starting the next local run", () => {
+  it("drops interrupted streamed progress narration before starting the next local run", () => {
     const initial = workbenchReducer(createInitialState("light"), {
       type: "set_selected_session",
       sessionId: "session-1",
@@ -549,7 +549,7 @@ describe("workbench state", () => {
 
     expect(
       submitted.sessionWorkspaces["session-1"]?.messages.map((message) => message.content),
-    ).toEqual(["I will inspect the project files first.", "next question"]);
+    ).toEqual(["next question"]);
   });
 
   it("does not let stale cancellation clear a newly submitted local run", () => {

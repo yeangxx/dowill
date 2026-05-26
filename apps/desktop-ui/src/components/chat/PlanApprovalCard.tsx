@@ -22,6 +22,7 @@ export function PlanApprovalCard({
   runInProgress,
   onApprovePlan,
   onPlanClarification,
+  onRetryFailedStep,
 }: {
   planCard: PlanCardView;
   busy: boolean;
@@ -33,10 +34,16 @@ export function PlanApprovalCard({
     responses?: PlanClarificationResponseItem[],
     options?: { allowEmpty?: boolean },
   ) => void | Promise<void>;
+  onRetryFailedStep?: (planRef: PlanActionRef, stepId: string) => void;
 }) {
   const clarification = planCard.clarification;
   const canApprove = planCardCanApprove(planCard);
   const approveActionRef = canApprove ? planCard.actionRef : undefined;
+  const failedStep = planCard.actionable && planCard.status === "failed"
+    ? planCard.steps.find((step) => step.status === "failed" && step.step_id)
+    : undefined;
+  const retryStepId = failedStep?.step_id;
+  const retryActionRef = retryStepId ? planCard.actionRef : undefined;
   const canClarify =
     planCardCanSubmitClarification(planCard);
   const clarificationActionRef =
@@ -114,6 +121,18 @@ export function PlanApprovalCard({
               onClick={() => onApprovePlan?.(approveActionRef)}
             >
               {t("approvePlan")}
+            </Button>
+          </div>
+        ) : null}
+        {retryActionRef && retryStepId ? (
+          <div className="inline-plan-actions">
+            <Button
+              type="button"
+              variant="primary"
+              disabled={busy || runInProgress}
+              onClick={() => onRetryFailedStep?.(retryActionRef, retryStepId)}
+            >
+              {t("fixIssues")}
             </Button>
           </div>
         ) : null}

@@ -94,6 +94,21 @@ export type SubmitTaskRunAction =
       responses?: PlanClarificationResponseItem[];
     }
   | {
+      type: "select_option";
+      plan_id: string;
+      revision: number;
+      clarification_id: string;
+      item_id?: string;
+      option_label: string;
+    }
+  | {
+      type: "retry_failed_step";
+      plan_id: string;
+      revision: number;
+      step_id: string;
+      reason?: string;
+    }
+  | {
       type: "resume_plan";
       plan_id: string;
       revision: number;

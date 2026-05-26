@@ -235,7 +235,7 @@ describe("runtime projection selectors", () => {
     }))).toBe(false);
     expect(runtimeEventPreservesStreamingText(event(3, "error", {
       error: "failed",
-    }))).toBe(true);
+    }))).toBe(false);
     expect(runtimeEventPreservesStreamingText(event(4, "done", {
       message: { content: "done" },
     }))).toBe(false);
@@ -571,6 +571,79 @@ describe("runtime projection selectors", () => {
     expect(view.planCardsByUserIndex.get(1)?.map((card) => card.planId)).toEqual([
       "plan-2",
     ]);
+  });
+
+  it("projects failed plans with failed steps as retry-actionable", () => {
+    const projection = buildRuntimeProjection([]);
+    const plan: TaskPlan = {
+      id: "plan-retry",
+      run_id: "run-retry",
+      goal: "Retry failed setup",
+      status: "failed",
+      updated_at: "2026-05-01T00:00:02Z",
+      revision: 3,
+      steps: [
+        { id: 1, step_id: "inspect", title: "Inspect files", status: "done" },
+        { id: 2, step_id: "apply", title: "Apply changes", status: "failed" },
+      ],
+    };
+
+    const view = selectRuntimeProjectionView(projection, {
+      messages: [userMessage("Retry failed setup", "2026-05-01T00:00:01Z")],
+      plan,
+      plans: [plan],
+      fallbackSessionId: "session-1",
+    });
+
+    expect(view.planCards[0]).toMatchObject({
+      planId: "plan-retry",
+      runId: "run-retry",
+      status: "failed",
+      actionable: true,
+    });
+    expect(view.runPlanViewState.actionablePlanCard?.actionRef).toMatchObject({
+      sessionId: "session-1",
+      runId: "run-retry",
+      planId: "plan-retry",
+      revision: 3,
+    });
+  });
+
+  it("projects approved plans as resume-actionable", () => {
+    const projection = buildRuntimeProjection([]);
+    const plan: TaskPlan = {
+      id: "plan-resume",
+      run_id: "run-resume",
+      goal: "Resume approved work",
+      status: "approved",
+      approval_required: false,
+      approved_by_user: true,
+      updated_at: "2026-05-01T00:00:02Z",
+      revision: 4,
+      steps: [
+        { id: 1, step_id: "write", title: "Write changes", status: "pending" },
+      ],
+    };
+
+    const view = selectRuntimeProjectionView(projection, {
+      messages: [userMessage("Resume approved work", "2026-05-01T00:00:01Z")],
+      plan,
+      plans: [plan],
+      fallbackSessionId: "session-1",
+    });
+
+    expect(view.planCards[0]).toMatchObject({
+      planId: "plan-resume",
+      runId: "run-resume",
+      status: "approved",
+      actionable: true,
+    });
+    expect(view.runPlanViewState.actionablePlanCard?.actionRef).toMatchObject({
+      sessionId: "session-1",
+      runId: "run-resume",
+      planId: "plan-resume",
+      revision: 4,
+    });
   });
 
   it("selects run summary view state outside the overview component", () => {
@@ -919,7 +992,7 @@ describe("runtime projection selectors", () => {
 
     const diagnostics = selectRunDiagnostics(projection)!;
 
-    expect(diagnostics.status).toBe("succeeded");
+    expect(diagnostics.status).toBe("failed");
     expect(diagnostics.finalStatus).toBe("completed");
     expect(diagnostics.verificationStatus).toBe("failed");
     expect(diagnostics.evidenceRefs).toEqual(["evidence:run-1:call-1"]);

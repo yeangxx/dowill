@@ -495,7 +495,7 @@ fn search_status_diagnostics(report: &Value) -> Vec<Value> {
             "severity": "warning",
             "code": "no_general_provider_configured",
             "summary": "No ready general web search provider is configured.",
-            "action": "Enable SearXNG with tools.web.providers.searxng.enabled=true and a base_url, or configure a commercial provider key."
+            "action": "Use local search for workspace/docs/session artifacts, provide a direct URL or bounded site crawl, or enable a self-hosted SearXNG endpoint with tools.web.providers.searxng.enabled=true and a base_url."
         }));
     }
     for provider in providers {
@@ -896,9 +896,15 @@ mod tests {
                 .iter()
                 .any(|provider| provider["provider_id"] == "searxng")));
         assert!(report["diagnostics"].as_array().is_some_and(|diagnostics| {
-            diagnostics
-                .iter()
-                .any(|diagnostic| diagnostic["code"] == "no_general_provider_configured")
+            diagnostics.iter().any(|diagnostic| {
+                diagnostic["code"] == "no_general_provider_configured"
+                    && diagnostic["action"]
+                        .as_str()
+                        .is_some_and(|action| action.contains("local search"))
+                    && diagnostic["action"]
+                        .as_str()
+                        .is_some_and(|action| !action.contains("commercial provider key"))
+            })
         }));
     }
 

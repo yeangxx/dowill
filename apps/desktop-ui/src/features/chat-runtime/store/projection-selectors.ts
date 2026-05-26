@@ -567,6 +567,10 @@ function diagnosticStatus({
     return "failed";
   }
   if (terminal?.type === "done") {
+    const finalResultStatus = doneFinalResultTerminalStatus(terminal);
+    if (finalResultStatus) {
+      return finalResultStatus;
+    }
     return "succeeded";
   }
   if (terminal?.type === "cancelled") {
@@ -814,10 +818,40 @@ function terminalSucceeded(event: RuntimeEvent | undefined): boolean {
   if (!event) {
     return false;
   }
-  if (event.type === "done" || event.type === "task_run_completed") {
+  if (event.type === "done") {
+    return doneFinalResultTerminalStatus(event) === undefined;
+  }
+  if (event.type === "task_run_completed") {
     return true;
   }
   return terminalRunActivityStatus(event) === "succeeded";
+}
+
+function doneFinalResultTerminalStatus(
+  event: RuntimeEvent | undefined,
+): RuntimeDiagnosticStatus | undefined {
+  if (!event || event.type !== "done") {
+    return undefined;
+  }
+  const finalResult = objectAt(event.payload, "final_result");
+  if (!finalResult) {
+    return undefined;
+  }
+  const finalStatus = stringAt(finalResult, "status");
+  if (finalStatus === "blocked") {
+    return "blocked";
+  }
+  if (finalStatus === "cancelled") {
+    return "cancelled";
+  }
+  if (
+    finalStatus === "failed" ||
+    stringAt(finalResult, "verification.status") === "failed" ||
+    stringArrayAt(finalResult, "verification.unmet_criteria").length > 0
+  ) {
+    return "failed";
+  }
+  return undefined;
 }
 
 function isDiagnosticEvidenceEvent(event: RuntimeEvent): boolean {

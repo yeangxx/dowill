@@ -1529,10 +1529,16 @@ impl BuiltInToolRegistry {
             "local index returned {returned_sources} sources from {indexed_sources} indexed local sources"
         );
 
-        EngineResult::ok(summary).with_data(json!({
+        let mut result = if returned_sources == 0 {
+            EngineResult::blocked("local index found no matching local sources for the query")
+        } else {
+            EngineResult::ok(summary)
+        };
+        result.data = json!({
             "tool": "search_local_index",
             "task": query,
             "query": query,
+            "error_kind": if returned_sources == 0 { Value::String("no_matching_local_sources".to_owned()) } else { Value::Null },
             "sources": sources,
             "facts": facts,
             "telemetry": {
@@ -1567,7 +1573,8 @@ impl BuiltInToolRegistry {
                 "hit_file_limit": hit_file_limit,
                 "returned_sources": returned_sources,
             }
-        }))
+        });
+        result
     }
 
     fn index_local_workspace_file(
@@ -3953,7 +3960,8 @@ console.log(JSON.stringify({{ jsonrpc: "2.0", id: request.id, result: {{ output:
             .execute_named("search_local_index", json!({"query": "needle-only"}))
             .await;
 
-        assert!(result.is_success(), "{result:?}");
+        assert!(result.is_failure(), "{result:?}");
+        assert_eq!(result.data["error_kind"], "no_matching_local_sources");
         assert!(result.data["sources"].as_array().unwrap().is_empty());
         assert_eq!(result.data["telemetry"]["indexed_files"], 1);
     }
@@ -4154,7 +4162,8 @@ console.log(JSON.stringify({{ jsonrpc: "2.0", id: request.id, result: {{ output:
             )
             .await;
 
-        assert!(second.is_success(), "{second:?}");
+        assert!(second.is_failure(), "{second:?}");
+        assert_eq!(second.data["error_kind"], "no_matching_local_sources");
         assert_eq!(second.data["sources"].as_array().unwrap().len(), 0);
         assert_eq!(second.data["telemetry"]["indexed_sources"], 0);
         assert_eq!(second.data["telemetry"]["cache"]["removed"], 1);

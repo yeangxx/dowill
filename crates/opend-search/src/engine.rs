@@ -420,10 +420,10 @@ impl WebSearchEngine {
         let providers = self.providers();
         if providers.is_empty() {
             failures.push(WebFailure::new(
-                WebErrorKind::ProviderDisabled,
-                "no web search provider is enabled",
+                WebErrorKind::NoGeneralProviderConfigured,
+                "no general web search provider is configured; use local index search, direct URL open, bounded site crawl, or enable a self-hosted metasearch provider",
             ));
-            return empty_result(request, failures, started, "no providers enabled");
+            return empty_result(request, failures, started, "no_general_provider_configured");
         }
         let has_general_provider = providers.iter().any(|provider| {
             self.config
@@ -506,7 +506,15 @@ impl WebSearchEngine {
         telemetry.returned_candidates = provider_candidates.len();
 
         let candidates = merge_candidates(provider_candidates, &request);
+        let candidate_count_before_relevance_filter = candidates.len();
+        let relevance_filtered_candidates = candidates.clone();
+        let candidates = filter_relevant_candidates(candidates, &request);
+        let all_candidates_filtered_by_relevance =
+            candidate_count_before_relevance_filter > 0 && candidates.is_empty();
         telemetry.deduped_candidates = candidates.len();
+        if candidate_count_before_relevance_filter > candidates.len() {
+            telemetry.skipped_urls += candidate_count_before_relevance_filter - candidates.len();
+        }
         let mut sources = Vec::new();
         let mut page_cache = BTreeMap::new();
         let mut client = match WebClient::new(self.config.clone()) {
@@ -644,7 +652,21 @@ impl WebSearchEngine {
         }
 
         if sources.is_empty() && !candidates.is_empty() {
-            sources.extend(candidate_fallback_sources(&candidates, &request));
+            sources.extend(candidate_fallback_sources(
+                &candidates,
+                &request,
+                CandidateFallbackReason::FetchUnavailable,
+            ));
+        } else if sources.is_empty() && all_candidates_filtered_by_relevance {
+            sources.extend(candidate_fallback_sources(
+                &relevance_filtered_candidates,
+                &request,
+                CandidateFallbackReason::LowRelevance,
+            ));
+            failures.push(WebFailure::new(
+                WebErrorKind::SourceOpenRequired,
+                "enabled general search providers returned candidates, but none met the relevance threshold for direct citation; treat returned candidates as leads and open or refine them before citation",
+            ));
         }
 
         if let Some(freshness) = requested_freshness(&query_plan) {
@@ -659,7 +681,13 @@ impl WebSearchEngine {
             }
         }
 
-        if sources.is_empty()
+        if sources.is_empty() && all_candidates_filtered_by_relevance {
+            failures.push(WebFailure::new(
+                WebErrorKind::AllProvidersFailed,
+                "enabled general search providers returned candidates, but none were relevant enough to use as web evidence",
+            ));
+            telemetry.stop_reason = "all_providers_failed".to_owned();
+        } else if sources.is_empty()
             && telemetry
                 .provider_attempts
                 .iter()
@@ -731,6 +759,12 @@ impl WebSearchEngine {
                 provider_config(&self.config, "local_discover"),
             )));
         }
+        if provider_enabled(&self.config, "bing_html") {
+            providers.push(Box::new(BingHtmlProvider::new(
+                self.config.clone(),
+                provider_weight(&self.config, "bing_html"),
+            )));
+        }
         if provider_enabled(&self.config, "duckduckgo_html") {
             providers.push(Box::new(DuckDuckGoHtmlProvider::new(
                 self.config.clone(),
@@ -738,6 +772,84 @@ impl WebSearchEngine {
             )));
         }
         providers
+    }
+}
+
+pub struct BingHtmlProvider {
+    config: SearchRuntimeConfig,
+    weight: f64,
+}
+
+impl BingHtmlProvider {
+    pub fn new(config: SearchRuntimeConfig, weight: f64) -> Self {
+        Self { config, weight }
+    }
+}
+
+#[async_trait]
+impl SearchProvider for BingHtmlProvider {
+    fn id(&self) -> &'static str {
+        "bing_html"
+    }
+
+    fn capabilities(&self) -> ProviderCapabilities {
+        ProviderCapabilities {
+            freshness: false,
+            language: false,
+            region: false,
+            site_filter: true,
+        }
+    }
+
+    async fn search(&self, request: ProviderSearchRequest) -> ProviderSearchResult {
+        let mut client = match WebClient::new(self.config.clone()) {
+            Ok(client) => client,
+            Err(error) => {
+                return ProviderSearchResult {
+                    candidates: Vec::new(),
+                    failure: Some(WebFailure::provider(
+                        self.id(),
+                        WebErrorKind::ProviderHttpError,
+                        error,
+                    )),
+                };
+            }
+        };
+        let site = request.query.must_open_domains.first().map(String::as_str);
+        let endpoint = self
+            .config
+            .providers
+            .get(self.id())
+            .and_then(|provider| provider.base_url.as_deref())
+            .unwrap_or("https://www.bing.com/search");
+        match super::search::search_bing_html_with_endpoint(
+            &mut client,
+            endpoint,
+            &request.query.query,
+            super::search::BingHtmlSearchOptions {
+                site,
+                language: request.query.language.as_deref(),
+                region: request.query.region.as_deref(),
+                top_k: request.top_k,
+                timeout: request.timeout,
+                max_bytes: 512 * 1024,
+            },
+        )
+        .await
+        {
+            Ok(results) => ProviderSearchResult {
+                candidates: provider_candidates(self.id(), self.weight, results),
+                failure: None,
+            },
+            Err(error) => ProviderSearchResult {
+                candidates: Vec::new(),
+                failure: Some(WebFailure::provider(
+                    self.id(),
+                    classify_provider_error(&error),
+                    error,
+                )),
+            },
+        }
     }
 }
 
@@ -782,8 +894,15 @@ impl SearchProvider for DuckDuckGoHtmlProvider {
             }
         };
         let site = request.query.must_open_domains.first().map(String::as_str);
-        match super::search::search_web(
+        let endpoint = self
+            .config
+            .providers
+            .get(self.id())
+            .and_then(|provider| provider.base_url.as_deref())
+            .unwrap_or("https://duckduckgo.com/html/");
+        match super::search::search_web_with_endpoint(
             &mut client,
+            endpoint,
             &request.query.query,
             site,
             request.top_k,
@@ -1903,6 +2022,19 @@ pub fn plan_queries(
         });
     }
     if specs.len() < max_queries && contains_cjk(base) {
+        if let Some(quoted_query) = cjk_quoted_phrase_query(base) {
+            specs.push(SearchQuerySpec {
+                query: apply_site_filters(&quoted_query, &request.allowed_domains),
+                intent: "cjk_phrase_supplement".to_owned(),
+                language: language.clone(),
+                region: region.clone(),
+                freshness: freshness.clone(),
+                must_open_domains: request.allowed_domains.clone(),
+                avoid_domains: request.blocked_domains.clone(),
+            });
+        }
+    }
+    if specs.len() < max_queries && contains_cjk(base) {
         specs.push(SearchQuerySpec {
             query: apply_site_filters(&format!("{base} official"), &request.allowed_domains),
             intent: "cross_language_supplement".to_owned(),
@@ -1922,6 +2054,141 @@ fn max_queries_for_mode(mode: SearchMode) -> usize {
         SearchMode::DeepDocs | SearchMode::DiscoverProjects => 5,
         SearchMode::Research | SearchMode::Verify => DEFAULT_MAX_QUERIES,
     }
+}
+
+fn cjk_quoted_phrase_query(query: &str) -> Option<String> {
+    let phrases = cjk_query_phrases(query);
+    if phrases.len() < 2 {
+        return None;
+    }
+    Some(
+        phrases
+            .into_iter()
+            .take(4)
+            .map(|phrase| format!("\"{phrase}\""))
+            .collect::<Vec<_>>()
+            .join(" "),
+    )
+}
+
+fn cjk_query_phrases(query: &str) -> Vec<String> {
+    let mut phrases = Vec::new();
+    let mut current = String::new();
+    for ch in query.chars() {
+        if ('\u{4e00}'..='\u{9fff}').contains(&ch) {
+            current.push(ch);
+        } else {
+            push_cjk_query_phrases(&mut phrases, &current);
+            current.clear();
+        }
+    }
+    push_cjk_query_phrases(&mut phrases, &current);
+    phrases.dedup();
+    phrases
+}
+
+fn push_cjk_query_phrases(phrases: &mut Vec<String>, token: &str) {
+    let token = token.trim();
+    if token.chars().count() < 2 {
+        return;
+    }
+    if !contains_common_cjk_query_boundary(token) && !is_generic_cjk_query_phrase(token) {
+        phrases.push(token.to_owned());
+        return;
+    }
+    for chunk in split_cjk_phrase_chunks(token) {
+        if chunk.chars().count() >= 2 && !is_generic_cjk_query_phrase(&chunk) {
+            phrases.push(chunk);
+        }
+    }
+}
+
+fn split_cjk_phrase_chunks(token: &str) -> Vec<String> {
+    let mut chunks = Vec::new();
+    let mut current = String::new();
+    for ch in token.chars() {
+        if is_common_cjk_query_boundary(ch) {
+            if current.chars().count() >= 2 {
+                chunks.push(current.clone());
+            }
+            current.clear();
+        } else {
+            current.push(ch);
+        }
+    }
+    if current.chars().count() >= 2 {
+        chunks.push(current);
+    }
+    chunks
+}
+
+fn is_common_cjk_query_boundary(ch: char) -> bool {
+    matches!(
+        ch,
+        '的' | '了' | '和' | '与' | '或' | '在' | '是' | '有' | '也' | '就' | '都' | '很' | '更'
+    )
+}
+
+fn contains_common_cjk_query_boundary(token: &str) -> bool {
+    token.chars().any(is_common_cjk_query_boundary)
+}
+
+fn is_generic_cjk_query_phrase(token: &str) -> bool {
+    matches!(
+        token,
+        "最新"
+            | "最近"
+            | "近期"
+            | "发布"
+            | "发表"
+            | "推出"
+            | "官方"
+            | "官网"
+            | "新闻"
+            | "消息"
+            | "资讯"
+            | "时间"
+            | "日期"
+            | "今天"
+            | "现在"
+            | "什么"
+            | "怎么"
+            | "哪里"
+    ) || token.chars().all(is_generic_cjk_query_char)
+}
+
+fn is_generic_cjk_query_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '最' | '新'
+            | '近'
+            | '期'
+            | '发'
+            | '布'
+            | '表'
+            | '推'
+            | '出'
+            | '官'
+            | '方'
+            | '网'
+            | '闻'
+            | '消'
+            | '息'
+            | '资'
+            | '讯'
+            | '时'
+            | '间'
+            | '日'
+            | '今'
+            | '天'
+            | '现'
+            | '在'
+            | '什'
+            | '么'
+            | '怎'
+            | '哪'
+            | '里'
+    )
 }
 
 pub fn classify_fetch_error(error: &str) -> WebErrorKind {
@@ -2263,16 +2530,33 @@ fn merge_candidates(
     candidates
 }
 
-fn candidate_score(candidate: &ProviderCandidate, keywords: &[String]) -> f64 {
-    let haystack = format!(
-        "{} {} {}",
-        candidate.title, candidate.snippet, candidate.url
-    )
-    .to_ascii_lowercase();
-    let keyword_hits = keywords
+fn filter_relevant_candidates(
+    candidates: Vec<ProviderCandidate>,
+    request: &WebResearchRequest,
+) -> Vec<ProviderCandidate> {
+    let keywords = task_keywords(&request.task);
+    if keywords.is_empty() {
+        return candidates;
+    }
+    let min_hits = min_relevance_keyword_hits(&keywords);
+    let relevant = candidates
         .iter()
-        .filter(|keyword| haystack.contains(keyword.as_str()))
-        .count() as f64;
+        .filter(|candidate| candidate_keyword_hits(candidate, &keywords) >= min_hits)
+        .cloned()
+        .collect::<Vec<_>>();
+    relevant
+}
+
+fn min_relevance_keyword_hits(keywords: &[String]) -> usize {
+    if keywords.iter().any(|keyword| contains_cjk(keyword)) && keywords.len() >= 3 {
+        2
+    } else {
+        1
+    }
+}
+
+fn candidate_score(candidate: &ProviderCandidate, keywords: &[String]) -> f64 {
+    let keyword_hits = candidate_keyword_hits(candidate, keywords) as f64;
     let mut score = candidate.provider_weight * 10.0 + keyword_hits * 2.0;
     score += 1.0 / candidate.rank.max(1) as f64;
     let lower = candidate.url.to_ascii_lowercase();
@@ -2292,9 +2576,28 @@ fn candidate_score(candidate: &ProviderCandidate, keywords: &[String]) -> f64 {
     score
 }
 
+fn candidate_keyword_hits(candidate: &ProviderCandidate, keywords: &[String]) -> usize {
+    let haystack = format!(
+        "{} {} {}",
+        candidate.title, candidate.snippet, candidate.url
+    )
+    .to_ascii_lowercase();
+    keywords
+        .iter()
+        .filter(|keyword| haystack.contains(keyword.as_str()))
+        .count()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CandidateFallbackReason {
+    FetchUnavailable,
+    LowRelevance,
+}
+
 fn candidate_fallback_sources(
     candidates: &[ProviderCandidate],
     request: &WebResearchRequest,
+    reason: CandidateFallbackReason,
 ) -> Vec<ResearchSourceRecord> {
     candidates
         .iter()
@@ -2303,7 +2606,7 @@ fn candidate_fallback_sources(
             let canonical_url = canonicalize_http_url(&candidate.url)?;
             let source_id = source_id_from_url(&canonical_url);
             let title = non_empty(candidate.title.clone());
-            let signals = candidate_fallback_signals(candidate);
+            let signals = candidate_fallback_signals(reason);
             let evidence_text = if candidate.snippet.trim().is_empty() {
                 format!(
                     "Search candidate from {}: {}",
@@ -2353,12 +2656,16 @@ fn candidate_fallback_sources(
         .collect()
 }
 
-fn candidate_fallback_signals(candidate: &ProviderCandidate) -> Vec<String> {
-    let _ = candidate;
-    vec![
+fn candidate_fallback_signals(reason: CandidateFallbackReason) -> Vec<String> {
+    let mut signals = vec![
         "candidate_only".to_owned(),
         "requires_open_before_citation".to_owned(),
-    ]
+    ];
+    if reason == CandidateFallbackReason::LowRelevance {
+        signals.push("relevance_unverified".to_owned());
+        signals.push("requires_query_refinement".to_owned());
+    }
+    signals
 }
 
 async fn fetch_page_for_research(
@@ -2851,7 +3158,13 @@ fn should_circuit_break_provider(failure: &WebFailure) -> bool {
 
 fn classify_provider_error(error: &str) -> WebErrorKind {
     let lower = error.to_ascii_lowercase();
-    if lower.contains("timed out") {
+    if lower.contains("invalid url") {
+        WebErrorKind::InvalidUrl
+    } else if lower.contains("unsupported url scheme") {
+        WebErrorKind::UnsupportedUrlScheme
+    } else if lower.contains("private network") {
+        WebErrorKind::PrivateNetworkBlocked
+    } else if lower.contains("timed out") {
         WebErrorKind::ProviderTimeout
     } else if lower.contains("status 429") || lower.contains("rate limit") {
         WebErrorKind::ProviderRateLimited
