@@ -21,6 +21,7 @@ export function ChatMessage({
   onContinue,
   headerContent,
   beforeContent,
+  transcript,
   children,
 }: {
   message: SessionMessage;
@@ -29,6 +30,7 @@ export function ChatMessage({
   onContinue?: () => void;
   headerContent?: React.ReactNode;
   beforeContent?: React.ReactNode;
+  transcript?: boolean;
   children?: React.ReactNode;
 }) {
   const isUser = message.role === "user";
@@ -75,22 +77,24 @@ export function ChatMessage({
   return (
     <article
       id={messageDomId(message, messageKey)}
-      className={`content-card content-card-${message.role}${headerContent ? " content-card-has-header-status" : ""}`}
+      className={`content-card content-card-${message.role}${headerContent ? " content-card-has-header-status" : ""}${transcript ? " content-card-transcript" : ""}`}
     >
-      <div className="content-card-header">
-        <AgentAvatar className="content-card-agent-avatar" />
-        {headerContent ? (
-          <div className="content-card-header-status">{headerContent}</div>
-        ) : (
-          <span className="content-card-agent-name">{roleLabel}</span>
-        )}
-        <div className="content-card-header-spacer" />
-        <MessageActions
-          content={content}
-          onRegenerate={onRegenerate}
-          onContinue={onContinue}
-        />
-      </div>
+      {!transcript ? (
+        <div className="content-card-header">
+          <AgentAvatar className="content-card-agent-avatar" />
+          {headerContent ? (
+            <div className="content-card-header-status">{headerContent}</div>
+          ) : (
+            <span className="content-card-agent-name">{roleLabel}</span>
+          )}
+          <div className="content-card-header-spacer" />
+          <MessageActions
+            content={content}
+            onRegenerate={onRegenerate}
+            onContinue={onContinue}
+          />
+        </div>
+      ) : null}
       <div className="content-card-body">
         {beforeContent}
         <MarkdownMessage text={content} />

@@ -2210,8 +2210,8 @@ describe("App", () => {
     expect(runningCard).toBeTruthy();
     const runningText = runningCard?.textContent ?? "";
     expect(document.querySelector(".msg-thread-content .thread-status-indicator")).toBeNull();
-    expect(runningText).toMatch(/8 actions|8 操作/i);
-    expect(document.querySelectorAll(".running-operation-row").length).toBeGreaterThanOrEqual(8);
+    expect(runningText).toMatch(/Processing 8 items|正在处理 8 项/i);
+    expect(document.querySelectorAll(".codex-trace-line").length).toBeGreaterThanOrEqual(6);
     expect(runningText).toContain("src/7.ts");
     expect(runningText).not.toMatch(/Inspecting project/);
     expect(runningText).not.toMatch(/file 7|engine_call_id|stdout|stderr/i);
@@ -2228,13 +2228,8 @@ describe("App", () => {
     });
 
     await waitFor(() =>
-      expect(document.querySelector(".content-card-running")).toBeTruthy(),
+      expect(document.querySelector(".content-card-running")).toBeNull(),
     );
-    const retainedText =
-      document.querySelector(".content-card-running")?.textContent ?? "";
-    expect(retainedText).toMatch(/Run complete|运行完成|运行已完成/i);
-    expect(retainedText).toContain("src/7.ts");
-    expect(retainedText).not.toMatch(/file 7|engine_call_id|stdout|stderr/i);
   });
 
   it("shows web search as web activity in the running chat progress", async () => {
@@ -2420,7 +2415,7 @@ describe("App", () => {
     expect(document.querySelectorAll(".msg-thread-content > .content-card-assistant")).toHaveLength(1);
   });
 
-  it("keeps retained run progress above the final assistant answer", async () => {
+  it("hides retained run progress after the final assistant answer", async () => {
     const api = createApi({
       getAppState: vi.fn().mockResolvedValue({
         ...appState,
@@ -2487,17 +2482,14 @@ describe("App", () => {
     expect(await screen.findByText("final answer")).toBeInTheDocument();
     const assistantCard = [...document.querySelectorAll(".content-card-assistant")]
       .find((node) => node.textContent?.includes("final answer"));
-    expect(assistantCard?.textContent).toContain("README.md");
+    expect(assistantCard?.textContent).not.toContain("README.md");
     const progress = assistantCard?.querySelector(".running-progress-inline");
     const answer = assistantCard?.querySelector(".markdown-message");
-    expect(progress).toBeTruthy();
+    expect(progress).toBeNull();
     expect(answer).toBeTruthy();
-    expect(
-      progress!.compareDocumentPosition(answer!) & Node.DOCUMENT_POSITION_FOLLOWING,
-    ).toBeTruthy();
   });
 
-  it("keeps completed run progress attached after a later user message is added", async () => {
+  it("keeps completed run progress hidden after a later user message is added", async () => {
     const api = createApi({
       getAppState: vi.fn().mockResolvedValue({
         ...appState,
@@ -2571,11 +2563,12 @@ describe("App", () => {
     expect(screen.getAllByText("next question").length).toBeGreaterThan(0);
     const assistantCard = [...document.querySelectorAll(".content-card-assistant")]
       .find((node) => node.textContent?.includes("final answer"));
-    expect(assistantCard?.textContent).toContain("README.md");
+    expect(assistantCard?.textContent).not.toContain("README.md");
+    expect(assistantCard?.querySelector(".running-progress-inline")).toBeNull();
     expect(document.querySelector(".content-card-running")).toBeNull();
   });
 
-  it("keeps run progress for every completed plain-text turn", async () => {
+  it("hides run progress for every completed plain-text turn", async () => {
     const api = createApi({
       getAppState: vi.fn().mockResolvedValue({
         ...appState,
@@ -2729,12 +2722,12 @@ describe("App", () => {
     ];
     for (const answer of answers) {
       const card = assistantCards.find((node) => node.textContent?.includes(answer));
-      expect(card?.querySelector(".running-progress-inline")).toBeTruthy();
-      expect(card?.textContent).toContain("Final response ready");
+      expect(card?.querySelector(".running-progress-inline")).toBeNull();
+      expect(card?.textContent).not.toContain("Final response ready");
     }
   });
 
-  it("keeps run progress for plain-text history without explicit done events", async () => {
+  it("hides run progress for plain-text history without explicit done events", async () => {
     const api = createApi({
       getAppState: vi.fn().mockResolvedValue({
         ...appState,
@@ -2853,8 +2846,8 @@ describe("App", () => {
     const assistantCards = [...document.querySelectorAll(".content-card-assistant")];
     expect(assistantCards).toHaveLength(3);
     for (const card of assistantCards) {
-      expect(card.querySelector(".running-progress-inline")).toBeTruthy();
-      expect(card.textContent).toMatch(/Run complete|运行完成|最终回复已生成|completed/i);
+      expect(card.querySelector(".running-progress-inline")).toBeNull();
+      expect(card.textContent).not.toMatch(/Run complete|运行完成|最终回复已生成|completed/i);
     }
   });
 
@@ -3056,11 +3049,11 @@ describe("App", () => {
     ];
     for (const answer of oldAnswers) {
       const card = assistantCards.find((node) => node.textContent?.includes(answer));
-      expect(card?.querySelector(".running-progress-inline")).toBeTruthy();
+      expect(card?.querySelector(".running-progress-inline")).toBeNull();
     }
   });
 
-  it("keeps old assistant run progress when the session has more than 500 events", async () => {
+  it("hides old assistant run progress when the session has more than 500 events", async () => {
     const messages = [];
     const events: RuntimeEvent[] = [];
     for (let run = 1; run <= 180; run += 1) {
@@ -3135,9 +3128,9 @@ describe("App", () => {
     const lastCard = assistantCards.find((node) =>
       node.textContent?.includes("answer 180"),
     );
-    expect(firstCard?.querySelector(".running-progress-inline")).toBeTruthy();
-    expect(firstCard?.textContent).toContain("Final response ready");
-    expect(lastCard?.querySelector(".running-progress-inline")).toBeTruthy();
+    expect(firstCard?.querySelector(".running-progress-inline")).toBeNull();
+    expect(firstCard?.textContent).not.toContain("Final response ready");
+    expect(lastCard?.querySelector(".running-progress-inline")).toBeNull();
   });
 
   it("does not render an extra standalone trace card for completed history", async () => {
@@ -3291,12 +3284,12 @@ describe("App", () => {
     expect(assistantCards).toHaveLength(3);
     expect(
       assistantCards.every((card) =>
-        Boolean(card.querySelector(".running-progress-inline")),
+        card.querySelector(".running-progress-inline") === null,
       ),
     ).toBe(true);
   });
 
-  it("keeps the latest completed run trace attached to its assistant answer", async () => {
+  it("hides the latest completed run trace from its assistant answer", async () => {
     const api = createApi({
       getAppState: vi.fn().mockResolvedValue({
         ...appState,
@@ -3398,8 +3391,8 @@ describe("App", () => {
     const latestCard = assistantCards.find((node) =>
       node.textContent?.includes("new answer"),
     );
-    expect(latestCard?.querySelector(".running-progress-inline")).toBeTruthy();
-    expect(latestCard?.textContent).toContain("Final response ready");
+    expect(latestCard?.querySelector(".running-progress-inline")).toBeNull();
+    expect(latestCard?.textContent).not.toContain("Final response ready");
   });
 
   it("keeps streamed tool-call drafts inside the run trace details", async () => {
@@ -3757,11 +3750,11 @@ describe("App", () => {
     const runningText =
       document.querySelector(".content-card-running")?.textContent ?? "";
 
-    expect(runningText).toMatch(/1 action|1 操作/i);
+    expect(runningText).toMatch(/Processing 1 items|正在处理 1 项/i);
     expect(runningText).toMatch(/Read files|已读取文件/);
     expect(runningText).toContain("src/App.tsx");
     expect(runningText).not.toMatch(/Inspecting project|raw file output/i);
-    expect(document.querySelector(".running-operation-row.done")).toBeTruthy();
+    expect(document.querySelector(".codex-trace-line.done")).toBeTruthy();
   });
 
   it("keeps completed assistant messages visible while a run is still active", async () => {
@@ -3822,7 +3815,7 @@ describe("App", () => {
     ).toContain("I have checked the manifest and source layout.");
     expect(
       document.querySelector(".msg-thread-content .content-card-assistant:not(.content-card-running)")?.textContent,
-    ).toMatch(/1 action|1 操作/i);
+    ).toMatch(/Processing 1 items|正在处理 1 项/i);
   });
 
   it("keeps an active run visible after returning to a session before messages refresh", async () => {
@@ -3855,7 +3848,7 @@ describe("App", () => {
     expect(document.querySelector(".content-card-running")).toBeTruthy();
   });
 
-  it("shows a DoWill running card when the user message exists before runtime events arrive", async () => {
+  it("shows a transcript-style running entry when the user message exists before runtime events arrive", async () => {
     const api = createApi({
       getAppState: vi.fn().mockResolvedValue({
         ...appState,
@@ -3885,12 +3878,13 @@ describe("App", () => {
     ).toBeGreaterThan(0);
     const runningCard = document.querySelector(".content-card-running");
     expect(runningCard).toBeTruthy();
-    expect(runningCard?.textContent).toMatch(/DoWill/);
-    expect(runningCard?.textContent).toMatch(/DoWill is working|正在处理|Request submitted|请求已提交/);
+    expect(runningCard?.textContent).toMatch(/Thinking|正在思考/);
+    expect(runningCard?.textContent).not.toMatch(/DoWill/);
+    expect(runningCard?.querySelector(".content-card-header")).toBeNull();
     expect(runningCard?.textContent).not.toMatch(/Backend confirmed|后端/);
   });
 
-  it("shows a DoWill running card in an empty conversation while the backend run is active", async () => {
+  it("shows a transcript-style running entry in an empty conversation while the backend run is active", async () => {
     const api = createApi({
       getAppState: vi.fn().mockResolvedValue({
         ...appState,
@@ -3912,11 +3906,10 @@ describe("App", () => {
       expect(document.querySelector(".content-card-running")).toBeTruthy(),
     );
     expect(document.querySelector(".content-card-running")?.textContent).toMatch(
-      /DoWill/,
+      /Thinking|正在思考/,
     );
-    expect(document.querySelector(".content-card-running")?.textContent).toMatch(
-      /DoWill is working|正在处理|Request submitted|请求已提交/,
-    );
+    expect(document.querySelector(".content-card-running")?.textContent).not.toMatch(/DoWill/);
+    expect(document.querySelector(".content-card-running .content-card-header")).toBeNull();
   });
 
   it("shows the initial request-only progress with the highlighted activity block", async () => {
@@ -3964,11 +3957,14 @@ describe("App", () => {
       expect(card).toBeTruthy();
       return card;
     });
-    expect(runningCard?.querySelector(".run-live-main-summary")).toBeTruthy();
+    expect(runningCard?.querySelector(".codex-run-status")).toBeTruthy();
+    expect(runningCard?.querySelector(".codex-run-body")).toBeTruthy();
+    expect(runningCard?.querySelector("details")).toBeNull();
+    expect(runningCard?.querySelector("summary")).toBeNull();
     expect(runningCard?.textContent).toMatch(/Thinking/);
     expect(runningCard?.querySelector(".running-progress-main-compact")).toBeNull();
-    expect(runningCard?.textContent).toMatch(/DoWill is working|正在处理/);
-    expect(runningCard?.textContent).not.toMatch(/DoWill is working.*DoWill is working|正在处理.*正在处理/);
+    expect(runningCard?.textContent).not.toMatch(/DoWill is working|正在处理/);
+    expect(runningCard?.textContent).not.toMatch(/Thinking.*Thinking|正在思考.*正在思考/);
     expect(runningCard?.textContent).not.toMatch(/Request submitted|Runtime accepted/);
   });
 
@@ -5307,7 +5303,7 @@ describe("App", () => {
       return card as HTMLElement;
     });
     fireEvent.click(
-      within(planCard).getByRole("button", { name: "Submit clarification" }),
+      within(planCard).getByRole("button", { name: "Submit configuration" }),
     );
 
     await waitFor(() =>
@@ -5320,6 +5316,64 @@ describe("App", () => {
         responses: [],
       }),
     );
+  });
+
+  it("shows optional configuration and approval controls on an awaiting plan", async () => {
+    const api = createApi({
+      getSessionSnapshot: vi.fn().mockResolvedValue({
+        session_id: "session-1",
+        messages: [],
+        checkpoints: [],
+        events: [],
+        plan: {
+          session_id: "session-1",
+          id: "plan-config",
+          run_id: "run-config",
+          revision: 1,
+          goal: "Initialize a Spring Boot project",
+          status: "awaiting_approval",
+          approval_required: true,
+          updated_at: "2026-05-01T00:00:00Z",
+          clarification: {
+            id: "config-1",
+            kind: "review",
+            submit_mode: "optional",
+            question: "Review or adjust configuration before execution.",
+            allow_free_text: true,
+            items: [
+              {
+                id: "build_tool",
+                question: "Build tool",
+                options: [
+                  { label: "Maven", response_text: "Build tool: Maven" },
+                  { label: "Gradle", response_text: "Build tool: Gradle" },
+                ],
+                allow_free_text: true,
+                required: false,
+                default_response: "Build tool: Maven",
+              },
+            ],
+          },
+          steps: [{ id: 1, title: "Create project", status: "pending" }],
+        },
+      }),
+    });
+
+    render(<App api={api} listenRuntimeEvent={async () => () => undefined} />);
+
+    const planCard = await waitFor(() => {
+      const card = document.querySelector(".plan-approval-card");
+      expect(card).toBeTruthy();
+      return card as HTMLElement;
+    });
+
+    expect(
+      within(planCard).getByRole("button", { name: "Start execution" }),
+    ).toBeInTheDocument();
+    expect(
+      within(planCard).getByRole("button", { name: "Submit configuration" }),
+    ).toBeInTheDocument();
+    expect(within(planCard).getByRole("button", { name: "Maven" })).toBeInTheDocument();
   });
 
   it("updates the plan progress panel from live step events", async () => {

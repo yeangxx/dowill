@@ -17,6 +17,7 @@ use serde_json::{json, Value};
 pub struct ToolFactoryInstallRequest {
     pub task_description: String,
     pub proposal: ToolProposal,
+    pub confirmed_capability_gap: bool,
     pub tool_kind: GeneratedToolKind,
     pub session_id: Option<String>,
     pub tool_name: String,
@@ -69,10 +70,11 @@ impl<'a> ToolFactory<'a> {
         let candidates = discovery.discover(&request.task_description);
         let reuse = ReuseAnalyzer::new().analyze(&request.task_description, candidates.clone());
         let gap = CapabilityGapAnalyzer.analyze(
-            &request.task_description,
             &self.available_tools,
             &candidates,
             &reuse,
+            request.confirmed_capability_gap,
+            request.proposal.proposed_category.as_str(),
         );
         if !gap.need_new_tool
             || matches!(

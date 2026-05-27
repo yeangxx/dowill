@@ -107,12 +107,6 @@ pub(crate) fn plan_step_status_payload(
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum PlanDeliverableKind {
-    Document,
-    Presentation,
-}
-
 struct DocumentPlanStepSpec {
     title: String,
     kind: TaskPlanStepKind,
@@ -401,8 +395,8 @@ fn localize_fallback_plan_step(step: &mut TaskPlanStep, task: &crate::TaskCompil
 }
 
 fn document_plan_summary(user_request: &str, task: &crate::TaskCompilation) -> String {
-    let topic = document_topic_label(user_request);
-    let format_label = document_format_label(user_request, task);
+    let topic = document_topic_label(user_request, task);
+    let format_label = document_format_label(task);
     if contains_cjk(user_request) {
         format!("生成可编辑的 {format_label} 文档，围绕{topic}完成结构规划、正文撰写、格式检查和交付验证。")
     } else {
@@ -441,191 +435,13 @@ fn document_plan_step_specs(
     user_request: &str,
     task: &crate::TaskCompilation,
 ) -> Vec<DocumentPlanStepSpec> {
-    let topic = document_topic_label(user_request);
-    let format_label = document_format_label(user_request, task);
+    let topic = document_topic_label(user_request, task);
+    let format_label = document_format_label(task);
     let needs_clarification = !task.missing_context.is_empty()
         || task.next_action.kind == crate::NextActionKind::AskClarification;
     let cjk = contains_cjk(user_request);
-    if plan_deliverable_kind(user_request, task) == Some(PlanDeliverableKind::Presentation) && cjk {
-        return cjk_presentation_plan_step_specs(&topic, format_label, needs_clarification);
-    }
-    if plan_deliverable_kind(user_request, task) == Some(PlanDeliverableKind::Presentation) {
-        if contains_cjk(user_request) {
-            let first = if needs_clarification {
-                format!("补充{format_label}演示文稿的受众、页数和重点")
-            } else {
-                format!("确认{format_label}演示文稿的受众、页数和重点")
-            };
-            return vec![
-                document_step(
-                    first,
-                    TaskPlanStepKind::Clarify,
-                    TaskPlanStepRisk::Low,
-                    "记录可执行的演示内容偏好",
-                    "受众、页数和重点已明确",
-                    TaskPlanCheckpointPolicy::NotNeeded,
-                ),
-                document_step(
-                    format!("梳理{topic}的资料、参考口径和内容边界"),
-                    TaskPlanStepKind::Inspect,
-                    TaskPlanStepRisk::Low,
-                    "收集生成演示所需的上下文",
-                    "已获得足够资料来确定页面内容和结构",
-                    TaskPlanCheckpointPolicy::NotNeeded,
-                ),
-                document_step(
-                    format!("设计{topic}的页面结构、章节顺序和视觉重点"),
-                    TaskPlanStepKind::Plan,
-                    TaskPlanStepRisk::Medium,
-                    "形成可审计的页面大纲和视觉策略",
-                    "页面顺序、每页重点和版式方向已确定",
-                    TaskPlanCheckpointPolicy::Optional,
-                ),
-                document_step(
-                    format!("撰写可编辑的 {format_label} 页面文案和讲述逻辑"),
-                    TaskPlanStepKind::Modify,
-                    TaskPlanStepRisk::High,
-                    "生成演示文稿正文内容",
-                    "每页标题、要点和叙事逻辑已完成",
-                    TaskPlanCheckpointPolicy::RequiredBefore,
-                ),
-                document_step(
-                    format!("排版并生成可编辑的 {format_label} 文件"),
-                    TaskPlanStepKind::Modify,
-                    TaskPlanStepRisk::High,
-                    "创建或更新可交付文件",
-                    "文件已按目标格式生成并可编辑",
-                    TaskPlanCheckpointPolicy::RequiredBefore,
-                ),
-                document_step(
-                    "检查版式一致性、内容完整性和交付文件".to_owned(),
-                    TaskPlanStepKind::Verify,
-                    TaskPlanStepRisk::Medium,
-                    "记录交付验证证据",
-                    "已检查页面完整性、格式一致性和文件可编辑性",
-                    TaskPlanCheckpointPolicy::Optional,
-                ),
-            ];
-        }
-        let first = if needs_clarification {
-            format!("Clarify the {format_label} deck audience, slide count, and emphasis")
-        } else {
-            format!("Confirm the {format_label} deck audience, slide count, and emphasis")
-        };
-        return vec![
-            document_step(
-                first,
-                TaskPlanStepKind::Clarify,
-                TaskPlanStepRisk::Low,
-                "presentation content preferences recorded",
-                "audience, slide count, and emphasis are clear",
-                TaskPlanCheckpointPolicy::NotNeeded,
-            ),
-            document_step(
-                format!("Review source material and content boundaries for {topic}"),
-                TaskPlanStepKind::Inspect,
-                TaskPlanStepRisk::Low,
-                "presentation context collected",
-                "enough source context is available for slide structure",
-                TaskPlanCheckpointPolicy::NotNeeded,
-            ),
-            document_step(
-                format!(
-                    "Design the slide structure, section order, and visual emphasis for {topic}"
-                ),
-                TaskPlanStepKind::Plan,
-                TaskPlanStepRisk::Medium,
-                "auditable deck outline created",
-                "slide order, key point per slide, and visual direction are defined",
-                TaskPlanCheckpointPolicy::Optional,
-            ),
-            document_step(
-                format!("Draft the editable {format_label} slide copy and narrative"),
-                TaskPlanStepKind::Modify,
-                TaskPlanStepRisk::High,
-                "presentation content created",
-                "slide titles, bullets, and narrative flow are drafted",
-                TaskPlanCheckpointPolicy::RequiredBefore,
-            ),
-            document_step(
-                format!("Format and generate the editable {format_label} file"),
-                TaskPlanStepKind::Modify,
-                TaskPlanStepRisk::High,
-                "delivery file created or updated",
-                "the delivery file exists and can be edited",
-                TaskPlanCheckpointPolicy::RequiredBefore,
-            ),
-            document_step(
-                "Review layout consistency, completeness, and delivery file".to_owned(),
-                TaskPlanStepKind::Verify,
-                TaskPlanStepRisk::Medium,
-                "delivery verification recorded",
-                "layout, completeness, and file editability are checked",
-                TaskPlanCheckpointPolicy::Optional,
-            ),
-        ];
-    }
-
     if cjk {
         return cjk_document_plan_step_specs(&topic, format_label, needs_clarification);
-    }
-
-    if contains_cjk(user_request) {
-        let first = if needs_clarification {
-            format!("补充{format_label}文档的受众、范围和用途")
-        } else {
-            format!("确认{format_label}文档的受众、范围和用途")
-        };
-        return vec![
-            document_step(
-                first,
-                TaskPlanStepKind::Clarify,
-                TaskPlanStepRisk::Low,
-                "记录可执行的文档内容偏好",
-                "受众、范围和用途已明确",
-                TaskPlanCheckpointPolicy::NotNeeded,
-            ),
-            document_step(
-                format!("梳理{topic}的资料来源、章节边界和写作口径"),
-                TaskPlanStepKind::Inspect,
-                TaskPlanStepRisk::Low,
-                "收集文档正文所需上下文",
-                "已获得足够资料来确定章节和内容范围",
-                TaskPlanCheckpointPolicy::NotNeeded,
-            ),
-            document_step(
-                format!("设计{topic}的章节结构、重点内容和检查清单"),
-                TaskPlanStepKind::Plan,
-                TaskPlanStepRisk::Medium,
-                "形成文档大纲和验收清单",
-                "章节、关键要点和交付检查项已确定",
-                TaskPlanCheckpointPolicy::Optional,
-            ),
-            document_step(
-                format!("撰写可编辑的 {format_label} 正文内容"),
-                TaskPlanStepKind::Modify,
-                TaskPlanStepRisk::High,
-                "生成文档正文",
-                "正文覆盖计划章节和重点内容",
-                TaskPlanCheckpointPolicy::RequiredBefore,
-            ),
-            document_step(
-                format!("排版并生成可编辑的 {format_label} 文档"),
-                TaskPlanStepKind::Modify,
-                TaskPlanStepRisk::High,
-                "创建或更新可交付文档文件",
-                "文件已按目标格式生成并可编辑",
-                TaskPlanCheckpointPolicy::RequiredBefore,
-            ),
-            document_step(
-                "检查格式、内容完整性和交付文档".to_owned(),
-                TaskPlanStepKind::Verify,
-                TaskPlanStepRisk::Medium,
-                "记录交付验证证据",
-                "已检查格式、内容完整性和文件可编辑性",
-                TaskPlanCheckpointPolicy::Optional,
-            ),
-        ];
     }
 
     let first = if needs_clarification {
@@ -680,68 +496,6 @@ fn document_plan_step_specs(
             TaskPlanStepRisk::Medium,
             "delivery verification recorded",
             "formatting, completeness, and file editability are checked",
-            TaskPlanCheckpointPolicy::Optional,
-        ),
-    ]
-}
-
-fn cjk_presentation_plan_step_specs(
-    topic: &str,
-    format_label: &str,
-    needs_clarification: bool,
-) -> Vec<DocumentPlanStepSpec> {
-    let first = if needs_clarification {
-        format!("补充{format_label}演示文稿的受众、页数和重点")
-    } else {
-        format!("确认{format_label}演示文稿的受众、页数和重点")
-    };
-    vec![
-        document_step(
-            first,
-            TaskPlanStepKind::Clarify,
-            TaskPlanStepRisk::Low,
-            "记录可执行的演示内容偏好",
-            "受众、页数和重点已明确",
-            TaskPlanCheckpointPolicy::NotNeeded,
-        ),
-        document_step(
-            format!("梳理{topic}的资料来源、参考入口和内容边界"),
-            TaskPlanStepKind::Inspect,
-            TaskPlanStepRisk::Low,
-            "收集生成演示所需的上下文",
-            "已获得足够资料来确定页面内容和结构",
-            TaskPlanCheckpointPolicy::NotNeeded,
-        ),
-        document_step(
-            format!("设计{topic}的页面结构、章节顺序和视觉重点"),
-            TaskPlanStepKind::Plan,
-            TaskPlanStepRisk::Medium,
-            "形成可审计的页面大纲和视觉策略",
-            "页面顺序、每页重点和版式方向已确定",
-            TaskPlanCheckpointPolicy::Optional,
-        ),
-        document_step(
-            format!("撰写可编辑的 {format_label} 页面文案和讲述逻辑"),
-            TaskPlanStepKind::Modify,
-            TaskPlanStepRisk::High,
-            "生成演示正文内容",
-            "每页标题、要点和叙事逻辑已完成",
-            TaskPlanCheckpointPolicy::RequiredBefore,
-        ),
-        document_step(
-            format!("排版并生成可编辑的 {format_label} 文件"),
-            TaskPlanStepKind::Modify,
-            TaskPlanStepRisk::High,
-            "创建或更新可交付文件",
-            "交付文件已生成并可编辑",
-            TaskPlanCheckpointPolicy::RequiredBefore,
-        ),
-        document_step(
-            "检查版式一致性、内容完整性和交付文件".to_owned(),
-            TaskPlanStepKind::Verify,
-            TaskPlanStepRisk::Medium,
-            "记录交付验证证据",
-            "已检查页面完整性、格式一致性和文件可编辑性",
             TaskPlanCheckpointPolicy::Optional,
         ),
     ]
@@ -827,65 +581,24 @@ fn document_step(
     }
 }
 
-fn document_format_label(user_request: &str, task: &crate::TaskCompilation) -> &'static str {
-    let text = user_request.to_ascii_lowercase();
-    let target = task.target.description.to_ascii_lowercase();
-    if contains_any(
-        &text,
-        &[
-            "ppt",
-            "pptx",
-            "powerpoint",
-            "slide deck",
-            "slides",
-            "presentation",
-        ],
-    ) || target.contains("presentation")
-    {
-        "PowerPoint"
-    } else if contains_any(&text, &["word", "docx", ".docx"]) || target.contains("document") {
-        "Word"
-    } else {
-        "document"
-    }
+fn document_format_label(_task: &crate::TaskCompilation) -> &'static str {
+    "Word"
 }
 
-fn document_topic_label(user_request: &str) -> String {
+fn document_topic_label(user_request: &str, task: &crate::TaskCompilation) -> String {
     let request = user_request.trim();
-    let lowered = request.to_ascii_lowercase();
-    let markers = [
-        "主要内容是",
-        "内容是",
-        "主题是",
-        "关于",
-        "针对",
-        "about ",
-        "regarding ",
-        "for ",
-    ];
-    let mut topic = request;
-    for marker in markers {
-        let search = marker.to_ascii_lowercase();
-        if let Some(index) = lowered.find(&search) {
-            let start = index + marker.len();
-            topic = request[start..].trim();
-            break;
-        }
-    }
-    let topic = topic
-        .trim_matches(|ch: char| {
-            ch.is_whitespace() || matches!(ch, ':' | '：' | ',' | '，' | '.' | '。' | ';' | '；')
-        })
-        .strip_prefix("针对")
-        .unwrap_or(topic)
-        .trim();
+    let target = task.target.description.trim();
+    let topic = if target.chars().count() > request.chars().count() {
+        target
+    } else {
+        request
+    };
     if topic.is_empty() {
         "the requested content".to_owned()
     } else {
         truncate_chars(topic, 90)
     }
 }
-
 fn contains_cjk(value: &str) -> bool {
     value.chars().any(|ch| {
         let code = ch as u32;
@@ -893,41 +606,6 @@ fn contains_cjk(value: &str) -> bool {
             || (0x3400..=0x4DBF).contains(&code)
             || (0xF900..=0xFAFF).contains(&code)
     })
-}
-
-fn plan_deliverable_kind(
-    user_request: &str,
-    task: &crate::TaskCompilation,
-) -> Option<PlanDeliverableKind> {
-    if task.primary_goal != PrimaryGoal::Modify
-        || task.target.kind != crate::TaskTargetKind::Document
-    {
-        return None;
-    }
-    let text = user_request.to_ascii_lowercase();
-    let target = task.target.description.to_ascii_lowercase();
-    if target.contains("presentation")
-        || contains_any(
-            &text,
-            &[
-                "ppt",
-                "pptx",
-                "powerpoint",
-                "slide deck",
-                "slides",
-                "presentation",
-                "slide",
-            ],
-        )
-    {
-        Some(PlanDeliverableKind::Presentation)
-    } else {
-        Some(PlanDeliverableKind::Document)
-    }
-}
-
-fn contains_any(haystack: &str, needles: &[&str]) -> bool {
-    needles.iter().any(|needle| haystack.contains(needle))
 }
 
 fn truncate_chars(text: &str, max_chars: usize) -> String {
@@ -1076,6 +754,164 @@ pub(crate) fn clarification_for_plan_step(
         options: Vec::new(),
         allow_free_text: true,
         items: generic_clarification_items(&question, cjk),
+    }
+}
+
+pub(crate) fn configuration_clarification_from_requirement(
+    report: &crate::RequirementAnalysisReport,
+) -> Option<TaskPlanClarification> {
+    let decision = report.configuration_decision.as_ref()?;
+    if decision.interaction == crate::ConfigurationInteraction::None || decision.items.is_empty() {
+        return None;
+    }
+    let items = decision
+        .items
+        .iter()
+        .filter(|item| {
+            !(item.required_before_execution
+                && item.resolution == crate::DecisionItemResolution::AskUser)
+        })
+        .take(opend_decision_engine::REQUIREMENT_DECISION_ITEMS_MAX)
+        .enumerate()
+        .filter_map(|(index, item)| decision_item_clarification_item(item, index))
+        .collect::<Vec<_>>();
+    if items.is_empty() {
+        return None;
+    }
+    Some(TaskPlanClarification {
+        id: ClarificationId::new(),
+        kind: TaskPlanClarificationKind::Review,
+        submit_mode: TaskPlanClarificationSubmitMode::Optional,
+        question: "Review or adjust configuration before execution.".to_owned(),
+        options: Vec::new(),
+        allow_free_text: true,
+        items,
+    })
+}
+
+fn decision_item_clarification_item(
+    item: &crate::RequirementDecisionItem,
+    index: usize,
+) -> Option<TaskPlanClarificationItem> {
+    let label = item_label(item, index);
+    let options = item
+        .options
+        .iter()
+        .map(|option| option.trim())
+        .filter(|option| !option.is_empty())
+        .take(opend_decision_engine::REQUIREMENT_DECISION_ITEM_OPTIONS_MAX)
+        .map(|option| {
+            clarification_option(truncate_chars(option, 60), format!("{label}: {option}"))
+        })
+        .collect::<Vec<_>>();
+    let default_response = decision_item_default_response(item, &label, options.first());
+    let question = decision_item_question(item, &label);
+    Some(TaskPlanClarificationItem {
+        id: ClarificationItemId::from(item_id(item, index)),
+        question,
+        options,
+        allow_free_text: true,
+        required: false,
+        default_response,
+    })
+}
+
+fn item_label(item: &crate::RequirementDecisionItem, index: usize) -> String {
+    let label = item
+        .label
+        .trim()
+        .is_empty()
+        .then(|| item.key.trim())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| item.label.trim());
+    if label.is_empty() {
+        format!("Configuration {}", index + 1)
+    } else {
+        truncate_chars(label, 80)
+    }
+}
+
+fn item_id(item: &crate::RequirementDecisionItem, index: usize) -> String {
+    let raw = item
+        .key
+        .trim()
+        .is_empty()
+        .then(|| item.label.trim())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| item.key.trim());
+    let id = raw
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+                ch.to_ascii_lowercase()
+            } else {
+                '_'
+            }
+        })
+        .collect::<String>()
+        .trim_matches('_')
+        .chars()
+        .take(80)
+        .collect::<String>();
+    if id.is_empty() {
+        format!("configuration_{}", index + 1)
+    } else {
+        id
+    }
+}
+
+fn decision_item_question(item: &crate::RequirementDecisionItem, label: &str) -> String {
+    let reason = item
+        .reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|reason| !reason.is_empty());
+    let question = if let Some(reason) = reason {
+        format!("{label} - {reason}")
+    } else {
+        label.to_owned()
+    };
+    truncate_chars(&question, 220)
+}
+
+fn decision_item_default_response(
+    item: &crate::RequirementDecisionItem,
+    label: &str,
+    first_option: Option<&TaskPlanClarificationOption>,
+) -> Option<String> {
+    if let Some(value) = item
+        .default_value
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        return Some(format!("{label}: {value}"));
+    }
+    if let Some(strategy) = item
+        .default_strategy
+        .as_deref()
+        .map(str::trim)
+        .filter(|strategy| !strategy.is_empty())
+    {
+        return Some(format!("{label}: {strategy}"));
+    }
+    match item.resolution {
+        crate::DecisionItemResolution::FixedOptions => {
+            first_option.map(|option| option.response_text.clone())
+        }
+        crate::DecisionItemResolution::OfficialLookup => Some(format!(
+            "{label}: look up official current metadata before choosing a value."
+        )),
+        crate::DecisionItemResolution::InspectWorkspace => Some(format!(
+            "{label}: inspect the current workspace before choosing a value."
+        )),
+        crate::DecisionItemResolution::InferDefault => {
+            Some(format!("{label}: use the safest inferred default."))
+        }
+        crate::DecisionItemResolution::ModelReasoning => Some(format!(
+            "{label}: use model reasoning from the cleaned requirement input."
+        )),
+        crate::DecisionItemResolution::AskUser => None,
     }
 }
 
@@ -1552,6 +1388,7 @@ pub(crate) fn task_plan_model_request(
         })
         .unwrap_or_default();
     let runtime_tool_policy = runtime_tool_policy_guidance(runtime_decision);
+    let configuration_guidance = configuration_plan_guidance(runtime_decision);
     let prompt = format!(
         concat!(
             "You are OpenD's planning assistant. Return exactly one JSON object and no markdown. ",
@@ -1576,6 +1413,7 @@ pub(crate) fn task_plan_model_request(
             "Target: {target}\n",
             "Next action: {next_action}\n",
             "Runtime reasons: {reasons}\n",
+            "{configuration_guidance}",
             "{runtime_tool_policy}",
             "Schema: {{\"goal\":\"one clean revised user-visible goal\",",
             "\"summary\":\"one concise sentence\",",
@@ -1597,6 +1435,7 @@ pub(crate) fn task_plan_model_request(
         target = task.target.description,
         next_action = task.next_action.description,
         reasons = runtime_decision.reasons.join("; "),
+        configuration_guidance = configuration_guidance,
         runtime_tool_policy = runtime_tool_policy,
     );
     ModelRequest {
@@ -1706,6 +1545,50 @@ fn runtime_tool_policy_guidance(runtime_decision: &crate::RuntimeDecision) -> St
          - If fresh broad web evidence is required, ask for a URL, local docs/workspace sources, or ask the user to enable/configure a provider.\n\
          - Direct URL fetch/open, browser fetch when exposed, local search, and project/document reads may still be used when applicable.\n",
         hidden_broad_web_tools.join(", ")
+    )
+}
+
+fn configuration_plan_guidance(runtime_decision: &crate::RuntimeDecision) -> String {
+    let Some(configuration) = runtime_decision
+        .requirement_analysis
+        .configuration_decision
+        .as_ref()
+    else {
+        return String::new();
+    };
+    if configuration.items.is_empty() {
+        return String::new();
+    }
+    let lines = configuration
+        .items
+        .iter()
+        .take(opend_decision_engine::REQUIREMENT_DECISION_ITEMS_MAX)
+        .map(|item| {
+            let label = item
+                .label
+                .trim()
+                .is_empty()
+                .then(|| item.key.trim())
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| item.label.trim());
+            let default = item
+                .default_value
+                .as_deref()
+                .or(item.default_strategy.as_deref())
+                .unwrap_or("none");
+            format!(
+                "- {}: resolution={:?}; default={}; authority={:?}; fresh={}",
+                truncate_chars(label, 80),
+                item.resolution,
+                truncate_chars(default, 120),
+                item.authority_requirement,
+                item.requires_fresh_info,
+            )
+        })
+        .collect::<Vec<_>>();
+    format!(
+        "\nConfiguration decisions from requirement analysis:\n{}\nUse these as configurable defaults. For official_lookup items, plan to collect official evidence before fixing versions; do not invent current version numbers from memory.\n",
+        lines.join("\n")
     )
 }
 
@@ -1882,28 +1765,39 @@ mod tests {
     fn runtime_decision_with_hidden_broad_web_search(
         task: &crate::TaskCompilation,
     ) -> crate::RuntimeDecision {
-        crate::RuntimeDecision {
-            task: task.clone(),
-            intent_contract: crate::compile_runtime_intent_contract(task, None),
-            capability_map: CapabilityMap {
-                groups: vec![CapabilityGroup::Answer],
-                tools: Vec::new(),
-                dynamic_tool_policy: DynamicToolPolicySnapshot {
-                    registered: false,
-                    enabled: false,
-                    eligible_for_current_task: false,
-                    generated_tools_load_mode: "manual".to_owned(),
-                    allow_temporary_tools: true,
-                    allow_persistent_tools: false,
-                    require_validation_before_load: true,
-                },
-                project: ProjectCapabilitySnapshot {
-                    root: None,
-                    languages: Vec::new(),
-                    unknowns: Vec::new(),
-                },
+        let requirement_analysis = crate::RequirementAnalysisReport::default();
+        let intent_contract = crate::compile_runtime_intent_contract(task, None);
+        let capability_map = CapabilityMap {
+            groups: vec![CapabilityGroup::Answer],
+            tools: Vec::new(),
+            dynamic_tool_policy: DynamicToolPolicySnapshot {
+                registered: false,
+                enabled: false,
+                eligible_for_current_task: false,
+                generated_tools_load_mode: "manual".to_owned(),
+                allow_temporary_tools: true,
+                allow_persistent_tools: false,
+                require_validation_before_load: true,
+            },
+            project: ProjectCapabilitySnapshot {
+                root: None,
+                languages: Vec::new(),
                 unknowns: Vec::new(),
             },
+            unknowns: Vec::new(),
+        };
+        crate::RuntimeDecision {
+            task: task.clone(),
+            requirement_analysis,
+            requirement_analysis_failed: false,
+            intent_profile: crate::compile_intent_profile(
+                task,
+                None,
+                &capability_map,
+                &intent_contract,
+            ),
+            intent_contract,
+            capability_map,
             tool_exposure: ToolExposure {
                 tools: Vec::new(),
                 hidden_tools: vec![HiddenTool {
@@ -1919,6 +1813,7 @@ mod tests {
                 should_enter: false,
                 reasons: Vec::new(),
             },
+            plan_visibility: crate::PlanVisibility::None,
             completion: CompletionDecision::Complete,
             reasons: vec!["tools_hidden_by_exposure_policy".to_owned()],
         }
@@ -1974,7 +1869,11 @@ mod tests {
     #[test]
     fn plan_prompts_include_broad_web_search_unavailable_policy() {
         let user_request = "research the latest search engine options";
-        let task = crate::compile_task(user_request);
+        let mut task = crate::compile_task(user_request);
+        task.primary_goal = PrimaryGoal::Modify;
+        task.target.kind = crate::TaskTargetKind::Code;
+        task.next_action.kind = crate::NextActionKind::ModifyWorkspace;
+        task.confidence = 0.9;
         let decision = runtime_decision_with_hidden_broad_web_search(&task);
 
         let plan_request = task_plan_model_request(user_request, None, &task, &decision);
@@ -1997,9 +1896,75 @@ mod tests {
     }
 
     #[test]
+    fn requirement_configuration_becomes_optional_plan_clarification() {
+        let mut report = crate::RequirementAnalysisReport::default();
+        report.configuration_decision = Some(crate::RequirementConfigurationDecision {
+            required_before_execution: false,
+            interaction: crate::ConfigurationInteraction::InlineOptional,
+            items: vec![
+                crate::RequirementDecisionItem {
+                    key: "build_tool".to_owned(),
+                    label: "Build tool".to_owned(),
+                    importance: crate::DecisionItemImportance::OptionalPreference,
+                    resolution: crate::DecisionItemResolution::FixedOptions,
+                    required_before_execution: false,
+                    options: vec!["Maven".to_owned(), "Gradle".to_owned()],
+                    default_value: Some("Maven".to_owned()),
+                    default_strategy: None,
+                    requires_fresh_info: false,
+                    authority_requirement: crate::DecisionItemAuthority::None,
+                    reason: None,
+                },
+                crate::RequirementDecisionItem {
+                    key: "spring_boot_version".to_owned(),
+                    label: "Spring Boot version".to_owned(),
+                    importance: crate::DecisionItemImportance::CompatibilityDecision,
+                    resolution: crate::DecisionItemResolution::OfficialLookup,
+                    required_before_execution: false,
+                    options: Vec::new(),
+                    default_value: None,
+                    default_strategy: Some(
+                        "Use the official Spring Initializr recommended version".to_owned(),
+                    ),
+                    requires_fresh_info: true,
+                    authority_requirement: crate::DecisionItemAuthority::Official,
+                    reason: Some(
+                        "Version compatibility must come from official metadata.".to_owned(),
+                    ),
+                },
+            ],
+        });
+
+        let clarification =
+            configuration_clarification_from_requirement(&report).expect("configuration card");
+
+        assert_eq!(clarification.kind, TaskPlanClarificationKind::Review);
+        assert_eq!(
+            clarification.submit_mode,
+            TaskPlanClarificationSubmitMode::Optional
+        );
+        assert_eq!(clarification.items.len(), 2);
+        assert!(!clarification.items[0].required);
+        assert_eq!(clarification.items[0].options.len(), 2);
+        assert_eq!(
+            clarification.items[0].default_response.as_deref(),
+            Some("Build tool: Maven")
+        );
+        assert!(clarification.items[1]
+            .default_response
+            .as_deref()
+            .unwrap()
+            .contains("official Spring Initializr"));
+    }
+
+    #[test]
     fn fallback_plan_uses_user_language_for_chinese_workspace_change() {
         let user_request = "修改项目个人日程为google风格";
-        let task = crate::compile_task(user_request);
+        let mut task = crate::compile_task(user_request);
+        task.primary_goal = PrimaryGoal::Modify;
+        task.target.kind = crate::TaskTargetKind::Code;
+        task.next_action.kind = crate::NextActionKind::ModifyWorkspace;
+        task.confidence = 0.9;
         let decision = runtime_decision_with_hidden_broad_web_search(&task);
         let plan = build_task_plan(
             user_request,

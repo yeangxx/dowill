@@ -989,6 +989,10 @@ pub fn dynamic_factory_tool_definitions() -> Vec<EngineActionDefinition> {
                             "proposed_category": {"type": "string"}
                         }
                     },
+                    "confirmed_capability_gap": {
+                        "type": "boolean",
+                        "description": "Set true only when the upstream runtime decision contract has confirmed this is an extend-capability task. Natural-language task text is not sufficient."
+                    },
                     "input_schema": {"type": "object"},
                     "output_schema": {"type": "object"}
                 },
@@ -1081,6 +1085,10 @@ fn parse_tool_factory_install_request(
     Ok(ToolFactoryInstallRequest {
         task_description,
         proposal,
+        confirmed_capability_gap: arguments
+            .get("confirmed_capability_gap")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
         tool_kind,
         session_id,
         tool_name,
@@ -1643,6 +1651,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(request.session_id.as_deref(), Some("session"));
+        assert!(!request.confirmed_capability_gap);
         assert_eq!(request.proposal.estimated_risk, GeneratedToolRiskLevel::Low);
         assert!(request
             .proposal
@@ -1710,6 +1719,7 @@ mod tests {
                     "version": "0.1.0",
                     "tool_kind": "temporary",
                     "session_id": session_id.as_str(),
+                    "confirmed_capability_gap": true,
                     "entrypoint": "index.js",
                     "source_ref": source_ref,
                     "input_schema": {"type": "object"},

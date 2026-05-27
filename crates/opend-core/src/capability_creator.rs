@@ -430,6 +430,11 @@ mod tests {
     fn skill_creator_generates_draft_for_extend_task() {
         let task = compile_task("创建一个调用未接入外部 API 的新工具");
         let tools = vec![tool("read_file", PermissionLevel::Read)];
+        let mut task = task;
+        task.primary_goal = PrimaryGoal::Extend;
+        task.target.kind = crate::TaskTargetKind::ExternalCapability;
+        task.target.description = "missing external API capability".to_owned();
+        task.allow_dynamic_tool = true;
 
         let draft = create_skill_draft(SkillCreationInput {
             user_request: "创建一个调用未接入外部 API 的新工具",
@@ -468,6 +473,11 @@ mod tests {
     #[test]
     fn skill_creator_enforces_generation_limit() {
         let task = compile_task("create a tool for a not integrated external api");
+        let mut task = task;
+        task.primary_goal = PrimaryGoal::Extend;
+        task.target.kind = crate::TaskTargetKind::ExternalCapability;
+        task.target.description = "not integrated external API capability".to_owned();
+        task.allow_dynamic_tool = true;
         let error = create_skill_draft(SkillCreationInput {
             user_request: "create a tool for a not integrated external api",
             task: &task,

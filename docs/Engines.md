@@ -165,11 +165,13 @@ command output, web evidence, and other observations are derived from
 Agent run control is separate from engine permissions. `agent.run_mode` controls
 task flow:
 
-- `auto`: execute clear, low-risk requests through the normal runtime loop, but
-  ask for clarification or draft a plan when the target, context, capability, or
-  risk is uncertain.
-- `plan`: create a visible `TaskPlan` for each user request and wait for explicit
-  approval before write, command, or mutation work proceeds.
+- `auto`: execute clear, low-risk requests through the normal runtime loop, and
+  ask for clarification or draft a visible plan only when requirement analysis
+  marks the target, context, capability, or risk as blocking.
+- `plan`: prefer plan-oriented presentation, but do not force a visible
+  `TaskPlan` for every request. Requirement analysis decides whether the task
+  needs no plan, an internal execution graph, or a user-visible plan based on
+  complexity, risk, persistent side effects, and acceptance needs.
 
 `permissions.mode` remains the safety policy for engine calls. It is still used
 to decide whether a specific read, write, execute, plugin, MCP, or generated-tool
@@ -275,10 +277,11 @@ structured `data`, not only in summary text.
   registry entries. Enabled pack roots feed local search as trusted local
   content, and result telemetry must keep pack provenance such as id, roots,
   source type, trust, version, license, and refresh policy.
-- The built-in `catalog` provider is a static bootstrap catalog, not a general
-  search provider and not proof of freshness. Catalog-only results remain
-  `candidate_only`, carry `requires_open_before_citation`, and must not be used
-  as factual citations until the target source is fetched.
+- There is no built-in URL catalog in the default runtime. Source registries
+  must be configured explicitly through `tools.web.source_packs` or provider
+  configuration. Candidate-only results from any provider remain leads, carry
+  `requires_open_before_citation`, and must not be used as factual citations
+  until the target source is fetched.
 - `freshness_unverified` or `requires_freshness_disclosure` signals mean a
   freshness-capable provider did not verify the requested recency. Final answers
   must disclose this limitation before making current or latest claims.
@@ -288,9 +291,9 @@ structured `data`, not only in summary text.
 
 ### Self-Hosted Metasearch Setup
 
-SearXNG is the preferred no-commercial-key general web search path. It is
-disabled by default and only becomes a general provider when the user enables it
-and provides a `base_url`:
+SearXNG is the preferred no-commercial-key general web search path when the
+user wants a local or self-hosted endpoint. It is disabled by default and only
+becomes a general provider when the user enables it and provides a `base_url`:
 
 ```yaml
 tools:
@@ -308,6 +311,11 @@ tier, readiness diagnosis, and SearXNG health probe. If the endpoint is down or
 returns a server error, search reports `provider_unhealthy` so users can fix or
 restart the self-hosted service instead of treating it as a generic search
 failure.
+
+For a no-key out-of-the-box path, `bing_html` is enabled as a best-effort
+`html_serp` provider. It is not freshness-capable and must be disclosed as
+best-effort evidence; users can disable it with
+`tools.web.providers.bing_html.enabled=false` or replace it with SearXNG.
 
 `opend-search-service` loads the merged app config from the current workspace
 when a project/global web config or web env override is present. `--config

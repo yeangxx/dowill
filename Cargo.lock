@@ -3034,6 +3034,7 @@ dependencies = [
  "opend-code-engine",
  "opend-context",
  "opend-credentials",
+ "opend-data-engine",
  "opend-decision-engine",
  "opend-engine",
  "opend-model",

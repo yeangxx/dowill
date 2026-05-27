@@ -1636,7 +1636,7 @@
 .running-progress-inline {
     display: block;
     gap: 0;
-    margin-top: 4px;
+    margin-top: 0;
     position: relative;
     overflow: visible;
     padding: 0;
@@ -1708,7 +1708,7 @@
     grid-template-columns: minmax(0, 1fr) auto;
     align-items: center;
     gap: 7px;
-    width: min(100%, var(--thread-content-width));
+    width: 100%;
     max-width: 100%;
     min-height: 0;
     padding: 0;
@@ -1720,6 +1720,75 @@
     line-height: 1.45;
     list-style: none;
     overflow: visible;
+}
+
+.content-card-transcript {
+    border-bottom-color: transparent;
+    padding: 12px 0;
+}
+
+.content-card-transcript .content-card-body {
+    max-width: 100%;
+}
+
+.codex-run-transcript {
+    margin: 4px 0 16px;
+}
+
+.codex-run-transcript .codex-run-status {
+    display: block;
+    width: 100%;
+}
+
+.codex-run-transcript .run-live-main-summary > summary {
+    grid-template-columns: minmax(0, 1fr);
+    min-height: 0;
+}
+
+.codex-run-transcript .run-live-main-summary > summary::before,
+.codex-run-transcript .run-trace-stage-strip {
+    display: none;
+}
+
+.codex-run-transcript .running-progress-copy {
+    padding-left: 0;
+    gap: 7px;
+    white-space: normal;
+    overflow: visible;
+}
+
+.codex-run-transcript .running-progress-title {
+    color: var(--muted);
+    font-size: 14px;
+    font-weight: 650;
+}
+
+.codex-run-transcript.is-active .running-progress-title {
+    color: var(--muted);
+}
+
+.codex-run-transcript .running-progress-detail {
+    color: var(--muted);
+    font-size: 14px;
+    white-space: normal;
+}
+
+.codex-run-transcript .running-progress-detail::before {
+    content: "";
+    margin-right: 0;
+}
+
+.codex-run-transcript .run-live-main-summary > .running-presentation-list {
+    opacity: 1;
+    max-height: none;
+    margin-top: 18px;
+    overflow: visible;
+    transform: none;
+    transition: none;
+}
+
+.codex-run-transcript .codex-run-body {
+    margin-top: 18px;
 }
 
 .run-live-main-summary > summary::-webkit-details-marker {
@@ -2102,6 +2171,69 @@
     grid-row: 1;
     min-width: 0;
     max-width: 100%;
+}
+
+.run-trace-list[data-density="compact"] {
+    gap: 26px;
+    color: var(--muted);
+    padding-right: 0;
+}
+
+.run-trace-list[data-density="compact"] .codex-trace-thought {
+    display: grid;
+    gap: 20px;
+}
+
+.run-trace-list[data-density="compact"] .codex-trace-thought > span {
+    color: var(--muted);
+    font-size: 14px;
+    font-weight: 650;
+}
+
+.run-trace-list[data-density="compact"] .run-progress-streaming {
+    border-left: 0;
+    padding: 0;
+    color: var(--text);
+    font-size: 16px;
+    font-weight: 650;
+    line-height: 1.65;
+}
+
+.run-trace-list[data-density="compact"] .codex-trace-lines {
+    display: grid;
+    gap: 20px;
+    border-left: 0;
+    padding-left: 0;
+}
+
+.codex-trace-line {
+    display: grid;
+    gap: 8px;
+    min-width: 0;
+}
+
+.codex-trace-line-copy {
+    display: grid;
+    gap: 3px;
+    min-width: 0;
+}
+
+.codex-trace-line-copy strong {
+    color: var(--text);
+    font-size: 14px;
+    font-weight: 650;
+    line-height: 1.5;
+}
+
+.codex-trace-line-copy span {
+    display: -webkit-box;
+    max-height: 3.2em;
+    color: var(--muted);
+    font-size: 14px;
+    line-height: 1.6;
+    overflow: hidden;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
 }
 
 .run-trace-chip-row {

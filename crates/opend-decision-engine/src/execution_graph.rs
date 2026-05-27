@@ -443,11 +443,8 @@ pub fn trigger_execution_graph(
     input: ExecutionGraphTriggerInput<'_>,
 ) -> ExecutionGraphTriggerDecision {
     let mut reasons = Vec::new();
-    if explicit_artifact_request(input.user_request) {
-        reasons.push("explicit_artifact_request".to_owned());
-    }
-    if done_when_needs_artifact_evidence(&input.task.done_when.description) {
-        reasons.push("done_when_requires_artifact_evidence".to_owned());
+    if task_requires_artifact_contract(input.task) {
+        reasons.push("task_requires_artifact_contract".to_owned());
     }
     if input.task.primary_goal == PrimaryGoal::Extend {
         reasons.push("real_capability_gap".to_owned());
@@ -459,9 +456,6 @@ pub fn trigger_execution_graph(
         || input.task.next_action.kind == crate::NextActionKind::ResearchCapabilityGap
     {
         reasons.push("draft_blocker_or_replan_branch".to_owned());
-    }
-    if heterogeneous_multistep(input.user_request) {
-        reasons.push("heterogeneous_multistep_artifact_task".to_owned());
     }
     if input
         .capability_map
@@ -478,7 +472,7 @@ pub fn trigger_execution_graph(
 }
 
 pub fn build_execution_graph(input: ExecutionGraphPlanInput<'_>) -> ExecutionGraph {
-    let contract = infer_artifact_contract(input.user_request, input.task);
+    let contract = infer_artifact_contract(input.task);
     let mut nodes = Vec::new();
     let mut edges = Vec::new();
     push_node(
@@ -500,7 +494,7 @@ pub fn build_execution_graph(input: ExecutionGraphPlanInput<'_>) -> ExecutionGra
     push_edge(&mut edges, "context_collect", "capability_check");
 
     let mut previous = "capability_check";
-    if input.needs_web_research || explicit_artifact_request(input.user_request) {
+    if input.needs_web_research || task_requires_artifact_contract(input.task) {
         let read_only_web_research = input.needs_web_research
             && !input.needs_tool_draft
             && !input.needs_skill_draft
@@ -846,24 +840,13 @@ fn push_edge(edges: &mut Vec<GraphEdge>, from: &str, to: &str) {
     });
 }
 
-fn infer_artifact_contract(user_request: &str, task: &TaskCompilation) -> ArtifactContract {
-    let text = normalize(user_request);
-    let (artifact_type, expected_format) = if contains_any(&text, &["视频", "video"]) {
-        ("video", "mp4")
-    } else if contains_any(&text, &["ppt", "powerpoint", "slide", "slides"]) {
-        ("presentation", "pptx")
-    } else if contains_any(&text, &["表格", "xlsx", "excel", "spreadsheet"]) {
-        ("spreadsheet", "xlsx")
-    } else if contains_any(&text, &["pdf"]) {
-        ("document", "pdf")
-    } else if contains_any(&text, &["word", "docx", "文档"]) {
-        ("document", "docx")
-    } else if contains_any(&text, &["图片", "图像", "image", "poster", "海报"]) {
-        ("image", "png")
-    } else if task.target.kind == TaskTargetKind::ExternalCapability {
-        ("external_artifact", "json")
-    } else {
-        ("artifact", "unknown")
+fn infer_artifact_contract(task: &TaskCompilation) -> ArtifactContract {
+    let (artifact_type, expected_format) = match task.target.kind {
+        TaskTargetKind::Document => ("document", "artifact"),
+        TaskTargetKind::Image => ("image", "artifact"),
+        TaskTargetKind::ExternalCapability => ("external_artifact", "json"),
+        TaskTargetKind::File => ("file", "artifact"),
+        _ => ("artifact", "unknown"),
     };
 
     ArtifactContract {
@@ -1147,71 +1130,14 @@ fn validation_error(
     }
 }
 
-fn explicit_artifact_request(text: &str) -> bool {
-    let text = normalize(text);
-    contains_any(
-        &text,
-        &[
-            "视频",
-            "video",
-            "ppt",
-            "powerpoint",
-            "slides",
-            "pdf",
-            "docx",
-            "word",
-            "表格",
-            "xlsx",
-            "excel",
-            "spreadsheet",
-            "图片",
-            "图像",
-            "image",
-            "海报",
-            "外部服务产物",
-            "external artifact",
-        ],
-    )
-}
-
-fn done_when_needs_artifact_evidence(done_when: &str) -> bool {
-    let text = normalize(done_when);
-    contains_any(
-        &text,
-        &[
-            "artifact",
-            "artifact_path",
-            "file exists",
-            "verification",
-            "产物",
-        ],
-    )
-}
-
-fn heterogeneous_multistep(text: &str) -> bool {
-    let text = normalize(text);
-    let research = contains_any(&text, &["搜索", "联网", "查找", "research", "search"]);
-    let produce = contains_any(
-        &text,
-        &[
-            "生成", "导出", "制作", "create", "generate", "export", "make",
-        ],
-    );
-    let artifact = explicit_artifact_request(&text);
-    research && produce && artifact
-}
-
-fn contains_any(text: &str, needles: &[&str]) -> bool {
-    needles.iter().any(|needle| text.contains(needle))
-}
-
-fn normalize(input: &str) -> String {
-    input
-        .replace("\r\n", "\n")
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_ascii_lowercase()
+fn task_requires_artifact_contract(task: &TaskCompilation) -> bool {
+    matches!(
+        task.target.kind,
+        TaskTargetKind::Document
+            | TaskTargetKind::Image
+            | TaskTargetKind::ExternalCapability
+            | TaskTargetKind::File
+    ) || task.primary_goal == PrimaryGoal::Extend
 }
 
 fn stable_graph_id(input: &str) -> String {
@@ -1569,7 +1495,7 @@ mod tests {
         let graph = ExecutionGraph {
             schema_version: 1,
             graph_id: "g".to_owned(),
-            artifact_contract: infer_artifact_contract("I need a video", &task),
+            artifact_contract: infer_artifact_contract(&task),
             nodes: vec![GraphNode {
                 id: "gate".to_owned(),
                 kind: GraphNodeKind::DecisionGate,

@@ -24,10 +24,10 @@ pub use event::{
     EventPayload, InterruptedPayload, PermissionResolvedPayload, PlanApprovalRequestedPayload,
     PlanApprovedPayload, PlanClarificationReceivedPayload, PlanClarificationRequestedPayload,
     PlanRejectedPayload, PlanStepStatusPayload, ReplanRequestedPayload, RunActivityKind,
-    RunActivityPayload, RunActivityStatus, RunActivityVisibility, RunDiagnostics,
-    RunStartedPayload, RuntimeEvent, RuntimeEventType, TaskPlanPayload, TaskRunPayload,
-    TaskRunStatusChangedPayload, TaskRunTerminalPayload, TextDeltaPayload, UsageUpdatedPayload,
-    RUNTIME_EVENT_PROTOCOL_VERSION,
+    RunActivityPayload, RunActivityStatus, RunActivityVisibility,
+    RunDecisionConfigurationItemTrace, RunDecisionTrace, RunDiagnostics, RunStartedPayload,
+    RuntimeEvent, RuntimeEventType, TaskPlanPayload, TaskRunPayload, TaskRunStatusChangedPayload,
+    TaskRunTerminalPayload, TextDeltaPayload, UsageUpdatedPayload, RUNTIME_EVENT_PROTOCOL_VERSION,
 };
 pub use ids::{
     ApprovalId, ChangeId, CheckpointId, ClarificationId, ClarificationItemId, EventId, PlanId,

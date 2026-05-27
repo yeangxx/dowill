@@ -1,5 +1,5 @@
 use crate::{
-    compile_task, AllowedFinalMode, NextActionKind, PrimaryGoal, RuntimeDecision,
+    AllowedFinalMode, NextActionKind, PlanVisibility, PrimaryGoal, RuntimeDecision,
     RuntimeIntentContract, TaskCompilation, TaskConstraintKind, TaskTargetKind,
 };
 use opend_protocol::{
@@ -59,7 +59,8 @@ impl RunGatePolicy {
         if is_policy_blocked(task, runtime_decision) {
             return RunGateDecision::Blocked;
         }
-        if replanning_pending_plan || has_plan_gate_effect(task, runtime_decision, intent_contract)
+        if replanning_pending_plan
+            || runtime_decision.plan_visibility == PlanVisibility::UserVisiblePlan
         {
             return RunGateDecision::PlanGate;
         }
@@ -73,13 +74,6 @@ impl RunGatePolicy {
         }
         if is_read_only_task(task, intent_contract) {
             return RunGateDecision::DirectReadOnly;
-        }
-        if (!runtime_decision.capability_map.unknowns.is_empty()
-            || !runtime_decision.capability_map.project.unknowns.is_empty()
-            || task.confidence < 0.7)
-            && (intent_contract.requires_plan_gate || intent_contract.requires_user_approval)
-        {
-            return RunGateDecision::PlanGate;
         }
         RunGateDecision::DirectChat
     }
@@ -192,18 +186,18 @@ fn planning_subject(
     user_request: &str,
     task: &TaskCompilation,
 ) -> PlanningSubject {
-    let request = user_request.trim().to_owned();
+    let pending_plan = pending_plan_for_run(session, run_id);
+    let request = pending_plan
+        .filter(|plan| plan.status == TaskPlanLifecycleStatus::Draft)
+        .map(|plan| plan.goal.trim())
+        .filter(|goal| !goal.is_empty())
+        .unwrap_or_else(|| user_request.trim())
+        .to_owned();
     let planning_context = pending_plan_context(session, run_id, user_request);
-    let task_request = planning_context.as_deref().unwrap_or(&request);
-    let task = if task_request == user_request.trim() {
-        task.clone()
-    } else {
-        compile_task(task_request)
-    };
     PlanningSubject {
         request,
         planning_context,
-        task,
+        task: task.clone(),
         revision: next_revision(session, run_id),
         mode,
     }
@@ -225,7 +219,9 @@ fn pending_plan_for_run<'a>(session: &'a Session, run_id: &RunId) -> Option<&'a 
     if plan.approved_by_user
         || !matches!(
             plan.status,
-            TaskPlanLifecycleStatus::AwaitingApproval | TaskPlanLifecycleStatus::Blocked
+            TaskPlanLifecycleStatus::AwaitingApproval
+                | TaskPlanLifecycleStatus::Blocked
+                | TaskPlanLifecycleStatus::Draft
         )
     {
         return None;
@@ -256,6 +252,11 @@ fn should_request_clarification(
     task: &TaskCompilation,
     runtime_decision: &RuntimeDecision,
 ) -> bool {
+    let analysis = &runtime_decision.requirement_analysis;
+    let explicit_no_clarification = analysis
+        .clarification_decision
+        .as_ref()
+        .is_some_and(|decision| !decision.required);
     if task.next_action.kind == NextActionKind::AskClarification {
         return true;
     }
@@ -263,9 +264,9 @@ fn should_request_clarification(
         return true;
     }
     if task.primary_goal == PrimaryGoal::Modify && task.target.kind == TaskTargetKind::Unknown {
-        return true;
-    }
-    if task.confidence < 0.55 {
+        if explicit_no_clarification || analysis.discovery_first {
+            return false;
+        }
         return true;
     }
     runtime_decision
@@ -273,31 +274,6 @@ fn should_request_clarification(
         .dynamic_tool_policy
         .eligible_for_current_task
         && !task.allow_dynamic_tool
-}
-
-fn has_plan_gate_effect(
-    task: &TaskCompilation,
-    runtime_decision: &RuntimeDecision,
-    intent_contract: &RuntimeIntentContract,
-) -> bool {
-    if intent_contract.requires_plan_gate || intent_contract.requires_user_approval {
-        return true;
-    }
-    if matches!(
-        task.next_action.kind,
-        NextActionKind::ModifyWorkspace | NextActionKind::ResearchCapabilityGap
-    ) {
-        return true;
-    }
-    if runtime_decision.code_step.should_enter {
-        return true;
-    }
-    if runtime_decision.execution_graph.should_enter
-        && read_only_task_needs_plan_gate(runtime_decision, intent_contract)
-    {
-        return true;
-    }
-    false
 }
 
 fn read_only_task_needs_plan_gate(
@@ -392,34 +368,74 @@ fn join_pending_plan_inputs(inputs: &[String]) -> String {
 mod tests {
     use super::*;
     use crate::{
-        CapabilityGroup, CapabilityMap, CompletionDecision, DynamicToolPolicySnapshot,
-        ExecutionGraphTriggerDecision, ProjectCapabilitySnapshot, StepRunnerTriggerDecision,
-        ToolExposure,
+        CapabilityGroup, CapabilityMap, CompletionDecision, DoneWhen, DynamicToolPolicySnapshot,
+        ExecutionGraphTriggerDecision, NextAction, ProjectCapabilitySnapshot,
+        RequirementAnalysisReport, StepRunnerTriggerDecision, TaskTarget, ToolExposure,
     };
 
     fn runtime_decision_with_unknowns(task: &TaskCompilation) -> RuntimeDecision {
+        let requirement_analysis = RequirementAnalysisReport {
+            action_required: task.primary_goal != PrimaryGoal::Answer,
+            work_kind: match task.primary_goal {
+                PrimaryGoal::Modify => crate::RequirementWorkKind::ModifyWorkspace,
+                PrimaryGoal::Understand => crate::RequirementWorkKind::Inspect,
+                PrimaryGoal::Answer => crate::RequirementWorkKind::Answer,
+                PrimaryGoal::Extend => crate::RequirementWorkKind::ExtendCapability,
+            },
+            target_kind: match task.target.kind {
+                TaskTargetKind::Code => crate::RequirementTargetKind::Code,
+                TaskTargetKind::File => crate::RequirementTargetKind::File,
+                TaskTargetKind::Document => crate::RequirementTargetKind::Document,
+                TaskTargetKind::Image => crate::RequirementTargetKind::Image,
+                TaskTargetKind::ExternalCapability => {
+                    crate::RequirementTargetKind::ExternalCapability
+                }
+                TaskTargetKind::Concept => crate::RequirementTargetKind::Concept,
+                TaskTargetKind::Project => crate::RequirementTargetKind::Project,
+                TaskTargetKind::Unknown => crate::RequirementTargetKind::Unknown,
+            },
+            confidence: task.confidence,
+            ..RequirementAnalysisReport::default()
+        };
+        let intent_contract = crate::compile_runtime_intent_contract(task, None);
+        let capability_map = CapabilityMap {
+            groups: vec![CapabilityGroup::Answer],
+            tools: Vec::new(),
+            dynamic_tool_policy: DynamicToolPolicySnapshot {
+                registered: false,
+                enabled: false,
+                eligible_for_current_task: false,
+                generated_tools_load_mode: "manual".to_owned(),
+                allow_temporary_tools: true,
+                allow_persistent_tools: false,
+                require_validation_before_load: true,
+            },
+            project: ProjectCapabilitySnapshot {
+                root: None,
+                languages: Vec::new(),
+                unknowns: vec!["project shape is unknown".to_owned()],
+            },
+            unknowns: vec!["tool capability inventory is unknown".to_owned()],
+        };
+        let plan_visibility =
+            if matches!(task.primary_goal, PrimaryGoal::Modify | PrimaryGoal::Extend) {
+                crate::PlanVisibility::UserVisiblePlan
+            } else {
+                crate::PlanVisibility::None
+            };
+
         RuntimeDecision {
             task: task.clone(),
-            intent_contract: crate::compile_runtime_intent_contract(task, None),
-            capability_map: CapabilityMap {
-                groups: vec![CapabilityGroup::Answer],
-                tools: Vec::new(),
-                dynamic_tool_policy: DynamicToolPolicySnapshot {
-                    registered: false,
-                    enabled: false,
-                    eligible_for_current_task: false,
-                    generated_tools_load_mode: "manual".to_owned(),
-                    allow_temporary_tools: true,
-                    allow_persistent_tools: false,
-                    require_validation_before_load: true,
-                },
-                project: ProjectCapabilitySnapshot {
-                    root: None,
-                    languages: Vec::new(),
-                    unknowns: vec!["project shape is unknown".to_owned()],
-                },
-                unknowns: vec!["tool capability inventory is unknown".to_owned()],
-            },
+            requirement_analysis,
+            requirement_analysis_failed: false,
+            intent_profile: crate::compile_intent_profile(
+                task,
+                None,
+                &capability_map,
+                &intent_contract,
+            ),
+            intent_contract,
+            capability_map,
             tool_exposure: ToolExposure {
                 tools: Vec::new(),
                 hidden_tools: Vec::new(),
@@ -432,18 +448,46 @@ mod tests {
                 should_enter: false,
                 reasons: Vec::new(),
             },
+            plan_visibility,
             completion: CompletionDecision::Complete,
             reasons: Vec::new(),
         }
     }
 
+    fn test_task(
+        primary_goal: PrimaryGoal,
+        target_kind: TaskTargetKind,
+        next_action_kind: NextActionKind,
+    ) -> TaskCompilation {
+        TaskCompilation {
+            primary_goal,
+            target: TaskTarget {
+                kind: target_kind,
+                description: "test target".to_owned(),
+            },
+            constraints: Vec::new(),
+            missing_context: Vec::new(),
+            evidence_requirements: Vec::new(),
+            next_action: NextAction {
+                kind: next_action_kind,
+                description: "test action".to_owned(),
+            },
+            allow_dynamic_tool: false,
+            done_when: DoneWhen {
+                description: "test completion".to_owned(),
+            },
+            confidence: 0.9,
+            evidence: Vec::new(),
+        }
+    }
+
     #[test]
     fn auto_run_mode_direct_answer_gate() {
-        let mut task = compile_task("answer the current message");
-        task.primary_goal = PrimaryGoal::Answer;
-        task.next_action.kind = NextActionKind::AnswerDirectly;
-        task.missing_context.clear();
-        task.confidence = 0.61;
+        let task = test_task(
+            PrimaryGoal::Answer,
+            TaskTargetKind::Concept,
+            NextActionKind::AnswerDirectly,
+        );
         let decision = runtime_decision_with_unknowns(&task);
 
         assert_eq!(
@@ -454,14 +498,11 @@ mod tests {
 
     #[test]
     fn auto_run_mode_gates_structured_mutation_effects() {
-        let mut task = compile_task("apply the requested code change");
-        task.primary_goal = PrimaryGoal::Modify;
-        task.target = crate::TaskTarget {
-            kind: TaskTargetKind::Code,
-            description: "Code artifact.".to_owned(),
-        };
-        task.next_action.kind = NextActionKind::ModifyWorkspace;
-        task.missing_context.clear();
+        let task = test_task(
+            PrimaryGoal::Modify,
+            TaskTargetKind::Code,
+            NextActionKind::ModifyWorkspace,
+        );
         let decision = runtime_decision_with_unknowns(&task);
 
         assert_eq!(
@@ -469,11 +510,14 @@ mod tests {
             RunGateDecision::PlanGate
         );
 
-        let mut answer_task = compile_task("answer with the requested result");
-        answer_task.primary_goal = PrimaryGoal::Answer;
-        answer_task.next_action.kind = NextActionKind::AnswerDirectly;
+        let answer_task = test_task(
+            PrimaryGoal::Answer,
+            TaskTargetKind::Concept,
+            NextActionKind::AnswerDirectly,
+        );
         let mut code_decision = runtime_decision_with_unknowns(&answer_task);
         code_decision.code_step.should_enter = true;
+        code_decision.plan_visibility = PlanVisibility::UserVisiblePlan;
 
         assert_eq!(
             RunGatePolicy::decide(&answer_task, &code_decision, false),
@@ -483,7 +527,11 @@ mod tests {
 
     #[test]
     fn auto_run_mode_plans_unresolved_modify_after_target_discovery() {
-        let task = compile_task("change the behavior, but I do not know which part owns it");
+        let task = test_task(
+            PrimaryGoal::Modify,
+            TaskTargetKind::Project,
+            NextActionKind::ModifyWorkspace,
+        );
         let decision = runtime_decision_with_unknowns(&task);
 
         assert_eq!(task.primary_goal, PrimaryGoal::Modify);
@@ -497,14 +545,11 @@ mod tests {
 
     #[test]
     fn auto_run_mode_allows_read_only_evidence_graph_without_plan_gate() {
-        let mut task = compile_task("look up the latest official pricing");
-        task.primary_goal = PrimaryGoal::Understand;
-        task.next_action.kind = NextActionKind::InspectWorkspace;
-        task.target = crate::TaskTarget {
-            kind: TaskTargetKind::ExternalCapability,
-            description: "Fresh public external evidence.".to_owned(),
-        };
-        task.missing_context.clear();
+        let task = test_task(
+            PrimaryGoal::Understand,
+            TaskTargetKind::ExternalCapability,
+            NextActionKind::InspectWorkspace,
+        );
         let mut decision = runtime_decision_with_unknowns(&task);
         decision.capability_map.unknowns.clear();
         decision.capability_map.project.unknowns.clear();

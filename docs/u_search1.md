@@ -11,7 +11,7 @@ The search engine must be rebuilt around a local-first and provider-optional con
 The current implementation already has useful foundations: query planning, provider fanout, local discovery, a small catalog provider, HTTP fetch, URL safety, page parsing, evidence records, failure taxonomy, telemetry, structured extraction, and DataEngine refinement. The current failure pattern is not mainly a missing UI feature. It is a product contract gap:
 
 - The system exposes search tools, but default real web search providers are not usable without external API keys or a self-hosted endpoint.
-- The no-key path currently depends on `local_discover`, `catalog`, and optionally `duckduckgo_html`, which cannot provide mature general web search reliability.
+- The no-key path depends on local search plus best-effort HTML SERP adapters; these improve baseline usability but still cannot provide mature general web search reliability.
 - The search output has `candidate_only`, `fetched`, failures, and telemetry, but the runtime, final answer policy, and UI do not yet make these states visible enough for users and agents to make safe decisions.
 - JavaScript-heavy pages are detected, but browser fallback is not implemented.
 - The local/indexed search story is not yet a product-grade substitute for provider APIs.
@@ -33,7 +33,7 @@ This means doWill needs three search tiers:
 
 2. Self-hosted or no-key web tier:
    - SearXNG when the user provides a local/self-hosted `base_url`.
-   - DuckDuckGo HTML as a best-effort compatibility fallback, not as the primary industrial search backend.
+   - Bing/DuckDuckGo HTML as best-effort compatibility fallbacks, not as the primary industrial search backend.
    - Direct URL open and controlled site crawl from user-provided URLs or domains.
    - Sitemap and robots-driven local discovery.
    - Browser-backed fallback for pages that static HTTP cannot extract.
@@ -122,7 +122,7 @@ Important current code:
 
 ### 4.1 No Usable General Provider
 
-Current default search providers enable `local_discover` and `catalog`. Most real general search providers are disabled by default because they require keys or user-hosted infrastructure.
+Current default search providers include `bing_html` as a best-effort no-key general provider. Most mature general providers remain disabled by default because they require keys or user-hosted infrastructure.
 
 Observed behavior:
 
@@ -307,11 +307,11 @@ Rules:
 
 ### 7.4 HTML SERP Fallback
 
-Keep DuckDuckGo HTML as a compatibility fallback, but mark it as low reliability.
+Keep HTML SERP adapters as compatibility fallbacks, but mark them as low reliability.
 
 Rules:
 
-- Disabled by default unless user explicitly enables "best effort no-key web search".
+- `bing_html` is enabled by default as a no-key best-effort baseline; `duckduckgo_html` remains disabled unless explicitly enabled.
 - Every result from this path should include provider class `html_serp`.
 - Parse failures should be classified separately as `serp_parse_failed`.
 - It must not be the only acceptance path for product reliability.

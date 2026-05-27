@@ -25,6 +25,8 @@ pub mod capability_tag {
     pub const DOCUMENT_READ: &str = "document.read";
     pub const DOCUMENT_GENERATE: &str = "document.generate";
     pub const IMAGE_GENERATE: &str = "image.generate";
+    pub const VIDEO_GENERATE: &str = "video.generate";
+    pub const AUDIO_GENERATE: &str = "audio.generate";
     pub const SESSION_MEMORY: &str = "session.memory";
     pub const PLUGIN_CALL: &str = "plugin.call";
     pub const TOOL_DYNAMIC_MANAGE: &str = "tool.dynamic.manage";

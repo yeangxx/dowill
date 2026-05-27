@@ -924,6 +924,16 @@ fn unresolved_step_reason(plan: &TaskPlan, evidence: &PlanVerificationEvidence) 
         match step.kind {
             TaskPlanStepKind::Report if final_response_present => continue,
             TaskPlanStepKind::Verify if verify_step_is_satisfied(evidence) => continue,
+            TaskPlanStepKind::Modify
+                if !evidence.has_mutation_evidence
+                    && !evidence_has_mutation_acceptance(evidence)
+                    && !evidence.is_explicit_blocker =>
+            {
+                return Some(format!(
+                    "plan step {} ({}) is still {:?} without required mutation evidence",
+                    step.step_id, step.title, step.status
+                ));
+            }
             _ => {
                 return Some(format!(
                     "plan step {} ({}) is still {:?} without required evidence",
@@ -1312,7 +1322,7 @@ fn default_forbidden_tool_groups(kind: TaskPlanStepKind) -> Vec<String> {
 fn default_allowed_capability_tags(kind: TaskPlanStepKind) -> Vec<String> {
     match kind {
         TaskPlanStepKind::Clarify | TaskPlanStepKind::Report => Vec::new(),
-        TaskPlanStepKind::Inspect | TaskPlanStepKind::Plan => {
+        TaskPlanStepKind::Inspect => {
             vec![
                 capability_tag::PROJECT_READ.to_owned(),
                 capability_tag::WEB_SEARCH.to_owned(),
@@ -1320,6 +1330,18 @@ fn default_allowed_capability_tags(kind: TaskPlanStepKind) -> Vec<String> {
                 capability_tag::WEB_FETCH_BROWSER.to_owned(),
                 capability_tag::DOCUMENT_READ.to_owned(),
                 capability_tag::DATA_REFINE.to_owned(),
+            ]
+        }
+        TaskPlanStepKind::Plan => {
+            vec![
+                capability_tag::PROJECT_READ.to_owned(),
+                capability_tag::WEB_SEARCH.to_owned(),
+                capability_tag::WEB_FETCH.to_owned(),
+                capability_tag::WEB_FETCH_BROWSER.to_owned(),
+                capability_tag::DOCUMENT_READ.to_owned(),
+                capability_tag::DATA_REFINE.to_owned(),
+                capability_tag::PLUGIN_CALL.to_owned(),
+                capability_tag::TOOL_DYNAMIC_MANAGE.to_owned(),
             ]
         }
         TaskPlanStepKind::Modify => vec![
@@ -1427,8 +1449,8 @@ fn legacy_tool_group(tool: &EngineActionDefinition) -> &'static str {
 mod tests {
     use super::*;
     use crate::{
-        compile_runtime_intent_contract, compile_task, DoneWhen, NextAction, NextActionKind,
-        PrimaryGoal, TaskTarget,
+        compile_runtime_intent_contract, DoneWhen, NextAction, NextActionKind, PrimaryGoal,
+        TaskTarget,
     };
     use serde_json::json;
 
@@ -2591,7 +2613,11 @@ mod tests {
         let controller = RunController::default();
         let run_id = RunId::from("run-1");
         let session = session_with_plan(running_verification_plan(run_id.clone()));
-        let task = compile_task("create a tool for a not integrated external api");
+        let task = task(
+            PrimaryGoal::Extend,
+            NextActionKind::ResearchCapabilityGap,
+            TaskTargetKind::ExternalCapability,
+        );
 
         let decision = controller.verify_completion(
             &session,
@@ -2622,7 +2648,11 @@ mod tests {
         let controller = RunController::default();
         let run_id = RunId::from("run-1");
         let session = session_with_plan(running_verification_plan(run_id.clone()));
-        let task = compile_task("create a tool for a not integrated external api");
+        let task = task(
+            PrimaryGoal::Extend,
+            NextActionKind::ResearchCapabilityGap,
+            TaskTargetKind::ExternalCapability,
+        );
 
         let decision = controller.verify_completion(
             &session,

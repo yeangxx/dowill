@@ -1,3 +1,5 @@
+#![recursion_limit = "256"]
+
 use chrono::{TimeZone, Utc};
 use opend_protocol::{
     AcceptanceCriterion, AcceptanceVerification, AgentStatusPayload, AgentStatusPhase,
@@ -7,11 +9,11 @@ use opend_protocol::{
     EvidenceRef, FileChange, FinalResultContract, PermissionDecision, PermissionDecisionRecord,
     PermissionLevel, PermissionResolvedPayload, PermissionRuleScope, PlanId, RequestId,
     RunActivityKind, RunActivityPayload, RunActivityStatus, RunActivityVisibility,
-    RunBudgetSummary, RunDiagnostics, RunId, RunMode, RuntimeEvent, RuntimeEventType, SessionId,
-    TaskPlan, TaskPlanClarification, TaskPlanClarificationOption, TaskPlanLifecycleStatus,
-    TaskPlanStatus, TaskPlanStep, TaskRun, TaskRunSource, TaskRunStatus, TextDeltaPayload,
-    ToolCallId, VerificationResult, WorkerArtifactHandoff, WorkerGraph, WorkerGraphStatus,
-    WorkerRun, WorkerRunStatus, RUNTIME_EVENT_PROTOCOL_VERSION,
+    RunBudgetSummary, RunDecisionTrace, RunDiagnostics, RunId, RunMode, RuntimeEvent,
+    RuntimeEventType, SessionId, TaskPlan, TaskPlanClarification, TaskPlanClarificationOption,
+    TaskPlanLifecycleStatus, TaskPlanStatus, TaskPlanStep, TaskRun, TaskRunSource, TaskRunStatus,
+    TextDeltaPayload, ToolCallId, VerificationResult, WorkerArtifactHandoff, WorkerGraph,
+    WorkerGraphStatus, WorkerRun, WorkerRunStatus, RUNTIME_EVENT_PROTOCOL_VERSION,
 };
 use serde_json::json;
 
@@ -112,6 +114,141 @@ fn serializes_run_activity_event() {
         serde_json::from_str(include_str!("golden/run_activity_event.json")).unwrap();
 
     assert_eq!(serde_json::to_value(event).unwrap(), golden);
+}
+
+#[test]
+fn serializes_run_activity_decision_trace_diagnostics() {
+    let payload = RunActivityPayload {
+        activity_id: "decision-run-1".to_owned(),
+        kind: RunActivityKind::Thinking,
+        status: RunActivityStatus::Succeeded,
+        title: "Decision profile ready".to_owned(),
+        detail: Some("modify_workspace -> modify_workspace".to_owned()),
+        target: Some("Code".to_owned()),
+        visibility: RunActivityVisibility::Summary,
+        evidence_event_ids: Vec::new(),
+        engine_call_id: None,
+        permission_request_id: None,
+        duration_ms: None,
+        diagnostics: Some(RunDiagnostics {
+            stage: Some("runtime_intent_contract".to_owned()),
+            status: Some("succeeded".to_owned()),
+            decision_trace: Some(Box::new(RunDecisionTrace {
+                work_kind: "modify_workspace".to_owned(),
+                primary_goal: "modify".to_owned(),
+                target_kind: "code".to_owned(),
+                artifact_kind: None,
+                action_required: true,
+                depends_on_prior_context: false,
+                external_research_required: false,
+                capability_gap: false,
+                skill_draft_required: false,
+                tool_draft_required: false,
+                next_action: "modify_workspace".to_owned(),
+                required_capability_tags: vec![
+                    "project.read".to_owned(),
+                    "project.write".to_owned(),
+                ],
+                forbidden_capability_tags: Vec::new(),
+                risk: vec!["read".to_owned(), "write".to_owned()],
+                missing_information: Vec::new(),
+                clarification_required: false,
+                clarification_kind: None,
+                clarification_reason: None,
+                planning_required: false,
+                planning_visibility: None,
+                complexity: None,
+                risk_level: None,
+                discovery_first: false,
+                assumptions: Vec::new(),
+                discovery_targets: Vec::new(),
+                configuration_required_before_execution: false,
+                configuration_interaction: None,
+                configuration_item_count: 0,
+                configuration_items: Vec::new(),
+                requirement_input_packet_schema_version: None,
+                requirement_input_packet_size: None,
+                truncated_fields: Vec::new(),
+                data_trust_summary: Vec::new(),
+                confidence: 82,
+                evidence: vec!["goal.modify.mutation_request".to_owned()],
+                exposed_tool_count: 2,
+                hidden_tool_count: 1,
+                hidden_tool_reasons: vec![
+                    "tool_factory_install:dynamic_tool_not_eligible".to_owned()
+                ],
+                model_used: true,
+                model_fallback_reason: Some(
+                    "policy lowered unsafe extend classification".to_owned(),
+                ),
+                execution_graph_triggered: false,
+                execution_graph_reasons: Vec::new(),
+                code_step_triggered: true,
+                code_step_reasons: vec!["code_target".to_owned()],
+                completion_gate: "needs_tool_evidence".to_owned(),
+                allowed_final_modes: vec![
+                    "tool_backed_completion".to_owned(),
+                    "explicit_blocker".to_owned(),
+                ],
+                required_evidence_kinds: vec![
+                    "project_mutation".to_owned(),
+                    "verification_result".to_owned(),
+                ],
+                reasons: vec!["intent_contract:goal:Modify".to_owned()],
+            })),
+            ..RunDiagnostics::default()
+        }),
+    };
+
+    assert_eq!(
+        serde_json::to_value(payload).unwrap(),
+        json!({
+            "activity_id": "decision-run-1",
+            "kind": "thinking",
+            "status": "succeeded",
+            "title": "Decision profile ready",
+            "detail": "modify_workspace -> modify_workspace",
+            "target": "Code",
+            "visibility": "summary",
+            "diagnostics": {
+                "stage": "runtime_intent_contract",
+                "status": "succeeded",
+                "decision_trace": {
+                    "work_kind": "modify_workspace",
+                    "primary_goal": "modify",
+                    "target_kind": "code",
+                    "action_required": true,
+                    "depends_on_prior_context": false,
+                    "external_research_required": false,
+                    "capability_gap": false,
+                    "skill_draft_required": false,
+                    "tool_draft_required": false,
+                    "next_action": "modify_workspace",
+                    "required_capability_tags": ["project.read", "project.write"],
+                    "risk": ["read", "write"],
+                    "clarification_required": false,
+                    "planning_required": false,
+                    "discovery_first": false,
+                    "configuration_required_before_execution": false,
+                    "configuration_item_count": 0,
+                    "confidence": 82,
+                    "evidence": ["goal.modify.mutation_request"],
+                    "exposed_tool_count": 2,
+                    "hidden_tool_count": 1,
+                    "hidden_tool_reasons": ["tool_factory_install:dynamic_tool_not_eligible"],
+                    "model_used": true,
+                    "model_fallback_reason": "policy lowered unsafe extend classification",
+                    "execution_graph_triggered": false,
+                    "code_step_triggered": true,
+                    "code_step_reasons": ["code_target"],
+                    "completion_gate": "needs_tool_evidence",
+                    "allowed_final_modes": ["tool_backed_completion", "explicit_blocker"],
+                    "required_evidence_kinds": ["project_mutation", "verification_result"],
+                    "reasons": ["intent_contract:goal:Modify"]
+                }
+            }
+        })
+    );
 }
 
 #[test]
@@ -790,6 +927,7 @@ fn serializes_run_activity_with_diagnostics() {
             cancel_latency_ms: Some(11_000),
             circuit_breaker: Some("no_progress".to_owned()),
             recovery_action: Some("review_plan".to_owned()),
+            decision_trace: None,
             evidence_refs: vec!["event-2".to_owned()],
             reasons: vec!["stage_contract_violation".to_owned()],
         }),

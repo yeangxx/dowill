@@ -118,20 +118,13 @@ export function selectRunTraceMessageViewState({
   runInProgress,
   hasAnswerStreamingText = false,
 }: RunTraceMessageViewStateInput): RunTraceMessageViewState {
-  const liveRunHasReviewableProgress =
-    runTraceView.steps.length > 0 ||
-    runTraceView.permissions.length > 0 ||
-    Boolean(runTraceView.finalStep) ||
+  const liveRunNeedsReview =
     runTraceView.summary.status === "failed" ||
     runTraceView.summary.status === "cancelled" ||
     runTraceView.summary.status === "blocked";
-  const shouldRetainLiveRunCard =
-    runTraceView.retained && liveRunHasReviewableProgress;
   const showLiveRunCard =
     (runTraceView.active ||
-      shouldRetainLiveRunCard ||
-      runTraceView.summary.status === "failed" ||
-      runTraceView.summary.status === "cancelled" ||
+      liveRunNeedsReview ||
       runInProgress) &&
     (
       runTraceView.retained ||
@@ -178,8 +171,6 @@ function buildRunTraceView(
   const debugEvents: RuntimeEvent[] = [];
   const permissionRequests = new Map<string, RuntimeEvent>();
   const toolMetadata = new Map<string, ToolTraceMetadata>();
-  const generatedNarrationIds = new Set<string>();
-  let pendingModelNarration = false;
 
   for (const event of events) {
     if (event.type !== "text_delta") {
@@ -189,7 +180,6 @@ function buildRunTraceView(
       const thinking = thinkingStepFromAgentStatus(event);
       if (thinking) {
         upsertStep(steps, stepIndex, thinking);
-        pendingModelNarration = true;
       }
       continue;
     }
@@ -231,19 +221,8 @@ function buildRunTraceView(
     if (event.type === "run_activity") {
       const step = stepFromRunActivity(event, toolMetadata);
       if (step && shouldShowActivityStep(step)) {
-        const narration = activityNarrationStepFromRunActivity(
-          event,
-          step,
-          active,
-          pendingModelNarration,
-          generatedNarrationIds,
-        );
-        if (narration) {
-          upsertStep(steps, stepIndex, narration);
-        }
         upsertStep(steps, stepIndex, step);
       }
-      pendingModelNarration = false;
       continue;
     }
     const planStep = stepFromPlanControlEvent(event);
@@ -263,18 +242,11 @@ function buildRunTraceView(
     upsertStep(steps, stepIndex, legacyFinal);
   }
 
-  const hasOpenUserActivity = steps.some(
-    (step) =>
-      step.kind !== "thinking" &&
-      step.kind !== "permission" &&
-      step.kind !== "final" &&
-      step.kind !== "error" &&
-      (step.status === "running" || step.status === "queued" || step.status === "blocked"),
-  );
+  const hasAnyNonThinkingStep = steps.some((step) => step.kind !== "thinking");
   const hasRunningThinkingStep = steps.some(
     (step) => step.kind === "thinking" && step.status === "running",
   );
-  if (active && !hasOpenUserActivity && !hasRunningThinkingStep) {
+  if (active && !hasAnyNonThinkingStep && !hasRunningThinkingStep) {
     upsertStep(steps, stepIndex, thinkingStep(events, input.activeRunId));
   }
   settleCompletedThinkingSteps(steps, active);
@@ -367,16 +339,19 @@ function stepFromRunActivity(
   const metadata = payload.engine_call_id
     ? toolMetadata.get(payload.engine_call_id)
     : undefined;
+  const decision = decisionTraceFromActivity(payload);
   return {
     id: payload.activity_id,
     runId: eventRunId(event),
     kind,
     status: runTraceStatusFromActivity(payload.status),
-    title: kind === "final"
+    title: kind === "decision"
+      ? decision?.title ?? "Requirement analyzed"
+      : kind === "final"
       ? finalRunActivityTitle(payload)
       : titleForStep(kind, payload.title, payload.status, payload.kind),
-    target: normalizeText(payload.target),
-    detail: runActivityDetail(payload, metadata?.summary),
+    target: decision?.target ?? normalizeText(payload.target),
+    detail: decision?.detail ?? runActivityDetail(payload, metadata?.summary),
     timestamp: event.timestamp,
     durationMs: payload.duration_ms,
     eventIds: evidenceIds(event, [
@@ -391,6 +366,7 @@ function stepFromRunActivity(
     diagnostics: mergeTraceStrings(
       metadata?.diagnostics,
       diagnosticsForActivity(payload),
+      decision?.diagnostics,
     ),
     permissionRequestId: payload.permission_request_id,
     canAct: false,
@@ -724,10 +700,53 @@ function activityEvidenceCount(
 function runTraceKindForActivity(
   payload: Partial<RunActivityPayload>,
 ): RunTraceStepKind | undefined {
+  if (payload.diagnostics?.decision_trace) {
+    return "decision";
+  }
   if (isOrchestrationWorkerActivity(payload)) {
     return "worker";
   }
   return runTraceKindFromActivity(payload.kind);
+}
+
+function decisionTraceFromActivity(payload: Partial<RunActivityPayload>): {
+  title: string;
+  target: string;
+  detail: string;
+  diagnostics: string[];
+} | undefined {
+  const trace = payload.diagnostics?.decision_trace;
+  if (!trace) {
+    return undefined;
+  }
+  const zh = getCurrentLocale() === "zh-CN";
+  const status = decisionTraceStatus(trace, zh);
+  const title = zh
+    ? `已分析需求：${status}`
+    : `Requirement analyzed: ${status}`;
+  const assumptions = Array.isArray(trace.assumptions) ? trace.assumptions : [];
+  const discoveryTargets = Array.isArray(trace.discovery_targets) ? trace.discovery_targets : [];
+  const reason = normalizeText(trace.clarification_reason);
+  const detail = [
+    reason,
+    assumptions.length > 0
+      ? zh ? `默认假设：${assumptions.join("；")}` : `Assumptions: ${assumptions.join("; ")}`
+      : undefined,
+    discoveryTargets.length > 0
+      ? zh ? `先检查：${discoveryTargets.join("、")}` : `Discover first: ${discoveryTargets.join(", ")}`
+      : undefined,
+  ].filter(Boolean).join(" - ");
+  return { title, target: "", detail, diagnostics: [] };
+}
+
+function decisionTraceStatus(trace: NonNullable<RunActivityPayload["diagnostics"]>["decision_trace"], zh: boolean): string {
+  if (trace?.clarification_required) {
+    return zh ? "需要澄清" : "needs clarification";
+  }
+  if (trace?.planning_required && trace.planning_visibility === "user_visible") {
+    return zh ? "需要计划" : "plan needed";
+  }
+  return zh ? "可直接执行" : "ready to proceed";
 }
 
 function isOrchestrationWorkerActivity(
@@ -766,107 +785,6 @@ function thinkingStepFromAgentStatus(event: RuntimeEvent): RunTraceStep | undefi
   };
 }
 
-function activityNarrationStepFromRunActivity(
-  event: RuntimeEvent,
-  step: RunTraceStep,
-  active: boolean,
-  hasPendingModelNarration: boolean,
-  generatedNarrationIds: Set<string>,
-): RunTraceStep | undefined {
-  if (!active || hasPendingModelNarration || !shouldNarrateActivityStep(step)) {
-    return undefined;
-  }
-  const id = `narration:${step.id}`;
-  if (step.status !== "running" && step.status !== "queued") {
-    return undefined;
-  }
-  if (generatedNarrationIds.has(id)) {
-    return undefined;
-  }
-  generatedNarrationIds.add(id);
-  return {
-    id,
-    runId: step.runId,
-    kind: "thinking",
-    status: "running",
-    title: runningActivityNarration(
-      step.kind,
-      trimNarrationTarget(step.target),
-      getCurrentLocale() === "zh-CN",
-    ),
-    target: "",
-    detail: "",
-    timestamp: step.timestamp,
-    eventIds: event.id ? [event.id] : [],
-    canAct: false,
-    actions: [],
-    debugPayload: event.payload,
-  };
-}
-
-function shouldNarrateActivityStep(step: RunTraceStep): boolean {
-  if (!step.target.trim()) {
-    return false;
-  }
-  return (
-    step.kind === "read" ||
-    step.kind === "search" ||
-    step.kind === "web" ||
-    step.kind === "edit" ||
-    step.kind === "write" ||
-    step.kind === "command" ||
-    step.kind === "verify"
-  );
-}
-
-function runningActivityNarration(
-  kind: RunTraceStepKind,
-  target: string,
-  zh: boolean,
-): string {
-  if (zh) {
-    switch (kind) {
-      case "read":
-        return `我正在查�?${target}，接下来会根据内容继续定位相关实现。`;
-      case "search":
-        return `我正在搜�?${target}，接下来会根据匹配结果继续分析。`;
-      case "web":
-        return `我正在读取网络信�?${target}，接下来会提取和任务相关的结论。`;
-      case "edit":
-      case "write":
-        return `我正在修�?${target}，接下来会检查改动并做必要验证。`;
-      case "command":
-        return `我正在运�?${target}，接下来会根据输出判断下一步处理。`;
-      case "verify":
-        return `我正在验�?${target}，接下来会根据结果决定是否继续调整。`;
-      default:
-        return `我正在处�?${target}，接下来会继续推进任务。`;
-    }
-  }
-  switch (kind) {
-    case "read":
-      return `I am inspecting ${target}, then I will use the result to locate the relevant implementation.`;
-    case "search":
-      return `I am searching ${target}, then I will analyze the matching results.`;
-    case "web":
-      return `I am reading web context for ${target}, then I will extract the task-relevant findings.`;
-    case "edit":
-    case "write":
-      return `I am updating ${target}, then I will review the change and verify it if needed.`;
-    case "command":
-      return `I am running ${target}, then I will use the output to decide the next step.`;
-    case "verify":
-      return `I am verifying ${target}, then I will decide whether more changes are needed.`;
-    default:
-      return `I am working on ${target}, then I will continue with the next step.`;
-  }
-}
-
-function trimNarrationTarget(target: string): string {
-  const trimmed = target.trim().replace(/\s+/g, " ");
-  return trimmed.length > 120 ? `${trimmed.slice(0, 117)}...` : trimmed;
-}
-
 function settleCompletedThinkingSteps(steps: RunTraceStep[], active: boolean) {
   const thinkingSteps = steps.filter((step) => step.kind === "thinking");
   const hasLaterWork = steps.some((step) => step.kind !== "thinking");
@@ -887,6 +805,9 @@ function settleCompletedThinkingSteps(steps: RunTraceStep[], active: boolean) {
 }
 
 function shouldShowActivityStep(step: RunTraceStep): boolean {
+  if (step.kind === "decision") {
+    return true;
+  }
   if (step.kind === "thinking" || step.kind === "final" || step.kind === "error") {
     return true;
   }
@@ -1302,6 +1223,8 @@ function titleForStep(
   switch (kind) {
     case "thinking":
       return t("runTraceThinking");
+    case "decision":
+      return fallbackText || "Decision";
     case "worker":
       return fallbackText || t("runTraceThinking");
     case "plan":

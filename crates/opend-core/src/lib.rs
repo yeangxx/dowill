@@ -9,6 +9,7 @@ mod intent_compiler;
 mod internal;
 mod orchestrator;
 mod planning_control;
+mod requirement_input;
 mod runtime;
 mod synthesizer;
 

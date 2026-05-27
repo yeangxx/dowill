@@ -561,6 +561,108 @@ pub enum RunActivityVisibility {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct RunDecisionTrace {
+    pub work_kind: String,
+    pub primary_goal: String,
+    pub target_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_kind: Option<String>,
+    pub action_required: bool,
+    pub depends_on_prior_context: bool,
+    pub external_research_required: bool,
+    pub capability_gap: bool,
+    pub skill_draft_required: bool,
+    pub tool_draft_required: bool,
+    pub next_action: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_capability_tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forbidden_capability_tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub risk: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_information: Vec<String>,
+    #[serde(default)]
+    pub clarification_required: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clarification_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clarification_reason: Option<String>,
+    #[serde(default)]
+    pub planning_required: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub planning_visibility: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub complexity: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub risk_level: Option<String>,
+    #[serde(default)]
+    pub discovery_first: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assumptions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub discovery_targets: Vec<String>,
+    #[serde(default)]
+    pub configuration_required_before_execution: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub configuration_interaction: Option<String>,
+    #[serde(default)]
+    pub configuration_item_count: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub configuration_items: Vec<RunDecisionConfigurationItemTrace>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requirement_input_packet_schema_version: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requirement_input_packet_size: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub truncated_fields: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub data_trust_summary: Vec<String>,
+    pub confidence: u8,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evidence: Vec<String>,
+    pub exposed_tool_count: u64,
+    pub hidden_tool_count: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hidden_tool_reasons: Vec<String>,
+    pub model_used: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_fallback_reason: Option<String>,
+    pub execution_graph_triggered: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub execution_graph_reasons: Vec<String>,
+    pub code_step_triggered: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub code_step_reasons: Vec<String>,
+    pub completion_gate: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_final_modes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required_evidence_kinds: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reasons: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunDecisionConfigurationItemTrace {
+    pub key: String,
+    pub label: String,
+    pub importance: String,
+    pub resolution: String,
+    #[serde(default)]
+    pub required_before_execution: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_value: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_strategy: Option<String>,
+    #[serde(default)]
+    pub requires_fresh_info: bool,
+    pub authority_requirement: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RunDiagnostics {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stage: Option<String>,
@@ -598,6 +700,8 @@ pub struct RunDiagnostics {
     pub circuit_breaker: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recovery_action: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_trace: Option<Box<RunDecisionTrace>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub evidence_refs: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

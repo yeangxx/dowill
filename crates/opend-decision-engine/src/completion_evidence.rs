@@ -351,7 +351,10 @@ mod tests {
 
     #[test]
     fn completion_evidence_rejects_text_only_project_artifact_location_answer() {
-        let task = compile_task("这个功能那个页面是哪个");
+        let mut task = compile_task("opaque user request");
+        task.primary_goal = PrimaryGoal::Understand;
+        task.next_action.kind = NextActionKind::InspectWorkspace;
+        task.target.kind = TaskTargetKind::Project;
         let evidence = CompletionEvidence::default();
 
         assert_eq!(
@@ -529,7 +532,9 @@ mod tests {
 
     #[test]
     fn completion_evidence_accepts_successful_tool_result_for_generic_extend() {
-        let task = compile_task("create a tool for a not integrated external api");
+        let mut task = compile_task("opaque user request");
+        task.primary_goal = PrimaryGoal::Extend;
+        task.target.kind = TaskTargetKind::ExternalCapability;
         let evidence = CompletionEvidence {
             successful_tool_calls: 1,
             completed_tool_calls: 1,
@@ -549,7 +554,9 @@ mod tests {
 
     #[test]
     fn completion_evidence_requires_verification_result_for_generic_extend() {
-        let task = compile_task("create a tool for a not integrated external api");
+        let mut task = compile_task("opaque user request");
+        task.primary_goal = PrimaryGoal::Extend;
+        task.target.kind = TaskTargetKind::ExternalCapability;
         let evidence = CompletionEvidence {
             successful_tool_calls: 1,
             completed_tool_calls: 1,

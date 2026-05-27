@@ -67,9 +67,9 @@ pub(crate) fn turn_intent_context_for_run(session: &Session, run_id: &RunId) -> 
 pub(crate) fn continuation_task_goal_for_run(
     session: &Session,
     run_id: &RunId,
-    user_request: &str,
+    depends_on_prior_context: bool,
 ) -> Option<String> {
-    if !is_bare_continue_request(user_request) {
+    if !depends_on_prior_context {
         return None;
     }
     if session
@@ -329,17 +329,6 @@ fn turn_intent_context(session: &Session) -> Option<String> {
     }
 
     (!lines.is_empty()).then(|| lines.join("\n"))
-}
-
-fn is_bare_continue_request(user_request: &str) -> bool {
-    let normalized = user_request
-        .trim()
-        .trim_matches(|ch: char| ch.is_whitespace() || matches!(ch, '.' | '。' | '!' | '！'))
-        .to_ascii_lowercase();
-    matches!(
-        normalized.as_str(),
-        "continue" | "resume" | "go on" | "keep going" | "carry on"
-    ) || matches!(user_request.trim(), "继续" | "接着" | "继续吧" | "接着来")
 }
 
 fn truncate_chars(text: &str, max_chars: usize) -> String {

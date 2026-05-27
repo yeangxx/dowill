@@ -179,6 +179,7 @@ function PlanClarificationReview({
   const canGoBack = activeIndex > 0;
   const canGoForward = activeIndex < items.length - 1;
   const submitMode = clarification.submit_mode ?? "all_required";
+  const configurationReview = isConfigurationReview(clarification);
   const itemAnswer = (item: ReturnType<typeof clarificationItems>[number], index: number) =>
     (responses[clarificationItemKey(item, index)] ?? item.defaultResponse ?? "").trim();
   const answeredCount = items.filter((item, index) => itemAnswer(item, index)).length;
@@ -228,12 +229,20 @@ function PlanClarificationReview({
     return (
       <section className="plan-clarification plan-clarification-card">
         <div className="plan-clarification-topline">
-          <strong>{t("reviewClarificationAnswers")}</strong>
+          <strong>
+            {configurationReview
+              ? t("reviewConfigurationAnswers")
+              : t("reviewClarificationAnswers")}
+          </strong>
           <span>
             {answeredCount} / {items.length}
           </span>
         </div>
-        <p className="plan-clarification-note">{t("clarificationAnswersReady")}</p>
+        <p className="plan-clarification-note">
+          {configurationReview
+            ? t("configurationAnswersReady")
+            : t("clarificationAnswersReady")}
+        </p>
         <ClarificationAnswerList
           answers={answerSummaries}
           editable
@@ -255,7 +264,7 @@ function PlanClarificationReview({
             disabled={submitDisabled}
             onClick={() => void submit()}
           >
-            {t("submitClarification")}
+            {configurationReview ? t("submitConfiguration") : t("submitClarification")}
           </Button>
         </div>
       </section>
@@ -321,7 +330,11 @@ function PlanClarificationReview({
           onChange={(event) => updateActiveResponse(event.target.value)}
           rows={3}
           disabled={submitting || !canClarify}
-          placeholder={t("clarificationFreeTextPlaceholder")}
+          placeholder={
+            configurationReview
+              ? t("configurationFreeTextPlaceholder")
+              : t("clarificationFreeTextPlaceholder")
+          }
         />
       ) : null}
       <div className="plan-clarification-actions">
@@ -353,7 +366,13 @@ function PlanClarificationReview({
             disabled={submitDisabled}
             onClick={() => (items.length > 1 ? setReviewing(true) : void submit())}
           >
-            {items.length > 1 ? t("reviewClarificationAnswers") : t("submitClarification")}
+            {items.length > 1
+              ? configurationReview
+                ? t("reviewConfigurationAnswers")
+                : t("reviewClarificationAnswers")
+              : configurationReview
+                ? t("submitConfiguration")
+                : t("submitClarification")}
           </Button>
         )}
       </div>
@@ -376,16 +395,31 @@ function PlanClarificationSubmittedReview({
   submitted: NonNullable<PlanCardView["submittedClarification"]>;
 }) {
   const answers = submittedClarificationAnswerSummaries(submitted);
+  const configurationReview = submitted.clarification
+    ? isConfigurationReview(submitted.clarification)
+    : false;
   return (
     <section className="plan-clarification plan-clarification-card plan-clarification-submitted">
       <div className="plan-clarification-topline">
-        <strong>{t("submittedClarificationAnswers")}</strong>
+        <strong>
+          {configurationReview
+            ? t("submittedConfigurationAnswers")
+            : t("submittedClarificationAnswers")}
+        </strong>
         <span>{answers.length}</span>
       </div>
-      <p className="plan-clarification-note">{t("clarificationAnswerRecorded")}</p>
+      <p className="plan-clarification-note">
+        {configurationReview
+          ? t("configurationAnswerRecorded")
+          : t("clarificationAnswerRecorded")}
+      </p>
       <ClarificationAnswerList answers={answers} />
     </section>
   );
+}
+
+function isConfigurationReview(clarification: TaskPlanClarification) {
+  return clarification.kind === "review" && clarification.submit_mode === "optional";
 }
 
 function ClarificationAnswerList({

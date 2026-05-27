@@ -247,9 +247,9 @@ describe("runtime trace projection", () => {
 
     expect(state.traceBindings.get(1)?.runId).toBe("run-1");
     expect(state.currentRunTraceBound).toBe(true);
-    expect(state.showLiveRunCard).toBe(true);
+    expect(state.showLiveRunCard).toBe(false);
     expect(state.showStandaloneRunningProgress).toBe(false);
-    expect(state.showSeparateStreamingAnswer).toBe(false);
+    expect(state.showSeparateStreamingAnswer).toBe(true);
   });
 
   it("shows an unbound active run trace as standalone progress", () => {
@@ -1123,7 +1123,7 @@ describe("runtime trace projection", () => {
       { kind: "plan", status: "done", title: t("activityPlanResuming") },
       { kind: "read", status: "running", target: "src/main.rs" },
     ]);
-    expect(view.steps.some((step) => step.kind === "thinking")).toBe(true);
+    expect(view.steps.some((step) => step.kind === "thinking")).toBe(false);
     expect(view.summary).toMatchObject({
       status: "running",
       title: t("activityReadingFiles"),
@@ -1542,7 +1542,81 @@ describe("runtime trace projection", () => {
     });
   });
 
-  it("synthesizes a natural-language progress row for active tool work without model narration", () => {
+  it("shows decision trace as a short requirement analysis row without raw routing fields", () => {
+    persistLocale("zh-CN");
+    const view = trace([
+      event(1, "run_started", { input: "update UI" }),
+      event(2, "run_activity", {
+        activity_id: "decision:run-1",
+        kind: "thinking",
+        status: "succeeded",
+        title: "Decision profile ready",
+        visibility: "summary",
+        diagnostics: {
+          stage: "runtime_intent_contract",
+          status: "succeeded",
+          decision_trace: {
+            work_kind: "modify_workspace",
+            primary_goal: "modify",
+            target_kind: "code",
+            action_required: true,
+            depends_on_prior_context: false,
+            external_research_required: false,
+            capability_gap: false,
+            skill_draft_required: false,
+            tool_draft_required: false,
+            next_action: "modifyworkspace",
+            required_capability_tags: ["project.read", "project.write"],
+            risk: ["read", "write"],
+            missing_information: [],
+            clarification_required: false,
+            planning_required: true,
+            planning_visibility: "user_visible",
+            complexity: "medium",
+            risk_level: "medium",
+            discovery_first: true,
+            assumptions: ["Use Material Design as the default."],
+            discovery_targets: ["workflow designer UI"],
+            requirement_input_packet_schema_version: 1,
+            requirement_input_packet_size: 2048,
+            truncated_fields: ["run_context.conversation_summary"],
+            data_trust_summary: ["trusted_local:1"],
+            confidence: 88,
+            exposed_tool_count: 2,
+            hidden_tool_count: 1,
+            model_used: true,
+            execution_graph_triggered: false,
+            code_step_triggered: false,
+            completion_gate: "needs_tool_evidence",
+          },
+        },
+      }),
+    ], true);
+
+    expect(view.steps).toHaveLength(1);
+    expect(view.steps[0]).toMatchObject({
+      kind: "decision",
+      title: "已分析需求：需要计划",
+      target: "",
+    });
+    expect(view.steps[0].detail).toContain("默认假设");
+    expect(view.steps[0].detail).not.toContain("next=");
+    expect(view.steps[0].detail).not.toContain("required=");
+    expect(view.steps[0].detail).not.toContain("tools=");
+    expect(view.steps[0].debugPayload).toMatchObject({
+      diagnostics: {
+        decision_trace: {
+          next_action: "modifyworkspace",
+          required_capability_tags: ["project.read", "project.write"],
+          requirement_input_packet_schema_version: 1,
+          truncated_fields: ["run_context.conversation_summary"],
+          data_trust_summary: ["trusted_local:1"],
+        },
+      },
+    });
+  });
+
+  it("does not synthesize fake thinking for active tool work without model narration", () => {
     persistLocale("zh-CN");
     const view = trace([
       event(1, "run_started", { input: "fix overlap" }),
@@ -1557,18 +1631,63 @@ describe("runtime trace projection", () => {
       }),
     ], true);
 
-    expect(view.steps.map((step) => step.kind)).toEqual(["thinking", "edit"]);
+    expect(view.steps.map((step) => step.kind)).toEqual(["edit"]);
     expect(view.steps[0]).toMatchObject({
-      status: "done",
-    });
-    expect(view.steps[0].title).toContain("apps/desktop-ui/src/styles/chat.css");
-    expect(view.steps[1]).toMatchObject({
       kind: "edit",
+      status: "running",
       target: "apps/desktop-ui/src/styles/chat.css",
     });
   });
 
-  it("keeps synthesized progress narration stable when the tool finishes", () => {
+  it("keeps tool execution rows separate instead of presenting them as thinking", () => {
+    persistLocale("zh-CN");
+
+    const routeView = trace([
+      event(1, "run_started", { input: "analyze project" }),
+      event(2, "run_activity", {
+        activity_id: "tool:search-route",
+        kind: "code_search",
+        status: "running",
+        title: "Searching code",
+        target: "@Permission|@ApiSign|@RequestMapping|@PostMapping|@GetMapping in medical-bpm/src/main/java",
+        visibility: "user",
+        engine_call_id: "search-route",
+      }),
+    ], true);
+    const qualityView = trace([
+      event(1, "run_started", { input: "analyze project" }),
+      event(2, "run_activity", {
+        activity_id: "tool:search-quality",
+        kind: "code_search",
+        status: "running",
+        title: "Searching code",
+        target: "TODO|FIXME|printStackTrace|System.out|catch \\(Exception\\)|throws Exception in medical-bpm/src/main/java",
+        visibility: "user",
+        engine_call_id: "search-quality",
+      }),
+    ], true);
+    const readView = trace([
+      event(1, "run_started", { input: "analyze project" }),
+      event(2, "run_activity", {
+        activity_id: "tool:read-flow",
+        kind: "file_read",
+        status: "running",
+        title: "Reading file",
+        target: "medical-bpm/src/main/java/com/dhcc/bpm/flow/service/impl/FlowTaskServiceImpl.java lines 1-180",
+        visibility: "user",
+        engine_call_id: "read-flow",
+      }),
+    ], true);
+
+    expect(routeView.steps.map((step) => step.kind)).toEqual(["search"]);
+    expect(qualityView.steps.map((step) => step.kind)).toEqual(["search"]);
+    expect(readView.steps.map((step) => step.kind)).toEqual(["read"]);
+    expect(routeView.steps.some((step) => step.kind === "thinking")).toBe(false);
+    expect(qualityView.steps.some((step) => step.kind === "thinking")).toBe(false);
+    expect(readView.steps.some((step) => step.kind === "thinking")).toBe(false);
+  });
+
+  it("keeps tool progress stable when the tool finishes without model narration", () => {
     persistLocale("zh-CN");
     const view = trace([
       event(1, "run_started", { input: "read files" }),
@@ -1592,9 +1711,8 @@ describe("runtime trace projection", () => {
       }),
     ], true);
 
-    expect(view.steps.map((step) => step.kind)).toEqual(["thinking", "read"]);
-    expect(view.steps[0].title).toContain("README.md");
-    expect(view.steps[1]).toMatchObject({
+    expect(view.steps.map((step) => step.kind)).toEqual(["read"]);
+    expect(view.steps[0]).toMatchObject({
       status: "done",
       title: t("activityReadFiles"),
     });

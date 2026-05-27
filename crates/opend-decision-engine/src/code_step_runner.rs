@@ -51,7 +51,9 @@ mod tests {
 
     #[test]
     fn adapter_triggers_for_core_code_modify_shape() {
-        let task = crate::compile_task("fix apps/desktop-ui/src/App.tsx bug and run tests");
+        let mut task = crate::compile_task("opaque user request");
+        task.primary_goal = PrimaryGoal::Modify;
+        task.target.kind = TaskTargetKind::Code;
         let decision = trigger_code_step_runner(StepRunnerTriggerInput {
             user_request: "fix apps/desktop-ui/src/App.tsx bug and run tests",
             task: &task,

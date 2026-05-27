@@ -122,6 +122,8 @@ fn build_execution_plan(
         registered_tools: &registered_tools,
         dynamic_policy: &dynamic_policy,
         project_root: None,
+        requirement_analysis: None,
+        requirement_analysis_failed: false,
         intent: None,
         evidence: &CompletionEvidence::default(),
     });

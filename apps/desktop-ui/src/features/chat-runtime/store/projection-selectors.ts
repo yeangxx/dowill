@@ -8,6 +8,7 @@ import type {
   RunActivityStatus,
   RunTimelineItem,
   RuntimeEvent,
+  RunDecisionTrace,
   SessionMessage,
   TaskPlan,
   UserActivityView,
@@ -130,6 +131,39 @@ export interface RuntimeStageDuration {
   eventId: string;
 }
 
+export interface DecisionTraceView {
+  goal: string;
+  nextAction: string;
+  requiredCapabilities: string[];
+  forbiddenCapabilities: string[];
+  risk: string[];
+  exposedToolCount: number;
+  hiddenToolCount: number;
+  modelUsed: boolean;
+  modelFallbackReason?: string;
+  actionRequired: boolean;
+  dependsOnPriorContext: boolean;
+  externalResearchRequired: boolean;
+  capabilityGap: boolean;
+  skillDraftRequired: boolean;
+  toolDraftRequired: boolean;
+  clarificationRequired: boolean;
+  clarificationKind?: string;
+  planningRequired: boolean;
+  planningVisibility?: string;
+  complexity?: string;
+  riskLevel?: string;
+  discoveryFirst: boolean;
+  assumptions: string[];
+  discoveryTargets: string[];
+  requirementInputPacketSchemaVersion?: number;
+  requirementInputPacketSize?: number;
+  truncatedFields: string[];
+  dataTrustSummary: string[];
+  completionGate: string;
+  detail: string;
+}
+
 export interface RuntimeRunDiagnostics {
   traceId?: string;
   runId?: string;
@@ -152,6 +186,7 @@ export interface RuntimeRunDiagnostics {
   lastFailure?: RuntimeDiagnosticEvidence;
   lastTool?: RuntimeDiagnosticTool;
   lastPermission?: RuntimeDiagnosticPermission;
+  decisionTrace?: DecisionTraceView;
   stageDurations: RuntimeStageDuration[];
   recentEvidence: RuntimeDiagnosticEvidence[];
 }
@@ -339,6 +374,7 @@ export function selectRunDiagnostics(
     lastFailure: failedEvent ? evidenceFromEvent(failedEvent) : undefined,
     lastTool: selectLastTool(events),
     lastPermission: selectLastPermission(events, input.pendingPermission),
+    decisionTrace: protocolDiagnostics.decisionTrace,
     stageDurations: selectStageDurations(events),
     recentEvidence: events
       .filter(isDiagnosticEvidenceEvent)
@@ -358,6 +394,7 @@ function latestProtocolDiagnostics(events: RuntimeEvent[]): {
   circuitBreaker?: string;
   recoveryAction?: string;
   evidenceRefs: string[];
+  decisionTrace?: DecisionTraceView;
 } {
   for (const event of [...events].reverse()) {
     if (event.type !== "run_activity") continue;
@@ -375,9 +412,109 @@ function latestProtocolDiagnostics(events: RuntimeEvent[]): {
       circuitBreaker: stringAt(diagnostics, "circuit_breaker"),
       recoveryAction: stringAt(diagnostics, "recovery_action"),
       evidenceRefs: stringArrayAt(diagnostics, "evidence_refs"),
+      decisionTrace: decisionTraceView(objectAt(diagnostics, "decision_trace")),
     };
   }
   return { evidenceRefs: [] };
+}
+
+function decisionTraceView(
+  trace: Record<string, unknown> | undefined,
+): DecisionTraceView | undefined {
+  if (!trace) {
+    return undefined;
+  }
+  const goal = [
+    stringAt(trace, "work_kind"),
+    stringAt(trace, "primary_goal"),
+    stringAt(trace, "target_kind"),
+  ].filter(Boolean).join(" / ");
+  const nextAction = stringAt(trace, "next_action") ?? "";
+  const requiredCapabilities = stringArrayAt(trace, "required_capability_tags");
+  const forbiddenCapabilities = stringArrayAt(trace, "forbidden_capability_tags");
+  const exposedToolCount = numberAt(trace, "exposed_tool_count") ?? 0;
+  const hiddenToolCount = numberAt(trace, "hidden_tool_count") ?? 0;
+  const modelFallbackReason = stringAt(trace, "model_fallback_reason");
+  const completionGate = stringAt(trace, "completion_gate") ?? "";
+  const actionRequired = booleanAt(trace, "action_required") ?? false;
+  const dependsOnPriorContext = booleanAt(trace, "depends_on_prior_context") ?? false;
+  const externalResearchRequired = booleanAt(trace, "external_research_required") ?? false;
+  const capabilityGap = booleanAt(trace, "capability_gap") ?? false;
+  const skillDraftRequired = booleanAt(trace, "skill_draft_required") ?? false;
+  const toolDraftRequired = booleanAt(trace, "tool_draft_required") ?? false;
+  const clarificationRequired = booleanAt(trace, "clarification_required") ?? false;
+  const clarificationKind = stringAt(trace, "clarification_kind");
+  const planningRequired = booleanAt(trace, "planning_required") ?? false;
+  const planningVisibility = stringAt(trace, "planning_visibility");
+  const complexity = stringAt(trace, "complexity");
+  const riskLevel = stringAt(trace, "risk_level");
+  const discoveryFirst = booleanAt(trace, "discovery_first") ?? false;
+  const assumptions = stringArrayAt(trace, "assumptions");
+  const discoveryTargets = stringArrayAt(trace, "discovery_targets");
+  const requirementInputPacketSchemaVersion = numberAt(
+    trace,
+    "requirement_input_packet_schema_version",
+  );
+  const requirementInputPacketSize = numberAt(trace, "requirement_input_packet_size");
+  const truncatedFields = stringArrayAt(trace, "truncated_fields");
+  const dataTrustSummary = stringArrayAt(trace, "data_trust_summary");
+  const detail = [
+    nextAction ? `next=${nextAction}` : undefined,
+    requiredCapabilities.length > 0
+      ? `required=${requiredCapabilities.join(", ")}`
+      : undefined,
+    actionRequired ? "action=true" : undefined,
+    dependsOnPriorContext ? "prior=true" : undefined,
+    externalResearchRequired ? "web=true" : undefined,
+    capabilityGap ? "gap=true" : undefined,
+    skillDraftRequired || toolDraftRequired ? "draft=true" : undefined,
+    clarificationRequired ? `clarification=${clarificationKind || "required"}` : undefined,
+    planningVisibility ? `planning=${planningVisibility}` : undefined,
+    complexity ? `complexity=${complexity}` : undefined,
+    riskLevel ? `risk=${riskLevel}` : undefined,
+    discoveryFirst ? "discovery_first=true" : undefined,
+    requirementInputPacketSchemaVersion
+      ? `input_schema=${requirementInputPacketSchemaVersion}`
+      : undefined,
+    requirementInputPacketSize ? `input_packet=${requirementInputPacketSize}b` : undefined,
+    truncatedFields.length > 0 ? `truncated=${truncatedFields.join(", ")}` : undefined,
+    dataTrustSummary.length > 0 ? `trust=${dataTrustSummary.join(", ")}` : undefined,
+    `tools=${exposedToolCount}/${hiddenToolCount}`,
+    modelFallbackReason ? `fallback=${modelFallbackReason}` : undefined,
+    completionGate ? `gate=${completionGate}` : undefined,
+  ].filter(Boolean).join(" - ");
+  return {
+    goal,
+    nextAction,
+    requiredCapabilities,
+    forbiddenCapabilities,
+    risk: stringArrayAt(trace, "risk"),
+    exposedToolCount,
+    hiddenToolCount,
+    modelUsed: booleanAt(trace, "model_used") ?? false,
+    modelFallbackReason,
+    actionRequired,
+    dependsOnPriorContext,
+    externalResearchRequired,
+    capabilityGap,
+    skillDraftRequired,
+    toolDraftRequired,
+    clarificationRequired,
+    clarificationKind,
+    planningRequired,
+    planningVisibility,
+    complexity,
+    riskLevel,
+    discoveryFirst,
+    assumptions,
+    discoveryTargets,
+    requirementInputPacketSchemaVersion,
+    requirementInputPacketSize,
+    truncatedFields,
+    dataTrustSummary,
+    completionGate,
+    detail,
+  };
 }
 
 function latestFinalResultDiagnostics(events: RuntimeEvent[]): {

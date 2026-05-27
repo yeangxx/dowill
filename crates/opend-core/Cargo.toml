@@ -14,6 +14,7 @@ opend-model = { path = "../opend-model" }
 opend-code-engine = { path = "../opend-code-engine" }
 opend-context = { path = "../opend-context" }
 opend-credentials = { path = "../opend-credentials" }
+opend-data-engine = { path = "../opend-data-engine" }
 opend-decision-engine = { path = "../opend-decision-engine" }
 opend-engine = { path = "../opend-engine" }
 opend-orchestration-engine = { path = "../opend-orchestration-engine" }

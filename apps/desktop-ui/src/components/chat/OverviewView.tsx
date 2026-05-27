@@ -270,13 +270,17 @@ export function OverviewView({
                     Boolean(boundTrace) &&
                     boundTrace?.runId === runTraceView.runId;
                   const trace = isCurrentRunTrace ? runTraceView : boundTrace?.trace;
+                  const showTraceBeforeMessage = Boolean(trace && shouldShowTraceBeforeMessage(trace));
+                  const renderAsTranscript =
+                    message.role === "assistant" || showTraceBeforeMessage;
                   return (
                     <Fragment key={messageKeys[index]}>
                       <ChatMessage
                         message={message}
                         messageKey={messageKeys[index]}
-                        headerContent={
-                          trace ? (
+                        transcript={renderAsTranscript}
+                        beforeContent={
+                          showTraceBeforeMessage && trace ? (
                             <RunTraceInline
                               trace={trace}
                               progressStreamingText={
@@ -361,6 +365,10 @@ function normalizeHeaderTab(tab: InspectorTab | undefined): RuntimeHeaderTab | u
     return tab;
   }
   return undefined;
+}
+
+function shouldShowTraceBeforeMessage(trace: RunTraceView): boolean {
+  return trace.active || trace.summary.status !== "done";
 }
 
 function normalizeTraceInput(value: string): string {

@@ -1003,6 +1003,69 @@ export interface RunActivityPayload {
   diagnostics?: RunDiagnostics;
 }
 
+export interface RunDecisionTrace {
+  work_kind: string;
+  primary_goal: string;
+  target_kind: string;
+  artifact_kind?: string;
+  action_required: boolean;
+  depends_on_prior_context: boolean;
+  external_research_required: boolean;
+  capability_gap: boolean;
+  skill_draft_required: boolean;
+  tool_draft_required: boolean;
+  next_action: string;
+  required_capability_tags?: string[];
+  forbidden_capability_tags?: string[];
+  risk?: string[];
+  missing_information?: string[];
+  clarification_required?: boolean;
+  clarification_kind?: string;
+  clarification_reason?: string;
+  planning_required?: boolean;
+  planning_visibility?: string;
+  complexity?: string;
+  risk_level?: string;
+  discovery_first?: boolean;
+  assumptions?: string[];
+  discovery_targets?: string[];
+  configuration_required_before_execution?: boolean;
+  configuration_interaction?: string;
+  configuration_item_count?: number;
+  configuration_items?: RunDecisionConfigurationItemTrace[];
+  requirement_input_packet_schema_version?: number;
+  requirement_input_packet_size?: number;
+  truncated_fields?: string[];
+  data_trust_summary?: string[];
+  confidence: number;
+  evidence?: string[];
+  exposed_tool_count: number;
+  hidden_tool_count: number;
+  hidden_tool_reasons?: string[];
+  model_used: boolean;
+  model_fallback_reason?: string;
+  execution_graph_triggered: boolean;
+  execution_graph_reasons?: string[];
+  code_step_triggered: boolean;
+  code_step_reasons?: string[];
+  completion_gate: string;
+  allowed_final_modes?: string[];
+  required_evidence_kinds?: string[];
+  reasons?: string[];
+}
+
+export interface RunDecisionConfigurationItemTrace {
+  key: string;
+  label: string;
+  importance: string;
+  resolution: string;
+  required_before_execution?: boolean;
+  default_value?: string;
+  default_strategy?: string;
+  requires_fresh_info?: boolean;
+  authority_requirement: string;
+}
+
 export interface RunDiagnostics {
   stage?: string;
   status?: string;
@@ -1022,6 +1085,7 @@ export interface RunDiagnostics {
   cancel_latency_ms?: number;
   circuit_breaker?: string;
   recovery_action?: string;
+  decision_trace?: RunDecisionTrace;
   evidence_refs?: string[];
   reasons?: string[];
 }

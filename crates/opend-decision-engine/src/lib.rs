@@ -11,7 +11,9 @@ mod completion_evidence;
 mod evidence_policy;
 mod execution_graph;
 mod intent_policy;
-mod intent_signals;
+mod intent_profile;
+mod requirement_analysis;
+mod requirement_input;
 mod task_compilation;
 mod tool_exposure;
 
@@ -21,6 +23,9 @@ pub use completion_evidence::*;
 pub use evidence_policy::*;
 pub use execution_graph::*;
 pub use intent_policy::*;
+pub use intent_profile::*;
+pub use requirement_analysis::*;
+pub use requirement_input::*;
 pub use task_compilation::*;
 pub use tool_exposure::*;
 
@@ -37,6 +42,8 @@ pub struct DecisionInput<'a> {
     pub registered_tools: &'a [RegisteredTool],
     pub dynamic_policy: &'a DynamicToolPolicyInput,
     pub project_root: Option<&'a Path>,
+    pub requirement_analysis: Option<&'a RequirementAnalysisReport>,
+    pub requirement_analysis_failed: bool,
     pub intent: Option<&'a CompiledIntent>,
     pub evidence: &'a CompletionEvidence,
 }
@@ -44,13 +51,24 @@ pub struct DecisionInput<'a> {
 #[derive(Clone, Debug, PartialEq)]
 pub struct RuntimeDecision {
     pub task: TaskCompilation,
+    pub requirement_analysis: RequirementAnalysisReport,
+    pub requirement_analysis_failed: bool,
+    pub intent_profile: IntentProfile,
     pub intent_contract: RuntimeIntentContract,
     pub capability_map: CapabilityMap,
     pub tool_exposure: ToolExposure,
     pub execution_graph: ExecutionGraphTriggerDecision,
     pub code_step: StepRunnerTriggerDecision,
+    pub plan_visibility: PlanVisibility,
     pub completion: CompletionDecision,
     pub reasons: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlanVisibility {
+    None,
+    InternalGraph,
+    UserVisiblePlan,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -94,14 +112,51 @@ pub fn compile_runtime_intent_contract(
     task: &TaskCompilation,
     intent: Option<&CompiledIntent>,
 ) -> RuntimeIntentContract {
+    compile_runtime_intent_contract_with_analysis(task, intent, None)
+}
+
+fn analysis_requires_official_configuration_lookup(analysis: &RequirementAnalysisReport) -> bool {
+    analysis
+        .configuration_decision
+        .as_ref()
+        .is_some_and(|decision| {
+            decision.items.iter().any(|item| {
+                item.resolution == DecisionItemResolution::OfficialLookup
+                    || item.requires_fresh_info
+                    || item.authority_requirement == DecisionItemAuthority::Official
+            })
+        })
+}
+
+pub fn compile_runtime_intent_contract_with_analysis(
+    task: &TaskCompilation,
+    intent: Option<&CompiledIntent>,
+    requirement_analysis: Option<&RequirementAnalysisReport>,
+) -> RuntimeIntentContract {
     let no_modification = task
         .constraints
         .iter()
-        .any(|constraint| constraint.kind == TaskConstraintKind::NoModification);
-    let fresh_external_evidence_required =
-        task_needs_web_research(task) || intent.is_some_and(|intent| intent.needs_web_research);
-    let capability_gap = task.primary_goal == PrimaryGoal::Extend
-        || intent.is_some_and(|intent| intent.capability_gap);
+        .any(|constraint| constraint.kind == TaskConstraintKind::NoModification)
+        || requirement_analysis.is_some_and(|analysis| analysis.no_modification_requested);
+    let fresh_external_evidence_required = task_needs_web_research(task)
+        || intent.is_some_and(|intent| intent.needs_web_research)
+        || requirement_analysis.is_some_and(|analysis| {
+            analysis.external_research_required
+                || analysis_requires_official_configuration_lookup(analysis)
+        });
+    let requirement_capability_gap = requirement_analysis.is_some_and(|analysis| {
+        analysis.capability_gap && analysis.work_kind == RequirementWorkKind::ExtendCapability
+    });
+    let planning_decision =
+        requirement_analysis.and_then(|analysis| analysis.planning_decision.as_ref());
+    let explicit_user_visible_plan = planning_decision.is_some_and(|decision| {
+        decision.required && decision.visibility == PlanningVisibility::UserVisible
+    });
+    let has_explicit_planning_decision = planning_decision.is_some();
+    let capability_gap = (task.primary_goal == PrimaryGoal::Extend
+        && task.target.kind == TaskTargetKind::ExternalCapability)
+        || intent.is_some_and(|intent| intent.capability_gap)
+        || requirement_capability_gap;
 
     let mut required_capability_tags = Vec::<String>::new();
     let mut forbidden_capability_tags = Vec::<String>::new();
@@ -115,20 +170,52 @@ pub fn compile_runtime_intent_contract(
     match task.primary_goal {
         PrimaryGoal::Modify => {
             push_tag(&mut required_capability_tags, capability_tag::PROJECT_READ);
-            push_tag(&mut required_capability_tags, capability_tag::PROJECT_WRITE);
-            required_evidence_kinds.push(RequiredEvidenceKind::ProjectMutation);
-            if task.target.kind == TaskTargetKind::Code {
+            if fresh_external_evidence_required {
+                push_tag(&mut required_capability_tags, capability_tag::WEB_SEARCH);
+                push_tag(&mut required_capability_tags, capability_tag::WEB_FETCH);
                 push_tag(
                     &mut required_capability_tags,
-                    capability_tag::COMMAND_EXECUTE,
+                    capability_tag::WEB_FETCH_BROWSER,
                 );
-                required_evidence_kinds.push(RequiredEvidenceKind::CommandResult);
-                reasons.push("requires_command_result".to_owned());
+                push_tag(&mut required_capability_tags, capability_tag::DATA_REFINE);
+                required_evidence_kinds.push(RequiredEvidenceKind::WebEvidence);
+                required_evidence_kinds.push(RequiredEvidenceKind::DataRefinement);
+                reasons.push("requires_fresh_external_web".to_owned());
+            }
+            match task.target.kind {
+                TaskTargetKind::Document => {
+                    push_tag(
+                        &mut required_capability_tags,
+                        capability_tag::DOCUMENT_GENERATE,
+                    );
+                    required_evidence_kinds.push(RequiredEvidenceKind::DocumentArtifact);
+                    reasons.push("requires_document_artifact".to_owned());
+                }
+                TaskTargetKind::Image => {
+                    push_tag(
+                        &mut required_capability_tags,
+                        capability_tag::IMAGE_GENERATE,
+                    );
+                    required_evidence_kinds.push(RequiredEvidenceKind::ImageArtifact);
+                    reasons.push("requires_image_artifact".to_owned());
+                }
+                _ => {
+                    push_tag(&mut required_capability_tags, capability_tag::PROJECT_WRITE);
+                    required_evidence_kinds.push(RequiredEvidenceKind::ProjectMutation);
+                    if task.target.kind == TaskTargetKind::Code {
+                        push_tag(
+                            &mut required_capability_tags,
+                            capability_tag::COMMAND_EXECUTE,
+                        );
+                        required_evidence_kinds.push(RequiredEvidenceKind::CommandResult);
+                        reasons.push("requires_command_result".to_owned());
+                    }
+                    reasons.push("requires_project_mutation".to_owned());
+                }
             }
             required_evidence_kinds.push(RequiredEvidenceKind::VerificationResult);
             allowed_final_modes.push(AllowedFinalMode::ToolBackedCompletion);
             allowed_final_modes.push(AllowedFinalMode::ExplicitBlocker);
-            reasons.push("requires_project_mutation".to_owned());
         }
         PrimaryGoal::Understand => {
             if fresh_external_evidence_required {
@@ -180,11 +267,25 @@ pub fn compile_runtime_intent_contract(
                 reasons.push("allows_direct_answer".to_owned());
             }
         }
-        PrimaryGoal::Extend => {
+        PrimaryGoal::Extend if task.target.kind == TaskTargetKind::ExternalCapability => {
+            if capability_gap && task.allow_dynamic_tool {
+                push_tag(
+                    &mut required_capability_tags,
+                    capability_tag::TOOL_DYNAMIC_MANAGE,
+                );
+                push_tag(&mut required_capability_tags, capability_tag::PLUGIN_CALL);
+                reasons.push("requires_dynamic_capability_management".to_owned());
+            }
             if fresh_external_evidence_required {
                 push_tag(&mut required_capability_tags, capability_tag::WEB_SEARCH);
                 push_tag(&mut required_capability_tags, capability_tag::WEB_FETCH);
             }
+            required_evidence_kinds.push(RequiredEvidenceKind::VerificationResult);
+            allowed_final_modes.push(AllowedFinalMode::ToolBackedCompletion);
+            allowed_final_modes.push(AllowedFinalMode::ExplicitBlocker);
+            reasons.push("capability_gap_path".to_owned());
+        }
+        PrimaryGoal::Extend => {
             match task.target.kind {
                 TaskTargetKind::Document => {
                     push_tag(
@@ -210,7 +311,7 @@ pub fn compile_runtime_intent_contract(
             }
             allowed_final_modes.push(AllowedFinalMode::ToolBackedCompletion);
             allowed_final_modes.push(AllowedFinalMode::ExplicitBlocker);
-            reasons.push("capability_gap_path".to_owned());
+            reasons.push("artifact_generation_path".to_owned());
         }
     }
 
@@ -272,12 +373,29 @@ pub fn compile_runtime_intent_contract(
         required_capability_tags,
         forbidden_capability_tags,
         required_evidence_kinds,
-        requires_plan_gate: matches!(task.primary_goal, PrimaryGoal::Modify | PrimaryGoal::Extend),
-        requires_user_approval: task.primary_goal == PrimaryGoal::Modify,
+        requires_plan_gate: if has_explicit_planning_decision {
+            explicit_user_visible_plan
+        } else {
+            matches!(task.primary_goal, PrimaryGoal::Modify | PrimaryGoal::Extend)
+        },
+        requires_user_approval: if has_explicit_planning_decision {
+            explicit_user_visible_plan
+        } else {
+            task.primary_goal == PrimaryGoal::Modify
+                || matches!(
+                    requirement_analysis.map(|analysis| analysis.work_kind),
+                    Some(RequirementWorkKind::GenerateArtifact)
+                )
+        },
         fresh_external_evidence_required,
         capability_gap,
         allowed_final_modes,
-        confidence: (task.confidence.clamp(0.0, 0.99) * 100.0).round() as u8,
+        confidence: (requirement_analysis
+            .map(|analysis| analysis.confidence)
+            .unwrap_or(task.confidence)
+            .clamp(0.0, 0.99)
+            * 100.0)
+            .round() as u8,
         reasons,
     }
 }
@@ -303,12 +421,23 @@ impl DecisionEngine {
                 registered_tools: input.registered_tools,
             },
         );
-        let needs_web_research = input.intent.is_some_and(|intent| intent.needs_web_research)
-            || task_needs_web_research(input.task);
         let needs_draft_or_replan = input.intent.is_some_and(|intent| {
             intent.needs_tool_draft || intent.needs_skill_draft || intent.capability_gap
         });
-        let intent_contract = compile_runtime_intent_contract(input.task, input.intent);
+        let requirement_analysis = input.requirement_analysis.cloned().unwrap_or_else(|| {
+            RequirementAnalysisReport::deterministic(input.user_request, Some(input.task))
+        });
+        let needs_web_research = input.intent.is_some_and(|intent| intent.needs_web_research)
+            || task_needs_web_research(input.task)
+            || requirement_analysis.external_research_required
+            || analysis_requires_official_configuration_lookup(&requirement_analysis);
+        let intent_contract = compile_runtime_intent_contract_with_analysis(
+            input.task,
+            input.intent,
+            Some(&requirement_analysis),
+        );
+        let intent_profile =
+            compile_intent_profile(input.task, input.intent, &capability_map, &intent_contract);
         let tool_exposure = exposed_tools_for_contract(
             ToolExposureInput {
                 tools: input.tools,
@@ -331,63 +460,123 @@ impl DecisionEngine {
             tools: input.tools,
             execution_graph_triggered: execution_graph.should_enter,
         });
-        let completion = completion_decision_for_contract(&intent_contract, input.evidence, None);
-        let reasons = runtime_reasons(
+        let plan_visibility = decide_plan_visibility(
+            input.requirement_analysis_failed,
+            input.task,
+            &requirement_analysis,
             &intent_contract,
-            &capability_map,
-            &tool_exposure,
             &execution_graph,
             &code_step,
-            completion,
         );
+        let completion = completion_decision_for_contract(&intent_contract, input.evidence, None);
+        let reasons = runtime_reasons(RuntimeReasonInput {
+            requirement_analysis_failed: input.requirement_analysis_failed,
+            intent_contract: &intent_contract,
+            capability_map: &capability_map,
+            tool_exposure: &tool_exposure,
+            execution_graph: &execution_graph,
+            code_step: &code_step,
+            plan_visibility,
+            completion,
+        });
 
         RuntimeDecision {
             task: input.task.clone(),
+            requirement_analysis,
+            requirement_analysis_failed: input.requirement_analysis_failed,
+            intent_profile,
             intent_contract,
             capability_map,
             tool_exposure,
             execution_graph,
             code_step,
+            plan_visibility,
             completion,
             reasons,
         }
     }
 }
 
-fn runtime_reasons(
+fn decide_plan_visibility(
+    requirement_analysis_failed: bool,
+    task: &TaskCompilation,
+    requirement_analysis: &RequirementAnalysisReport,
     intent_contract: &RuntimeIntentContract,
-    capability_map: &CapabilityMap,
-    tool_exposure: &ToolExposure,
     execution_graph: &ExecutionGraphTriggerDecision,
     code_step: &StepRunnerTriggerDecision,
+) -> PlanVisibility {
+    if requirement_analysis_failed {
+        return PlanVisibility::None;
+    }
+    if !task.missing_context.is_empty() || task.next_action.kind == NextActionKind::AskClarification
+    {
+        return PlanVisibility::UserVisiblePlan;
+    }
+    if let Some(decision) = requirement_analysis.planning_decision.as_ref() {
+        return match decision.visibility {
+            PlanningVisibility::UserVisible if decision.required => PlanVisibility::UserVisiblePlan,
+            PlanningVisibility::Internal if decision.required => PlanVisibility::InternalGraph,
+            _ => PlanVisibility::None,
+        };
+    }
+    if intent_contract.requires_user_approval || intent_contract.requires_plan_gate {
+        return PlanVisibility::UserVisiblePlan;
+    }
+    if execution_graph.should_enter
+        || code_step.should_enter
+        || !intent_contract.required_evidence_kinds.is_empty()
+        || requirement_analysis.action_required
+    {
+        return PlanVisibility::InternalGraph;
+    }
+    PlanVisibility::None
+}
+
+struct RuntimeReasonInput<'a> {
+    requirement_analysis_failed: bool,
+    intent_contract: &'a RuntimeIntentContract,
+    capability_map: &'a CapabilityMap,
+    tool_exposure: &'a ToolExposure,
+    execution_graph: &'a ExecutionGraphTriggerDecision,
+    code_step: &'a StepRunnerTriggerDecision,
+    plan_visibility: PlanVisibility,
     completion: CompletionDecision,
-) -> Vec<String> {
-    let mut reasons = intent_contract
+}
+
+fn runtime_reasons(input: RuntimeReasonInput<'_>) -> Vec<String> {
+    let mut reasons = input
+        .intent_contract
         .reasons
         .iter()
         .map(|reason| format!("intent_contract:{reason}"))
         .collect::<Vec<_>>();
-    if !capability_map.unknowns.is_empty() {
+    if input.requirement_analysis_failed {
+        reasons.push("requirement_analysis_failed".to_owned());
+    }
+    if !input.capability_map.unknowns.is_empty() {
         reasons.push("capability_map_has_unknowns".to_owned());
     }
-    if !tool_exposure.hidden_tools.is_empty() {
+    if !input.tool_exposure.hidden_tools.is_empty() {
         reasons.push("tools_hidden_by_exposure_policy".to_owned());
     }
     reasons.extend(
-        execution_graph
+        input
+            .execution_graph
             .reasons
             .iter()
             .map(|reason| format!("execution_graph:{reason}")),
     );
     reasons.extend(
-        code_step
+        input
+            .code_step
             .reasons
             .iter()
             .map(|reason| format!("code_step:{reason}")),
     );
-    if completion != CompletionDecision::Complete {
-        reasons.push(format!("completion:{completion:?}"));
+    if input.completion != CompletionDecision::Complete {
+        reasons.push(format!("completion:{:?}", input.completion));
     }
+    reasons.push(format!("plan_visibility:{:?}", input.plan_visibility));
     reasons
 }
 
@@ -464,15 +653,92 @@ mod tests {
             registered_tools: &[],
             dynamic_policy: policy,
             project_root: None,
+            requirement_analysis: None,
+            requirement_analysis_failed: false,
             intent,
             evidence,
         })
     }
 
+    fn decide_with_analysis<'a>(
+        user_request: &'a str,
+        task: &'a TaskCompilation,
+        tools: &'a [EngineActionDefinition],
+        policy: &'a DynamicToolPolicyInput,
+        analysis: &'a RequirementAnalysisReport,
+        evidence: &'a CompletionEvidence,
+    ) -> RuntimeDecision {
+        DecisionEngine::new().decide_runtime(DecisionInput {
+            user_request,
+            task,
+            tools,
+            engine_descriptors: &[],
+            registered_tools: &[],
+            dynamic_policy: policy,
+            project_root: None,
+            requirement_analysis: Some(analysis),
+            requirement_analysis_failed: false,
+            intent: None,
+            evidence,
+        })
+    }
+
+    fn inspect_task() -> TaskCompilation {
+        let mut task = compile_task("opaque user request");
+        task.primary_goal = PrimaryGoal::Understand;
+        task.target.kind = TaskTargetKind::Project;
+        task.next_action.kind = NextActionKind::InspectWorkspace;
+        task
+    }
+
+    fn diagnose_read_only_task() -> TaskCompilation {
+        let mut task = compile_task("opaque user request");
+        task.primary_goal = PrimaryGoal::Understand;
+        task.target.kind = TaskTargetKind::Code;
+        task.next_action.kind = NextActionKind::Diagnose;
+        task.constraints.push(TaskConstraint {
+            kind: TaskConstraintKind::NoModification,
+            description: "Do not modify workspace files.".to_owned(),
+        });
+        task
+    }
+
+    fn modify_task(target: TaskTargetKind) -> TaskCompilation {
+        let mut task = compile_task("opaque user request");
+        task.primary_goal = PrimaryGoal::Modify;
+        task.target.kind = target;
+        task.next_action.kind = NextActionKind::ModifyWorkspace;
+        task
+    }
+
+    fn fresh_web_task() -> TaskCompilation {
+        let mut task = compile_task("opaque user request");
+        apply_evidence_requirement(
+            &mut task,
+            EvidenceRequirement {
+                kind: EvidenceRequirementKind::FreshExternalWeb,
+            },
+            "opaque user request",
+        );
+        task
+    }
+
+    fn image_task() -> TaskCompilation {
+        modify_task(TaskTargetKind::Image)
+    }
+
+    fn extend_task() -> TaskCompilation {
+        let mut task = compile_task("opaque user request");
+        task.primary_goal = PrimaryGoal::Extend;
+        task.target.kind = TaskTargetKind::ExternalCapability;
+        task.next_action.kind = NextActionKind::ResearchCapabilityGap;
+        task
+    }
+
     #[test]
     fn analysis_task_exposes_read_tools_and_skips_code_step() {
         let request = "analyze the project without changing code";
-        let task = compile_task(request);
+        let task = inspect_task();
         let tools = vec![
             tool("read_file", PermissionLevel::Read),
             tool("write_file", PermissionLevel::Write),
@@ -536,9 +802,11 @@ mod tests {
             IntentCompilerInput {
                 user_request: request,
                 conversation_context: None,
+                run_mode: Some("auto"),
                 baseline: &baseline,
                 tools: &[],
                 dynamic_policy: &DynamicToolPolicyInput::default(),
+                requirement_input_packet: None,
             },
             &intent,
         )
@@ -568,6 +836,72 @@ mod tests {
             .iter()
             .any(|tool| tool.name == "write_file"));
         assert_eq!(decision.completion, CompletionDecision::NeedsToolEvidence);
+    }
+
+    #[test]
+    fn low_complexity_modify_can_skip_user_visible_plan() {
+        let request = "Update one label in the settings page";
+        let mut task = compile_task(request);
+        task.primary_goal = PrimaryGoal::Modify;
+        task.target.kind = TaskTargetKind::Code;
+        task.next_action.kind = NextActionKind::ModifyWorkspace;
+        let mut analysis = RequirementAnalysisReport::default();
+        analysis.work_kind = RequirementWorkKind::ModifyWorkspace;
+        analysis.target_kind = RequirementTargetKind::Code;
+        analysis.action_required = true;
+        analysis.confidence = 0.86;
+        analysis.planning_decision = Some(RequirementPlanningDecision {
+            required: false,
+            visibility: PlanningVisibility::None,
+            complexity: PlanningComplexity::Low,
+            risk: PlanningRisk::Low,
+            reason: Some("single low-risk edit".to_owned()),
+        });
+
+        let decision = decide_with_analysis(
+            request,
+            &task,
+            &[tool("write_file", PermissionLevel::Write)],
+            &DynamicToolPolicyInput::default(),
+            &analysis,
+            &CompletionEvidence::default(),
+        );
+
+        assert_eq!(decision.plan_visibility, PlanVisibility::None);
+        assert!(!decision.intent_contract.requires_plan_gate);
+    }
+
+    #[test]
+    fn high_complexity_auto_task_enters_user_visible_plan() {
+        let request = "Redesign the workflow designer to Google style and verify it";
+        let mut task = compile_task(request);
+        task.primary_goal = PrimaryGoal::Modify;
+        task.target.kind = TaskTargetKind::Code;
+        task.next_action.kind = NextActionKind::ModifyWorkspace;
+        let mut analysis = RequirementAnalysisReport::default();
+        analysis.work_kind = RequirementWorkKind::ModifyWorkspace;
+        analysis.target_kind = RequirementTargetKind::Code;
+        analysis.action_required = true;
+        analysis.confidence = 0.88;
+        analysis.planning_decision = Some(RequirementPlanningDecision {
+            required: true,
+            visibility: PlanningVisibility::UserVisible,
+            complexity: PlanningComplexity::High,
+            risk: PlanningRisk::Medium,
+            reason: Some("multi-step UI redesign requires acceptance".to_owned()),
+        });
+
+        let decision = decide_with_analysis(
+            request,
+            &task,
+            &[tool("write_file", PermissionLevel::Write)],
+            &DynamicToolPolicyInput::default(),
+            &analysis,
+            &CompletionEvidence::default(),
+        );
+
+        assert_eq!(decision.plan_visibility, PlanVisibility::UserVisiblePlan);
+        assert!(decision.intent_contract.requires_plan_gate);
     }
 
     #[test]
@@ -667,6 +1001,8 @@ mod tests {
             registered_tools: &registered,
             dynamic_policy: &DynamicToolPolicyInput::default(),
             project_root: None,
+            requirement_analysis: None,
+            requirement_analysis_failed: false,
             intent: None,
             evidence: &CompletionEvidence::default(),
         });
@@ -691,7 +1027,7 @@ mod tests {
 
     #[test]
     fn runtime_intent_contract_for_modify_requires_mutation_and_forbids_direct_answer() {
-        let task = compile_task("implement a small code change");
+        let task = modify_task(TaskTargetKind::Code);
 
         let contract = compile_runtime_intent_contract(&task, None);
 
@@ -718,7 +1054,7 @@ mod tests {
 
     #[test]
     fn runtime_intent_contract_for_fresh_external_query_requires_web_evidence() {
-        let task = compile_task("look up the latest official pricing");
+        let task = fresh_web_task();
 
         let contract = compile_runtime_intent_contract(&task, None);
 
@@ -781,7 +1117,7 @@ mod tests {
 
     #[test]
     fn runtime_intent_contract_for_chinese_no_modification_forbids_side_effects() {
-        let task = compile_task("只分析为什么 Faster 不快，不要改代码");
+        let task = diagnose_read_only_task();
 
         let contract = compile_runtime_intent_contract(&task, None);
 
@@ -804,7 +1140,7 @@ mod tests {
 
     #[test]
     fn runtime_intent_contract_for_project_artifact_location_requires_project_read() {
-        let task = compile_task("这个功能那个页面是哪个");
+        let task = inspect_task();
 
         let contract = compile_runtime_intent_contract(&task, None);
 
@@ -829,7 +1165,7 @@ mod tests {
 
     #[test]
     fn runtime_intent_contract_for_image_generation_requires_artifact_evidence() {
-        let task = compile_task("generate a product hero image for the landing page");
+        let task = image_task();
 
         let contract = compile_runtime_intent_contract(&task, None);
 
@@ -849,5 +1185,123 @@ mod tests {
         assert!(!contract
             .allowed_final_modes
             .contains(&AllowedFinalMode::DirectAnswerWithoutTool));
+    }
+
+    #[test]
+    fn intent_profile_separates_available_image_generation_from_capability_extension() {
+        let request = "generate a product hero image for the landing page";
+        let task = image_task();
+        let tools = vec![tool("generate_image", PermissionLevel::Write)
+            .with_capability_tags([capability_tag::IMAGE_GENERATE])];
+
+        let decision = decide(
+            request,
+            &task,
+            &tools,
+            &DynamicToolPolicyInput::default(),
+            None,
+            &CompletionEvidence::default(),
+        );
+
+        assert_eq!(
+            decision.intent_profile.work_kind,
+            WorkKind::GenerateArtifact
+        );
+        assert_eq!(
+            decision.intent_profile.artifact_kind,
+            Some(TaskTargetKind::Image)
+        );
+        assert!(decision
+            .intent_profile
+            .required_capability_tags
+            .contains(&capability_tag::IMAGE_GENERATE.to_owned()));
+    }
+
+    #[test]
+    fn intent_profile_keeps_unavailable_external_api_as_extend_capability() {
+        let request = "create a tool for a not integrated external api to generate video";
+        let task = extend_task();
+
+        let decision = decide(
+            request,
+            &task,
+            &[],
+            &DynamicToolPolicyInput::default(),
+            None,
+            &CompletionEvidence::default(),
+        );
+
+        assert_eq!(
+            decision.intent_profile.work_kind,
+            WorkKind::ExtendCapability
+        );
+        assert!(decision.intent_profile.risk.contains(&RiskTag::Plugin));
+        assert!(decision
+            .intent_profile
+            .risk
+            .contains(&RiskTag::PublicSurface));
+    }
+
+    #[test]
+    fn intent_profile_does_not_extend_for_current_public_web_lookup() {
+        let request = "look up the latest official pricing";
+        let task = fresh_web_task();
+        let tools = vec![
+            tool("web_research", PermissionLevel::Read)
+                .with_capability_tags([capability_tag::WEB_SEARCH]),
+            tool("web_open_page", PermissionLevel::Read)
+                .with_capability_tags([capability_tag::WEB_FETCH]),
+            tool("refine_data", PermissionLevel::Read)
+                .with_capability_tags([capability_tag::DATA_REFINE]),
+        ];
+
+        let decision = decide(
+            request,
+            &task,
+            &tools,
+            &DynamicToolPolicyInput::default(),
+            None,
+            &CompletionEvidence::default(),
+        );
+
+        assert_eq!(
+            decision.intent_profile.work_kind,
+            WorkKind::ResearchExternal
+        );
+        assert_ne!(
+            decision.intent_profile.work_kind,
+            WorkKind::ExtendCapability
+        );
+        assert!(decision.intent_profile.risk.contains(&RiskTag::Network));
+    }
+
+    #[test]
+    fn intent_profile_routes_current_public_inventory_to_research_external() {
+        let request = "现在最新的大模型都有哪些？";
+        let task = fresh_web_task();
+
+        let decision = decide(
+            request,
+            &task,
+            &[tool("web_search", PermissionLevel::Read)
+                .with_capability_tags([capability_tag::WEB_SEARCH])],
+            &DynamicToolPolicyInput::default(),
+            None,
+            &CompletionEvidence::default(),
+        );
+
+        assert_eq!(
+            decision.intent_profile.work_kind,
+            WorkKind::ResearchExternal
+        );
+        assert_ne!(
+            decision.intent_profile.work_kind,
+            WorkKind::ExtendCapability
+        );
+        assert!(decision
+            .intent_profile
+            .required_capability_tags
+            .iter()
+            .any(|tag| tag == capability_tag::WEB_SEARCH));
     }
 }

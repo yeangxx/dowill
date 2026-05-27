@@ -164,7 +164,7 @@ CLI 的关键点：
 
 - `opend-cli/src/app.rs` 使用 `clap` 解析命令，非交互 `run_noninteractive` 会创建 `AgentRuntime`。
 - CLI 权限通过 `CliPermissionEngine` 决定，`ask` 模式会在终端询问，`plan/auto` 有各自自动允许规则。
-- `--json` 模式输出 session、run、events、usage、cost、changed_files、error 等结构化数据。
+- `--json` 模式输出 session、run、events、usage、cost、changed\_files、error 等结构化数据。
 
 ## AgentRuntime 内部主循环
 
@@ -273,55 +273,55 @@ Event 层的关键点：
 
 ## 节点说明表
 
-| 节点 | 位置 | 是什么 | 作用 | 主要输入 | 主要输出 |
-| --- | --- | --- | --- | --- | --- |
-| React UI | `apps/desktop-ui/src` | 桌面前端界面 | 展示会话、计划、权限、文件、诊断，收集用户操作 | 用户消息、按钮操作、runtime event | IPC 调用、UI state |
-| IPC Client | `apps/desktop-ui/src/ipc.ts` | Tauri invoke 封装 | 把前端动作转成后端命令 | sendMessage、submitTaskRunAction、respondPermission 等 | Tauri command result |
-| UI Controller | `useWorkbenchController.ts` | 前端工作台控制器 | 监听 runtime event、刷新快照、处理权限/计划动作 | `opend://runtime-event`、snapshot、用户动作 | reducer action、projection 输入 |
-| Runtime Projection | `features/chat-runtime` | 前端事件投影域 | 由事件生成 plan card、run trace、permission、diagnostics | RuntimeEvent[]、session messages、snapshot plan | UI view model |
-| Desktop Backend | `crates/opend-desktop/src/app.rs` | Tauri 后端 | 管理项目/session binding、IPC、active run、permission hub、事件推送 | Tauri 命令、配置、session | AgentRuntime task、DesktopAppState、events |
-| DesktopRunOrchestrator | `crates/opend-desktop/src/runtime` | 桌面预检外壳 | stage attachments、探测工具数量、构建 preflight 上下文 | SendMessageInput、session store、config | PreparedRun |
-| CLI | `crates/opend-cli/src/app.rs` | 命令行入口 | 解析命令、装配 runtime、输出 human/json | clap command、config、stdin | RunOutcome、JSON、终端输出 |
-| opend-app | `crates/opend-app` | 共享装配层 | 构建 model gateway、engine manager、runtime config、session store、plan action | AppConfig、project path | Runtime dependencies |
-| Config | `crates/opend-config` | 配置模型与加载器 | 合并全局/项目配置，提供 model/tools/permissions/context/session 设置 | `.opend/config.yaml`、env、CLI override | AppConfig、diagnostics |
-| Credentials | `crates/opend-credentials` | 凭证与脱敏 | 从 keychain/env/config 解析 API key，防止 secret 进入日志/事件 | credential scope、provider | Credential、redacted text/json |
-| Session Store | `crates/opend-session` | 会话持久化 | 保存 messages、event log、checkpoints、artifacts、attachments、session snapshot | RuntimeEvent、messages、artifact bytes | Session、events、ArtifactRef |
-| AgentRuntime | `crates/opend-core/src/internal.rs` | 核心 Agent 运行时 | 控制整次 run，协调模型、计划、权限、工具、事件、验证 | RunAgentRequest、runtime config | RunOutcome、RuntimeEvent、messages |
-| RunController | `crates/opend-core/src/runtime/run_controller.rs` | TaskRun/TaskPlan 状态机辅助 | 决定计划步骤、工具过滤、step advance、verification/replan | Session、TaskPlan、EngineResult evidence | EventPayload、verification decision |
-| Planning Control | `crates/opend-core/src/planning_control.rs` | plan/auto gate 策略 | 判断直接执行、澄清、计划审批、继续已批准计划 | RunMode、TaskCompilation、RuntimeDecision | PlanningControlAction |
-| DecisionEngine | `crates/opend-decision-engine` | 纯决策层 | 构建能力图、工具暴露、代码步骤触发、执行图触发、completion 需求 | task、tools、engine metadata、intent | RuntimeDecision |
-| OrchestrationEngine | `crates/opend-orchestration-engine` | 多 worker 图规划层 | 生成/验证 worker DAG，不直接执行副作用 | task、runtime decision、tools、config | OrchestrationPlan/State |
-| ModelGateway | `crates/opend-model` | 模型 I/O 网关 | 适配 provider、流式响应、tool-call 方言、usage、retry/cancel | ModelRequest、ModelCallContext | ModelEvent stream |
-| Provider | `opend-model` provider implementations | 外部模型服务适配器 | 调 OpenAI-compatible、Responses、Anthropic、Custom HTTP | API key、model config、request | text/tool calls/usage |
-| ToolProvider | `opend-core::ToolRegistry` trait | runtime 到工具层接口 | 列出工具、执行可取消工具、返回 engine metadata | EngineCall、EngineContext | EngineResult |
-| ProjectToolRegistry | `crates/opend-tools/src/internal.rs` | 项目工具注册表 | 组合 built-in、动态工具、plugin、MCP，并做 data routing | ToolRuntimeConfig、EngineCall | EngineResult |
-| EngineManager | `crates/opend-engine` | Engine 注册与路由 | 根据 tool name 找 owner engine，拒绝冲突工具名 | WorkEngine descriptors/actions | Routed execution |
-| FileWorkEngine | `opend-tools` + `opend-file-engine` | 文件能力引擎 | read/list/search/diff/mutation/apply_patch，记录 hash/diff | path/mutation request | FileChange、diff、read effects |
-| CodeWorkEngine | `crates/opend-code-engine` | 代码任务能力 | 项目图、符号、代码任务证据相关能力 | code/search request | structured code evidence |
-| SearchWorkEngine | `opend-tools` + `opend-search` | 搜索能力 | web/local source 获取、排名、fetch、evidence | query/url/config | web source artifacts/data |
-| DataWorkEngine | `opend-tools` + `opend-data-engine` | 数据清洗能力 | 清洗 HTML/JSON/CSV/搜索结果，标记 trust/source | raw packet/source data | refined data packet |
-| CommandWorkEngine | `opend-tools` | 命令执行能力 | 非交互命令、timeout、cwd、输出限制、文件影响检测 | command/cwd/env/timeout | CommandOutput、ExecuteCommand effect |
-| DocumentWorkEngine | `opend-tools` + `opend-file-engine/document.rs` | 文档读取能力 | 读取文档并生成 markdown/content artifact | document path/ref | text/artifact refs |
-| ToolWorkEngine | `opend-tools/src/tool_engine` | 动态和生成工具能力 | 工具发现、草稿、安装、调用 generated tools | manifest/tool request | tool reports/results |
-| PluginMcpWorkEngine | `opend-tools` | 外部扩展边界 | 加载 plugin manifest、MCP server/tool，映射权限 | plugin/MCP call | EngineResult |
-| PermissionEngine | CLI/Desktop implementations | 权限决策器 | 根据 mode、authorization、rules、risk、session allow 决定 allow/deny | PermissionRequest | PermissionResolution |
-| EventBudget | `opend-core/src/runtime/event_budget.rs` | 事件大小控制 | 大文本、diff、stdout/stderr 转 artifact ref，保留 preview | EngineCall/EngineResult | bounded RuntimeEvent |
-| ArtifactRef | `opend-protocol/src/tool.rs` | 大内容引用 | 用 URI/hash/mime/preview/trust 表示完整内容 | bytes/text/diff/output | inspectable reference |
-| Checkpoints | `opend-session` + core calls | 恢复点 | session start、mutation 前后、code step、cancel/timeout 时保存状态 | runtime state、workspace snapshot | CheckpointId |
+| 节点                     | 位置                                                | 是什么                    | 作用                                                                       | 主要输入                                                | 主要输出                                     |
+| ---------------------- | ------------------------------------------------- | ---------------------- | ------------------------------------------------------------------------ | --------------------------------------------------- | ---------------------------------------- |
+| React UI               | `apps/desktop-ui/src`                             | 桌面前端界面                 | 展示会话、计划、权限、文件、诊断，收集用户操作                                                  | 用户消息、按钮操作、runtime event                             | IPC 调用、UI state                          |
+| IPC Client             | `apps/desktop-ui/src/ipc.ts`                      | Tauri invoke 封装        | 把前端动作转成后端命令                                                              | sendMessage、submitTaskRunAction、respondPermission 等 | Tauri command result                     |
+| UI Controller          | `useWorkbenchController.ts`                       | 前端工作台控制器               | 监听 runtime event、刷新快照、处理权限/计划动作                                          | `opend://runtime-event`、snapshot、用户动作               | reducer action、projection 输入             |
+| Runtime Projection     | `features/chat-runtime`                           | 前端事件投影域                | 由事件生成 plan card、run trace、permission、diagnostics                         | RuntimeEvent\[]、session messages、snapshot plan      | UI view model                            |
+| Desktop Backend        | `crates/opend-desktop/src/app.rs`                 | Tauri 后端               | 管理项目/session binding、IPC、active run、permission hub、事件推送                  | Tauri 命令、配置、session                                 | AgentRuntime task、DesktopAppState、events |
+| DesktopRunOrchestrator | `crates/opend-desktop/src/runtime`                | 桌面预检外壳                 | stage attachments、探测工具数量、构建 preflight 上下文                                | SendMessageInput、session store、config               | PreparedRun                              |
+| CLI                    | `crates/opend-cli/src/app.rs`                     | 命令行入口                  | 解析命令、装配 runtime、输出 human/json                                            | clap command、config、stdin                           | RunOutcome、JSON、终端输出                     |
+| opend-app              | `crates/opend-app`                                | 共享装配层                  | 构建 model gateway、engine manager、runtime config、session store、plan action | AppConfig、project path                              | Runtime dependencies                     |
+| Config                 | `crates/opend-config`                             | 配置模型与加载器               | 合并全局/项目配置，提供 model/tools/permissions/context/session 设置                  | `.opend/config.yaml`、env、CLI override               | AppConfig、diagnostics                    |
+| Credentials            | `crates/opend-credentials`                        | 凭证与脱敏                  | 从 keychain/env/config 解析 API key，防止 secret 进入日志/事件                       | credential scope、provider                           | Credential、redacted text/json            |
+| Session Store          | `crates/opend-session`                            | 会话持久化                  | 保存 messages、event log、checkpoints、artifacts、attachments、session snapshot | RuntimeEvent、messages、artifact bytes                | Session、events、ArtifactRef               |
+| AgentRuntime           | `crates/opend-core/src/internal.rs`               | 核心 Agent 运行时           | 控制整次 run，协调模型、计划、权限、工具、事件、验证                                             | RunAgentRequest、runtime config                      | RunOutcome、RuntimeEvent、messages         |
+| RunController          | `crates/opend-core/src/runtime/run_controller.rs` | TaskRun/TaskPlan 状态机辅助 | 决定计划步骤、工具过滤、step advance、verification/replan                             | Session、TaskPlan、EngineResult evidence              | EventPayload、verification decision       |
+| Planning Control       | `crates/opend-core/src/planning_control.rs`       | plan/auto gate 策略      | 判断直接执行、澄清、计划审批、继续已批准计划                                                   | RunMode、TaskCompilation、RuntimeDecision             | PlanningControlAction                    |
+| DecisionEngine         | `crates/opend-decision-engine`                    | 纯决策层                   | 构建能力图、工具暴露、代码步骤触发、执行图触发、completion 需求                                    | task、tools、engine metadata、intent                   | RuntimeDecision                          |
+| OrchestrationEngine    | `crates/opend-orchestration-engine`               | 多 worker 图规划层          | 生成/验证 worker DAG，不直接执行副作用                                                | task、runtime decision、tools、config                  | OrchestrationPlan/State                  |
+| ModelGateway           | `crates/opend-model`                              | 模型 I/O 网关              | 适配 provider、流式响应、tool-call 方言、usage、retry/cancel                         | ModelRequest、ModelCallContext                       | ModelEvent stream                        |
+| Provider               | `opend-model` provider implementations            | 外部模型服务适配器              | 调 OpenAI-compatible、Responses、Anthropic、Custom HTTP                      | API key、model config、request                        | text/tool calls/usage                    |
+| ToolProvider           | `opend-core::ToolRegistry` trait                  | runtime 到工具层接口         | 列出工具、执行可取消工具、返回 engine metadata                                          | EngineCall、EngineContext                            | EngineResult                             |
+| ProjectToolRegistry    | `crates/opend-tools/src/internal.rs`              | 项目工具注册表                | 组合 built-in、动态工具、plugin、MCP，并做 data routing                              | ToolRuntimeConfig、EngineCall                        | EngineResult                             |
+| EngineManager          | `crates/opend-engine`                             | Engine 注册与路由           | 根据 tool name 找 owner engine，拒绝冲突工具名                                      | WorkEngine descriptors/actions                      | Routed execution                         |
+| FileWorkEngine         | `opend-tools` + `opend-file-engine`               | 文件能力引擎                 | read/list/search/diff/mutation/apply\_patch，记录 hash/diff                 | path/mutation request                               | FileChange、diff、read effects             |
+| CodeWorkEngine         | `crates/opend-code-engine`                        | 代码任务能力                 | 项目图、符号、代码任务证据相关能力                                                        | code/search request                                 | structured code evidence                 |
+| SearchWorkEngine       | `opend-tools` + `opend-search`                    | 搜索能力                   | web/local source 获取、排名、fetch、evidence                                    | query/url/config                                    | web source artifacts/data                |
+| DataWorkEngine         | `opend-tools` + `opend-data-engine`               | 数据清洗能力                 | 清洗 HTML/JSON/CSV/搜索结果，标记 trust/source                                    | raw packet/source data                              | refined data packet                      |
+| CommandWorkEngine      | `opend-tools`                                     | 命令执行能力                 | 非交互命令、timeout、cwd、输出限制、文件影响检测                                            | command/cwd/env/timeout                             | CommandOutput、ExecuteCommand effect      |
+| DocumentWorkEngine     | `opend-tools` + `opend-file-engine/document.rs`   | 文档读取能力                 | 读取文档并生成 markdown/content artifact                                        | document path/ref                                   | text/artifact refs                       |
+| ToolWorkEngine         | `opend-tools/src/tool_engine`                     | 动态和生成工具能力              | 工具发现、草稿、安装、调用 generated tools                                            | manifest/tool request                               | tool reports/results                     |
+| PluginMcpWorkEngine    | `opend-tools`                                     | 外部扩展边界                 | 加载 plugin manifest、MCP server/tool，映射权限                                  | plugin/MCP call                                     | EngineResult                             |
+| PermissionEngine       | CLI/Desktop implementations                       | 权限决策器                  | 根据 mode、authorization、rules、risk、session allow 决定 allow/deny             | PermissionRequest                                   | PermissionResolution                     |
+| EventBudget            | `opend-core/src/runtime/event_budget.rs`          | 事件大小控制                 | 大文本、diff、stdout/stderr 转 artifact ref，保留 preview                         | EngineCall/EngineResult                             | bounded RuntimeEvent                     |
+| ArtifactRef            | `opend-protocol/src/tool.rs`                      | 大内容引用                  | 用 URI/hash/mime/preview/trust 表示完整内容                                     | bytes/text/diff/output                              | inspectable reference                    |
+| Checkpoints            | `opend-session` + core calls                      | 恢复点                    | session start、mutation 前后、code step、cancel/timeout 时保存状态                 | runtime state、workspace snapshot                    | CheckpointId                             |
 
 ## 关键运行分支
 
-| 分支 | 触发条件 | 运行方式 | 用户看到什么 |
-| --- | --- | --- | --- |
-| 直接回答 | 简单问答或明确低风险只读任务 | `RunController` 返回 `ContinueDirect`，进入模型循环 | 文本流、最终回答 |
-| 只读检查 | 分析/阅读/搜索类任务 | 暴露 read/search/document/data 能力，权限通常较低 | 工具轨迹、证据、回答 |
-| 澄清 | 目标不明、上下文不足、动态能力风险不确定 | 生成 blocked TaskPlan + clarification event | 澄清卡片 |
-| 计划审批 | 修改、执行命令、复杂代码任务、能力扩展 | 生成 `TaskPlan`，等待 `submitTaskRunAction(approve_plan)` | 计划卡、审批按钮 |
-| 已批准计划执行 | 用户批准后 resume 同一 run/plan | plan steps 逐步运行，工具按 step capability 过滤 | 步骤进度、证据、最终结果 |
-| 权限等待 | 工具风险需要人工确认 | emit `permission_request`，Desktop/CLI 等待用户 | 权限弹窗或终端确认 |
-| 工具失败可恢复 | 模型/工具暂时失败、重复失败、无进展 | emit recoverable status、error/run_activity，可能 blocked | 诊断卡、失败原因 |
-| 取消 | UI stop、Ctrl-C、窗口关闭、timeout | cancellation token 传播，pending permission 被拒绝 | cancelled/interrupted event |
-| 大内容处理 | stdout/diff/document/data 超过阈值 | 写入 artifact store，event 内只放 preview/ref | UI 可按 ref 读取 artifact |
+| 分支      | 触发条件                           | 运行方式                                                   | 用户看到什么                      |
+| ------- | ------------------------------ | ------------------------------------------------------ | --------------------------- |
+| 直接回答    | 简单问答或明确低风险只读任务                 | `RunController` 返回 `ContinueDirect`，进入模型循环             | 文本流、最终回答                    |
+| 只读检查    | 分析/阅读/搜索类任务                    | 暴露 read/search/document/data 能力，权限通常较低                 | 工具轨迹、证据、回答                  |
+| 澄清      | 目标不明、上下文不足、动态能力风险不确定           | 生成 blocked TaskPlan + clarification event              | 澄清卡片                        |
+| 计划审批    | 修改、执行命令、复杂代码任务、能力扩展            | 生成 `TaskPlan`，等待 `submitTaskRunAction(approve_plan)`   | 计划卡、审批按钮                    |
+| 已批准计划执行 | 用户批准后 resume 同一 run/plan       | plan steps 逐步运行，工具按 step capability 过滤                 | 步骤进度、证据、最终结果                |
+| 权限等待    | 工具风险需要人工确认                     | emit `permission_request`，Desktop/CLI 等待用户             | 权限弹窗或终端确认                   |
+| 工具失败可恢复 | 模型/工具暂时失败、重复失败、无进展             | emit recoverable status、error/run\_activity，可能 blocked | 诊断卡、失败原因                    |
+| 取消      | UI stop、Ctrl-C、窗口关闭、timeout    | cancellation token 传播，pending permission 被拒绝           | cancelled/interrupted event |
+| 大内容处理   | stdout/diff/document/data 超过阈值 | 写入 artifact store，event 内只放 preview/ref                | UI 可按 ref 读取 artifact       |
 
 ## 当前架构现状和注意点
 

@@ -1,5 +1,8 @@
 //! Runtime boundary traits and the first Rust agent loop.
 
+use crate::requirement_input::{
+    RequirementAnalysisInputAssembler, RequirementAnalysisInputAssemblerRequest,
+};
 use crate::runtime::acceptance::{
     attach_acceptance_verification_diagnostics, verify_engine_result_acceptance,
 };
@@ -43,10 +46,12 @@ use crate::runtime::finalization::{
     plan_verification_activity_payload, web_research_blocker_answer,
 };
 use crate::runtime::intake::{
-    build_context_messages, continuation_task_goal_for_run, resolve_message_attachment_paths,
-    turn_intent_context_for_run, SUMMARY_MAX_MESSAGES, SYSTEM_PROMPT,
+    build_context_messages, resolve_message_attachment_paths, turn_intent_context_for_run,
+    SUMMARY_MAX_MESSAGES, SYSTEM_PROMPT,
 };
-use crate::runtime::intent_gate::runtime_intent_contract_status_payload;
+use crate::runtime::intent_gate::{
+    runtime_decision_activity_payload, runtime_intent_contract_status_payload,
+};
 #[cfg(test)]
 use crate::runtime::model_loop::looks_like_progress_narration;
 use crate::runtime::model_loop::{
@@ -102,8 +107,8 @@ use crate::runtime::permissions::{classify_tool_call, classify_tool_call_with_pa
 #[cfg(test)]
 use crate::runtime::planning::contains_system_delivery_detail;
 use crate::runtime::planning::{
-    build_task_plan, clarification_for_plan_step, executable_plan_for_run,
-    parse_task_clarification_model_output, parse_task_plan_model_output,
+    build_task_plan, clarification_for_plan_step, configuration_clarification_from_requirement,
+    executable_plan_for_run, parse_task_clarification_model_output, parse_task_plan_model_output,
     plan_approval_requested_payload, plan_clarification_requested_payload,
     plan_step_clarification_is_usable, plan_step_clarification_model_request,
     plan_steps_for_lifecycle, task_clarification_from_model_output,
@@ -112,7 +117,8 @@ use crate::runtime::planning::{
     PlanBuildOptions, PlanModelContext, TaskPlanModelOutput,
 };
 use crate::runtime::run_gate::{
-    dynamic_factory_execution_allowed, plan_execution_exposed_tools_for_contract,
+    attach_dynamic_factory_contract_confirmation, dynamic_factory_execution_allowed,
+    plan_execution_exposed_tools_for_contract,
 };
 use crate::runtime::synthesis::{
     final_result_diagnostics, synthesize_final_result, ResultSynthesisInput,
@@ -129,18 +135,18 @@ use crate::runtime::tool_dispatch::{
 };
 use crate::runtime::web_research::{select_web_evidence_tool, web_evidence_arguments_for_schema};
 use crate::{
-    compile_task, completion_decision_for_contract, deterministic_compiled_intent, evidence_record,
-    final_guard_decision, final_guard_outcome_name, graph_error_code_name, guard_final_answer,
+    compile_task, completion_decision_for_contract, evidence_record, final_guard_decision,
+    final_guard_outcome_name, graph_error_code_name, guard_final_answer,
     is_dynamic_tool_management_tool, missing_evidence_error_message, node_result,
     research_capability_gap, should_include_turn_context, should_use_intent_compiler,
     task_needs_web_research, tool_draft_spec, tool_evidence_followup_message,
-    validate_compiled_intent, validate_execution_graph, BlockerRecord, CapabilityMap,
-    CapabilityResearchInput, CapabilityResearchResult, CapabilityRuntimeConfig, CompletionDecision,
-    CompletionEvidence, DecisionEngine, DecisionInput, DraftRecord, DynamicToolPolicyInput,
-    EvidenceKind, EvidenceValidity, ExecutionGraphPlanInput, ExecutionGraphRuntimeConfig,
-    ExecutionGraphState, ExecutionGraphStatus, FinalGuardOutcome, GraphErrorCode, GraphNodeKind,
-    GraphValidationInput, GraphValidationResult, IntentCompilationOutcome, IntentCompilerInput,
-    NodeResultStatus, PrimaryGoal,
+    validate_execution_graph, BlockerRecord, CapabilityMap, CapabilityResearchInput,
+    CapabilityResearchResult, CapabilityRuntimeConfig, CompletionDecision, CompletionEvidence,
+    DecisionEngine, DecisionInput, DraftRecord, DynamicToolPolicyInput, EvidenceKind,
+    EvidenceValidity, ExecutionGraphPlanInput, ExecutionGraphRuntimeConfig, ExecutionGraphState,
+    ExecutionGraphStatus, FinalGuardOutcome, GraphErrorCode, GraphNodeKind, GraphValidationInput,
+    GraphValidationResult, IntentCompilationOutcome, IntentCompilerInput, NodeResultStatus,
+    PrimaryGoal,
 };
 use async_trait::async_trait;
 #[cfg(test)]
@@ -663,12 +669,24 @@ struct RunControlInput<'a> {
 struct RuntimeIntentCompileInput<'a> {
     run_id: &'a RunId,
     session_id: &'a SessionId,
+    session: &'a Session,
+    project_root: &'a str,
     user_request: &'a str,
+    attachments: &'a [MessageAttachment],
     conversation_context: Option<&'a str>,
+    run_mode: RunMode,
+    permission_mode: PermissionMode,
     baseline: &'a crate::TaskCompilation,
     tools: &'a [EngineActionDefinition],
     sequence: &'a mut u64,
     cancellation: CancellationToken,
+}
+
+fn run_mode_name(mode: RunMode) -> &'static str {
+    match mode {
+        RunMode::Plan => "plan",
+        RunMode::Auto => "auto",
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -784,18 +802,27 @@ impl AgentRuntime {
         let explicit_plan_goal = explicit_execution_plan
             .as_ref()
             .map(|plan| plan.goal.as_str());
-        let continued_task_goal = continuation_task_goal_for_run(&session, &run_id, &request.input);
-        let task_request = restored_code_task_goal
+        let current_plan_goal = options
+            .include_current_plan_context
+            .then(|| {
+                session
+                    .plan
+                    .as_ref()
+                    .filter(|plan| task_plan_is_current_for_run(plan, &run_id))
+                    .map(|plan| plan.goal.as_str())
+            })
+            .flatten();
+        let initial_task_request = restored_code_task_goal
             .or(explicit_plan_goal)
-            .or(continued_task_goal.as_deref())
+            .or(current_plan_goal)
             .unwrap_or(&request.input);
-        let baseline_task_compilation = compile_task(task_request);
+        let baseline_task_compilation = compile_task(initial_task_request);
         let available_tools = self.tools.list_tools();
         let intent_user_request = if restored_code_task_goal.is_some()
             || explicit_plan_goal.is_some()
-            || continued_task_goal.is_some()
+            || current_plan_goal.is_some()
         {
-            task_request
+            initial_task_request
         } else {
             request.input.as_str()
         };
@@ -808,17 +835,24 @@ impl AgentRuntime {
             should_include_turn_context(&IntentCompilerInput {
                 user_request: intent_user_request,
                 conversation_context: Some(context.as_str()),
+                run_mode: Some(run_mode_name(self.config.run_mode)),
                 baseline: &baseline_task_compilation,
                 tools: &available_tools,
                 dynamic_policy: &self.config.dynamic_tool_policy,
+                requirement_input_packet: None,
             })
         });
         let intent_outcome = self
             .compile_runtime_intent(RuntimeIntentCompileInput {
                 run_id: &run_id,
                 session_id: &request.session_id,
+                session: &session,
+                project_root: &request.project_root,
                 user_request: intent_user_request,
+                attachments: &request.attachments,
                 conversation_context: turn_context.as_deref(),
+                run_mode: self.config.run_mode,
+                permission_mode: self.config.permission_mode,
                 baseline: &baseline_task_compilation,
                 tools: &available_tools,
                 sequence: &mut sequence,
@@ -829,13 +863,31 @@ impl AgentRuntime {
             ControlModelResult::Value(outcome) => outcome,
             ControlModelResult::RunFinished(outcome) => return Ok(*outcome),
         };
-        let task_compilation = intent_outcome.task;
+        let continued_task_goal = crate::runtime::intake::continuation_task_goal_for_run(
+            &session,
+            &run_id,
+            intent_outcome
+                .requirement_analysis
+                .as_ref()
+                .is_some_and(|analysis| analysis.depends_on_prior_context),
+        );
+        let task_request = continued_task_goal
+            .as_deref()
+            .unwrap_or(initial_task_request);
+        let run_control_user_request = current_plan_goal
+            .filter(|goal| {
+                let input = request.input.trim();
+                !input.is_empty() && input != goal.trim()
+            })
+            .map(|_| request.input.as_str())
+            .unwrap_or(task_request);
+        let task_compilation = intent_outcome.task.clone();
         let engine_descriptors = self.tools.engine_descriptors();
         let registered_tools = self.tools.registered_tools();
         let mut completion_evidence = CompletionEvidence::default();
         let mut evidence_packet_ids = Vec::<String>::new();
         let mut verification_results = Vec::new();
-        let runtime_decision = DecisionEngine::new().decide_runtime(DecisionInput {
+        let runtime_decision = Box::new(DecisionEngine::new().decide_runtime(DecisionInput {
             user_request: task_request,
             task: &task_compilation,
             tools: &available_tools,
@@ -843,9 +895,11 @@ impl AgentRuntime {
             registered_tools: &registered_tools,
             dynamic_policy: &self.config.dynamic_tool_policy,
             project_root: Some(std::path::Path::new(&request.project_root)),
+            requirement_analysis: intent_outcome.requirement_analysis.as_ref(),
+            requirement_analysis_failed: intent_outcome.requirement_analysis_failed,
             intent: intent_outcome.intent.as_ref(),
             evidence: &completion_evidence,
-        });
+        }));
         let capability_map = runtime_decision.capability_map.clone();
         let tool_exposure = runtime_decision.tool_exposure.clone();
         let exposed_tools = if explicit_execution_plan.is_some()
@@ -919,11 +973,37 @@ impl AgentRuntime {
             ),
         )
         .await?;
+        let compiled_intent = intent_outcome.intent.clone();
+        let decision_activity = runtime_decision_activity_payload(
+            &run_id,
+            &task_compilation,
+            &runtime_decision,
+            &intent_outcome,
+        );
+        drop(intent_outcome);
+        self.emit_run_activity(
+            &run_id,
+            &request.session_id,
+            &mut sequence,
+            decision_activity,
+        )
+        .await?;
+        if let Some(outcome) = self
+            .block_failed_requirement_analysis(
+                &run_id,
+                &request.session_id,
+                &mut sequence,
+                &runtime_decision,
+            )
+            .await?
+        {
+            return Ok(outcome);
+        }
         if let Some(outcome) = self
             .apply_run_control(RunControlInput {
                 run_id: &run_id,
                 session_id: &request.session_id,
-                user_request: task_request,
+                user_request: run_control_user_request,
                 session: &session,
                 task: &task_compilation,
                 runtime_decision: &runtime_decision,
@@ -967,12 +1047,11 @@ impl AgentRuntime {
         }
 
         let graph_trigger = runtime_decision.execution_graph;
-        let needs_web_research = intent_outcome
-            .intent
+        let needs_web_research = compiled_intent
             .as_ref()
             .is_some_and(|intent| intent.needs_web_research)
             || task_needs_web_research(&task_compilation);
-        let intent_requires_draft_or_gap = intent_outcome.intent.as_ref().is_some_and(|intent| {
+        let intent_requires_draft_or_gap = compiled_intent.as_ref().is_some_and(|intent| {
             intent.needs_tool_draft || intent.needs_skill_draft || intent.capability_gap
         });
         if graph_trigger.should_enter
@@ -995,7 +1074,7 @@ impl AgentRuntime {
                     task: &task_compilation,
                     tools: &available_tools,
                     capability_map: &capability_map,
-                    intent: intent_outcome.intent.as_ref(),
+                    intent: compiled_intent.as_ref(),
                     sequence: &mut sequence,
                     cancellation: cancellation.clone(),
                 })
@@ -1148,7 +1227,7 @@ impl AgentRuntime {
                     let content = extend_cold_path_answer(
                         &task_compilation,
                         graph_output.research.as_ref(),
-                        intent_outcome.intent.as_ref(),
+                        compiled_intent.as_ref(),
                         graph_output.web_research_result.as_ref(),
                         Some(&graph_output.state),
                         Some(&graph_output.validation),
@@ -1166,7 +1245,7 @@ impl AgentRuntime {
                 let content = extend_cold_path_answer(
                     &task_compilation,
                     graph_output.research.as_ref(),
-                    intent_outcome.intent.as_ref(),
+                    compiled_intent.as_ref(),
                     graph_output.web_research_result.as_ref(),
                     Some(&graph_output.state),
                     Some(&graph_output.validation),
@@ -2198,9 +2277,10 @@ impl AgentRuntime {
             let mut validated_calls: Vec<EngineCall> = Vec::new();
 
             for call in tool_calls {
-                let dynamic_tool_definition = exposed_tools
+                let dynamic_tool_definition = available_tools
                     .iter()
                     .find(|tool| tool.name == call.name)
+                    .or_else(|| exposed_tools.iter().find(|tool| tool.name == call.name))
                     .or_else(|| {
                         round_exposed_tools
                             .iter()
@@ -2313,6 +2393,16 @@ impl AgentRuntime {
 
             // --- Execution Pipeline ---
             for call in validated_calls {
+                let tool_definition = round_exposed_tools
+                    .iter()
+                    .find(|tool| tool.name == call.name);
+                let call = attach_dynamic_factory_contract_confirmation(
+                    &call,
+                    tool_definition,
+                    &task_compilation,
+                    &runtime_decision.intent_contract,
+                    &self.config.dynamic_tool_policy,
+                );
                 let start_event = self
                     .emit(
                         &run_id,
@@ -2500,9 +2590,6 @@ impl AgentRuntime {
                     }
                 }
 
-                let tool_definition = round_exposed_tools
-                    .iter()
-                    .find(|tool| tool.name == call.name);
                 let mut stage_contract_blocked = false;
                 let result = if let Some(state) = code_step_state.as_mut() {
                     if !code_step_tool_allowed_with_definition(
@@ -3074,7 +3161,9 @@ impl AgentRuntime {
                             approval_required: true,
                             run_id: Some(input.run_id.clone()),
                             revision: subject.revision,
-                            clarification: None,
+                            clarification: configuration_clarification_from_requirement(
+                                &input.runtime_decision.requirement_analysis,
+                            ),
                             planning_context: subject.planning_context.clone(),
                         },
                         input.cancellation.clone(),
@@ -3710,113 +3799,107 @@ impl AgentRuntime {
         Ok(())
     }
 
+    async fn block_failed_requirement_analysis(
+        &self,
+        run_id: &RunId,
+        session_id: &SessionId,
+        sequence: &mut u64,
+        runtime_decision: &crate::RuntimeDecision,
+    ) -> CoreResult<Option<RunOutcome>> {
+        let Some(reason) = runtime_decision
+            .requirement_analysis_failed
+            .then_some("requirement_analysis_failed")
+        else {
+            return Ok(None);
+        };
+        self.emit(
+            run_id,
+            session_id,
+            sequence,
+            EventPayload::TaskRunStatusChanged(task_run_status_changed_payload(
+                run_id,
+                TaskRunStatus::Classifying,
+                TaskRunStatus::Blocked,
+                Some(reason.to_owned()),
+            )),
+        )
+        .await?;
+        self.finish_blocked_control_run(FinishBlockedControlRunInput {
+            run_id,
+            session_id,
+            sequence,
+            finish_reason: reason,
+            activity_title: "Requirement analysis failed",
+        })
+        .await
+        .map(Some)
+    }
+
     async fn compile_runtime_intent(
         &self,
         compile: RuntimeIntentCompileInput<'_>,
     ) -> CoreResult<ControlModelResult<IntentCompilationOutcome>> {
+        let requirement_input_packet =
+            RequirementAnalysisInputAssembler::assemble(RequirementAnalysisInputAssemblerRequest {
+                run_id: compile.run_id,
+                session: compile.session,
+                project_root: compile.project_root,
+                user_request: compile.user_request,
+                attachments: compile.attachments,
+                conversation_context: compile.conversation_context,
+                run_mode: run_mode_name(compile.run_mode),
+                permission_mode: compile.permission_mode,
+                baseline: compile.baseline,
+                tools: compile.tools,
+                dynamic_policy: &self.config.dynamic_tool_policy,
+            });
         let input = IntentCompilerInput {
             user_request: compile.user_request,
             conversation_context: compile.conversation_context,
+            run_mode: Some(run_mode_name(compile.run_mode)),
             baseline: compile.baseline,
             tools: compile.tools,
             dynamic_policy: &self.config.dynamic_tool_policy,
+            requirement_input_packet: Some(&requirement_input_packet),
         };
-        if should_use_intent_compiler(&input) {
-            let model_result = crate::try_compile_intent_with_model(
-                self.model.clone(),
-                ModelCallContext::new(
-                    compile.session_id.clone(),
-                    compile.run_id.clone(),
-                    "opend-core::intent_compiler",
-                    ModelCallPurpose::IntentCompile,
-                ),
-                input.clone(),
-                compile.cancellation.clone(),
-            )
-            .await;
-            let model_outcome = match model_result {
-                Ok(outcome) => outcome,
-                Err(ModelError::Cancelled) => {
-                    return self
-                        .cancelled(compile.run_id, compile.session_id, compile.sequence)
-                        .await
-                        .map(|outcome| ControlModelResult::RunFinished(Box::new(outcome)));
-                }
-                Err(error) => {
-                    self.emit_recoverable_status_for_model_error(
-                        compile.run_id,
-                        compile.session_id,
-                        compile.sequence,
-                        &error,
-                    )
-                    .await?;
-                    let fallback_reason = format!("intent compiler model error: {error}");
-                    if let Some(intent) = deterministic_compiled_intent(input.clone()) {
-                        let decision = validate_compiled_intent(input, &intent);
-                        return Ok(ControlModelResult::Value(IntentCompilationOutcome {
-                            task: decision.task,
-                            intent: Some(intent),
-                            used_model: true,
-                            fallback_reason: Some(
-                                decision
-                                    .reasons
-                                    .into_iter()
-                                    .next()
-                                    .unwrap_or(fallback_reason),
-                            ),
-                        }));
-                    }
-                    return Ok(ControlModelResult::Value(IntentCompilationOutcome {
-                        task: input.baseline.clone(),
-                        intent: None,
-                        used_model: true,
-                        fallback_reason: Some(fallback_reason),
-                    }));
-                }
-            };
-            if model_outcome.intent.is_some() {
-                return Ok(ControlModelResult::Value(model_outcome));
-            }
-            if let Some(intent) = deterministic_compiled_intent(input.clone()) {
-                let decision = validate_compiled_intent(input, &intent);
-                return Ok(ControlModelResult::Value(IntentCompilationOutcome {
-                    task: decision.task,
-                    intent: Some(intent),
-                    used_model: model_outcome.used_model,
-                    fallback_reason: model_outcome
-                        .fallback_reason
-                        .or_else(|| decision.reasons.into_iter().next()),
-                }));
-            }
-            return Ok(ControlModelResult::Value(model_outcome));
-        }
-        if let Some(intent) = deterministic_compiled_intent(input.clone()) {
-            let decision = validate_compiled_intent(input, &intent);
-            return Ok(ControlModelResult::Value(IntentCompilationOutcome {
-                task: decision.task,
-                intent: Some(intent),
-                used_model: false,
-                fallback_reason: decision.reasons.into_iter().next(),
-            }));
-        }
-        self.resolve_control_model_result(
-            compile.run_id,
-            compile.session_id,
-            compile.sequence,
-            crate::try_compile_intent_with_model(
-                self.model.clone(),
-                ModelCallContext::new(
-                    compile.session_id.clone(),
-                    compile.run_id.clone(),
-                    "opend-core::intent_compiler",
-                    ModelCallPurpose::IntentCompile,
-                ),
-                input.clone(),
-                compile.cancellation.clone(),
-            )
-            .await,
+        debug_assert!(should_use_intent_compiler(&input));
+        let model_result = crate::try_compile_intent_with_model(
+            self.model.clone(),
+            ModelCallContext::new(
+                compile.session_id.clone(),
+                compile.run_id.clone(),
+                "opend-core::intent_compiler",
+                ModelCallPurpose::IntentCompile,
+            ),
+            input.clone(),
+            compile.cancellation.clone(),
         )
-        .await
+        .await;
+        match model_result {
+            Ok(outcome) => Ok(ControlModelResult::Value(outcome)),
+            Err(ModelError::Cancelled) => self
+                .cancelled(compile.run_id, compile.session_id, compile.sequence)
+                .await
+                .map(|outcome| ControlModelResult::RunFinished(Box::new(outcome))),
+            Err(error) => {
+                self.emit_recoverable_status_for_model_error(
+                    compile.run_id,
+                    compile.session_id,
+                    compile.sequence,
+                    &error,
+                )
+                .await?;
+                Ok(ControlModelResult::Value(IntentCompilationOutcome {
+                    task: input.baseline.clone(),
+                    requirement_analysis: None,
+                    requirement_input_packet: input.requirement_input_packet.cloned(),
+                    intent: None,
+                    used_model: true,
+                    fallback_reason: Some(format!("requirement analysis model error: {error}")),
+                    requirement_analysis_failed: true,
+                }))
+            }
+        }
     }
 
     async fn run_extend_web_research(
@@ -5855,9 +5938,19 @@ mod tests {
             _cancellation: CancellationToken,
         ) -> opend_model::ModelResult<ModelEventStream> {
             if is_intent_compiler_request(&request) {
-                return Ok(Box::pin(stream::iter(vec![Ok(ModelEvent::Done(
-                    completion("not a compiled intent", "stop", Vec::new()),
-                ))])));
+                if is_requirement_analysis_repair_request(&request) {
+                    let events = self.runs.lock().unwrap().remove(0);
+                    return Ok(Box::pin(stream::iter(events.into_iter().map(Ok))));
+                }
+                if queued_run_contains_intent_payload(&self.runs)
+                    || queued_run_is_invalid_requirement_analysis_sentinel(&self.runs)
+                {
+                    let events = self.runs.lock().unwrap().remove(0);
+                    return Ok(Box::pin(stream::iter(events.into_iter().map(Ok))));
+                }
+                return Ok(synthesized_requirement_analysis_stream(
+                    &request, &self.runs,
+                ));
             }
             let events = self.runs.lock().unwrap().remove(0);
             Ok(Box::pin(stream::iter(events.into_iter().map(Ok))))
@@ -5878,7 +5971,18 @@ mod tests {
             if is_intent_compiler_request(&request) {
                 return Ok(Box::pin(stream::iter(vec![Ok(ModelEvent::Done(
                     completion(
-                        r#"{"primary_goal":"extend","requested_artifact":"video generation","capability_gap":true,"needs_web_research":true,"needs_skill_draft":true,"needs_tool_draft":true,"allow_dynamic_tool_requested":true,"confidence":0.86,"evidence":["video generation needs unavailable capability"],"next_action":"research_capability_gap"}"#,
+                        &requirement_analysis_json(
+                            "extend_capability",
+                            "external_capability",
+                            Some("video generation"),
+                            true,
+                            false,
+                            true,
+                            None,
+                            true,
+                            true,
+                            &["video generation needs unavailable capability"],
+                        ),
                         "stop",
                         Vec::new(),
                     ),
@@ -5900,6 +6004,26 @@ mod tests {
             request: ModelRequest,
             _cancellation: CancellationToken,
         ) -> opend_model::ModelResult<ModelEventStream> {
+            if is_intent_compiler_request(&request) {
+                return Ok(Box::pin(stream::iter(vec![Ok(ModelEvent::Done(
+                    completion(
+                        &requirement_analysis_json(
+                            "answer",
+                            "concept",
+                            Some("test fixture direct answer"),
+                            false,
+                            false,
+                            false,
+                            None,
+                            false,
+                            false,
+                            &["capturing model intent fixture"],
+                        ),
+                        "stop",
+                        Vec::new(),
+                    ),
+                ))])));
+            }
             *self.request.lock().unwrap() = Some(request);
             Ok(Box::pin(stream::iter(vec![Ok(ModelEvent::Done(
                 completion("done?", "stop", Vec::new()),
@@ -5920,9 +6044,16 @@ mod tests {
             _cancellation: CancellationToken,
         ) -> opend_model::ModelResult<ModelEventStream> {
             if is_intent_compiler_request(&request)
-                && !queued_run_contains_compiled_intent(&self.runs)
+                && !queued_run_contains_intent_payload(&self.runs)
             {
-                return Ok(invalid_intent_stream());
+                if queued_run_is_invalid_requirement_analysis_sentinel(&self.runs) {
+                    self.requests.lock().unwrap().push(request);
+                    let events = self.runs.lock().unwrap().remove(0);
+                    return Ok(Box::pin(stream::iter(events.into_iter().map(Ok))));
+                }
+                return Ok(synthesized_requirement_analysis_stream(
+                    &request, &self.runs,
+                ));
             }
             self.requests.lock().unwrap().push(request);
             let events = self.runs.lock().unwrap().remove(0);
@@ -5944,9 +6075,16 @@ mod tests {
             _cancellation: CancellationToken,
         ) -> opend_model::ModelResult<ModelEventStream> {
             if context.purpose == ModelCallPurpose::IntentCompile
-                && !queued_run_contains_compiled_intent(&self.runs)
+                && !queued_run_contains_intent_payload(&self.runs)
             {
-                return Ok(invalid_intent_stream());
+                if queued_run_is_invalid_requirement_analysis_sentinel(&self.runs) {
+                    self.contexts.lock().unwrap().push(context);
+                    let events = self.runs.lock().unwrap().remove(0);
+                    return Ok(Box::pin(stream::iter(events.into_iter().map(Ok))));
+                }
+                return Ok(synthesized_requirement_analysis_stream_from_runs(
+                    &self.runs,
+                ));
             }
             self.contexts.lock().unwrap().push(context);
             let events = self.runs.lock().unwrap().remove(0);
@@ -5957,35 +6095,513 @@ mod tests {
     fn is_intent_compiler_request(request: &ModelRequest) -> bool {
         request.tools.is_empty()
             && (request.max_tokens == Some(700)
+                || request.max_tokens == Some(1000)
                 || request
                     .messages
                     .iter()
                     .filter_map(|message| message.content.as_deref())
-                    .any(|content| content.contains("Intent Compiler")))
+                    .any(|content| {
+                        content.contains("Intent Compiler")
+                            || content.contains("Requirement Analysis skill")
+                    }))
     }
 
-    fn queued_run_contains_compiled_intent(runs: &Mutex<Vec<Vec<ModelEvent>>>) -> bool {
+    fn is_requirement_analysis_repair_request(request: &ModelRequest) -> bool {
+        request.messages.iter().any(|message| {
+            message
+                .content
+                .as_deref()
+                .is_some_and(|content| content.contains("Repair this Requirement Analysis output"))
+        })
+    }
+
+    fn queued_run_contains_intent_payload(runs: &Mutex<Vec<Vec<ModelEvent>>>) -> bool {
         runs.lock()
             .unwrap()
             .first()
-            .is_some_and(|events| events_contain_compiled_intent(events))
+            .is_some_and(|events| events_contain_intent_payload(events))
     }
 
-    fn events_contain_compiled_intent(events: &[ModelEvent]) -> bool {
+    fn queued_run_is_invalid_requirement_analysis_sentinel(
+        runs: &Mutex<Vec<Vec<ModelEvent>>>,
+    ) -> bool {
+        runs.lock().unwrap().first().is_some_and(|events| {
+            events.iter().any(|event| match event {
+                ModelEvent::Done(done) => done
+                    .message
+                    .content
+                    .as_deref()
+                    .is_some_and(|content| content == "not parseable requirement analysis"),
+                _ => false,
+            })
+        })
+    }
+
+    fn events_contain_intent_payload(events: &[ModelEvent]) -> bool {
         events.iter().any(|event| match event {
             ModelEvent::Done(done) => done.message.content.as_deref().is_some_and(|content| {
-                opend_decision_engine::parse_compiled_intent(content).is_ok()
+                opend_decision_engine::parse_requirement_analysis_report(content).is_ok()
+                    || opend_decision_engine::parse_compiled_intent(content).is_ok()
             }),
             _ => false,
         })
     }
 
-    fn invalid_intent_stream() -> ModelEventStream {
+    fn synthesized_requirement_analysis_stream(
+        request: &ModelRequest,
+        runs: &Mutex<Vec<Vec<ModelEvent>>>,
+    ) -> ModelEventStream {
+        let events = runs.lock().unwrap().clone();
+        synthesized_requirement_analysis_stream_for_events(request, &events)
+    }
+
+    fn synthesized_requirement_analysis_stream_from_runs(
+        runs: &Mutex<Vec<Vec<ModelEvent>>>,
+    ) -> ModelEventStream {
+        let events = runs.lock().unwrap().clone();
+        synthesized_requirement_analysis_stream_for_events_without_request(&events)
+    }
+
+    fn synthesized_requirement_analysis_stream_for_events(
+        _request: &ModelRequest,
+        events: &[Vec<ModelEvent>],
+    ) -> ModelEventStream {
+        synthesized_requirement_analysis_stream_for_events_without_request(events)
+    }
+
+    fn synthesized_requirement_analysis_stream_for_events_without_request(
+        events: &[Vec<ModelEvent>],
+    ) -> ModelEventStream {
+        let analysis = synthesized_requirement_analysis_for_events(events);
         Box::pin(stream::iter(vec![Ok(ModelEvent::Done(completion(
-            "not a compiled intent",
+            &analysis,
             "stop",
             Vec::new(),
         )))]))
+    }
+
+    fn synthesized_requirement_analysis_for_events(events: &[Vec<ModelEvent>]) -> String {
+        let tool_names = events
+            .iter()
+            .flat_map(|events| events.iter())
+            .filter_map(|event| match event {
+                ModelEvent::Done(done) => Some(
+                    done.message
+                        .tool_calls
+                        .iter()
+                        .map(|call| call.name.as_str())
+                        .collect::<Vec<_>>(),
+                ),
+                _ => None,
+            })
+            .flatten()
+            .collect::<Vec<_>>();
+
+        if tool_names.iter().any(|name| {
+            matches!(
+                *name,
+                "tool_factory_install" | "tool_registry_invoke" | "tool_discovery_analysis"
+            )
+        }) {
+            return requirement_analysis_json(
+                "extend_capability",
+                "external_capability",
+                Some("test fixture requires dynamic capability handling"),
+                true,
+                false,
+                false,
+                None,
+                true,
+                true,
+                &["test model script calls dynamic capability tooling"],
+            );
+        }
+        if tool_names.iter().any(|name| {
+            matches!(
+                *name,
+                "write_file"
+                    | "append_file"
+                    | "apply_mutation"
+                    | "preview_mutation"
+                    | "apply_patch"
+            )
+        }) {
+            let target_kind = if tool_names.iter().any(|name| matches!(*name, "run_command")) {
+                "code"
+            } else {
+                "file"
+            };
+            return requirement_analysis_json(
+                "modify_workspace",
+                target_kind,
+                Some("test fixture requires workspace mutation"),
+                true,
+                false,
+                false,
+                None,
+                false,
+                false,
+                &["test model script calls workspace mutation tooling"],
+            );
+        }
+        if tool_names
+            .iter()
+            .any(|name| matches!(*name, "web_research" | "web_search" | "web_open_page"))
+        {
+            return requirement_analysis_json(
+                "research_external",
+                "external_capability",
+                Some("test fixture requires external research"),
+                true,
+                false,
+                true,
+                None,
+                false,
+                false,
+                &["test model script calls web research tooling"],
+            );
+        }
+        if tool_names.iter().any(|name| matches!(*name, "run_command")) {
+            return requirement_analysis_json(
+                "diagnose",
+                "code",
+                Some("test fixture requires command-backed diagnosis"),
+                true,
+                false,
+                false,
+                None,
+                false,
+                false,
+                &["test model script calls command tooling"],
+            );
+        }
+        if tool_names
+            .iter()
+            .any(|name| matches!(*name, "read_file" | "search_files" | "list_files"))
+        {
+            return requirement_analysis_json(
+                "inspect",
+                "project",
+                Some("test fixture requires workspace inspection"),
+                true,
+                false,
+                false,
+                None,
+                false,
+                false,
+                &["test model script calls read-only workspace tooling"],
+            );
+        }
+
+        requirement_analysis_json(
+            "answer",
+            "concept",
+            Some("test fixture direct answer"),
+            false,
+            false,
+            false,
+            None,
+            false,
+            false,
+            &["test model script has no tool call"],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn requirement_analysis_json(
+        work_kind: &str,
+        target_kind: &str,
+        request_summary: Option<&str>,
+        action_required: bool,
+        depends_on_prior_context: bool,
+        external_research_required: bool,
+        artifact_kind: Option<&str>,
+        capability_gap: bool,
+        tool_draft_required: bool,
+        evidence: &[&str],
+    ) -> String {
+        json!({
+            "schema_version": 1,
+            "request_summary": request_summary,
+            "action_required": action_required,
+            "no_modification_requested": false,
+            "work_kind": work_kind,
+            "depends_on_prior_context": depends_on_prior_context,
+            "prior_context_reference": if depends_on_prior_context { Some("latest task plan") } else { None },
+            "target_kind": target_kind,
+            "target_refs": [],
+            "artifact_kind": artifact_kind,
+            "freshness_requirement": if external_research_required { "current" } else { "none" },
+            "authority_requirement": if external_research_required { "official" } else { "none" },
+            "external_research_required": external_research_required,
+            "capability_requirements": [],
+            "forbidden_capability_tags": [],
+            "capability_gap": capability_gap,
+            "capability_gap_reason": if capability_gap { request_summary } else { None },
+            "skill_draft_required": false,
+            "tool_draft_required": tool_draft_required,
+            "risk_tags": [],
+            "missing_information": [],
+            "clarification": null,
+            "confidence": 0.88,
+            "evidence": evidence,
+            "contradictions": [],
+            "fallback_reason": null
+        })
+        .to_string()
+    }
+
+    fn requirement_analysis_with_missing_info_json(
+        work_kind: &str,
+        target_kind: &str,
+        request_summary: Option<&str>,
+        missing_information: &[&str],
+        evidence: &[&str],
+    ) -> String {
+        json!({
+            "schema_version": 1,
+            "request_summary": request_summary,
+            "action_required": true,
+            "no_modification_requested": false,
+            "work_kind": work_kind,
+            "depends_on_prior_context": false,
+            "prior_context_reference": null,
+            "target_kind": target_kind,
+            "target_refs": [],
+            "artifact_kind": null,
+            "freshness_requirement": "none",
+            "authority_requirement": "none",
+            "external_research_required": false,
+            "capability_requirements": [],
+            "forbidden_capability_tags": [],
+            "capability_gap": false,
+            "capability_gap_reason": null,
+            "skill_draft_required": false,
+            "tool_draft_required": false,
+            "risk_tags": [],
+            "missing_information": missing_information,
+            "clarification": "Clarify the target before planning.",
+            "confidence": 0.88,
+            "evidence": evidence,
+            "contradictions": [],
+            "fallback_reason": null
+        })
+        .to_string()
+    }
+
+    fn ui_style_requirement_analysis_json(summary: &str) -> String {
+        json!({
+            "schema_version": 1,
+            "request_summary": summary,
+            "action_required": true,
+            "no_modification_requested": false,
+            "work_kind": "modify_workspace",
+            "depends_on_prior_context": false,
+            "prior_context_reference": null,
+            "target_kind": "code",
+            "target_refs": [],
+            "artifact_kind": null,
+            "freshness_requirement": "none",
+            "authority_requirement": "none",
+            "external_research_required": false,
+            "capability_requirements": [],
+            "forbidden_capability_tags": [],
+            "capability_gap": false,
+            "capability_gap_reason": null,
+            "skill_draft_required": false,
+            "tool_draft_required": false,
+            "risk_tags": ["read", "write"],
+            "missing_information": [],
+            "clarification": null,
+            "clarification_decision": {
+                "required": false,
+                "kind": "none",
+                "reason": null
+            },
+            "planning_decision": {
+                "required": true,
+                "visibility": "user_visible",
+                "complexity": "medium",
+                "risk": "medium",
+                "reason": "UI style change needs inspection, edit, and verification."
+            },
+            "discovery_first": true,
+            "assumptions": [
+                "Treat Google style as Material Design / Google product visual language."
+            ],
+            "discovery_targets": ["workflow designer UI route and components"],
+            "confidence": 0.88,
+            "evidence": ["request asks for a workspace UI style change"],
+            "contradictions": [],
+            "fallback_reason": null
+        })
+        .to_string()
+    }
+
+    fn spring_boot_requirement_analysis_json(summary: &str) -> String {
+        let configuration_items = vec![
+            json!({
+                "key": "build_tool",
+                "label": "Build tool",
+                "importance": "optional_preference",
+                "resolution": "fixed_options",
+                "required_before_execution": false,
+                "options": ["Maven", "Gradle"],
+                "default_value": "Maven",
+                "default_strategy": null,
+                "requires_fresh_info": false,
+                "authority_requirement": "none",
+                "reason": "Common Spring Boot build tool choice."
+            }),
+            json!({
+                "key": "language",
+                "label": "Language",
+                "importance": "optional_preference",
+                "resolution": "fixed_options",
+                "required_before_execution": false,
+                "options": ["Java", "Kotlin"],
+                "default_value": "Java",
+                "default_strategy": null,
+                "requires_fresh_info": false,
+                "authority_requirement": "none",
+                "reason": "Default to Java unless the user chooses another JVM language."
+            }),
+            json!({
+                "key": "spring_boot_version",
+                "label": "Spring Boot version",
+                "importance": "compatibility_decision",
+                "resolution": "official_lookup",
+                "required_before_execution": false,
+                "options": [],
+                "default_value": null,
+                "default_strategy": "Use Spring Initializr or Spring Boot official metadata recommendation after lookup.",
+                "requires_fresh_info": true,
+                "authority_requirement": "official",
+                "reason": "Current versions and support status must come from official metadata."
+            }),
+            json!({
+                "key": "java_version",
+                "label": "Java version",
+                "importance": "compatibility_decision",
+                "resolution": "official_lookup",
+                "required_before_execution": false,
+                "options": [],
+                "default_value": null,
+                "default_strategy": "Recommend a current LTS version supported by the selected Spring Boot version.",
+                "requires_fresh_info": true,
+                "authority_requirement": "official",
+                "reason": "Java compatibility depends on the selected Spring Boot metadata."
+            }),
+            json!({
+                "key": "dependencies",
+                "label": "Dependencies",
+                "importance": "optional_preference",
+                "resolution": "infer_default",
+                "required_before_execution": false,
+                "options": [],
+                "default_value": "Spring Web",
+                "default_strategy": "Start minimal and let the user add dependencies.",
+                "requires_fresh_info": false,
+                "authority_requirement": "none",
+                "reason": "A minimal web starter is a safe default for initialization."
+            }),
+            json!({
+                "key": "project_location",
+                "label": "Project location",
+                "importance": "environment_decision",
+                "resolution": "inspect_workspace",
+                "required_before_execution": false,
+                "options": [],
+                "default_value": null,
+                "default_strategy": "Inspect the current workspace and create the project in a safe inferred location.",
+                "requires_fresh_info": false,
+                "authority_requirement": "workspace",
+                "reason": "Workspace layout should be inspected before choosing the folder."
+            }),
+        ];
+        json!({
+            "schema_version": 1,
+            "request_summary": summary,
+            "action_required": true,
+            "no_modification_requested": false,
+            "work_kind": "modify_workspace",
+            "depends_on_prior_context": false,
+            "prior_context_reference": null,
+            "target_kind": "project",
+            "target_refs": [],
+            "artifact_kind": null,
+            "freshness_requirement": "current",
+            "authority_requirement": "official",
+            "external_research_required": true,
+            "capability_requirements": [],
+            "forbidden_capability_tags": [],
+            "capability_gap": false,
+            "capability_gap_reason": null,
+            "skill_draft_required": false,
+            "tool_draft_required": false,
+            "risk_tags": ["read", "write", "network"],
+            "missing_information": [],
+            "clarification": null,
+            "clarification_decision": {
+                "required": false,
+                "kind": "none",
+                "reason": null
+            },
+            "planning_decision": {
+                "required": true,
+                "visibility": "user_visible",
+                "complexity": "medium",
+                "risk": "medium",
+                "reason": "Project initialization needs configuration review and verification."
+            },
+            "configuration_decision": {
+                "required_before_execution": false,
+                "interaction": "inline_optional",
+                "items": configuration_items
+            },
+            "discovery_first": true,
+            "assumptions": ["Use defaults unless the user edits configuration before approval."],
+            "discovery_targets": ["current workspace project location"],
+            "confidence": 0.88,
+            "evidence": ["request asks to initialize a Spring Boot project"],
+            "contradictions": [],
+            "fallback_reason": null
+        })
+        .to_string()
+    }
+
+    fn requirement_analysis_event(content: String) -> Vec<ModelEvent> {
+        vec![ModelEvent::Done(completion(&content, "stop", Vec::new()))]
+    }
+
+    fn modify_requirement_analysis_event(summary: &str) -> Vec<ModelEvent> {
+        requirement_analysis_event(requirement_analysis_json(
+            "modify_workspace",
+            "code",
+            Some(summary),
+            true,
+            false,
+            false,
+            None,
+            false,
+            false,
+            &["test explicitly routes request to workspace modification"],
+        ))
+    }
+
+    fn inspect_requirement_analysis_event(summary: &str) -> Vec<ModelEvent> {
+        requirement_analysis_event(requirement_analysis_json(
+            "inspect",
+            "project",
+            Some(summary),
+            true,
+            false,
+            false,
+            None,
+            false,
+            false,
+            &["test explicitly routes request to workspace inspection"],
+        ))
     }
 
     struct TimeoutModel;
@@ -6011,7 +6627,24 @@ mod tests {
             _cancellation: CancellationToken,
         ) -> opend_model::ModelResult<ModelEventStream> {
             if is_intent_compiler_request(&request) {
-                return Ok(invalid_intent_stream());
+                return Ok(Box::pin(stream::iter(vec![Ok(ModelEvent::Done(
+                    completion(
+                        &requirement_analysis_json(
+                            "modify_workspace",
+                            "code",
+                            Some("test fixture requires code modification"),
+                            true,
+                            false,
+                            false,
+                            None,
+                            false,
+                            false,
+                            &["timeout model fixture is for agent-turn timeout"],
+                        ),
+                        "stop",
+                        Vec::new(),
+                    ),
+                ))])));
             }
             Err(ModelError::Timeout)
         }
@@ -6029,7 +6662,24 @@ mod tests {
             _cancellation: CancellationToken,
         ) -> opend_model::ModelResult<ModelEventStream> {
             if is_intent_compiler_request(&request) {
-                return Ok(invalid_intent_stream());
+                return Ok(Box::pin(stream::iter(vec![Ok(ModelEvent::Done(
+                    completion(
+                        &requirement_analysis_json(
+                            "answer",
+                            "concept",
+                            Some("test fixture direct answer"),
+                            false,
+                            false,
+                            false,
+                            None,
+                            false,
+                            false,
+                            &["timeout retry fixture is for agent turn"],
+                        ),
+                        "stop",
+                        Vec::new(),
+                    ),
+                ))])));
             }
             let mut timed_out = self.timed_out.lock().unwrap();
             if !*timed_out {
@@ -6060,17 +6710,34 @@ mod tests {
         }
     }
 
-    struct IntentTimeoutThenReleaseAnswerModel;
+    struct RequirementAnalysisThenReleaseAnswerModel;
 
     #[async_trait]
-    impl ModelProvider for IntentTimeoutThenReleaseAnswerModel {
+    impl ModelProvider for RequirementAnalysisThenReleaseAnswerModel {
         async fn stream_chat(
             &self,
             request: ModelRequest,
             _cancellation: CancellationToken,
         ) -> opend_model::ModelResult<ModelEventStream> {
             if is_intent_compiler_request(&request) {
-                return Err(ModelError::Timeout);
+                return Ok(Box::pin(stream::iter(vec![Ok(ModelEvent::Done(
+                    completion(
+                        &requirement_analysis_json(
+                            "research_external",
+                            "external_capability",
+                            Some("latest released song"),
+                            true,
+                            false,
+                            true,
+                            None,
+                            false,
+                            false,
+                            &["latest released item requires external evidence"],
+                        ),
+                        "stop",
+                        Vec::new(),
+                    ),
+                ))])));
             }
             Ok(Box::pin(stream::iter(vec![Ok(ModelEvent::Done(
                 completion(
@@ -6105,7 +6772,24 @@ mod tests {
             _cancellation: CancellationToken,
         ) -> opend_model::ModelResult<ModelEventStream> {
             if is_intent_compiler_request(&request) {
-                return Ok(invalid_intent_stream());
+                return Ok(Box::pin(stream::iter(vec![Ok(ModelEvent::Done(
+                    completion(
+                        &requirement_analysis_json(
+                            "diagnose",
+                            "project",
+                            Some("analyze code and search docs without changing code"),
+                            true,
+                            false,
+                            false,
+                            None,
+                            false,
+                            false,
+                            &["cancel model fixture is for read-only orchestration cancellation"],
+                        ),
+                        "stop",
+                        Vec::new(),
+                    ),
+                ))])));
             }
             Err(ModelError::Cancelled)
         }
@@ -7654,7 +8338,12 @@ mod tests {
                 EngineActionDefinition {
                     name: "tool_factory_install".to_owned(),
                     description: "Install a generated tool".to_owned(),
-                    input_schema: json!({"type": "object"}),
+                    input_schema: json!({
+                        "type": "object",
+                        "properties": {
+                            "confirmed_capability_gap": {"type": "boolean"}
+                        }
+                    }),
                     permission_level: opend_protocol::PermissionLevel::Execute,
                     output_schema: serde_json::json!({"type": "object"}),
                     visibility: opend_protocol::EngineActionVisibility::User,
@@ -7849,9 +8538,11 @@ mod tests {
         let input = IntentCompilerInput {
             user_request: "update src/main.rs to log startup details",
             conversation_context: None,
+            run_mode: Some("auto"),
             baseline: &baseline,
             tools: &tools,
             dynamic_policy: &dynamic_policy,
+            requirement_input_packet: None,
         };
         let gateway = Arc::new(RecordingGateway {
             runs: Mutex::new(vec![vec![ModelEvent::Done(completion(
@@ -7885,7 +8576,7 @@ mod tests {
     async fn run_agent_hides_dynamic_factory_tools_for_modify_requests() {
         let session_store = Arc::new(MockSessionStore::default());
         let transport = Arc::new(CapturingTransport::default());
-        approve_auto_plan(&session_store, "implement a small code change");
+        approve_dynamic_tool_plan(&session_store, "implement a small code change");
         let requests = Arc::new(Mutex::new(Vec::new()));
         let runtime = AgentRuntime::new(
             Arc::new(RecordingModel {
@@ -7921,7 +8612,7 @@ mod tests {
             },
         );
 
-        let error = runtime
+        let outcome = runtime
             .run_agent(
                 RunAgentRequest {
                     input: "implement a small code change".to_owned(),
@@ -7930,11 +8621,10 @@ mod tests {
                 CancellationToken::new(),
             )
             .await
-            .unwrap_err();
+            .unwrap();
 
-        assert!(error.to_string().contains(
-            "workspace modification task completed without structured mutation evidence"
-        ));
+        assert_eq!(outcome.finish_reason.as_deref(), Some("missing_evidence"));
+        assert!(outcome.message.is_none());
 
         let agent_request = requests
             .lock()
@@ -8017,7 +8707,18 @@ mod tests {
             Arc::new(RecordingModel {
                 runs: Mutex::new(vec![
                     vec![ModelEvent::Done(completion(
-                        r#"{"primary_goal":"modify","requested_artifact":"editable Word document","capability_gap":false,"needs_web_research":false,"needs_skill_draft":false,"needs_tool_draft":false,"allow_dynamic_tool_requested":false,"confidence":0.89,"evidence":["current request explicitly asks to continue the prior document task"],"next_action":"modify_workspace"}"#,
+                        &requirement_analysis_json(
+                            "generate_artifact",
+                            "document",
+                            Some("continue the editable Word document task"),
+                            true,
+                            true,
+                            false,
+                            Some("document"),
+                            false,
+                            false,
+                            &["current request explicitly asks to continue the prior document task"],
+                        ),
                         "stop",
                         Vec::new(),
                     ))],
@@ -8080,22 +8781,31 @@ mod tests {
             .first()
             .and_then(|message| message.content.as_deref())
             .unwrap();
-        assert!(plan_prompt.contains("Latest user message: continue the prior document task"));
+        assert!(plan_prompt.contains(
+            "Latest user message: Create an editable Word document about network security"
+        ));
     }
 
     #[tokio::test]
-    async fn bare_continue_after_cancelled_plan_creates_fresh_plan_from_prior_goal() {
+    async fn bare_continue_after_cancelled_plan_requires_model_requirement_analysis() {
         let session_store = Arc::new(MockSessionStore::default());
         seed_cancelled_document_history(&session_store);
         let transport = Arc::new(CapturingTransport::default());
         let runtime = runtime_with_tools(
-            vec![vec![ModelEvent::Done(completion(
-                "not a parseable task plan",
-                "stop",
-                Vec::new(),
-            ))]],
+            vec![
+                vec![ModelEvent::Done(completion(
+                    "not parseable requirement analysis",
+                    "stop",
+                    Vec::new(),
+                ))],
+                vec![ModelEvent::Done(completion(
+                    "not a parseable task plan",
+                    "stop",
+                    Vec::new(),
+                ))],
+            ],
             session_store.clone(),
-            transport,
+            transport.clone(),
             RuntimeConfig {
                 run_mode: RunMode::Plan,
                 ..RuntimeConfig::default()
@@ -8117,38 +8827,53 @@ mod tests {
 
         assert_eq!(
             outcome.finish_reason.as_deref(),
-            Some("plan_awaiting_approval")
+            Some("requirement_analysis_failed")
         );
         assert!(outcome.message.is_none());
         let persisted = session_store
             .load_session(SessionId::from("session-1"))
             .await
             .unwrap();
-        let plan = persisted.plan.expect("fresh continuation plan");
-        assert_eq!(plan.run_id.as_ref().map(|id| id.as_str()), Some("new-run"));
-        assert_eq!(plan.status, TaskPlanLifecycleStatus::AwaitingApproval);
-        assert!(plan
-            .goal
-            .contains("Create an editable Word document about network security"));
-        assert!(plan
-            .steps
-            .iter()
-            .all(|step| step.kind != TaskPlanStepKind::Clarify));
+        let plan = persisted.plan.expect("existing cancelled plan remains");
+        assert_eq!(plan.run_id.as_ref().map(|id| id.as_str()), Some("old-run"));
+        assert_eq!(plan.status, TaskPlanLifecycleStatus::Cancelled);
+        let events = transport.events.lock().unwrap();
+        let event_types = non_activity_event_types(&events);
+        assert!(!event_types.contains(&RuntimeEventType::TaskPlanCreated));
+        assert!(!event_types.contains(&RuntimeEventType::PlanApprovalRequested));
     }
 
     #[tokio::test]
-    async fn bare_continue_after_cancelled_plan_routes_intent_from_prior_goal() {
+    async fn model_requirement_analysis_routes_bare_continue_from_prior_goal() {
         let session_store = Arc::new(MockSessionStore::default());
         seed_cancelled_document_history(&session_store);
         let transport = Arc::new(CapturingTransport::default());
         let requests = Arc::new(Mutex::new(Vec::new()));
         let runtime = AgentRuntime::new(
             Arc::new(RecordingModel {
-                runs: Mutex::new(vec![vec![ModelEvent::Done(completion(
-                    r#"{"goal":"Create an editable Word document about network security","summary":"Continue the stopped document work as a fresh approval plan.","steps":["Review source material for the network security document","Outline the network security guide","Draft the editable Word document","Review formatting and completeness"]}"#,
-                    "stop",
-                    Vec::new(),
-                ))]]),
+                runs: Mutex::new(vec![
+                    vec![ModelEvent::Done(completion(
+                        &requirement_analysis_json(
+                            "generate_artifact",
+                            "document",
+                            Some("continue the editable Word document task"),
+                            true,
+                            true,
+                            false,
+                            Some("document"),
+                            false,
+                            false,
+                            &["current request depends on the latest cancelled document plan"],
+                        ),
+                        "stop",
+                        Vec::new(),
+                    ))],
+                    vec![ModelEvent::Done(completion(
+                        r#"{"goal":"Create an editable Word document about network security","summary":"Continue the stopped document work as a fresh approval plan.","steps":["Review source material for the network security document","Outline the network security guide","Draft the editable Word document","Review formatting and completeness"]}"#,
+                        "stop",
+                        Vec::new(),
+                    ))],
+                ]),
                 requests: requests.clone(),
             }),
             session_store.clone(),
@@ -8190,8 +8915,8 @@ mod tests {
             .all(|step| step.kind != TaskPlanStepKind::Clarify));
 
         let requests = requests.lock().unwrap();
-        assert_eq!(requests.len(), 1);
-        let prompt = requests[0]
+        assert_eq!(requests.len(), 2);
+        let prompt = requests[1]
             .messages
             .first()
             .and_then(|message| message.content.as_deref())
@@ -8211,11 +8936,7 @@ mod tests {
         let runtime = AgentRuntime::new(
             Arc::new(MockModel {
                 runs: Mutex::new(vec![
-                    vec![ModelEvent::Done(completion(
-                        r#"{"primary_goal":"extend","requested_artifact":"external API tool","capability_gap":true,"needs_web_research":false,"needs_skill_draft":true,"needs_tool_draft":true,"allow_dynamic_tool_requested":true,"confidence":0.9,"evidence":["user asked to create a tool for an unintegrated external API"],"next_action":"research_capability_gap"}"#,
-                        "stop",
-                        Vec::new(),
-                    ))],
+                    modify_requirement_analysis_event("implement a small code change"),
                     vec![ModelEvent::Done(completion(
                         "",
                         "tool_calls",
@@ -8267,7 +8988,7 @@ mod tests {
             !result.is_success()
                 && result
                     .error_message()
-                    .is_some_and(|error| error.contains("does not exist"))
+                    .is_some_and(|error| error.contains("not eligible"))
         }));
     }
 
@@ -8275,7 +8996,7 @@ mod tests {
     async fn run_agent_exposes_and_executes_dynamic_install_only_for_extend() {
         let session_store = Arc::new(MockSessionStore::default());
         let transport = Arc::new(CapturingTransport::default());
-        approve_auto_plan(
+        approve_dynamic_tool_plan(
             &session_store,
             "create a tool for a not integrated external api",
         );
@@ -8350,6 +9071,21 @@ mod tests {
                     _ => None,
                 });
         assert!(tool_result.is_some_and(|result| result.is_success()));
+        let install_call = transport
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .find_map(|event| match &event.payload {
+                EventPayload::EngineCallStarted(payload)
+                    if payload.engine_call.name == "tool_factory_install" =>
+                {
+                    Some(payload.engine_call.clone())
+                }
+                _ => None,
+            })
+            .expect("install call");
+        assert_eq!(install_call.arguments["confirmed_capability_gap"], true);
     }
 
     #[tokio::test]
@@ -8469,8 +9205,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn run_agent_performs_web_research_for_fresh_commercial_query_even_when_intent_model_direct_answers(
-    ) {
+    async fn run_agent_performs_web_research_when_requirement_analysis_requests_external_research()
+    {
         let session_store = Arc::new(MockSessionStore::default());
         let transport = Arc::new(CapturingTransport::default());
         let request = "帮我看下某厂商 coding service 的官方计费方式";
@@ -8479,7 +9215,18 @@ mod tests {
             Arc::new(RecordingModel {
                 runs: Mutex::new(vec![
                     vec![ModelEvent::Done(completion(
-                        r#"{"primary_goal":"answer","requested_artifact":null,"capability_gap":false,"needs_web_research":false,"needs_skill_draft":false,"needs_tool_draft":false,"allow_dynamic_tool_requested":false,"confidence":0.93,"evidence":["model incorrectly treats request as direct answer"],"next_action":"answer_directly"}"#,
+                        &requirement_analysis_json(
+                            "research_external",
+                            "external_capability",
+                            Some("official coding service billing"),
+                            true,
+                            false,
+                            true,
+                            None,
+                            false,
+                            false,
+                            &["current official pricing requires external evidence"],
+                        ),
                         "stop",
                         Vec::new(),
                     ))],
@@ -8537,7 +9284,7 @@ mod tests {
         let request = "look up the latest released song";
         let calls = Arc::new(Mutex::new(Vec::new()));
         let runtime = AgentRuntime::new(
-            Arc::new(IntentTimeoutThenReleaseAnswerModel),
+            Arc::new(RequirementAnalysisThenReleaseAnswerModel),
             session_store,
             Arc::new(FreshnessLimitedWebSearchTools {
                 calls: calls.clone(),
@@ -8589,13 +9336,76 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn run_agent_uses_deterministic_fresh_web_route_when_intent_compiler_times_out() {
+    async fn run_agent_blocks_when_requirement_analysis_times_out_without_guessing_route() {
         let session_store = Arc::new(MockSessionStore::default());
         let transport = Arc::new(CapturingTransport::default());
         let request = "帮我看下某公司最近招聘信息";
         let calls = Arc::new(Mutex::new(Vec::new()));
         let runtime = AgentRuntime::new(
             Arc::new(IntentTimeoutThenAnswerModel),
+            session_store,
+            Arc::new(CountingWebSearchTools {
+                calls: calls.clone(),
+            }),
+            Arc::new(AllowPermissions),
+            transport,
+            RuntimeConfig::default(),
+        );
+
+        let outcome = runtime
+            .run_agent(
+                RunAgentRequest {
+                    input: request.to_owned(),
+                    ..run_request()
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            outcome.finish_reason.as_deref(),
+            Some("requirement_analysis_failed")
+        );
+        assert!(!outcome.interrupted);
+        assert!(outcome.message.is_none());
+        assert_eq!(calls.lock().unwrap().len(), 0);
+    }
+
+    #[tokio::test]
+    async fn run_agent_uses_fresh_web_route_when_requirement_analysis_requests_current_public_inventory(
+    ) {
+        let session_store = Arc::new(MockSessionStore::default());
+        let transport = Arc::new(CapturingTransport::default());
+        let request = "现在最新的大模型都有哪些？";
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let runtime = AgentRuntime::new(
+            Arc::new(RecordingModel {
+                runs: Mutex::new(vec![
+                    vec![ModelEvent::Done(completion(
+                        &requirement_analysis_json(
+                            "research_external",
+                            "external_capability",
+                            Some("current public inventory"),
+                            true,
+                            false,
+                            true,
+                            None,
+                            false,
+                            false,
+                            &["current public inventory requires external evidence"],
+                        ),
+                        "stop",
+                        Vec::new(),
+                    ))],
+                    vec![ModelEvent::Done(completion(
+                        "Collected current public inventory evidence.",
+                        "stop",
+                        Vec::new(),
+                    ))],
+                ]),
+                requests: Arc::new(Mutex::new(Vec::new())),
+            }),
             session_store,
             Arc::new(CountingWebSearchTools {
                 calls: calls.clone(),
@@ -8633,7 +9443,18 @@ mod tests {
             Arc::new(RecordingModel {
                 runs: Mutex::new(vec![
                     vec![ModelEvent::Done(completion(
-                        r#"{"primary_goal":"answer","requested_artifact":null,"capability_gap":false,"needs_web_research":false,"needs_skill_draft":false,"needs_tool_draft":false,"allow_dynamic_tool_requested":false,"confidence":0.93,"evidence":["model incorrectly treats request as direct answer"],"next_action":"answer_directly"}"#,
+                        &requirement_analysis_json(
+                            "research_external",
+                            "external_capability",
+                            Some("latest official pricing"),
+                            true,
+                            false,
+                            true,
+                            None,
+                            false,
+                            false,
+                            &["latest official pricing requires external evidence"],
+                        ),
                         "stop",
                         Vec::new(),
                     ))],
@@ -8700,7 +9521,18 @@ mod tests {
         let runtime = AgentRuntime::new(
             Arc::new(RecordingModel {
                 runs: Mutex::new(vec![vec![ModelEvent::Done(completion(
-                    r#"{"primary_goal":"answer","requested_artifact":null,"capability_gap":false,"needs_web_research":false,"needs_skill_draft":false,"needs_tool_draft":false,"allow_dynamic_tool_requested":false,"confidence":0.93,"evidence":["model incorrectly treats request as direct answer"],"next_action":"answer_directly"}"#,
+                    &requirement_analysis_json(
+                        "research_external",
+                        "external_capability",
+                        Some("latest official pricing"),
+                        true,
+                        false,
+                        true,
+                        None,
+                        false,
+                        false,
+                        &["latest official pricing requires external evidence"],
+                    ),
                     "stop",
                     Vec::new(),
                 ))]]),
@@ -8766,7 +9598,18 @@ mod tests {
         let runtime = AgentRuntime::new(
             Arc::new(RecordingModel {
                 runs: Mutex::new(vec![vec![ModelEvent::Done(completion(
-                    r#"{"primary_goal":"answer","requested_artifact":null,"capability_gap":false,"needs_web_research":false,"needs_skill_draft":false,"needs_tool_draft":false,"allow_dynamic_tool_requested":false,"confidence":0.93,"evidence":["model incorrectly treats request as direct answer"],"next_action":"answer_directly"}"#,
+                    &requirement_analysis_json(
+                        "research_external",
+                        "external_capability",
+                        Some("latest released song"),
+                        true,
+                        false,
+                        true,
+                        None,
+                        false,
+                        false,
+                        &["latest released item requires external evidence"],
+                    ),
                     "stop",
                     Vec::new(),
                 ))]]),
@@ -8825,6 +9668,7 @@ mod tests {
         let runtime = AgentRuntime::new(
             Arc::new(RecordingModel {
                 runs: Mutex::new(vec![
+                    modify_requirement_analysis_event("implement a small code change"),
                     vec![ModelEvent::Done(completion(
                         "I updated the file.",
                         "stop",
@@ -8845,7 +9689,7 @@ mod tests {
             RuntimeConfig::default(),
         );
 
-        let error = runtime
+        let outcome = runtime
             .run_agent(
                 RunAgentRequest {
                     input: "implement a small code change".to_owned(),
@@ -8854,17 +9698,17 @@ mod tests {
                 CancellationToken::new(),
             )
             .await
-            .unwrap_err();
+            .unwrap();
 
-        assert!(matches!(
-            error,
-            CoreError::Runtime(message)
-                if message.contains("without structured mutation evidence")
-        ));
+        assert_eq!(outcome.finish_reason.as_deref(), Some("missing_evidence"));
         let requests = requests.lock().unwrap();
-        assert_eq!(requests.len(), 2);
-        assert_eq!(requests[0].tool_choice, ToolChoice::Auto);
-        assert_eq!(requests[1].tool_choice, ToolChoice::Required);
+        let agent_requests = requests
+            .iter()
+            .filter(|request| !is_intent_compiler_request(request))
+            .collect::<Vec<_>>();
+        assert_eq!(agent_requests.len(), 2);
+        assert_eq!(agent_requests[0].tool_choice, ToolChoice::Required);
+        assert_eq!(agent_requests[1].tool_choice, ToolChoice::Required);
         let events = transport.events.lock().unwrap();
         assert!(events.iter().any(|event| {
             matches!(
@@ -8880,10 +9724,19 @@ mod tests {
                             })
             )
         }));
-        assert_eq!(
-            non_activity_event_types(&events).last(),
-            Some(&RuntimeEventType::Error)
-        );
+        assert!(events.iter().any(|event| {
+            matches!(
+                &event.payload,
+                EventPayload::RunActivity(payload)
+                    if payload.kind == RunActivityKind::Verification
+                        && payload.status == RunActivityStatus::Failed
+                        && payload
+                            .diagnostics
+                            .as_ref()
+                            .and_then(|diagnostics| diagnostics.recoverable)
+                            == Some(true)
+            )
+        }));
     }
 
     #[tokio::test]
@@ -8895,6 +9748,7 @@ mod tests {
         let runtime = AgentRuntime::new(
             Arc::new(RecordingModel {
                 runs: Mutex::new(vec![
+                    inspect_requirement_analysis_event(user_request),
                     vec![ModelEvent::Done(completion(
                         "大概率是 app/src/controllers/FeatureController.java。",
                         "stop",
@@ -8932,10 +9786,14 @@ mod tests {
                 if message.contains("without structured read evidence")
         ));
         let requests = requests.lock().unwrap();
-        assert_eq!(requests.len(), 2);
-        assert_eq!(requests[0].tool_choice, ToolChoice::Auto);
-        assert_eq!(requests[1].tool_choice, ToolChoice::Required);
-        assert!(requests[1]
+        let agent_requests = requests
+            .iter()
+            .filter(|request| !is_intent_compiler_request(request))
+            .collect::<Vec<_>>();
+        assert_eq!(agent_requests.len(), 2);
+        assert_eq!(agent_requests[0].tool_choice, ToolChoice::Auto);
+        assert_eq!(agent_requests[1].tool_choice, ToolChoice::Required);
+        assert!(agent_requests[1]
             .tools
             .iter()
             .any(|tool| tool.name == "read_file"));
@@ -8982,7 +9840,7 @@ mod tests {
             RuntimeConfig::default(),
         );
 
-        let error = runtime
+        let outcome = runtime
             .run_agent(
                 RunAgentRequest {
                     input: user_request.to_owned(),
@@ -8991,18 +9849,15 @@ mod tests {
                 CancellationToken::new(),
             )
             .await
-            .unwrap_err();
+            .unwrap();
 
-        assert!(matches!(
-            error,
-            CoreError::Runtime(message)
-                if message.contains("without structured mutation evidence")
-        ));
+        assert_eq!(outcome.finish_reason.as_deref(), Some("missing_evidence"));
+        assert!(outcome.message.is_none());
         let requests = requests.lock().unwrap();
         assert_eq!(requests.len(), 3);
         assert_eq!(requests[0].tool_choice, ToolChoice::Auto);
         assert!(requests[0].tools.is_empty());
-        assert_eq!(requests[1].tool_choice, ToolChoice::Auto);
+        assert_eq!(requests[1].tool_choice, ToolChoice::Required);
         assert_eq!(requests[2].tool_choice, ToolChoice::Required);
         assert!(requests[1]
             .tools
@@ -9013,10 +9868,15 @@ mod tests {
             .iter()
             .any(|tool| tool.name == "write_file"));
         let events = transport.events.lock().unwrap();
-        assert_eq!(
-            non_activity_event_types(&events).last(),
-            Some(&RuntimeEventType::Error)
-        );
+        assert!(!non_activity_event_types(&events).contains(&RuntimeEventType::Error));
+        assert!(events.iter().any(|event| {
+            matches!(
+                &event.payload,
+                EventPayload::RunActivity(payload)
+                    if payload.kind == RunActivityKind::Verification
+                        && payload.status == RunActivityStatus::Failed
+            )
+        }));
     }
 
     #[tokio::test]
@@ -10122,11 +10982,29 @@ mod tests {
         let session_store = Arc::new(MockSessionStore::default());
         let transport = Arc::new(CapturingTransport::default());
         let runtime = runtime_with_tools(
-            vec![vec![ModelEvent::Done(completion(
-                r#"{"summary":"Update the requested Rust entrypoint after checking context.","steps":["Inspect src/main.rs","Apply the requested edit","Review the change before execution"]}"#,
-                "stop",
-                Vec::new(),
-            ))]],
+            vec![
+                vec![ModelEvent::Done(completion(
+                    &requirement_analysis_json(
+                        "modify_workspace",
+                        "code",
+                        Some("edit src/main.rs"),
+                        true,
+                        false,
+                        false,
+                        None,
+                        false,
+                        false,
+                        &["test explicitly routes edit request to workspace modification"],
+                    ),
+                    "stop",
+                    Vec::new(),
+                ))],
+                vec![ModelEvent::Done(completion(
+                    r#"{"summary":"Update the requested Rust entrypoint after checking context.","steps":["Inspect src/main.rs","Apply the requested edit","Review the change before execution"]}"#,
+                    "stop",
+                    Vec::new(),
+                ))],
+            ],
             session_store.clone(),
             transport.clone(),
             RuntimeConfig {
@@ -10293,11 +11171,18 @@ mod tests {
         let runtime = AgentRuntime::new(
             Arc::new(RecordingModel {
                 runs: Mutex::new(vec![
-                    vec![ModelEvent::Done(completion(
-                        r#"{"primary_goal":"modify","requested_artifact":"editable Word document","capability_gap":false,"needs_web_research":false,"needs_skill_draft":false,"needs_tool_draft":false,"allow_dynamic_tool_requested":false,"confidence":0.89,"evidence":["current request revises the pending plan language and checklist"],"next_action":"modify_workspace"}"#,
-                        "stop",
-                        Vec::new(),
-                    ))],
+                    requirement_analysis_event(requirement_analysis_json(
+                        "generate_artifact",
+                        "document",
+                        Some("editable Word document"),
+                        true,
+                        true,
+                        false,
+                        Some("document"),
+                        false,
+                        false,
+                        &["current request revises the pending plan language and checklist"],
+                    )),
                     vec![ModelEvent::Done(completion(
                         r#"{"goal":"Create a Word guide about software security in English with a checklist","summary":"Revise the Word guide plan for English output.","steps":["Research software security guide sections","Draft the editable Word content in English","Review the checklist and formatting"]}"#,
                         "stop",
@@ -10364,7 +11249,7 @@ mod tests {
             .first()
             .and_then(|message| message.content.as_deref())
             .unwrap();
-        assert!(intent_prompt.contains("Prior conversation context"));
+        assert!(intent_prompt.contains("\"conversation_summary\""));
         let prompt = requests[1]
             .messages
             .first()
@@ -10483,7 +11368,7 @@ mod tests {
             .first()
             .and_then(|message| message.content.as_deref())
             .unwrap();
-        assert!(intent_prompt.contains("Prior conversation context"));
+        assert!(intent_prompt.contains("\"conversation_summary\""));
         let prompt = requests[1]
             .messages
             .first()
@@ -10532,11 +11417,25 @@ mod tests {
         }
         let transport = Arc::new(CapturingTransport::default());
         let runtime = runtime_with_model(
-            vec![vec![ModelEvent::Done(completion(
-                "not a parseable task plan",
-                "stop",
-                Vec::new(),
-            ))]],
+            vec![
+                requirement_analysis_event(requirement_analysis_json(
+                    "generate_artifact",
+                    "document",
+                    Some("editable Word document"),
+                    true,
+                    false,
+                    false,
+                    Some("document"),
+                    false,
+                    false,
+                    &["test explicitly routes request to document artifact generation"],
+                )),
+                vec![ModelEvent::Done(completion(
+                    "not a parseable task plan",
+                    "stop",
+                    Vec::new(),
+                ))],
+            ],
             session_store.clone(),
             transport.clone(),
             RuntimeConfig {
@@ -10605,11 +11504,20 @@ mod tests {
         let session_store = Arc::new(MockSessionStore::default());
         let transport = Arc::new(CapturingTransport::default());
         let runtime = runtime_with_model(
-            vec![vec![ModelEvent::Done(completion(
-                "not a parseable clarification",
-                "stop",
-                Vec::new(),
-            ))]],
+            vec![
+                requirement_analysis_event(requirement_analysis_with_missing_info_json(
+                    "modify_workspace",
+                    "unknown",
+                    Some("fix it"),
+                    &["target file/module is missing"],
+                    &["test explicitly routes fix request to clarification"],
+                )),
+                vec![ModelEvent::Done(completion(
+                    "not a parseable clarification",
+                    "stop",
+                    Vec::new(),
+                ))],
+            ],
             session_store.clone(),
             transport,
             RuntimeConfig {
@@ -10656,11 +11564,20 @@ mod tests {
         let session_store = Arc::new(MockSessionStore::default());
         let transport = Arc::new(CapturingTransport::default());
         let runtime = runtime_with_model(
-            vec![vec![ModelEvent::Done(completion(
-                r#"{"question":"Which file should I change before planning?","options":[{"label":"Root README","response_text":"Update README.md"},{"label":"Inspect first","response_text":"Inspect the workspace and infer the target"}],"allow_free_text":true}"#,
-                "stop",
-                Vec::new(),
-            ))]],
+            vec![
+                requirement_analysis_event(requirement_analysis_with_missing_info_json(
+                    "modify_workspace",
+                    "unknown",
+                    Some("fix it"),
+                    &["target file/module is missing"],
+                    &["test explicitly routes fix request to clarification"],
+                )),
+                vec![ModelEvent::Done(completion(
+                    r#"{"question":"Which file should I change before planning?","options":[{"label":"Root README","response_text":"Update README.md"},{"label":"Inspect first","response_text":"Inspect the workspace and infer the target"}],"allow_free_text":true}"#,
+                    "stop",
+                    Vec::new(),
+                ))],
+            ],
             session_store.clone(),
             transport,
             RuntimeConfig {
@@ -10706,12 +11623,31 @@ mod tests {
     async fn plan_run_mode_uses_safe_fallback_when_model_plan_fails() {
         let session_store = Arc::new(MockSessionStore::default());
         let transport = Arc::new(CapturingTransport::default());
+        let input = "Create an editable security guide document";
         let runtime = runtime_with_model(
-            vec![vec![ModelEvent::Done(completion(
-                "not a parseable task plan",
-                "stop",
-                Vec::new(),
-            ))]],
+            vec![
+                vec![ModelEvent::Done(completion(
+                    &requirement_analysis_json(
+                        "generate_artifact",
+                        "document",
+                        Some(input),
+                        true,
+                        false,
+                        false,
+                        Some("document"),
+                        false,
+                        false,
+                        &["test explicitly routes request to document artifact generation"],
+                    ),
+                    "stop",
+                    Vec::new(),
+                ))],
+                vec![ModelEvent::Done(completion(
+                    "not a parseable task plan",
+                    "stop",
+                    Vec::new(),
+                ))],
+            ],
             session_store.clone(),
             transport,
             RuntimeConfig {
@@ -10720,7 +11656,6 @@ mod tests {
             },
         );
 
-        let input = "Create an editable security guide document";
         let outcome = runtime
             .run_agent(
                 RunAgentRequest {
@@ -10811,7 +11746,11 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(outcome.interrupted);
+        assert_eq!(
+            outcome.finish_reason.as_deref(),
+            Some("requirement_analysis_failed")
+        );
+        assert!(!outcome.interrupted);
         assert!(outcome.message.is_none());
         let persisted = session_store
             .load_session(SessionId::from("session-1"))
@@ -10820,14 +11759,15 @@ mod tests {
         assert!(persisted.plan.is_none());
         let events = transport.events.lock().unwrap();
         let event_types = non_activity_event_types(&events);
-        assert!(event_types.contains(&RuntimeEventType::Interrupted));
-        assert!(event_types.contains(&RuntimeEventType::TaskRunFailed));
+        assert!(!event_types.contains(&RuntimeEventType::Interrupted));
+        assert!(!event_types.contains(&RuntimeEventType::TaskRunFailed));
+        assert!(event_types.contains(&RuntimeEventType::TaskRunStatusChanged));
         assert!(!event_types.contains(&RuntimeEventType::TaskPlanCreated));
         assert!(!event_types.contains(&RuntimeEventType::PlanApprovalRequested));
     }
 
     #[tokio::test]
-    async fn intent_compiler_provider_failure_falls_back_to_deterministic_routing() {
+    async fn intent_compiler_provider_failure_blocks_without_guessing_or_plan() {
         let session_store = Arc::new(MockSessionStore::default());
         let transport = Arc::new(CapturingTransport::default());
         let runtime = AgentRuntime::new(
@@ -10852,7 +11792,7 @@ mod tests {
 
         assert_eq!(
             outcome.finish_reason.as_deref(),
-            Some("plan_awaiting_approval")
+            Some("requirement_analysis_failed")
         );
         assert!(!outcome.interrupted);
         assert!(outcome.message.is_none());
@@ -10860,15 +11800,15 @@ mod tests {
             .load_session(SessionId::from("session-1"))
             .await
             .unwrap();
-        let plan = persisted.plan.expect("fallback plan");
-        assert_eq!(plan.status, TaskPlanLifecycleStatus::AwaitingApproval);
-        assert!(plan.approval_required);
+        assert!(persisted.plan.is_none());
         let events = transport.events.lock().unwrap();
         let event_types = non_activity_event_types(&events);
         assert!(!event_types.contains(&RuntimeEventType::Interrupted));
         assert!(!event_types.contains(&RuntimeEventType::TaskRunFailed));
-        assert!(event_types.contains(&RuntimeEventType::TaskPlanCreated));
-        assert!(event_types.contains(&RuntimeEventType::PlanApprovalRequested));
+        assert!(event_types.contains(&RuntimeEventType::TaskRunStatusChanged));
+        assert!(!event_types.contains(&RuntimeEventType::TaskPlanCreated));
+        assert!(!event_types.contains(&RuntimeEventType::PlanApprovalRequested));
+        assert!(!event_types.contains(&RuntimeEventType::PlanClarificationRequested));
     }
 
     #[tokio::test]
@@ -10876,11 +11816,25 @@ mod tests {
         let session_store = Arc::new(MockSessionStore::default());
         let transport = Arc::new(CapturingTransport::default());
         let runtime = runtime_with_model(
-            vec![vec![ModelEvent::Done(completion(
-                r#"{"goal":"Generate a bilingual editable Word document","summary":"Keep the model wording for a mixed-language document deliverable.","steps":["Outline the bilingual document structure","Draft editable Word document content","Review formatting and coverage"]}"#,
-                "stop",
-                Vec::new(),
-            ))]],
+            vec![
+                requirement_analysis_event(requirement_analysis_json(
+                    "generate_artifact",
+                    "document",
+                    Some("Generate a bilingual editable Word document"),
+                    true,
+                    false,
+                    false,
+                    Some("document"),
+                    false,
+                    false,
+                    &["test explicitly routes request to document artifact generation"],
+                )),
+                vec![ModelEvent::Done(completion(
+                    r#"{"goal":"Generate a bilingual editable Word document","summary":"Keep the model wording for a mixed-language document deliverable.","steps":["Outline the bilingual document structure","Draft editable Word document content","Review formatting and coverage"]}"#,
+                    "stop",
+                    Vec::new(),
+                ))],
+            ],
             session_store.clone(),
             transport,
             RuntimeConfig {
@@ -10921,11 +11875,14 @@ mod tests {
         let session_store = Arc::new(MockSessionStore::default());
         let transport = Arc::new(CapturingTransport::default());
         let runtime = runtime_with_model(
-            vec![vec![ModelEvent::Done(completion(
-                r#"{"goal":"Make the personal schedule Google style","summary":"Plan the requested workspace change before execution.","steps":["Collect project context","Apply the requested workspace change","Verify the result"]}"#,
-                "stop",
-                Vec::new(),
-            ))]],
+            vec![
+                modify_requirement_analysis_event("personal schedule Google style change"),
+                vec![ModelEvent::Done(completion(
+                    r#"{"goal":"Make the personal schedule Google style","summary":"Plan the requested workspace change before execution.","steps":["Collect project context","Apply the requested workspace change","Verify the result"]}"#,
+                    "stop",
+                    Vec::new(),
+                ))],
+            ],
             session_store.clone(),
             transport,
             RuntimeConfig {
@@ -11392,6 +12349,104 @@ mod tests {
             .iter()
             .all(|step| step.kind != TaskPlanStepKind::Clarify));
         assert_eq!(plan.steps[0].status, TaskPlanStatus::Done);
+    }
+
+    #[tokio::test]
+    async fn clarified_draft_plan_resume_classifies_original_goal() {
+        let session_store = Arc::new(MockSessionStore::default());
+        let transport = Arc::new(CapturingTransport::default());
+        {
+            let mut guard = session_store.session.lock().unwrap();
+            let mut session = session("session-1", ".", "gpt-test");
+            session.plan = Some(TaskPlan {
+                id: opend_protocol::PlanId::from("plan-1"),
+                run_id: Some(RunId::from("run-1")),
+                mode: RunMode::Plan,
+                status: TaskPlanLifecycleStatus::Draft,
+                goal: "Analyze this project in detail".to_owned(),
+                summary: None,
+                steps: vec![TaskPlanStep::new(
+                    1,
+                    "Clarify analysis scope".to_owned(),
+                    TaskPlanStatus::Done,
+                )],
+                approval_required: false,
+                parent_revision: None,
+                revision_reason: None,
+                requires_reapproval: false,
+                replans: Vec::new(),
+                approved_at: None,
+                approved_by_user: false,
+                approvals: Vec::new(),
+                revision: 1,
+                clarification: None,
+                updated_at: Utc::now(),
+            });
+            *guard = Some(session);
+        }
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let runtime = AgentRuntime::new(
+            Arc::new(RecordingModel {
+                runs: Mutex::new(vec![
+                    inspect_requirement_analysis_event("Analyze this project in detail"),
+                    vec![ModelEvent::Done(completion(
+                        r#"{"goal":"Analyze this project in detail","summary":"Inspect the current project and produce a concrete analysis plan.","steps":["Map repository structure","Identify core runtime and UI boundaries","Review relevant tests","Summarize findings and next actions"]}"#,
+                        "stop",
+                        Vec::new(),
+                    ))],
+                ]),
+                requests: requests.clone(),
+            }),
+            session_store.clone(),
+            Arc::new(MockTools),
+            Arc::new(AllowPermissions),
+            transport.clone(),
+            RuntimeConfig {
+                run_mode: RunMode::Plan,
+                ..RuntimeConfig::default()
+            },
+        );
+
+        let outcome = runtime
+            .resume_approved_plan(
+                RunAgentRequest {
+                    input: "Inspect available context first and infer the safest plan.".to_owned(),
+                    run_id: Some(RunId::from("run-1")),
+                    ..run_request()
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            outcome.finish_reason.as_deref(),
+            Some("plan_awaiting_approval")
+        );
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        let intent_prompt = requests[0]
+            .messages
+            .first()
+            .and_then(|message| message.content.as_deref())
+            .unwrap();
+        assert!(intent_prompt.contains("\"raw_text\": \"Analyze this project in detail\""));
+        assert!(!intent_prompt.contains(
+            "\"raw_text\": \"Inspect available context first and infer the safest plan.\""
+        ));
+        let plan_prompt = requests[1]
+            .messages
+            .first()
+            .and_then(|message| message.content.as_deref())
+            .unwrap();
+        assert!(plan_prompt.contains("Latest user message: Analyze this project in detail"));
+        assert!(plan_prompt.contains("Pending-plan conversation context"));
+        assert!(plan_prompt.contains("Inspect available context first and infer the safest plan."));
+
+        let events = transport.events.lock().unwrap();
+        let event_types = non_activity_event_types(&events);
+        assert!(!event_types.contains(&RuntimeEventType::PlanClarificationRequested));
+        assert!(event_types.contains(&RuntimeEventType::PlanApprovalRequested));
     }
 
     #[tokio::test]
@@ -12511,11 +13566,20 @@ mod tests {
         let session_store = Arc::new(MockSessionStore::default());
         let transport = Arc::new(CapturingTransport::default());
         let runtime = runtime_with_model(
-            vec![vec![ModelEvent::Done(completion(
-                "not a parseable clarification",
-                "stop",
-                Vec::new(),
-            ))]],
+            vec![
+                requirement_analysis_event(requirement_analysis_with_missing_info_json(
+                    "modify_workspace",
+                    "unknown",
+                    Some("fix it"),
+                    &["target file/module is missing"],
+                    &["test explicitly routes fix request to clarification"],
+                )),
+                vec![ModelEvent::Done(completion(
+                    "not a parseable clarification",
+                    "stop",
+                    Vec::new(),
+                ))],
+            ],
             session_store.clone(),
             transport.clone(),
             RuntimeConfig::default(),
@@ -12548,6 +13612,173 @@ mod tests {
         let events = transport.events.lock().unwrap();
         let event_types = non_activity_event_types(&events);
         assert!(!event_types.contains(&RuntimeEventType::EngineCallStarted));
+    }
+
+    #[tokio::test]
+    async fn project_analysis_current_workspace_default_does_not_clarify_or_plan() {
+        let session_store = Arc::new(MockSessionStore::default());
+        let transport = Arc::new(CapturingTransport::default());
+        let runtime = runtime_with_model(
+            vec![
+                requirement_analysis_event(requirement_analysis_with_missing_info_json(
+                    "inspect",
+                    "project",
+                    Some("Analyze the current project in detail"),
+                    &["specific project path is missing; default to current workspace"],
+                    &["request asks to analyze the current project"],
+                )),
+                vec![ModelEvent::Done(completion(
+                    "",
+                    "tool_calls",
+                    vec![ToolCallInfo {
+                        id: ToolCallId::from("call-read"),
+                        call_id: None,
+                        name: "read_file".to_owned(),
+                        arguments: r#"{"path":"README.md"}"#.to_owned(),
+                    }],
+                ))],
+                vec![ModelEvent::Done(completion(
+                    "Current project analysis is complete.",
+                    "stop",
+                    Vec::new(),
+                ))],
+            ],
+            session_store,
+            transport.clone(),
+            RuntimeConfig::default(),
+        );
+
+        let outcome = runtime
+            .run_agent(
+                RunAgentRequest {
+                    input: "Analyze the current project in detail".to_owned(),
+                    ..run_request()
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(outcome.finish_reason.as_deref(), Some("stop"));
+        let events = transport.events.lock().unwrap();
+        let event_types = non_activity_event_types(&events);
+        assert!(!event_types.contains(&RuntimeEventType::PlanClarificationRequested));
+        assert!(!event_types.contains(&RuntimeEventType::PlanApprovalRequested));
+        assert!(event_types.contains(&RuntimeEventType::EngineCallStarted));
+    }
+
+    #[tokio::test]
+    async fn google_style_ui_change_plans_without_clarification() {
+        let session_store = Arc::new(MockSessionStore::default());
+        let transport = Arc::new(CapturingTransport::default());
+        let runtime = runtime_with_model(
+            vec![
+                requirement_analysis_event(ui_style_requirement_analysis_json(
+                    "Make the workflow designer Google style",
+                )),
+                vec![ModelEvent::Done(completion(
+                    r#"{"goal":"Make the workflow designer Google style","summary":"Plan the requested UI style change before editing.","steps":["Locate the workflow designer UI","Apply Google style visual updates","Verify the changed interface"]}"#,
+                    "stop",
+                    Vec::new(),
+                ))],
+            ],
+            session_store.clone(),
+            transport.clone(),
+            RuntimeConfig::default(),
+        );
+
+        let outcome = runtime
+            .run_agent(
+                RunAgentRequest {
+                    input: "Make the workflow designer Google style".to_owned(),
+                    ..run_request()
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            outcome.finish_reason.as_deref(),
+            Some("plan_awaiting_approval")
+        );
+        let persisted = session_store
+            .load_session(SessionId::from("session-1"))
+            .await
+            .unwrap();
+        let plan = persisted.plan.expect("ui style plan");
+        assert_eq!(plan.status, TaskPlanLifecycleStatus::AwaitingApproval);
+        assert!(plan.clarification.is_none());
+        let events = transport.events.lock().unwrap();
+        let event_types = non_activity_event_types(&events);
+        assert!(!event_types.contains(&RuntimeEventType::PlanClarificationRequested));
+        assert!(event_types.contains(&RuntimeEventType::PlanApprovalRequested));
+    }
+
+    #[tokio::test]
+    async fn spring_boot_initialization_shows_optional_configuration_on_plan() {
+        let session_store = Arc::new(MockSessionStore::default());
+        let transport = Arc::new(CapturingTransport::default());
+        let runtime = runtime_with_model(
+            vec![
+                requirement_analysis_event(spring_boot_requirement_analysis_json(
+                    "Initialize a Spring Boot project",
+                )),
+                vec![ModelEvent::Done(completion(
+                    r#"{"goal":"Initialize a Spring Boot project","summary":"Plan project initialization with configurable Spring Boot defaults.","steps":["Inspect the workspace location","Look up official Spring Boot metadata","Create the project with approved defaults","Verify the generated project"]}"#,
+                    "stop",
+                    Vec::new(),
+                ))],
+            ],
+            session_store.clone(),
+            transport.clone(),
+            RuntimeConfig::default(),
+        );
+
+        let outcome = runtime
+            .run_agent(
+                RunAgentRequest {
+                    input: "Initialize a Spring Boot project".to_owned(),
+                    ..run_request()
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            outcome.finish_reason.as_deref(),
+            Some("plan_awaiting_approval")
+        );
+        let persisted = session_store
+            .load_session(SessionId::from("session-1"))
+            .await
+            .unwrap();
+        let plan = persisted.plan.expect("spring boot plan");
+        assert_eq!(plan.status, TaskPlanLifecycleStatus::AwaitingApproval);
+        let clarification = plan.clarification.expect("optional configuration");
+        assert_eq!(
+            clarification.submit_mode,
+            TaskPlanClarificationSubmitMode::Optional
+        );
+        assert_eq!(clarification.kind, TaskPlanClarificationKind::Review);
+        assert!(clarification
+            .items
+            .iter()
+            .any(|item| item.id.as_str() == "build_tool"
+                && item.options.iter().any(|option| option.label == "Maven")));
+        assert!(clarification
+            .items
+            .iter()
+            .any(|item| item.id.as_str() == "spring_boot_version"
+                && item
+                    .default_response
+                    .as_deref()
+                    .is_some_and(|response| { response.contains("Spring Initializr") })));
+        let events = transport.events.lock().unwrap();
+        let event_types = non_activity_event_types(&events);
+        assert!(!event_types.contains(&RuntimeEventType::PlanClarificationRequested));
+        assert!(event_types.contains(&RuntimeEventType::PlanApprovalRequested));
     }
 
     #[tokio::test]
@@ -12592,11 +13823,29 @@ mod tests {
         let session_store = Arc::new(MockSessionStore::default());
         let transport = Arc::new(CapturingTransport::default());
         let runtime = runtime_with_model(
-            vec![vec![ModelEvent::Done(completion(
-                "not a parseable task plan",
-                "stop",
-                Vec::new(),
-            ))]],
+            vec![
+                vec![ModelEvent::Done(completion(
+                    &requirement_analysis_json(
+                        "generate_artifact",
+                        "document",
+                        Some("editable Word document"),
+                        true,
+                        false,
+                        false,
+                        Some("document"),
+                        false,
+                        false,
+                        &["test explicitly routes request to document artifact generation"],
+                    ),
+                    "stop",
+                    Vec::new(),
+                ))],
+                vec![ModelEvent::Done(completion(
+                    "not a parseable task plan",
+                    "stop",
+                    Vec::new(),
+                ))],
+            ],
             session_store.clone(),
             transport.clone(),
             RuntimeConfig::default(),
@@ -12897,8 +14146,10 @@ mod tests {
     async fn run_agent_emits_specific_error_when_tool_arguments_are_truncated() {
         let session_store = Arc::new(MockSessionStore::default());
         let transport = Arc::new(CapturingTransport::default());
-        let runtime = runtime_with_model(
+        approve_auto_plan(&session_store, "write workspace file");
+        let runtime = runtime_with_tools(
             vec![
+                modify_requirement_analysis_event("write file with truncated arguments"),
                 vec![ModelEvent::Done(completion_with_usage(
                     "",
                     "length",
@@ -12936,10 +14187,17 @@ mod tests {
                 max_tokens: Some(4096),
                 ..RuntimeConfig::default()
             },
+            Arc::new(WritingTools),
         );
 
         let error = runtime
-            .run_agent(run_request(), CancellationToken::new())
+            .run_agent(
+                RunAgentRequest {
+                    input: "write workspace file".to_owned(),
+                    ..run_request()
+                },
+                CancellationToken::new(),
+            )
             .await
             .unwrap_err();
         let error_text = error.to_string();
@@ -12992,7 +14250,7 @@ mod tests {
         let transport = Arc::new(CapturingTransport::default());
         approve_auto_plan(
             &session_store,
-            "create a large software security training document",
+            "create a large software security training file",
         );
         let requests = Arc::new(Mutex::new(Vec::new()));
         let calls = Arc::new(Mutex::new(Vec::new()));
@@ -13049,7 +14307,7 @@ mod tests {
         let outcome = runtime
             .run_agent(
                 RunAgentRequest {
-                    input: "create a large software security training document".to_owned(),
+                    input: "create a large software security training file".to_owned(),
                     ..run_request()
                 },
                 CancellationToken::new(),
@@ -13072,7 +14330,7 @@ mod tests {
         );
         let requests = requests.lock().unwrap();
         assert_eq!(requests.len(), 3);
-        assert_eq!(requests[0].tool_choice, ToolChoice::Auto);
+        assert_eq!(requests[0].tool_choice, ToolChoice::Required);
         assert_eq!(requests[1].tool_choice, ToolChoice::Required);
         assert_eq!(requests[2].tool_choice, ToolChoice::Auto);
         assert!(requests[1].messages.iter().any(|message| {
@@ -13296,7 +14554,7 @@ mod tests {
             .collect::<Vec<_>>();
         let calls = calls.lock().unwrap();
         assert_eq!(agent_requests.len(), 2);
-        assert_eq!(agent_requests[0].tool_choice, ToolChoice::Auto);
+        assert_eq!(agent_requests[0].tool_choice, ToolChoice::Required);
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].arguments["kind"], "patch");
         assert!(calls[0].arguments.get("patch").is_some());
@@ -15096,7 +16354,10 @@ mod tests {
         let diagnostics = events
             .iter()
             .find_map(|event| match &event.payload {
-                EventPayload::RunActivity(payload) => payload.diagnostics.as_ref(),
+                EventPayload::RunActivity(payload) => payload
+                    .diagnostics
+                    .as_ref()
+                    .filter(|diagnostics| diagnostics.circuit_breaker.is_some()),
                 _ => None,
             })
             .expect("run activity diagnostics");
@@ -15615,6 +16876,54 @@ mod tests {
     }
 
     fn approve_auto_plan(session_store: &Arc<MockSessionStore>, goal: impl Into<String>) {
+        approve_auto_plan_with_step(
+            session_store,
+            goal,
+            TaskPlanStepKind::Modify,
+            vec![
+                "file_read".to_owned(),
+                "search".to_owned(),
+                "file_write".to_owned(),
+                "git".to_owned(),
+            ],
+            vec![
+                capability_tag::PROJECT_READ.to_owned(),
+                capability_tag::WEB_SEARCH.to_owned(),
+                capability_tag::WEB_FETCH.to_owned(),
+                capability_tag::WEB_FETCH_BROWSER.to_owned(),
+                capability_tag::DOCUMENT_READ.to_owned(),
+                capability_tag::DATA_REFINE.to_owned(),
+                capability_tag::PROJECT_WRITE_PREVIEW.to_owned(),
+                capability_tag::PROJECT_WRITE.to_owned(),
+            ],
+        );
+    }
+
+    fn approve_dynamic_tool_plan(session_store: &Arc<MockSessionStore>, goal: impl Into<String>) {
+        approve_auto_plan_with_step(
+            session_store,
+            goal,
+            TaskPlanStepKind::Plan,
+            vec![
+                "file_read".to_owned(),
+                "search".to_owned(),
+                "plugin".to_owned(),
+            ],
+            vec![
+                capability_tag::PROJECT_READ.to_owned(),
+                capability_tag::PLUGIN_CALL.to_owned(),
+                capability_tag::TOOL_DYNAMIC_MANAGE.to_owned(),
+            ],
+        );
+    }
+
+    fn approve_auto_plan_with_step(
+        session_store: &Arc<MockSessionStore>,
+        goal: impl Into<String>,
+        step_kind: TaskPlanStepKind,
+        allowed_tool_groups: Vec<String>,
+        allowed_capability_tags: Vec<String>,
+    ) {
         let now = Utc::now();
         let run_id = RunId::from("approved-run");
         let mut guard = session_store.session.lock().unwrap();
@@ -15628,7 +16937,19 @@ mod tests {
             status: TaskPlanLifecycleStatus::Approved,
             goal: goal.into(),
             summary: None,
-            steps: Vec::new(),
+            steps: vec![{
+                let mut step = TaskPlanStep::new(
+                    1,
+                    "Execute approved task".to_owned(),
+                    TaskPlanStatus::Pending,
+                );
+                step.kind = step_kind;
+                step.risk = TaskPlanStepRisk::Medium;
+                step.allowed_tool_groups = allowed_tool_groups;
+                step.allowed_capability_tags = allowed_capability_tags;
+                step.done_when = vec!["approved task evidence is recorded".to_owned()];
+                step
+            }],
             approval_required: false,
             parent_revision: None,
             revision_reason: None,

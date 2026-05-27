@@ -294,7 +294,7 @@ mod tests {
     use super::*;
     use crate::{
         build_capability_map, compile_task, CapabilityMapInput, DynamicToolPolicyInput,
-        PrimaryGoal, TaskConstraintKind, TaskTargetKind,
+        PrimaryGoal, TaskConstraint, TaskConstraintKind, TaskTargetKind,
     };
     use opend_protocol::{EngineActionDefinition, PermissionLevel};
     use serde_json::json;
@@ -327,6 +327,36 @@ mod tests {
             permission_level,
             &["plugin.call", "tool.dynamic.manage"],
         )
+    }
+
+    fn inspect_task() -> TaskCompilation {
+        let mut task = compile_task("opaque user request");
+        task.primary_goal = PrimaryGoal::Understand;
+        task.target.kind = TaskTargetKind::Project;
+        task.next_action.kind = NextActionKind::InspectWorkspace;
+        task
+    }
+
+    fn diagnose_task(no_modification: bool) -> TaskCompilation {
+        let mut task = compile_task("opaque user request");
+        task.primary_goal = PrimaryGoal::Understand;
+        task.target.kind = TaskTargetKind::Code;
+        task.next_action.kind = NextActionKind::Diagnose;
+        if no_modification {
+            task.constraints.push(TaskConstraint {
+                kind: TaskConstraintKind::NoModification,
+                description: "Do not modify workspace files.".to_owned(),
+            });
+        }
+        task
+    }
+
+    fn modify_task(target: TaskTargetKind) -> TaskCompilation {
+        let mut task = compile_task("opaque user request");
+        task.primary_goal = PrimaryGoal::Modify;
+        task.target.kind = target;
+        task.next_action.kind = NextActionKind::ModifyWorkspace;
+        task
     }
 
     #[test]
@@ -402,7 +432,7 @@ mod tests {
             tool("write_file", PermissionLevel::Write),
             tool("run_command", PermissionLevel::Execute),
         ];
-        let task = compile_task("analyze the project without changing code");
+        let task = diagnose_task(true);
         let policy = DynamicToolPolicyInput::default();
         let capability_map = build_capability_map(CapabilityMapInput {
             tools: &tools,
@@ -481,7 +511,7 @@ mod tests {
                 &["command.execute"],
             ),
         ];
-        let task = compile_task("搜一下这个仓库里 RuntimeWorkbench 在哪里");
+        let task = inspect_task();
         let policy = DynamicToolPolicyInput::default();
         let capability_map = build_capability_map(CapabilityMapInput {
             tools: &tools,
@@ -514,7 +544,7 @@ mod tests {
             tagged_tool("write_file", PermissionLevel::Write, &["project.write"]),
             tagged_tool("apply_patch", PermissionLevel::Write, &["project.write"]),
         ];
-        let task = compile_task("帮我改这个 bug");
+        let task = modify_task(TaskTargetKind::Code);
         let policy = DynamicToolPolicyInput::default();
         let capability_map = build_capability_map(CapabilityMapInput {
             tools: &tools,
@@ -604,7 +634,7 @@ mod tests {
             tagged_tool("plugin_reader", PermissionLevel::Read, &["plugin.call"]),
             tool("legacy_reader", PermissionLevel::Read),
         ];
-        let task = compile_task("inspect the project context");
+        let task = inspect_task();
         let policy = DynamicToolPolicyInput::default();
         let capability_map = build_capability_map(CapabilityMapInput {
             tools: &tools,
@@ -650,7 +680,7 @@ mod tests {
                 &["project.read", "search.local"],
             ),
         ];
-        let task = compile_task("inspect docs without changing code");
+        let task = inspect_task();
         let policy = DynamicToolPolicyInput::default();
         let capability_map = build_capability_map(CapabilityMapInput {
             tools: &tools,
@@ -743,6 +773,8 @@ mod tests {
         ];
         let mut task = compile_task("create a tool for a not integrated external api");
         task.primary_goal = PrimaryGoal::Extend;
+        task.target.kind = TaskTargetKind::ExternalCapability;
+        task.next_action.kind = NextActionKind::ResearchCapabilityGap;
         task.allow_dynamic_tool = true;
         let policy = DynamicToolPolicyInput {
             enable_dynamic_tool_creation: true,

@@ -465,6 +465,7 @@ mod tests {
                     estimated_risk: GeneratedToolRiskLevel::Low,
                     proposed_category: "general".to_owned(),
                 },
+                confirmed_capability_gap: true,
                 tool_kind: GeneratedToolKind::Persistent,
                 session_id: None,
                 tool_name: "external_api_helper".to_owned(),
@@ -547,7 +548,7 @@ mod tests {
         let candidates = ToolDiscoveryEngine::new(tools.clone(), Vec::new(), Vec::new())
             .discover("fetch web page");
         let reuse = ReuseAnalyzer::new().analyze("fetch web page", candidates.clone());
-        let gap = CapabilityGapAnalyzer.analyze("fetch web page", &tools, &candidates, &reuse);
+        let gap = CapabilityGapAnalyzer.analyze(&tools, &candidates, &reuse, true, "integration");
 
         assert!(gap.can_solve_with_existing_tools);
         assert!(!gap.need_new_tool);
@@ -558,7 +559,7 @@ mod tests {
     }
 
     #[test]
-    fn capability_gap_analyzer_does_not_treat_complexity_as_gap() {
+    fn capability_gap_analyzer_requires_confirmed_runtime_gap() {
         let reuse = ReuseDecisionReport {
             need_new_tool: true,
             recommended_action: ReuseRecommendedAction::BuildFromScratch,
@@ -568,19 +569,14 @@ mod tests {
             maintenance_tradeoff: "new generated tool requires validation".to_owned(),
             risk_notes: Vec::new(),
         };
-        let gap = CapabilityGapAnalyzer.analyze(
-            "this is complex and requires many files and multi-step search",
-            &[],
-            &[],
-            &reuse,
-        );
+        let gap = CapabilityGapAnalyzer.analyze(&[], &[], &reuse, false, "general");
 
         assert!(!gap.need_new_tool);
-        assert!(gap.gap_reason.contains("complexity"));
+        assert!(gap.gap_reason.contains("upstream runtime"));
     }
 
     #[test]
-    fn capability_gap_analyzer_reports_external_api_gap() {
+    fn capability_gap_analyzer_reports_confirmed_gap() {
         let reuse = ReuseDecisionReport {
             need_new_tool: true,
             recommended_action: ReuseRecommendedAction::BuildFromScratch,
@@ -590,18 +586,14 @@ mod tests {
             maintenance_tradeoff: "new generated tool requires validation".to_owned(),
             risk_notes: Vec::new(),
         };
-        let gap = CapabilityGapAnalyzer.analyze(
-            "create a reusable helper for a not integrated external api",
-            &[],
-            &[],
-            &reuse,
-        );
+        let gap = CapabilityGapAnalyzer.analyze(&[], &[], &reuse, true, "integration");
 
         assert!(gap.need_new_tool);
         assert_eq!(
             gap.recommended_strategy,
             ReuseRecommendedAction::BuildFromScratch
         );
+        assert_eq!(gap.suggested_category, "integration");
         assert!(gap.gap_reason.contains("no discovered capability"));
     }
 }

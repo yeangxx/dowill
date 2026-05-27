@@ -200,6 +200,17 @@ pub(crate) fn validate_tool_call_for_dispatch(
         });
     }
 
+    if input.dynamic_factory_disallowed {
+        return ToolCallValidation::Invalid(ToolCallValidationFailure {
+            message: format!(
+                "dynamic tool call '{}' is not eligible for the current task contract",
+                input.call.name
+            ),
+            history_permission_level: PermissionLevel::Execute,
+            plan_step_failure_message: None,
+        });
+    }
+
     if !registered_tool_names.contains(&input.call.name) {
         let plan_step_failure_message = (input.has_plan_step_context
             && input
@@ -219,17 +230,6 @@ pub(crate) fn validate_tool_call_for_dispatch(
             ),
             history_permission_level: PermissionLevel::Read,
             plan_step_failure_message,
-        });
-    }
-
-    if input.dynamic_factory_disallowed {
-        return ToolCallValidation::Invalid(ToolCallValidationFailure {
-            message: format!(
-                "dynamic tool call '{}' is not eligible for the current task contract",
-                input.call.name
-            ),
-            history_permission_level: PermissionLevel::Execute,
-            plan_step_failure_message: None,
         });
     }
 

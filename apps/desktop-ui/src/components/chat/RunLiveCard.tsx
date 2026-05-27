@@ -2,7 +2,6 @@ import {
   RunTraceInline,
   type RunTraceView,
 } from "../../features/chat-runtime";
-import { AgentAvatar } from "./ChatMessage";
 import { StreamingText } from "./StreamingText";
 
 export function RunLiveCard({
@@ -22,21 +21,14 @@ export function RunLiveCard({
 }) {
   return (
     <article
-      className={`content-card content-card-assistant content-card-running ${trace.active ? "is-active" : ""}`}
+      className={`content-card content-card-assistant content-card-running content-card-transcript ${trace.active ? "is-active" : ""}`}
     >
-      <div className="content-card-header">
-        <AgentAvatar
-          className={`content-card-agent-avatar ${trace.active ? "is-breathing" : ""}`}
-        />
-        <div className="content-card-header-status">
-          <RunTraceInline
-            trace={trace}
-            progressStreamingText={progressStreamingText}
-            onPermissionAction={onPermissionAction}
-          />
-        </div>
-      </div>
       <div className="content-card-body">
+        <RunTraceInline
+          trace={trace}
+          progressStreamingText={progressStreamingText}
+          onPermissionAction={onPermissionAction}
+        />
         <RunStreamingAnswer text={answerStreamingText ?? ""} />
       </div>
     </article>

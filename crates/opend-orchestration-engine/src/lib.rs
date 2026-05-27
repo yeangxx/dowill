@@ -1628,6 +1628,8 @@ mod tests {
             registered_tools: &[],
             dynamic_policy: policy,
             project_root: None,
+            requirement_analysis: None,
+            requirement_analysis_failed: false,
             intent: None,
             evidence: &CompletionEvidence::default(),
         })
@@ -1726,11 +1728,15 @@ mod tests {
         let base_decision = decision(request, &task, &tools, &policy);
         let runtime_decision = RuntimeDecision {
             task: task.clone(),
+            requirement_analysis: base_decision.requirement_analysis,
+            requirement_analysis_failed: false,
+            intent_profile: base_decision.intent_profile,
             intent_contract: base_decision.intent_contract,
             capability_map: base_decision.capability_map,
             tool_exposure: base_decision.tool_exposure,
             execution_graph: base_decision.execution_graph,
             code_step: base_decision.code_step,
+            plan_visibility: base_decision.plan_visibility,
             completion: CompletionDecision::NeedsToolEvidence,
             reasons: Vec::new(),
         };

@@ -1,117 +1,219 @@
-import { useLayoutEffect, useMemo, useRef } from "react";
-import { t } from "../../../i18n";
-import { StreamingText } from "../../../components/chat/StreamingText";
+import { getCurrentLocale, t } from "../../../i18n";
 import type {
   RunTraceStep,
   RunTraceView,
 } from "../domain/run-trace";
-import type { RunTracePermissionActionHandler } from "./RunTracePermissionActions";
+import {
+  RunTracePermissionActions,
+  type RunTracePermissionActionHandler,
+} from "./RunTracePermissionActions";
 import { RunTraceGroup, RunTraceRow } from "./RunTraceRow";
 
 export interface RunTraceDetailsProps {
   trace: RunTraceView;
   progressStreamingText?: string;
   onPermissionAction?: RunTracePermissionActionHandler;
+  compact?: boolean;
 }
 
 export function RunTraceDetails({
   trace,
   progressStreamingText = "",
   onPermissionAction,
+  compact = false,
 }: RunTraceDetailsProps) {
-  const listRef = useRef<HTMLDivElement | null>(null);
-  const stickToBottomRef = useRef(true);
-  const tailKey = useMemo(
-    () => traceTailKey(trace, progressStreamingText),
-    [trace, progressStreamingText],
-  );
-
-  useLayoutEffect(() => {
-    const list = listRef.current;
-    if (!list || !trace.active || !stickToBottomRef.current) {
-      return;
-    }
-    scrollTraceToBottom(list);
-  }, [tailKey, trace.active]);
-
   return (
     <div
       className="running-presentation-list run-trace-list"
+      data-density={compact ? "compact" : "full"}
       aria-label={t("activityTimeline")}
-      ref={listRef}
-      onScroll={(event) => {
-        stickToBottomRef.current = isNearScrollBottom(event.currentTarget);
-      }}
     >
-      {progressStreamingText.trim() ? (
-        <RunTraceGroup label={t("runTraceThinking")}>
-          <div className="run-progress-streaming">
-            <StreamingText text={progressStreamingText} />
-          </div>
-        </RunTraceGroup>
-      ) : null}
-      {trace.steps.length > 0 ? (
-        <RunTraceGroup label={t("actions")}>
-          {trace.steps.map((step) => (
-            <RunTraceRow
-              key={step.id}
-              step={step}
-              onPermissionAction={onPermissionAction}
-            />
+      {compact ? (
+        <CompactTraceDetails
+          trace={trace}
+          progressStreamingText={progressStreamingText}
+          onPermissionAction={onPermissionAction}
+        />
+      ) : (
+        <>
+          {progressStreamingText.trim() ? (
+            <RunTraceGroup label={t("runTraceThinking")}>
+              <div className="run-progress-streaming">
+                {progressStreamingText}
+              </div>
+            </RunTraceGroup>
+          ) : null}
+          {trace.steps.some((step) => step.kind === "decision") ? (
+            <RunTraceGroup label={getCurrentLocale() === "zh-CN" ? "需求分析" : "Requirement"}>
+              {trace.steps
+                .filter((step) => step.kind === "decision")
+                .map((step) => (
+                  <RunTraceRow
+                    key={step.id}
+                    step={step}
+                    onPermissionAction={onPermissionAction}
+                  />
+                ))}
+            </RunTraceGroup>
+          ) : null}
+          {trace.steps.some((step) => step.kind !== "decision") ? (
+            <RunTraceGroup label={t("actions")}>
+              {trace.steps
+                .filter((step) => step.kind !== "decision")
+                .map((step) => (
+                  <RunTraceRow
+                    key={step.id}
+                    step={step}
+                    onPermissionAction={onPermissionAction}
+                  />
+                ))}
+            </RunTraceGroup>
+          ) : null}
+          {trace.permissions.length > 0 ? (
+            <RunTraceGroup label={t("permission")}>
+              {trace.permissions.map((step) => (
+                <RunTraceRow
+                  key={step.id}
+                  step={step}
+                  onPermissionAction={onPermissionAction}
+                />
+              ))}
+            </RunTraceGroup>
+          ) : null}
+          {trace.finalStep ? (
+            <RunTraceGroup label={t("finalResult")}>
+              <RunTraceRow step={trace.finalStep} />
+            </RunTraceGroup>
+          ) : null}
+        </>
+      )}
+    </div>
+  );
+}
+
+function CompactTraceDetails({
+  trace,
+  progressStreamingText,
+  onPermissionAction,
+}: {
+  trace: RunTraceView;
+  progressStreamingText: string;
+  onPermissionAction?: RunTracePermissionActionHandler;
+}) {
+  const items = compactTraceItems(trace, progressStreamingText);
+
+  return (
+    <>
+      {items.length > 0 ? (
+        <div className="codex-trace-lines">
+          {items.map((item) => (
+            item.kind === "thought" ? (
+              <CompactThoughtLine key={item.id} text={item.text} />
+            ) : (
+              <CompactTraceLine
+                key={item.step.id}
+                step={item.step}
+                onPermissionAction={onPermissionAction}
+              />
+            )
           ))}
-        </RunTraceGroup>
+        </div>
       ) : null}
-      {trace.permissions.length > 0 ? (
-        <RunTraceGroup label={t("permission")}>
-          {trace.permissions.map((step) => (
-            <RunTraceRow
-              key={step.id}
-              step={step}
-              onPermissionAction={onPermissionAction}
-            />
-          ))}
-        </RunTraceGroup>
-      ) : null}
-      {trace.finalStep ? (
-        <RunTraceGroup label={t("finalResult")}>
-          <RunTraceRow step={trace.finalStep} />
-        </RunTraceGroup>
+    </>
+  );
+}
+
+type CompactTraceItem =
+  | { kind: "thought"; id: string; text: string }
+  | { kind: "step"; step: RunTraceStep };
+
+function compactTraceItems(
+  trace: RunTraceView,
+  progressStreamingText: string,
+): CompactTraceItem[] {
+  const items: CompactTraceItem[] = [];
+  const seenThoughts = new Set<string>();
+  const hasTraceThoughts = trace.steps.some((step) => step.kind === "thinking");
+  if (!hasTraceThoughts) {
+    pushThoughtItem(items, seenThoughts, "progress-streaming", progressStreamingText);
+  }
+  trace.steps.forEach((step) => {
+    if (step.kind === "thinking") {
+      pushThoughtItem(items, seenThoughts, step.id, step.title);
+      return;
+    }
+    items.push({ kind: "step", step });
+  });
+  if (hasTraceThoughts) {
+    pushThoughtItem(items, seenThoughts, "progress-streaming", progressStreamingText);
+  }
+  trace.permissions.forEach((step) => items.push({ kind: "step", step }));
+  if (trace.finalStep) {
+    items.push({ kind: "step", step: trace.finalStep });
+  }
+  return items;
+}
+
+function pushThoughtItem(
+  items: CompactTraceItem[],
+  seenThoughts: Set<string>,
+  id: string,
+  text: string,
+) {
+  const normalized = normalizeTraceThought(text);
+  if (!normalized || seenThoughts.has(normalized)) {
+    return;
+  }
+  seenThoughts.add(normalized);
+  items.push({ kind: "thought", id, text: normalized });
+}
+
+function CompactThoughtLine({ text }: { text: string }) {
+  return (
+    <div className="codex-trace-thought">
+      <span>{t("runTraceThinking")}</span>
+      <div className="run-progress-streaming">{text}</div>
+    </div>
+  );
+}
+
+function CompactTraceLine({
+  step,
+  onPermissionAction,
+}: {
+  step: RunTraceStep;
+  onPermissionAction?: RunTracePermissionActionHandler;
+}) {
+  const showPermissionActions = Boolean(
+    step.canAct && step.permissionRequestId && onPermissionAction,
+  );
+  const detail = [step.target, step.detail, formatDuration(step.durationMs)]
+    .filter(Boolean)
+    .join(" - ");
+
+  return (
+    <div className={`codex-trace-line ${step.status}`}>
+      <div className="codex-trace-line-copy">
+        <strong>{step.title}</strong>
+        {detail ? <span>{detail}</span> : null}
+      </div>
+      {showPermissionActions ? (
+        <RunTracePermissionActions
+          step={step}
+          onPermissionAction={onPermissionAction}
+        />
       ) : null}
     </div>
   );
 }
 
-function traceTailKey(trace: RunTraceView, progressStreamingText: string) {
-  const rows = [...trace.steps, ...trace.permissions];
-  if (trace.finalStep) {
-    rows.push(trace.finalStep);
-  }
-  const tail = rows.at(-1);
-  return [
-    rows.length,
-    tail?.id,
-    tail?.status,
-    tail?.title,
-    tail?.target,
-    tail?.detail,
-    progressStreamingText,
-  ].join("|");
+function formatDuration(durationMs?: number) {
+  return durationMs === undefined ? "" : `${durationMs} ms`;
 }
 
-function isNearScrollBottom(element: HTMLElement) {
-  return element.scrollHeight - element.scrollTop - element.clientHeight < 48;
-}
-
-function scrollTraceToBottom(element: HTMLElement) {
-  const behavior: ScrollBehavior = prefersReducedMotion() ? "auto" : "smooth";
-  if (typeof element.scrollTo === "function") {
-    element.scrollTo({ top: element.scrollHeight, behavior });
-    return;
-  }
-  element.scrollTop = element.scrollHeight;
-}
-
-function prefersReducedMotion() {
-  return typeof window !== "undefined" &&
-    window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+function normalizeTraceThought(value: string) {
+  const normalized = value.trim();
+  return normalized && normalized !== t("runTraceThinking")
+    ? normalized
+    : "";
 }

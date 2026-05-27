@@ -4,7 +4,6 @@
 //! requirements such as fresh public facts or project diagnosis, then the
 //! runtime decides which registered capability can satisfy that requirement.
 
-use crate::intent_signals::RequestSignals;
 use crate::{
     DoneWhen, NextAction, NextActionKind, PrimaryGoal, TaskCompilation, TaskCompilationEvidence,
     TaskTarget, TaskTargetKind,
@@ -36,121 +35,16 @@ impl EvidenceRequirement {
     }
 }
 
-#[derive(Clone, Debug, Default)]
-struct EvidenceSignalProfile {
-    workspace_inspection: bool,
-    diagnostic: bool,
-    web_research_request: bool,
-    external_artifact: bool,
-    external_lookup_action: bool,
-    freshness_or_authority: bool,
-    commercial_public_fact: bool,
-    public_dynamic_fact: bool,
-    workspace_scope: bool,
-    code_scope: bool,
-    diagnosis_or_issue: bool,
-    location_request: bool,
-    project_artifact_location_request: bool,
-    references_prior_context: bool,
-    substantial_user_content: bool,
-}
-
-impl EvidenceSignalProfile {
-    fn from_request(user_request: &str, baseline: &TaskCompilation) -> Self {
-        let signals = RequestSignals::analyze(user_request);
-        Self {
-            workspace_inspection: signals.workspace_inspection,
-            diagnostic: signals.diagnostic,
-            web_research_request: signals.web_research_request,
-            external_artifact: signals.external_artifact,
-            external_lookup_action: signals.external_lookup_action,
-            freshness_or_authority: signals.freshness_or_authority,
-            commercial_public_fact: signals.commercial_public_fact,
-            public_dynamic_fact: signals.public_dynamic_fact,
-            workspace_scope: baseline.target.kind == TaskTargetKind::Project
-                || signals.workspace_scope,
-            code_scope: baseline.target.kind == TaskTargetKind::Code || signals.code_scope,
-            diagnosis_or_issue: signals.diagnosis_or_issue,
-            location_request: signals.location_request,
-            project_artifact_location_request: signals.project_artifact_location_request,
-            references_prior_context: signals.references_prior_context,
-            substantial_user_content: signals.substantial_user_content,
-        }
-    }
-
-    fn needs_fresh_external_web(&self, baseline: &TaskCompilation) -> bool {
-        if self.external_artifact {
-            return false;
-        }
-        let workspace_bound = self.workspace_scope
-            || self.code_scope
-            || matches!(
-                baseline.target.kind,
-                TaskTargetKind::Code | TaskTargetKind::File | TaskTargetKind::Project
-            );
-        if workspace_bound {
-            return false;
-        }
-        let asks_for_current_public_fact = self.freshness_or_authority
-            || self.commercial_public_fact
-            || self.public_dynamic_fact
-            || baseline.target.kind == TaskTargetKind::ExternalCapability;
-        asks_for_current_public_fact && (self.external_lookup_action || self.web_research_request)
-    }
-
-    fn needs_project_inspection(&self, baseline: &TaskCompilation) -> bool {
-        let unresolved_modification_target =
-            baseline.primary_goal == PrimaryGoal::Modify && !baseline.missing_context.is_empty();
-        if baseline.primary_goal == PrimaryGoal::Modify && !unresolved_modification_target {
-            return false;
-        }
-        if unresolved_modification_target {
-            return !self.references_prior_context || self.substantial_user_content;
-        }
-        self.workspace_inspection
-            || self.project_artifact_location_request
-            || (self.diagnostic
-                && (self.workspace_scope
-                    || self.code_scope
-                    || self.location_request
-                    || self.diagnosis_or_issue))
-            || (self.diagnosis_or_issue
-                && (self.workspace_scope || self.code_scope || self.location_request))
-    }
-
-    fn project_evidence_action(&self, baseline: &TaskCompilation) -> Option<ProjectEvidenceAction> {
-        if !self.needs_project_inspection(baseline) {
-            return None;
-        }
-        if self.diagnosis_or_issue
-            || (self.diagnostic
-                && (self.workspace_scope || self.code_scope)
-                && !self.location_request)
-        {
-            Some(ProjectEvidenceAction::Diagnose)
-        } else {
-            Some(ProjectEvidenceAction::Inspect)
-        }
-    }
-}
-
 pub fn evidence_requirements_for_request(
-    user_request: &str,
+    _user_request: &str,
     baseline: &TaskCompilation,
 ) -> Vec<EvidenceRequirement> {
-    let profile = EvidenceSignalProfile::from_request(user_request, baseline);
-    let mut requirements = Vec::new();
-    if profile.needs_fresh_external_web(baseline) {
-        requirements.push(EvidenceRequirement {
-            kind: EvidenceRequirementKind::FreshExternalWeb,
-        });
-    }
-    if profile.needs_project_inspection(baseline) {
-        requirements.push(EvidenceRequirement {
-            kind: EvidenceRequirementKind::ProjectInspection,
-        });
-    }
-    requirements
+    baseline
+        .evidence_requirements
+        .iter()
+        .copied()
+        .map(|kind| EvidenceRequirement { kind })
+        .collect()
 }
 
 pub fn evidence_requirement_for_request(
@@ -214,12 +108,8 @@ fn apply_fresh_external_web(task: &mut TaskCompilation) {
     task.confidence = task.confidence.max(0.82);
 }
 
-fn apply_project_inspection(task: &mut TaskCompilation, user_request: &str) {
-    let profile = EvidenceSignalProfile::from_request(user_request, task);
-    let signals = RequestSignals::analyze(user_request);
-    let action = profile
-        .project_evidence_action(task)
-        .unwrap_or(ProjectEvidenceAction::Inspect);
+fn apply_project_inspection(task: &mut TaskCompilation, _user_request: &str) {
+    let action = project_evidence_action(task);
     if task.primary_goal == PrimaryGoal::Modify {
         if !task.missing_context.is_empty() {
             task.target = TaskTarget {
@@ -240,7 +130,7 @@ fn apply_project_inspection(task: &mut TaskCompilation, user_request: &str) {
     }
     task.primary_goal = PrimaryGoal::Understand;
     task.target = TaskTarget {
-        kind: if signals.code_scope {
+        kind: if task.target.kind == TaskTargetKind::Code {
             TaskTargetKind::Code
         } else {
             TaskTargetKind::Project
@@ -272,47 +162,83 @@ fn apply_project_inspection(task: &mut TaskCompilation, user_request: &str) {
     task.confidence = task.confidence.max(0.8);
 }
 
+fn project_evidence_action(task: &TaskCompilation) -> ProjectEvidenceAction {
+    if task.next_action.kind == NextActionKind::Diagnose || task.target.kind == TaskTargetKind::Code
+    {
+        ProjectEvidenceAction::Diagnose
+    } else {
+        ProjectEvidenceAction::Inspect
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::compile_task;
 
     #[test]
-    fn policy_requires_fresh_external_evidence_for_public_pricing() {
-        let request = "看下某厂商 coding service 的官方计费方式";
-        let baseline = compile_task(request);
+    fn policy_returns_existing_typed_evidence_requirements_only() {
+        let baseline = TaskCompilation {
+            primary_goal: PrimaryGoal::Answer,
+            target: TaskTarget {
+                kind: TaskTargetKind::Concept,
+                description: "answer".to_owned(),
+            },
+            constraints: Vec::new(),
+            missing_context: Vec::new(),
+            evidence_requirements: vec![
+                EvidenceRequirementKind::FreshExternalWeb,
+                EvidenceRequirementKind::ProjectInspection,
+            ],
+            next_action: NextAction {
+                kind: NextActionKind::AnswerDirectly,
+                description: "answer".to_owned(),
+            },
+            allow_dynamic_tool: false,
+            done_when: DoneWhen {
+                description: "done".to_owned(),
+            },
+            confidence: 0.4,
+            evidence: Vec::new(),
+        };
 
-        let requirement = evidence_requirement_for_request(request, &baseline)
-            .expect("fresh commercial evidence requirement");
+        let requirements =
+            evidence_requirements_for_request("opaque user text that is not parsed", &baseline);
 
-        assert_eq!(requirement.kind, EvidenceRequirementKind::FreshExternalWeb);
-    }
-
-    #[test]
-    fn policy_requires_project_inspection_for_issue_location() {
-        let baseline = compile_task("识别项目存在问题 找不到具体代码");
-
-        let requirement =
-            evidence_requirement_for_request("识别项目存在问题 找不到具体代码", &baseline)
-                .expect("project evidence requirement");
-
-        assert_eq!(requirement.kind, EvidenceRequirementKind::ProjectInspection);
-    }
-
-    #[test]
-    fn policy_requires_fresh_external_evidence_for_recent_public_hiring_lookup() {
-        let request = "帮我看下某公司最近招聘信息";
-        let baseline = compile_task(request);
-
-        let requirement = evidence_requirement_for_request(request, &baseline)
-            .expect("recent public hiring evidence requirement");
-
-        assert_eq!(requirement.kind, EvidenceRequirementKind::FreshExternalWeb);
+        assert_eq!(
+            requirements,
+            vec![
+                EvidenceRequirement {
+                    kind: EvidenceRequirementKind::FreshExternalWeb
+                },
+                EvidenceRequirement {
+                    kind: EvidenceRequirementKind::ProjectInspection
+                }
+            ]
+        );
     }
 
     #[test]
     fn applying_fresh_external_requirement_forces_understand_without_dynamic_tooling() {
-        let mut task = compile_task("看下官网最新价格并核验计费方式");
+        let mut task = TaskCompilation {
+            primary_goal: PrimaryGoal::Answer,
+            target: TaskTarget {
+                kind: TaskTargetKind::Concept,
+                description: "answer".to_owned(),
+            },
+            constraints: Vec::new(),
+            missing_context: Vec::new(),
+            evidence_requirements: Vec::new(),
+            next_action: NextAction {
+                kind: NextActionKind::AnswerDirectly,
+                description: "answer".to_owned(),
+            },
+            allow_dynamic_tool: false,
+            done_when: DoneWhen {
+                description: "done".to_owned(),
+            },
+            confidence: 0.4,
+            evidence: Vec::new(),
+        };
 
         apply_evidence_requirement(
             &mut task,
@@ -330,8 +256,37 @@ mod tests {
     }
 
     #[test]
-    fn target_discovery_rewrites_unknown_modification_to_project_inspection() {
-        let task = compile_task("change the behavior, but I do not know which part owns it");
+    fn applying_project_inspection_resolves_unknown_modification_target() {
+        let mut task = TaskCompilation {
+            primary_goal: PrimaryGoal::Modify,
+            target: TaskTarget {
+                kind: TaskTargetKind::Unknown,
+                description: "unknown".to_owned(),
+            },
+            constraints: Vec::new(),
+            missing_context: vec![crate::MissingContext {
+                description: "target missing".to_owned(),
+            }],
+            evidence_requirements: Vec::new(),
+            next_action: NextAction {
+                kind: NextActionKind::AskClarification,
+                description: "clarify".to_owned(),
+            },
+            allow_dynamic_tool: false,
+            done_when: DoneWhen {
+                description: "done".to_owned(),
+            },
+            confidence: 0.4,
+            evidence: Vec::new(),
+        };
+
+        apply_evidence_requirement(
+            &mut task,
+            EvidenceRequirement {
+                kind: EvidenceRequirementKind::ProjectInspection,
+            },
+            "opaque user text",
+        );
 
         assert_eq!(task.primary_goal, PrimaryGoal::Modify);
         assert_eq!(task.target.kind, TaskTargetKind::Project);
@@ -344,15 +299,38 @@ mod tests {
     }
 
     #[test]
-    fn short_prior_context_modification_keeps_clarification_requirement() {
-        let task = compile_task("fix it");
+    fn project_inspection_for_structured_code_diagnosis_preserves_diagnose_action() {
+        let mut task = TaskCompilation {
+            primary_goal: PrimaryGoal::Understand,
+            target: TaskTarget {
+                kind: TaskTargetKind::Code,
+                description: "code".to_owned(),
+            },
+            constraints: Vec::new(),
+            missing_context: Vec::new(),
+            evidence_requirements: Vec::new(),
+            next_action: NextAction {
+                kind: NextActionKind::Diagnose,
+                description: "diagnose".to_owned(),
+            },
+            allow_dynamic_tool: false,
+            done_when: DoneWhen {
+                description: "done".to_owned(),
+            },
+            confidence: 0.4,
+            evidence: Vec::new(),
+        };
 
-        assert_eq!(task.primary_goal, PrimaryGoal::Modify);
-        assert_eq!(task.target.kind, TaskTargetKind::Unknown);
-        assert_eq!(task.next_action.kind, NextActionKind::AskClarification);
-        assert!(!task.missing_context.is_empty());
-        assert!(!task
-            .evidence_requirements
-            .contains(&EvidenceRequirementKind::ProjectInspection));
+        apply_evidence_requirement(
+            &mut task,
+            EvidenceRequirement {
+                kind: EvidenceRequirementKind::ProjectInspection,
+            },
+            "opaque user text",
+        );
+
+        assert_eq!(task.primary_goal, PrimaryGoal::Understand);
+        assert_eq!(task.target.kind, TaskTargetKind::Code);
+        assert_eq!(task.next_action.kind, NextActionKind::Diagnose);
     }
 }

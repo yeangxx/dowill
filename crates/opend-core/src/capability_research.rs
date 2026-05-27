@@ -234,10 +234,17 @@ mod tests {
     use super::*;
     use crate::{compile_task, CapabilityRuntimeConfig};
 
+    fn extend_task(description: &str) -> TaskCompilation {
+        let mut task = compile_task(description);
+        task.primary_goal = PrimaryGoal::Extend;
+        task.target.kind = crate::TaskTargetKind::ExternalCapability;
+        task.target.description = description.to_owned();
+        task
+    }
+
     #[test]
     fn capability_research_reports_missing_video_tool_with_fallback() {
-        let task =
-            compile_task("create a tool for a not integrated external api to generate video");
+        let task = extend_task("missing video generation capability");
         let config = CapabilityRuntimeConfig {
             max_tool_drafts_per_run: 1,
             ..CapabilityRuntimeConfig::default()
@@ -263,8 +270,7 @@ mod tests {
 
     #[test]
     fn capability_research_does_not_offer_draft_when_limit_disabled() {
-        let task =
-            compile_task("create a tool for a not integrated external api to generate video");
+        let task = extend_task("missing video generation capability");
         let registry = FileCapabilityRegistry::from_report(Default::default());
 
         let result = research_capability_gap(CapabilityResearchInput {

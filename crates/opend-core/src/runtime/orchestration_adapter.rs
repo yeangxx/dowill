@@ -2433,6 +2433,8 @@ mod tests {
             registered_tools: &[],
             dynamic_policy,
             project_root: None,
+            requirement_analysis: None,
+            requirement_analysis_failed: false,
             intent: None,
             evidence: &evidence,
         })
@@ -2475,7 +2477,11 @@ mod tests {
     #[test]
     fn orchestration_plan_helper_preserves_multi_worker_mode() {
         let request = "fix src/main.rs and run tests";
-        let task = crate::compile_task(request);
+        let mut task = crate::compile_task(request);
+        task.primary_goal = crate::PrimaryGoal::Modify;
+        task.target.kind = crate::TaskTargetKind::Code;
+        task.next_action.kind = crate::NextActionKind::ModifyWorkspace;
+        task.confidence = 0.9;
         let tools = vec![
             test_tool(
                 "read_file",
