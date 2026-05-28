@@ -437,7 +437,7 @@ fn default_web_providers() -> BTreeMap<String, WebSearchProviderConfig> {
     providers.insert(
         "duckduckgo_html".to_owned(),
         WebSearchProviderConfig {
-            enabled: false,
+            enabled: true,
             api_key: None,
             base_url: None,
             weight: 0.3,
@@ -2501,7 +2501,7 @@ tools:
         )
         .unwrap();
         assert_eq!(old_config.tools.web.timeout_ms, 15_000);
-        assert!(!old_config.tools.web.providers["duckduckgo_html"].enabled);
+        assert!(old_config.tools.web.providers["duckduckgo_html"].enabled);
         assert!(old_config.tools.web.providers["bing_html"].enabled);
         assert!(!old_config.tools.web.providers["local_discover"].enabled);
         assert!(!old_config.tools.web.providers["brave"].enabled);

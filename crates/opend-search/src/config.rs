@@ -95,7 +95,7 @@ pub fn default_provider_configs() -> BTreeMap<String, SearchProviderConfig> {
     providers.insert(
         "duckduckgo_html".to_owned(),
         SearchProviderConfig {
-            enabled: false,
+            enabled: true,
             api_key: None,
             base_url: None,
             weight: 0.3,

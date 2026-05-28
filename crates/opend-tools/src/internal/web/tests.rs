@@ -579,10 +579,11 @@ async fn default_web_providers_do_not_include_static_official_source_provider() 
         .find(|provider| provider["provider_id"] == "duckduckgo_html")
         .unwrap();
     assert_eq!(duckduckgo["tier"], "html_serp");
-    assert_eq!(duckduckgo["enabled"], false);
-    assert_eq!(duckduckgo["configured"], false);
-    assert_eq!(duckduckgo["ready"], false);
+    assert_eq!(duckduckgo["enabled"], true);
+    assert_eq!(duckduckgo["configured"], true);
+    assert_eq!(duckduckgo["ready"], true);
     assert_eq!(duckduckgo["general_search_capable"], true);
+    assert_eq!(duckduckgo["diagnosis"], "best_effort_html_serp");
     let bing = providers
         .iter()
         .find(|provider| provider["provider_id"] == "bing_html")

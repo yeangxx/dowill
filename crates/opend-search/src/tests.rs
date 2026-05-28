@@ -211,7 +211,7 @@ fn query_planner_supports_discover_projects_budget() {
 fn default_search_providers_include_no_key_best_effort_without_static_catalog() {
     let config = SearchRuntimeConfig::default();
 
-    assert!(!config.providers["duckduckgo_html"].enabled);
+    assert!(config.providers["duckduckgo_html"].enabled);
     assert!(config.providers["bing_html"].enabled);
     assert!(!config.providers["searxng"].enabled);
     assert!(!config.providers["local_discover"].enabled);
