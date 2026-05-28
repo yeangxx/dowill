@@ -240,6 +240,9 @@ function buildRunTraceView(
     }
     const terminal = terminalStepFromEvent(event);
     if (terminal) {
+      if (isSupersededCancellationAfterCompletedFinal(event, steps)) {
+        continue;
+      }
       upsertStep(steps, stepIndex, terminal);
     }
   }
@@ -769,12 +772,13 @@ function isOrchestrationWorkerActivity(
 
 function thinkingStepFromAgentStatus(event: RuntimeEvent): RunTraceStep | undefined {
   const phase = stringAt(event.payload, "phase");
-  if (phase !== "progress_narration" && phase !== "submitted") {
+  if (!isPublicAgentStatusPhase(phase)) {
     return undefined;
   }
-  const detail = phase === "submitted"
-    ? t("agentSubmitted")
-    : publicStatusSummary(event);
+  if (stringAt(event.payload, "stage") === "frontend_reconcile") {
+    return undefined;
+  }
+  const detail = publicStatusSummary(event);
   if (!detail) {
     return undefined;
   }
@@ -793,6 +797,10 @@ function thinkingStepFromAgentStatus(event: RuntimeEvent): RunTraceStep | undefi
     actions: [],
     debugPayload: event.payload,
   };
+}
+
+function isPublicAgentStatusPhase(phase: string | undefined): boolean {
+  return phase === "progress_narration";
 }
 
 function settleCompletedThinkingSteps(steps: RunTraceStep[], active: boolean) {
@@ -1067,6 +1075,33 @@ function terminalStepFromEvent(event: RuntimeEvent): RunTraceStep | undefined {
     actions: [],
     debugPayload: event.payload,
   };
+}
+
+function isSupersededCancellationAfterCompletedFinal(
+  event: RuntimeEvent,
+  steps: RunTraceStep[],
+): boolean {
+  if (event.type !== "cancelled" && event.type !== "task_run_cancelled") {
+    return false;
+  }
+  if (!cancellationWasSupersededByNewUserMessage(event)) {
+    return false;
+  }
+  return steps.some(
+    (step) =>
+      (step.kind === "final" || step.kind === "error") &&
+      step.status === "done",
+  );
+}
+
+function cancellationWasSupersededByNewUserMessage(event: RuntimeEvent): boolean {
+  const text = [
+    stringAt(event.payload, "message"),
+    stringAt(event.payload, "message.content"),
+    stringAt(event.payload, "reason"),
+    stringAt(event.payload, "detail"),
+  ].filter(Boolean).join(" ").toLowerCase();
+  return text.includes("superseded") && text.includes("new user message");
 }
 
 function legacyAssistantFinalStep(

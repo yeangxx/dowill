@@ -61,10 +61,18 @@ export function RunTraceInline({
 
 function shouldShowDetails(trace: RunTraceView) {
   return trace.active ||
+    hasMeaningfulProgressRows(trace) ||
+    trace.permissions.length > 0 ||
     trace.summary.status === "failed" ||
     trace.summary.status === "blocked" ||
     trace.summary.status === "cancelled" ||
     Boolean(trace.finalStep?.detail);
+}
+
+function hasMeaningfulProgressRows(trace: RunTraceView) {
+  return trace.steps.some(
+    (step) => step.kind !== "thinking" || step.title !== t("runTraceThinking"),
+  );
 }
 
 function summaryTitle(trace: RunTraceView) {

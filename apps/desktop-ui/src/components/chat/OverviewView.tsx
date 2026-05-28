@@ -389,7 +389,12 @@ function normalizeHeaderTab(tab: InspectorTab | undefined): RuntimeHeaderTab | u
 }
 
 function shouldShowTraceBeforeMessage(trace: RunTraceView): boolean {
-  return trace.active || trace.summary.status !== "done";
+  return (
+    trace.active ||
+    trace.summary.status !== "done" ||
+    trace.steps.length > 0 ||
+    trace.permissions.length > 0
+  );
 }
 
 function planCardHasInlineTranscript(

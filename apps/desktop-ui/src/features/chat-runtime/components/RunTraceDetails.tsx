@@ -148,10 +148,14 @@ function compactTraceItems(
     pushThoughtItem(items, seenThoughts, "progress-streaming", progressStreamingText);
   }
   trace.permissions.forEach((step) => items.push({ kind: "step", step }));
-  if (trace.finalStep) {
+  if (trace.finalStep && shouldShowCompactFinalStep(trace.finalStep)) {
     items.push({ kind: "step", step: trace.finalStep });
   }
   return items;
+}
+
+function shouldShowCompactFinalStep(step: RunTraceStep) {
+  return step.status !== "done";
 }
 
 function pushThoughtItem(
@@ -171,7 +175,6 @@ function pushThoughtItem(
 function CompactThoughtLine({ text }: { text: string }) {
   return (
     <div className="codex-trace-thought">
-      <span>{t("runTraceThinking")}</span>
       <div className="run-progress-streaming">{text}</div>
     </div>
   );

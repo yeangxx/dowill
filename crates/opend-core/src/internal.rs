@@ -9317,6 +9317,117 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn failed_requirement_analysis_blocks_plain_chat_without_guessing_text() {
+        let session_store = Arc::new(MockSessionStore::default());
+        let transport = Arc::new(CapturingTransport::default());
+        let runtime = runtime_with_model(
+            vec![
+                vec![ModelEvent::Done(completion(
+                    "not parseable requirement analysis",
+                    "stop",
+                    Vec::new(),
+                ))],
+                vec![ModelEvent::Done(completion(
+                    "not parseable requirement analysis",
+                    "stop",
+                    Vec::new(),
+                ))],
+            ],
+            session_store.clone(),
+            transport.clone(),
+            RuntimeConfig::default(),
+        );
+
+        let outcome = runtime
+            .run_agent(
+                RunAgentRequest {
+                    input: "你几岁了？".to_owned(),
+                    ..run_request()
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            outcome.finish_reason.as_deref(),
+            Some("requirement_analysis_failed")
+        );
+        assert!(outcome.message.is_none());
+        let events = transport.events.lock().unwrap();
+        let event_types = non_activity_event_types(&events);
+        assert!(event_types.contains(&RuntimeEventType::TaskRunStatusChanged));
+        assert!(events.iter().any(|event| {
+            matches!(
+                &event.payload,
+                EventPayload::RunActivity(payload)
+                    if payload.status == RunActivityStatus::Blocked
+                        && payload.detail.as_deref() == Some("requirement_analysis_failed")
+            )
+        }));
+    }
+
+    #[tokio::test]
+    async fn successful_requirement_analysis_allows_plain_chat_direct_answer() {
+        let session_store = Arc::new(MockSessionStore::default());
+        let transport = Arc::new(CapturingTransport::default());
+        let runtime = runtime_with_model(
+            vec![
+                vec![ModelEvent::Done(completion(
+                    &requirement_analysis_json(
+                        "answer",
+                        "concept",
+                        Some("plain conversational answer"),
+                        false,
+                        false,
+                        false,
+                        None,
+                        false,
+                        false,
+                        &["model classified current request as direct answer"],
+                    ),
+                    "stop",
+                    Vec::new(),
+                ))],
+                vec![ModelEvent::Done(completion(
+                    "我没有年龄。",
+                    "stop",
+                    Vec::new(),
+                ))],
+            ],
+            session_store.clone(),
+            transport.clone(),
+            RuntimeConfig::default(),
+        );
+
+        let outcome = runtime
+            .run_agent(
+                RunAgentRequest {
+                    input: "你几岁了？".to_owned(),
+                    ..run_request()
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(outcome.finish_reason.as_deref(), Some("stop"));
+        assert_eq!(
+            outcome.message.and_then(|message| message.content),
+            Some("我没有年龄。".to_owned())
+        );
+        let events = transport.events.lock().unwrap();
+        assert!(!events.iter().any(|event| {
+            matches!(
+                &event.payload,
+                EventPayload::RunActivity(payload)
+                    if payload.status == RunActivityStatus::Blocked
+                        && payload.detail.as_deref() == Some("requirement_analysis_failed")
+            )
+        }));
+    }
+
+    #[tokio::test]
     async fn run_agent_uses_fresh_web_route_when_requirement_analysis_requests_current_public_inventory(
     ) {
         let session_store = Arc::new(MockSessionStore::default());
