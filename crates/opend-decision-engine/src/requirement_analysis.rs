@@ -273,6 +273,14 @@ pub struct RequirementAnalysisReport {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clarification_decision: Option<RequirementClarificationDecision>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub needs_clarification: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clarification_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub needs_plan: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub planning_decision: Option<RequirementPlanningDecision>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub configuration_decision: Option<RequirementConfigurationDecision>,
@@ -338,6 +346,10 @@ impl RequirementAnalysisReport {
                 .collect(),
             clarification: None,
             clarification_decision: None,
+            needs_clarification: None,
+            clarification_reason: None,
+            needs_plan: None,
+            plan_reason: None,
             planning_decision: None,
             configuration_decision: None,
             discovery_first: false,
@@ -379,6 +391,10 @@ impl RequirementAnalysisReport {
             missing_information: Vec::new(),
             clarification: None,
             clarification_decision: None,
+            needs_clarification: None,
+            clarification_reason: None,
+            needs_plan: None,
+            plan_reason: None,
             planning_decision: None,
             configuration_decision: None,
             discovery_first: false,

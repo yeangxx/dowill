@@ -1133,39 +1133,58 @@ impl HttpTemplateProvider {
         cancellation: &CancellationToken,
     ) -> ModelResult<ModelCompletion> {
         let rendered = self.render_request(request)?;
-        let mut builder = self.client.request(rendered.method, rendered.url);
         let has_auth_header = rendered
             .headers
             .iter()
             .any(|(name, _)| name.eq_ignore_ascii_case("authorization"));
-        for (name, value) in rendered.headers {
-            builder = builder.header(name, value);
-        }
-        if !has_auth_header && !self.config.api_key.trim().is_empty() {
-            builder = builder.bearer_auth(&self.config.api_key);
-        }
-        builder = builder.json(&rendered.body);
-
-        let response = tokio::select! {
-            _ = cancellation.cancelled() => return Err(ModelError::Cancelled),
-            result = builder.send() => result,
-        }
-        .map_err(|error| {
-            if error.is_timeout() {
-                ModelError::Timeout
-            } else {
-                ModelError::Http(error)
+        let mut attempt = 0usize;
+        let response = loop {
+            if cancellation.is_cancelled() {
+                return Err(ModelError::Cancelled);
             }
-        })?;
 
-        if !response.status().is_success() {
-            let status = response.status();
-            let body = response
-                .text()
-                .await
-                .unwrap_or_else(|error| error.to_string());
-            return Err(ModelError::HttpStatus { status, body });
-        }
+            let mut builder = self
+                .client
+                .request(rendered.method.clone(), rendered.url.clone());
+            for (name, value) in &rendered.headers {
+                builder = builder.header(name, value);
+            }
+            if !has_auth_header && !self.config.api_key.trim().is_empty() {
+                builder = builder.bearer_auth(&self.config.api_key);
+            }
+            builder = builder.json(&rendered.body);
+
+            let result = tokio::select! {
+                _ = cancellation.cancelled() => return Err(ModelError::Cancelled),
+                result = builder.send() => result,
+            };
+
+            match result {
+                Ok(response) if response.status().is_success() => break response,
+                Ok(response)
+                    if is_retryable_status(response.status())
+                        && attempt < self.config.max_retries =>
+                {
+                    attempt += 1;
+                    sleep(retry_delay(attempt)).await;
+                }
+                Ok(response) => {
+                    let status = response.status();
+                    let body = response
+                        .text()
+                        .await
+                        .unwrap_or_else(|error| error.to_string());
+                    return Err(ModelError::HttpStatus { status, body });
+                }
+                Err(error) if error.is_timeout() => return Err(ModelError::Timeout),
+                Err(error) if attempt < self.config.max_retries => {
+                    attempt += 1;
+                    sleep(retry_delay(attempt)).await;
+                    let _ = error;
+                }
+                Err(error) => return Err(ModelError::Http(error)),
+            }
+        };
 
         let payload = response.json::<Value>().await?;
         self.parse_completion(payload, request)
@@ -4480,6 +4499,85 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("use read_document with local_path"));
+    }
+
+    fn serve_custom_http_retry_sequence() -> (String, thread::JoinHandle<usize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = thread::spawn(move || {
+            let responses = [
+                (
+                    "502 Bad Gateway",
+                    r#"{"error":{"message":"upstream temporarily unavailable"}}"#,
+                ),
+                ("200 OK", r#"{"text":"ok"}"#),
+            ];
+            let mut served = 0usize;
+            for (status, body) in responses {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                let mut request = Vec::new();
+                let mut buffer = [0u8; 1024];
+                while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    match stream.read(&mut buffer) {
+                        Ok(0) => break,
+                        Ok(read) => request.extend_from_slice(&buffer[..read]),
+                        Err(_) => break,
+                    }
+                }
+                let response = format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).unwrap();
+                stream.flush().unwrap();
+                served += 1;
+            }
+            served
+        });
+        (format!("http://{addr}/chat"), handle)
+    }
+
+    #[tokio::test]
+    async fn custom_http_retries_retryable_status_before_completion() {
+        let (url, server) = serve_custom_http_retry_sequence();
+        let provider = HttpTemplateProvider::new(HttpTemplateConfig {
+            api_key: "sk-test".to_owned(),
+            model: "custom-test".to_owned(),
+            api_base: "https://example.test/v1".to_owned(),
+            timeout: Duration::from_secs(5),
+            stream_chunk_timeout: Duration::from_secs(1),
+            max_retries: 1,
+            request: HttpRequestTemplate {
+                method: "POST".to_owned(),
+                url,
+                headers: BTreeMap::new(),
+                body: json!({"messages": "{{messages}}"}),
+            },
+            response: HttpResponseTemplate {
+                text: Some("text".to_owned()),
+                ..HttpResponseTemplate::default()
+            },
+        })
+        .unwrap();
+
+        let mut stream = provider
+            .stream_chat(streaming_chat_message("hello"), CancellationToken::new())
+            .await
+            .unwrap();
+        let mut text = String::new();
+        while let Some(event) = stream.next().await {
+            match event.unwrap() {
+                ModelEvent::TextDelta(delta) => text.push_str(&delta),
+                ModelEvent::Done(_) => break,
+                _ => {}
+            }
+        }
+
+        assert_eq!(text, "ok");
+        assert_eq!(server.join().unwrap(), 2);
     }
 
     #[test]

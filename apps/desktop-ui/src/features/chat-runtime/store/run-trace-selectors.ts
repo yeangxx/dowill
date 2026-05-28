@@ -122,16 +122,6 @@ export function selectRunTraceMessageViewState({
     runTraceView.summary.status === "failed" ||
     runTraceView.summary.status === "cancelled" ||
     runTraceView.summary.status === "blocked";
-  const showLiveRunCard =
-    (runTraceView.active ||
-      liveRunNeedsReview ||
-      runInProgress) &&
-    (
-      runTraceView.retained ||
-      runTraceView.steps.length > 0 ||
-      runTraceView.permissions.length > 0 ||
-      runInProgress
-    );
   const traceBindings = bindRunTracesToAssistantMessages(messages, runTraceViews);
   const currentRunTraceBound = traceBindingsContainsRun(
     traceBindings,
@@ -140,6 +130,23 @@ export function selectRunTraceMessageViewState({
   const currentRunTraceEntry = runTraceViews.find(
     (trace) => trace.runId === runTraceView.runId,
   );
+  const completedNeedsStandaloneAnswer =
+    !runInProgress &&
+    !currentRunTraceBound &&
+    runTraceView.summary.status === "done" &&
+    Boolean(currentRunTraceEntry?.finalText);
+  const showLiveRunCard =
+    (runTraceView.active ||
+      liveRunNeedsReview ||
+      runInProgress ||
+      completedNeedsStandaloneAnswer) &&
+    (
+      runTraceView.retained ||
+      runTraceView.steps.length > 0 ||
+      runTraceView.permissions.length > 0 ||
+      completedNeedsStandaloneAnswer ||
+      runInProgress
+    );
   const showStandaloneRunningProgress =
     showLiveRunCard &&
     !currentRunTraceBound &&
@@ -761,10 +768,13 @@ function isOrchestrationWorkerActivity(
 }
 
 function thinkingStepFromAgentStatus(event: RuntimeEvent): RunTraceStep | undefined {
-  if (stringAt(event.payload, "phase") !== "progress_narration") {
+  const phase = stringAt(event.payload, "phase");
+  if (phase !== "progress_narration" && phase !== "submitted") {
     return undefined;
   }
-  const detail = publicStatusSummary(event);
+  const detail = phase === "submitted"
+    ? t("agentSubmitted")
+    : publicStatusSummary(event);
   if (!detail) {
     return undefined;
   }
@@ -1420,6 +1430,16 @@ function canRenderRunTraceAsStandalone(
   if (trace.active || runInProgress) {
     return true;
   }
+  if (
+    trace.summary.status === "done" &&
+    traceEntry?.finalText &&
+    !messages.some((message) =>
+      message.role === "assistant" &&
+      normalizeTraceInput(message.content) === normalizeTraceInput(traceEntry.finalText),
+    )
+  ) {
+    return true;
+  }
   if (messages.length === 0) {
     return trace.retained;
   }
@@ -1787,9 +1807,7 @@ function terminalTitle(event: RuntimeEvent): string {
 }
 
 function terminalDetail(event: RuntimeEvent): string {
-  if (event.type === "done" || event.type === "task_run_completed") {
-    return "";
-  }
+  if (event.type === "task_run_completed") return "";
   return firstNonEmptyString(
     stringAt(event.payload, "message.content"),
     stringAt(event.payload, "message"),

@@ -36,8 +36,8 @@ import {
   selectRuntimeEventCompletionState,
   selectSessionRunStatus,
   selectWorkspaceRunActivityState,
-  streamingTextLooksLikeFinalAnswer,
-  streamingTextLooksLikeRunProgress,
+  streamingTextIsFinalAnswerForTrace,
+  streamingTextIsRunProgressForTrace,
   visibleConversationMessages,
 } from "./features/chat-runtime";
 import { formatError } from "./views";
@@ -729,11 +729,17 @@ export function useWorkbenchController({
   const visibleRunTraceViews = draftTask
     ? emptyRuntimeProjectionView.runTraceViews
     : runtimeProjectionView.runTraceViews;
+  const visibleRunTranscriptView = draftTask
+    ? emptyRuntimeProjectionView.runTranscriptView
+    : runtimeProjectionView.runTranscriptView;
   const visibleProgressStreamingText =
-    visibleRunTraceView.active && streamingTextLooksLikeRunProgress(streamingText)
+    streamingTextIsRunProgressForTrace(streamingText, visibleRunTraceView)
       ? streamingText
       : "";
-  const visibleAnswerStreamingText = streamingTextLooksLikeFinalAnswer(streamingText)
+  const visibleAnswerStreamingText = streamingTextIsFinalAnswerForTrace(
+    streamingText,
+    visibleRunTraceView,
+  )
     ? streamingText
     : "";
   const visibleRunTraceMessageViewState = useMemo(
@@ -3067,6 +3073,7 @@ export function useWorkbenchController({
     visibleLiveRunView,
     visibleRunTraceView,
     visibleRunTraceViews,
+    visibleRunTranscriptView,
     visibleRunTraceMessageViewState,
     visibleProgressStreamingText,
     visibleAnswerStreamingText,

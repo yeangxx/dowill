@@ -578,7 +578,8 @@ function findUserMessageIndexForPlanCard(
       continue;
     }
     const messageTime = parseTime(message.timestamp);
-    if (anchorTime !== undefined && messageTime !== undefined) {
+    if (anchorTime !== undefined) {
+      if (messageTime === undefined) continue;
       if (messageTime > anchorTime + 30_000) continue;
       const distance = Math.abs(anchorTime - messageTime);
       if (distance < bestDistance) {
@@ -590,6 +591,7 @@ function findUserMessageIndexForPlanCard(
     bestIndex = index;
   }
   if (bestIndex >= 0) return bestIndex;
+  if (normalizedInput || anchorTime !== undefined) return -1;
   for (let index = messages.length - 1; index >= 0; index -= 1) {
     if (messages[index].role === "user") return index;
   }

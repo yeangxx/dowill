@@ -63,7 +63,8 @@ function shouldShowDetails(trace: RunTraceView) {
   return trace.active ||
     trace.summary.status === "failed" ||
     trace.summary.status === "blocked" ||
-    trace.summary.status === "cancelled";
+    trace.summary.status === "cancelled" ||
+    Boolean(trace.finalStep?.detail);
 }
 
 function summaryTitle(trace: RunTraceView) {

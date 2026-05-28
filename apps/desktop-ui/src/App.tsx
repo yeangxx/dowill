@@ -189,6 +189,7 @@ export function App({ api = defaultApi, listenRuntimeEvent }: AppProps) {
     visibleUserActivityView,
     visibleRunTraceView,
     visibleRunTraceViews,
+    visibleRunTranscriptView,
     visibleRunTraceMessageViewState,
     visibleProgressStreamingText,
     visibleAnswerStreamingText,
@@ -377,6 +378,7 @@ export function App({ api = defaultApi, listenRuntimeEvent }: AppProps) {
           userActivityView={visibleUserActivityView}
           runTraceView={visibleRunTraceView}
           runTraceViews={visibleRunTraceViews}
+          runTranscriptView={visibleRunTranscriptView}
           runTraceMessageViewState={visibleRunTraceMessageViewState}
           progressStreamingText={visibleProgressStreamingText}
           answerStreamingText={visibleAnswerStreamingText}

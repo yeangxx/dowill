@@ -19,6 +19,7 @@ import type {
   RuntimeRunDiagnostics,
   RunPlanViewState,
   RunSummaryViewState,
+  RunTranscriptView,
   RunTraceMessageViewState,
   RunTraceViewEntry,
   RunTraceView,
@@ -72,6 +73,7 @@ export function OverviewView({
   userActivityView,
   runTraceView,
   runTraceMessageViewState = emptyRunTraceMessageViewState,
+  runTranscriptView,
   progressStreamingText = "",
   answerStreamingText = "",
   runInProgress,
@@ -112,6 +114,7 @@ export function OverviewView({
   userActivityView: UserActivityView;
   runTraceView: RunTraceView;
   runTraceViews: RunTraceViewEntry[];
+  runTranscriptView?: RunTranscriptView;
   runTraceMessageViewState?: RunTraceMessageViewState;
   progressStreamingText?: string;
   answerStreamingText?: string;
@@ -165,6 +168,24 @@ export function OverviewView({
   const clarificationInputActive = planCardCanSubmitClarification(
     runPlanViewState.actionablePlanCard,
   );
+  const progressPlanCard =
+    runTranscriptView?.progressPlanCard ?? runPlanViewState.progressPlanCard;
+  const progressPlanIsActionable = Boolean(
+    progressPlanCard?.actionable &&
+      runTranscriptView?.actionablePlanCard?.key === progressPlanCard.key,
+  );
+  const progressPlanHasInlineTranscript = Boolean(
+    progressPlanCard &&
+      planCardHasInlineTranscript(
+        progressPlanCard,
+        runTraceMessageViewState,
+        runTraceView,
+      ),
+  );
+  const showPlanProgressPanel =
+    Boolean(runPlanViewState.progressPanelVisible && progressPlanCard) &&
+    !progressPlanIsActionable &&
+    !progressPlanHasInlineTranscript;
   const [planProgressCollapsed, setPlanProgressCollapsed] = useState(
     readPlanProgressCollapsed,
   );
@@ -202,9 +223,9 @@ export function OverviewView({
         onClose={() => onInspectorTabChange?.("plan")}
       />
 
-      {runPlanViewState.progressPanelVisible && runPlanViewState.progressPlanCard ? (
+      {showPlanProgressPanel && progressPlanCard ? (
         <PlanProgressPanel
-          planCard={runPlanViewState.progressPlanCard}
+          planCard={progressPlanCard}
           collapsed={planProgressCollapsed}
           onToggleCollapsed={togglePlanProgressCollapsed}
           busy={busy}
@@ -369,6 +390,26 @@ function normalizeHeaderTab(tab: InspectorTab | undefined): RuntimeHeaderTab | u
 
 function shouldShowTraceBeforeMessage(trace: RunTraceView): boolean {
   return trace.active || trace.summary.status !== "done";
+}
+
+function planCardHasInlineTranscript(
+  planCard: PlanCardView,
+  runTraceMessageViewState: RunTraceMessageViewState,
+  currentTrace: RunTraceView,
+): boolean {
+  if (!planCard.runId) return false;
+  if (
+    runTraceMessageViewState.showStandaloneRunningProgress &&
+    currentTrace.runId === planCard.runId
+  ) {
+    return true;
+  }
+  for (const trace of runTraceMessageViewState.traceBindings.values()) {
+    if (trace.runId === planCard.runId) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function normalizeTraceInput(value: string): string {

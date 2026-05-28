@@ -24,12 +24,18 @@ pub(crate) fn cancelled_payload(message: impl Into<String>) -> CancelledPayload 
     }
 }
 
-pub(crate) fn model_stream_interrupted_payload(error: impl Into<String>) -> InterruptedPayload {
-    let error = error.into();
+pub(crate) fn model_stream_interrupted_payload_with_envelope_message(
+    user_error: impl Into<String>,
+    envelope_message: impl Into<String>,
+) -> InterruptedPayload {
+    let user_error = user_error.into();
     InterruptedPayload {
         message: Some("model stream interrupted".to_owned()),
-        error: Some(error.clone()),
-        envelope: Some(ErrorEnvelope::new(ErrorCode::Model, error)),
+        error: Some(user_error),
+        envelope: Some(ErrorEnvelope::new(
+            ErrorCode::Model,
+            envelope_message.into(),
+        )),
     }
 }
 
@@ -64,7 +70,8 @@ mod tests {
             Some("cancelled before model request")
         );
 
-        let interrupted = model_stream_interrupted_payload("timeout");
+        let interrupted =
+            model_stream_interrupted_payload_with_envelope_message("timeout", "timeout");
         assert_eq!(
             interrupted.message.as_deref(),
             Some("model stream interrupted")
@@ -74,5 +81,22 @@ mod tests {
             interrupted.envelope.as_ref().unwrap().code,
             ErrorCode::Model
         );
+    }
+
+    #[test]
+    fn interrupted_payload_can_keep_raw_provider_message_in_envelope() {
+        let display = "\u{6A21}\u{578B}\u{4E2D}\u{8F6C}\u{4E0A}\u{6E38}\u{6682}\u{65F6}\u{4E0D}\u{53EF}\u{7528}\u{FF0C}\u{5DF2}\u{91CD}\u{8BD5}\u{591A}\u{6B21}\u{FF0C}\u{53EF}\u{7EE7}\u{7EED}\u{6216}\u{5207}\u{6362}\u{6A21}\u{578B}\u{670D}\u{52A1}";
+        let interrupted = model_stream_interrupted_payload_with_envelope_message(
+            display,
+            r#"model provider returned status 502 Bad Gateway: {"error":{"message":"Upstream request failed","type":"upstream_error"}}"#,
+        );
+
+        assert_eq!(interrupted.error.as_deref(), Some(display));
+        assert!(interrupted
+            .envelope
+            .as_ref()
+            .unwrap()
+            .message
+            .contains("Upstream request failed"));
     }
 }

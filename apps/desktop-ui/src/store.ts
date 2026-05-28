@@ -635,12 +635,42 @@ export function applyRuntimeEvent(
   event: RuntimeEvent,
   authorizationLevel?: AuthorizationLevel,
 ): SessionWorkspaceState {
-  return applyRuntimeEventToWorkspaceState(state, event, {
+  const next = applyRuntimeEventToWorkspaceState(state, event, {
     authorizationLevel,
     formatError,
     runtimeInterruptedMessage: t("runtimeInterrupted"),
     runtimeErrorMessage: t("runtimeError"),
   });
+  return event.type === "done"
+    ? upsertFinalAssistantMessage(next, event)
+    : next;
+}
+
+function upsertFinalAssistantMessage(
+  state: SessionWorkspaceState,
+  event: RuntimeEvent,
+): SessionWorkspaceState {
+  const content = finalAssistantContent(event);
+  if (!content) return state;
+  if (
+    state.messages.some(
+      (message) =>
+        message.role === "assistant" &&
+        message.content.trim() === content,
+    )
+  ) {
+    return state;
+  }
+  const messages = upsertLocalPartialAssistantMessage(state.messages, content);
+  return {
+    ...state,
+    messages,
+  };
+}
+
+function finalAssistantContent(event: RuntimeEvent): string {
+  const message = (event.payload as { message?: { content?: unknown } }).message;
+  return typeof message?.content === "string" ? message.content.trim() : "";
 }
 
 function localSubmittedMessage(message: string): SessionMessage | undefined {

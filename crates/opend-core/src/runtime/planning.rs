@@ -757,6 +757,7 @@ pub(crate) fn clarification_for_plan_step(
     }
 }
 
+#[cfg(test)]
 pub(crate) fn configuration_clarification_from_requirement(
     report: &crate::RequirementAnalysisReport,
 ) -> Option<TaskPlanClarification> {
@@ -789,6 +790,7 @@ pub(crate) fn configuration_clarification_from_requirement(
     })
 }
 
+#[cfg(test)]
 fn decision_item_clarification_item(
     item: &crate::RequirementDecisionItem,
     index: usize,
@@ -816,6 +818,7 @@ fn decision_item_clarification_item(
     })
 }
 
+#[cfg(test)]
 fn item_label(item: &crate::RequirementDecisionItem, index: usize) -> String {
     let label = item
         .label
@@ -831,6 +834,7 @@ fn item_label(item: &crate::RequirementDecisionItem, index: usize) -> String {
     }
 }
 
+#[cfg(test)]
 fn item_id(item: &crate::RequirementDecisionItem, index: usize) -> String {
     let raw = item
         .key
@@ -860,6 +864,7 @@ fn item_id(item: &crate::RequirementDecisionItem, index: usize) -> String {
     }
 }
 
+#[cfg(test)]
 fn decision_item_question(item: &crate::RequirementDecisionItem, label: &str) -> String {
     let reason = item
         .reason
@@ -874,6 +879,7 @@ fn decision_item_question(item: &crate::RequirementDecisionItem, label: &str) ->
     truncate_chars(&question, 220)
 }
 
+#[cfg(test)]
 fn decision_item_default_response(
     item: &crate::RequirementDecisionItem,
     label: &str,
@@ -1903,13 +1909,13 @@ mod tests {
             interaction: crate::ConfigurationInteraction::InlineOptional,
             items: vec![
                 crate::RequirementDecisionItem {
-                    key: "build_tool".to_owned(),
-                    label: "Build tool".to_owned(),
+                    key: "runtime_profile".to_owned(),
+                    label: "Runtime profile".to_owned(),
                     importance: crate::DecisionItemImportance::OptionalPreference,
                     resolution: crate::DecisionItemResolution::FixedOptions,
                     required_before_execution: false,
-                    options: vec!["Maven".to_owned(), "Gradle".to_owned()],
-                    default_value: Some("Maven".to_owned()),
+                    options: vec!["Standard".to_owned(), "Strict".to_owned()],
+                    default_value: Some("Standard".to_owned()),
                     default_strategy: None,
                     requires_fresh_info: false,
                     authority_requirement: crate::DecisionItemAuthority::None,
@@ -1948,7 +1954,7 @@ mod tests {
         assert_eq!(clarification.items[0].options.len(), 2);
         assert_eq!(
             clarification.items[0].default_response.as_deref(),
-            Some("Build tool: Maven")
+            Some("Runtime profile: Standard")
         );
         assert!(clarification.items[1]
             .default_response

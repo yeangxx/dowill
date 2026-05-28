@@ -218,11 +218,19 @@ pub fn validate_requirement_analysis(
         if !infer_read_only_project_scope && should_clarify {
             task.next_action.kind = NextActionKind::AskClarification;
             if let Some(clarification) = report
-                .clarification_decision
-                .as_ref()
-                .and_then(|decision| decision.reason.as_deref())
-                .or(report.clarification.as_deref())
+                .clarification_reason
+                .as_deref()
                 .map(str::trim)
+                .filter(|clarification| !clarification.is_empty())
+                .or_else(|| {
+                    report
+                        .clarification_decision
+                        .as_ref()
+                        .and_then(|decision| decision.reason.as_deref())
+                        .map(str::trim)
+                        .filter(|clarification| !clarification.is_empty())
+                })
+                .or_else(|| report.clarification.as_deref().map(str::trim))
                 .filter(|clarification| !clarification.is_empty())
             {
                 task.next_action.description = clarification.to_owned();
@@ -298,6 +306,9 @@ pub fn validate_requirement_analysis(
 }
 
 fn requirement_clarification_required(report: &RequirementAnalysisReport) -> bool {
+    if let Some(needs_clarification) = report.needs_clarification {
+        return needs_clarification || configuration_requires_user_clarification(report);
+    }
     match &report.clarification_decision {
         Some(decision) => decision.required || configuration_requires_user_clarification(report),
         None => {
@@ -400,6 +411,21 @@ pub fn parse_requirement_analysis_report(text: &str) -> Result<RequirementAnalys
 }
 
 pub fn sanitize_requirement_analysis_report(report: &mut RequirementAnalysisReport) {
+    report.clarification_reason =
+        sanitize_optional_decision_text(report.clarification_reason.take(), 180);
+    report.plan_reason = sanitize_optional_decision_text(report.plan_reason.take(), 180);
+    if report.planning_decision.take().is_some() {
+        push_unique_string(
+            &mut report.evidence,
+            "requirement_analysis.legacy_planning_decision_ignored",
+        );
+    }
+    if report.configuration_decision.take().is_some() {
+        push_unique_string(
+            &mut report.evidence,
+            "requirement_analysis.configuration_decision_ignored",
+        );
+    }
     let Some(configuration) = report.configuration_decision.as_mut() else {
         return;
     };
@@ -871,9 +897,8 @@ mod tests {
     use super::*;
     use crate::{
         compile_task, ClarificationDecisionKind, ConfigurationInteraction, DecisionItemAuthority,
-        DecisionItemImportance, DecisionItemResolution, PlanningComplexity, PlanningRisk,
-        PlanningVisibility, RequirementClarificationDecision, RequirementConfigurationDecision,
-        RequirementDecisionItem,
+        DecisionItemImportance, DecisionItemResolution, RequirementClarificationDecision,
+        RequirementConfigurationDecision, RequirementDecisionItem,
     };
     use opend_protocol::PermissionLevel;
     use serde_json::json;
@@ -959,6 +984,10 @@ mod tests {
             missing_information: Vec::new(),
             clarification: None,
             clarification_decision: None,
+            needs_clarification: None,
+            clarification_reason: None,
+            needs_plan: None,
+            plan_reason: None,
             planning_decision: None,
             configuration_decision: None,
             discovery_first: false,
@@ -1267,13 +1296,8 @@ mod tests {
             kind: ClarificationDecisionKind::None,
             reason: None,
         });
-        report.planning_decision = Some(RequirementPlanningDecision {
-            required: true,
-            visibility: PlanningVisibility::UserVisible,
-            complexity: PlanningComplexity::Medium,
-            risk: PlanningRisk::Medium,
-            reason: Some("UI modification needs inspection and verification.".to_owned()),
-        });
+        report.needs_plan = Some(true);
+        report.plan_reason = Some("UI modification needs inspection and verification.".to_owned());
 
         let decision =
             validate_requirement_analysis(input(text, &baseline, &tools, &policy), &report);
@@ -1362,9 +1386,13 @@ mod tests {
             RequirementTargetKind::Project,
         );
         report.action_required = true;
-        let mut item = decision_item("build_tool", DecisionItemResolution::FixedOptions, false);
-        item.options = vec!["Maven".to_owned(), "Gradle".to_owned()];
-        item.default_value = Some("Maven".to_owned());
+        let mut item = decision_item(
+            "runtime_profile",
+            DecisionItemResolution::FixedOptions,
+            false,
+        );
+        item.options = vec!["Standard".to_owned(), "Strict".to_owned()];
+        item.default_value = Some("Standard".to_owned());
         report.configuration_decision = Some(RequirementConfigurationDecision {
             required_before_execution: false,
             interaction: ConfigurationInteraction::InlineOptional,
@@ -1421,7 +1449,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_caps_and_marks_official_configuration_lookup() {
+    fn parse_ignores_legacy_planning_and_configuration_decisions() {
         let items = (0..9)
             .map(|index| {
                 json!({
@@ -1480,28 +1508,17 @@ mod tests {
         .to_string();
 
         let parsed = parse_requirement_analysis_report(&text).unwrap();
-        let configuration = parsed.configuration_decision.as_ref().unwrap();
-
-        assert_eq!(configuration.items.len(), REQUIREMENT_DECISION_ITEMS_MAX);
-        assert_eq!(
-            configuration.items[0].options.len(),
-            REQUIREMENT_DECISION_ITEM_OPTIONS_MAX
-        );
-        assert_eq!(
-            configuration.items[0].resolution,
-            DecisionItemResolution::OfficialLookup
-        );
-        assert!(configuration.items[0].requires_fresh_info);
-        assert_eq!(
-            configuration.items[0].authority_requirement,
-            DecisionItemAuthority::Official
-        );
-        assert!(parsed.external_research_required);
-        assert_eq!(parsed.freshness_requirement, RequirementFreshness::Current);
-        assert_eq!(parsed.authority_requirement, RequirementAuthority::Official);
+        assert!(parsed.planning_decision.is_none());
+        assert!(parsed.configuration_decision.is_none());
+        assert!(!parsed.external_research_required);
+        assert_eq!(parsed.freshness_requirement, RequirementFreshness::None);
+        assert_eq!(parsed.authority_requirement, RequirementAuthority::None);
         assert!(parsed
             .evidence
-            .contains(&"requirement_analysis.configuration_decisions_capped".to_owned()));
+            .contains(&"requirement_analysis.legacy_planning_decision_ignored".to_owned()));
+        assert!(parsed
+            .evidence
+            .contains(&"requirement_analysis.configuration_decision_ignored".to_owned()));
     }
 
     #[test]

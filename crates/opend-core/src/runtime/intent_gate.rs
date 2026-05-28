@@ -4,7 +4,7 @@ use crate::PrimaryGoal;
 use crate::{
     AllowedFinalMode, ClarificationDecisionKind, CompletionDecision, ConfigurationInteraction,
     DecisionItemAuthority, DecisionItemImportance, DecisionItemResolution,
-    IntentCompilationOutcome, NextActionKind, PlanningComplexity, PlanningRisk, PlanningVisibility,
+    IntentCompilationOutcome, NextActionKind, PlanVisibility, PlanningComplexity, PlanningRisk,
     RequiredEvidenceKind, RiskTag, RuntimeDecision, TaskCompilation, TaskTargetKind, WorkKind,
 };
 use opend_protocol::{
@@ -105,20 +105,26 @@ fn run_decision_trace(
             .map(|risk| risk_tag_name(*risk).to_owned())
             .collect(),
         missing_information: profile.missing_information.clone(),
-        clarification_required: clarification
-            .map(|decision| decision.required)
-            .unwrap_or_else(|| {
-                task.next_action.kind == NextActionKind::AskClarification
-                    || !task.missing_context.is_empty()
-            }),
+        clarification_required: requirement.needs_clarification.unwrap_or_else(|| {
+            clarification
+                .map(|decision| decision.required)
+                .unwrap_or_else(|| {
+                    task.next_action.kind == NextActionKind::AskClarification
+                        || !task.missing_context.is_empty()
+                })
+        }),
         clarification_kind: clarification
             .map(|decision| clarification_kind_name(decision.kind).to_owned()),
-        clarification_reason: clarification.and_then(|decision| decision.reason.clone()),
-        planning_required: planning
-            .map(|decision| decision.required)
-            .unwrap_or(runtime_decision.plan_visibility != crate::PlanVisibility::None),
-        planning_visibility: planning
-            .map(|decision| planning_visibility_name(decision.visibility).to_owned()),
+        clarification_reason: requirement
+            .clarification_reason
+            .clone()
+            .or_else(|| clarification.and_then(|decision| decision.reason.clone())),
+        planning_required: requirement
+            .needs_plan
+            .unwrap_or(runtime_decision.plan_visibility != PlanVisibility::None),
+        planning_visibility: Some(
+            runtime_plan_visibility_name(runtime_decision.plan_visibility).to_owned(),
+        ),
         complexity: planning
             .map(|decision| planning_complexity_name(decision.complexity).to_owned()),
         risk_level: planning.map(|decision| planning_risk_name(decision.risk).to_owned()),
@@ -192,11 +198,11 @@ fn clarification_kind_name(kind: ClarificationDecisionKind) -> &'static str {
     }
 }
 
-fn planning_visibility_name(visibility: PlanningVisibility) -> &'static str {
+fn runtime_plan_visibility_name(visibility: PlanVisibility) -> &'static str {
     match visibility {
-        PlanningVisibility::None => "none",
-        PlanningVisibility::Internal => "internal",
-        PlanningVisibility::UserVisible => "user_visible",
+        PlanVisibility::None => "none",
+        PlanVisibility::InternalGraph => "internal",
+        PlanVisibility::UserVisiblePlan => "user_visible",
     }
 }
 

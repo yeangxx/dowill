@@ -300,6 +300,16 @@ export function applyRuntimeEventToWorkspaceState<T extends RuntimeWorkspaceEven
   if (event.type === "run_started") {
     next.runActive = true;
   }
+  if (
+    event.type === "assistant_message_completed" &&
+    targetsCurrentRun &&
+    !assistantCompletionHasToolCalls(event)
+  ) {
+    next.pendingAssistantDraft = "";
+    next.runActive = false;
+    next.submittedMessage = undefined;
+    next.activeRunId = undefined;
+  }
   if (event.type === "done" && terminalForCurrentRun) {
     next.pendingPermission = undefined;
     next.streamingText = "";
@@ -369,6 +379,11 @@ function eventTargetsCurrentRun(
     return !eventEndsRun(event) && !timelineHasRunId(state.timeline, runId);
   }
   return true;
+}
+
+function assistantCompletionHasToolCalls(event: RuntimeEvent): boolean {
+  const message = (event.payload as { message?: { tool_calls?: unknown } }).message;
+  return Array.isArray(message?.tool_calls) && message.tool_calls.length > 0;
 }
 
 function stringPayload(payload: RuntimeEvent["payload"], key: string): string | undefined {

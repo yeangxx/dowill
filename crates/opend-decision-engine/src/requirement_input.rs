@@ -130,7 +130,7 @@ impl Default for RequirementPolicyHints {
                 "only hard_missing, contradiction, or high_risk can require clarification"
                     .to_owned(),
             planning_rule:
-                "plan visibility is decided by complexity, risk, persistent effects, and acceptance needs; run mode alone does not force a visible plan"
+                "model judges needs_plan for the current request; do not generate plan steps or approval UI in requirement analysis"
                     .to_owned(),
             discoverable_targets_do_not_clarify: true,
             soft_preferences_go_to_assumptions: true,

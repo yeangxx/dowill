@@ -18,7 +18,7 @@ use crate::runtime::control_model_policy::{
 };
 use crate::runtime::errors::{
     cancelled_payload, error_payload, error_payload_with_envelope_message,
-    model_stream_interrupted_payload,
+    model_stream_interrupted_payload_with_envelope_message,
 };
 #[cfg(test)]
 use crate::runtime::event_budget::ToolArgumentDeltaBudget;
@@ -107,8 +107,8 @@ use crate::runtime::permissions::{classify_tool_call, classify_tool_call_with_pa
 #[cfg(test)]
 use crate::runtime::planning::contains_system_delivery_detail;
 use crate::runtime::planning::{
-    build_task_plan, clarification_for_plan_step, configuration_clarification_from_requirement,
-    executable_plan_for_run, parse_task_clarification_model_output, parse_task_plan_model_output,
+    build_task_plan, clarification_for_plan_step, executable_plan_for_run,
+    parse_task_clarification_model_output, parse_task_plan_model_output,
     plan_approval_requested_payload, plan_clarification_requested_payload,
     plan_step_clarification_is_usable, plan_step_clarification_model_request,
     plan_steps_for_lifecycle, task_clarification_from_model_output,
@@ -179,6 +179,24 @@ use std::sync::Arc;
 use std::time::Instant;
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
+
+const MODEL_UPSTREAM_UNAVAILABLE_DETAIL: &str = "\u{6A21}\u{578B}\u{4E2D}\u{8F6C}\u{4E0A}\u{6E38}\u{6682}\u{65F6}\u{4E0D}\u{53EF}\u{7528}\u{FF0C}\u{5DF2}\u{91CD}\u{8BD5}\u{591A}\u{6B21}\u{FF0C}\u{53EF}\u{7EE7}\u{7EED}\u{6216}\u{5207}\u{6362}\u{6A21}\u{578B}\u{670D}\u{52A1}";
+
+fn user_visible_interruption_detail(message: &str, recoverable: bool) -> &str {
+    if recoverable && is_model_upstream_unavailable(message) {
+        MODEL_UPSTREAM_UNAVAILABLE_DETAIL
+    } else {
+        message
+    }
+}
+
+fn is_model_upstream_unavailable(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    (lower.contains("model provider returned status 502")
+        || lower.contains("502 bad gateway")
+        || lower.contains("bad_gateway"))
+        && (lower.contains("upstream") || lower.contains("relay_error"))
+}
 
 pub type CoreResult<T> = Result<T, CoreError>;
 
@@ -3161,9 +3179,7 @@ impl AgentRuntime {
                             approval_required: true,
                             run_id: Some(input.run_id.clone()),
                             revision: subject.revision,
-                            clarification: configuration_clarification_from_requirement(
-                                &input.runtime_decision.requirement_analysis,
-                            ),
+                            clarification: None,
                             planning_context: subject.planning_context.clone(),
                         },
                         input.cancellation.clone(),
@@ -5768,12 +5784,16 @@ impl AgentRuntime {
         recoverable: bool,
     ) -> CoreResult<RunOutcome> {
         let message = error.to_string();
+        let user_message = user_visible_interruption_detail(&message, recoverable).to_owned();
         let event = self
             .emit(
                 run_id,
                 session_id,
                 sequence,
-                EventPayload::Interrupted(model_stream_interrupted_payload(message.clone())),
+                EventPayload::Interrupted(model_stream_interrupted_payload_with_envelope_message(
+                    user_message.clone(),
+                    message.clone(),
+                )),
             )
             .await?;
         self.emit_run_activity(
@@ -5792,7 +5812,7 @@ impl AgentRuntime {
                 } else {
                     "Run interrupted"
                 },
-                &message,
+                &user_message,
                 vec![event.id.clone()],
             ),
         )
@@ -5925,6 +5945,17 @@ mod tests {
         future::Future,
         sync::{Arc, Mutex},
     };
+
+    #[test]
+    fn user_visible_interruption_detail_summarizes_retry_exhausted_upstream_502() {
+        let raw = r#"model provider returned status 502 Bad Gateway: {"error":{"message":"Upstream request failed","type":"upstream_error","param":"","code":null}}"#;
+
+        assert_eq!(
+            user_visible_interruption_detail(raw, true),
+            MODEL_UPSTREAM_UNAVAILABLE_DETAIL
+        );
+        assert_eq!(user_visible_interruption_detail(raw, false), raw);
+    }
 
     struct MockModel {
         runs: Mutex<Vec<Vec<ModelEvent>>>,
@@ -6381,6 +6412,10 @@ mod tests {
             "risk_tags": [],
             "missing_information": missing_information,
             "clarification": "Clarify the target before planning.",
+            "needs_clarification": true,
+            "clarification_reason": "Clarify the target before planning.",
+            "needs_plan": false,
+            "plan_reason": null,
             "confidence": 0.88,
             "evidence": evidence,
             "contradictions": [],
@@ -6418,13 +6453,10 @@ mod tests {
                 "kind": "none",
                 "reason": null
             },
-            "planning_decision": {
-                "required": true,
-                "visibility": "user_visible",
-                "complexity": "medium",
-                "risk": "medium",
-                "reason": "UI style change needs inspection, edit, and verification."
-            },
+            "needs_clarification": false,
+            "clarification_reason": null,
+            "needs_plan": true,
+            "plan_reason": "UI style change needs inspection, edit, and verification.",
             "discovery_first": true,
             "assumptions": [
                 "Treat Google style as Material Design / Google product visual language."
@@ -6439,86 +6471,6 @@ mod tests {
     }
 
     fn spring_boot_requirement_analysis_json(summary: &str) -> String {
-        let configuration_items = vec![
-            json!({
-                "key": "build_tool",
-                "label": "Build tool",
-                "importance": "optional_preference",
-                "resolution": "fixed_options",
-                "required_before_execution": false,
-                "options": ["Maven", "Gradle"],
-                "default_value": "Maven",
-                "default_strategy": null,
-                "requires_fresh_info": false,
-                "authority_requirement": "none",
-                "reason": "Common Spring Boot build tool choice."
-            }),
-            json!({
-                "key": "language",
-                "label": "Language",
-                "importance": "optional_preference",
-                "resolution": "fixed_options",
-                "required_before_execution": false,
-                "options": ["Java", "Kotlin"],
-                "default_value": "Java",
-                "default_strategy": null,
-                "requires_fresh_info": false,
-                "authority_requirement": "none",
-                "reason": "Default to Java unless the user chooses another JVM language."
-            }),
-            json!({
-                "key": "spring_boot_version",
-                "label": "Spring Boot version",
-                "importance": "compatibility_decision",
-                "resolution": "official_lookup",
-                "required_before_execution": false,
-                "options": [],
-                "default_value": null,
-                "default_strategy": "Use Spring Initializr or Spring Boot official metadata recommendation after lookup.",
-                "requires_fresh_info": true,
-                "authority_requirement": "official",
-                "reason": "Current versions and support status must come from official metadata."
-            }),
-            json!({
-                "key": "java_version",
-                "label": "Java version",
-                "importance": "compatibility_decision",
-                "resolution": "official_lookup",
-                "required_before_execution": false,
-                "options": [],
-                "default_value": null,
-                "default_strategy": "Recommend a current LTS version supported by the selected Spring Boot version.",
-                "requires_fresh_info": true,
-                "authority_requirement": "official",
-                "reason": "Java compatibility depends on the selected Spring Boot metadata."
-            }),
-            json!({
-                "key": "dependencies",
-                "label": "Dependencies",
-                "importance": "optional_preference",
-                "resolution": "infer_default",
-                "required_before_execution": false,
-                "options": [],
-                "default_value": "Spring Web",
-                "default_strategy": "Start minimal and let the user add dependencies.",
-                "requires_fresh_info": false,
-                "authority_requirement": "none",
-                "reason": "A minimal web starter is a safe default for initialization."
-            }),
-            json!({
-                "key": "project_location",
-                "label": "Project location",
-                "importance": "environment_decision",
-                "resolution": "inspect_workspace",
-                "required_before_execution": false,
-                "options": [],
-                "default_value": null,
-                "default_strategy": "Inspect the current workspace and create the project in a safe inferred location.",
-                "requires_fresh_info": false,
-                "authority_requirement": "workspace",
-                "reason": "Workspace layout should be inspected before choosing the folder."
-            }),
-        ];
         json!({
             "schema_version": 1,
             "request_summary": summary,
@@ -6547,20 +6499,12 @@ mod tests {
                 "kind": "none",
                 "reason": null
             },
-            "planning_decision": {
-                "required": true,
-                "visibility": "user_visible",
-                "complexity": "medium",
-                "risk": "medium",
-                "reason": "Project initialization needs configuration review and verification."
-            },
-            "configuration_decision": {
-                "required_before_execution": false,
-                "interaction": "inline_optional",
-                "items": configuration_items
-            },
+            "needs_clarification": false,
+            "clarification_reason": null,
+            "needs_plan": true,
+            "plan_reason": "Project initialization needs creation, lookup, and verification.",
             "discovery_first": true,
-            "assumptions": ["Use defaults unless the user edits configuration before approval."],
+            "assumptions": ["Infer safe defaults during execution after inspecting the workspace and official metadata."],
             "discovery_targets": ["current workspace project location"],
             "confidence": 0.88,
             "evidence": ["request asks to initialize a Spring Boot project"],
@@ -11249,7 +11193,8 @@ mod tests {
             .first()
             .and_then(|message| message.content.as_deref())
             .unwrap();
-        assert!(intent_prompt.contains("\"conversation_summary\""));
+        assert!(intent_prompt.contains("\"run_context\""));
+        assert!(intent_prompt.contains("\"has_pending_approval\": true"));
         let prompt = requests[1]
             .messages
             .first()
@@ -11368,7 +11313,8 @@ mod tests {
             .first()
             .and_then(|message| message.content.as_deref())
             .unwrap();
-        assert!(intent_prompt.contains("\"conversation_summary\""));
+        assert!(intent_prompt.contains("\"run_context\""));
+        assert!(intent_prompt.contains("\"raw_text\": \"Change it to PPT\""));
         let prompt = requests[1]
             .messages
             .first()
@@ -13662,6 +13608,7 @@ mod tests {
         assert_eq!(outcome.finish_reason.as_deref(), Some("stop"));
         let events = transport.events.lock().unwrap();
         let event_types = non_activity_event_types(&events);
+        assert!(!event_types.contains(&RuntimeEventType::TaskPlanCreated));
         assert!(!event_types.contains(&RuntimeEventType::PlanClarificationRequested));
         assert!(!event_types.contains(&RuntimeEventType::PlanApprovalRequested));
         assert!(event_types.contains(&RuntimeEventType::EngineCallStarted));
@@ -13716,7 +13663,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn spring_boot_initialization_shows_optional_configuration_on_plan() {
+    async fn spring_boot_initialization_does_not_use_initial_configuration_review() {
         let session_store = Arc::new(MockSessionStore::default());
         let transport = Arc::new(CapturingTransport::default());
         let runtime = runtime_with_model(
@@ -13756,25 +13703,7 @@ mod tests {
             .unwrap();
         let plan = persisted.plan.expect("spring boot plan");
         assert_eq!(plan.status, TaskPlanLifecycleStatus::AwaitingApproval);
-        let clarification = plan.clarification.expect("optional configuration");
-        assert_eq!(
-            clarification.submit_mode,
-            TaskPlanClarificationSubmitMode::Optional
-        );
-        assert_eq!(clarification.kind, TaskPlanClarificationKind::Review);
-        assert!(clarification
-            .items
-            .iter()
-            .any(|item| item.id.as_str() == "build_tool"
-                && item.options.iter().any(|option| option.label == "Maven")));
-        assert!(clarification
-            .items
-            .iter()
-            .any(|item| item.id.as_str() == "spring_boot_version"
-                && item
-                    .default_response
-                    .as_deref()
-                    .is_some_and(|response| { response.contains("Spring Initializr") })));
+        assert!(plan.clarification.is_none());
         let events = transport.events.lock().unwrap();
         let event_types = non_activity_event_types(&events);
         assert!(!event_types.contains(&RuntimeEventType::PlanClarificationRequested));

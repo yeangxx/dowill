@@ -115,15 +115,21 @@ pub fn compile_runtime_intent_contract(
     compile_runtime_intent_contract_with_analysis(task, intent, None)
 }
 
-fn analysis_requires_official_configuration_lookup(analysis: &RequirementAnalysisReport) -> bool {
-    analysis
-        .configuration_decision
-        .as_ref()
-        .is_some_and(|decision| {
-            decision.items.iter().any(|item| {
-                item.resolution == DecisionItemResolution::OfficialLookup
-                    || item.requires_fresh_info
-                    || item.authority_requirement == DecisionItemAuthority::Official
+fn plan_requires_user_acceptance(
+    task: &TaskCompilation,
+    requirement_analysis: Option<&RequirementAnalysisReport>,
+) -> bool {
+    matches!(task.primary_goal, PrimaryGoal::Modify | PrimaryGoal::Extend)
+        || requirement_analysis.is_some_and(|analysis| {
+            analysis.risk_tags.iter().any(|risk| {
+                matches!(
+                    risk,
+                    RequirementRiskTag::Write
+                        | RequirementRiskTag::Execute
+                        | RequirementRiskTag::Plugin
+                        | RequirementRiskTag::Secret
+                        | RequirementRiskTag::PublicSurface
+                )
             })
         })
 }
@@ -140,19 +146,13 @@ pub fn compile_runtime_intent_contract_with_analysis(
         || requirement_analysis.is_some_and(|analysis| analysis.no_modification_requested);
     let fresh_external_evidence_required = task_needs_web_research(task)
         || intent.is_some_and(|intent| intent.needs_web_research)
-        || requirement_analysis.is_some_and(|analysis| {
-            analysis.external_research_required
-                || analysis_requires_official_configuration_lookup(analysis)
-        });
+        || requirement_analysis.is_some_and(|analysis| analysis.external_research_required);
     let requirement_capability_gap = requirement_analysis.is_some_and(|analysis| {
         analysis.capability_gap && analysis.work_kind == RequirementWorkKind::ExtendCapability
     });
-    let planning_decision =
-        requirement_analysis.and_then(|analysis| analysis.planning_decision.as_ref());
-    let explicit_user_visible_plan = planning_decision.is_some_and(|decision| {
-        decision.required && decision.visibility == PlanningVisibility::UserVisible
-    });
-    let has_explicit_planning_decision = planning_decision.is_some();
+    let explicit_needs_plan = requirement_analysis.and_then(|analysis| analysis.needs_plan);
+    let explicit_user_visible_plan = explicit_needs_plan.unwrap_or(false)
+        && plan_requires_user_acceptance(task, requirement_analysis);
     let capability_gap = (task.primary_goal == PrimaryGoal::Extend
         && task.target.kind == TaskTargetKind::ExternalCapability)
         || intent.is_some_and(|intent| intent.capability_gap)
@@ -373,12 +373,12 @@ pub fn compile_runtime_intent_contract_with_analysis(
         required_capability_tags,
         forbidden_capability_tags,
         required_evidence_kinds,
-        requires_plan_gate: if has_explicit_planning_decision {
+        requires_plan_gate: if explicit_needs_plan.is_some() {
             explicit_user_visible_plan
         } else {
             matches!(task.primary_goal, PrimaryGoal::Modify | PrimaryGoal::Extend)
         },
-        requires_user_approval: if has_explicit_planning_decision {
+        requires_user_approval: if explicit_needs_plan.is_some() {
             explicit_user_visible_plan
         } else {
             task.primary_goal == PrimaryGoal::Modify
@@ -429,8 +429,7 @@ impl DecisionEngine {
         });
         let needs_web_research = input.intent.is_some_and(|intent| intent.needs_web_research)
             || task_needs_web_research(input.task)
-            || requirement_analysis.external_research_required
-            || analysis_requires_official_configuration_lookup(&requirement_analysis);
+            || requirement_analysis.external_research_required;
         let intent_contract = compile_runtime_intent_contract_with_analysis(
             input.task,
             input.intent,
@@ -512,12 +511,15 @@ fn decide_plan_visibility(
     {
         return PlanVisibility::UserVisiblePlan;
     }
-    if let Some(decision) = requirement_analysis.planning_decision.as_ref() {
-        return match decision.visibility {
-            PlanningVisibility::UserVisible if decision.required => PlanVisibility::UserVisiblePlan,
-            PlanningVisibility::Internal if decision.required => PlanVisibility::InternalGraph,
-            _ => PlanVisibility::None,
-        };
+    if let Some(needs_plan) = requirement_analysis.needs_plan {
+        if needs_plan {
+            return if plan_requires_user_acceptance(task, Some(requirement_analysis)) {
+                PlanVisibility::UserVisiblePlan
+            } else {
+                PlanVisibility::InternalGraph
+            };
+        }
+        return PlanVisibility::None;
     }
     if intent_contract.requires_user_approval || intent_contract.requires_plan_gate {
         return PlanVisibility::UserVisiblePlan;
@@ -850,13 +852,7 @@ mod tests {
         analysis.target_kind = RequirementTargetKind::Code;
         analysis.action_required = true;
         analysis.confidence = 0.86;
-        analysis.planning_decision = Some(RequirementPlanningDecision {
-            required: false,
-            visibility: PlanningVisibility::None,
-            complexity: PlanningComplexity::Low,
-            risk: PlanningRisk::Low,
-            reason: Some("single low-risk edit".to_owned()),
-        });
+        analysis.needs_plan = Some(false);
 
         let decision = decide_with_analysis(
             request,
@@ -883,13 +879,8 @@ mod tests {
         analysis.target_kind = RequirementTargetKind::Code;
         analysis.action_required = true;
         analysis.confidence = 0.88;
-        analysis.planning_decision = Some(RequirementPlanningDecision {
-            required: true,
-            visibility: PlanningVisibility::UserVisible,
-            complexity: PlanningComplexity::High,
-            risk: PlanningRisk::Medium,
-            reason: Some("multi-step UI redesign requires acceptance".to_owned()),
-        });
+        analysis.needs_plan = Some(true);
+        analysis.plan_reason = Some("multi-step UI redesign requires acceptance".to_owned());
 
         let decision = decide_with_analysis(
             request,

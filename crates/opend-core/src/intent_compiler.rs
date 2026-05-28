@@ -193,16 +193,14 @@ fn intent_model_request(input: &IntentCompilerInput<'_>) -> ModelRequest {
             "Use extend_capability only when the user explicitly asks to add/connect/create a missing system skill/tool/API/capability. ",
             "Do not use extend_capability for ordinary code edits, diagnostics, explanations, complexity, many files, broad search, or document/image generation alone. ",
             "Classify uncertainty before requesting clarification: soft preferences and discoverable project targets are not blockers. ",
-            "Set clarification_decision.required=true only for hard missing information, contradictions, or high-risk operations that cannot proceed safely. ",
+            "Set needs_clarification=true only for hard missing information, contradictions, or high-risk operations that cannot proceed safely. ",
+            "Set clarification_reason to one short reason when needs_clarification=true; do not write selectable options or questions. ",
             "Put soft preferences in assumptions and project facts to discover in discovery_targets. ",
             "Set discovery_first=true when the safe next step is to inspect the workspace before choosing concrete files or implementation details. ",
-            "Extract lightweight configuration_decision items when the request contains parameters the task must decide or expose for review. ",
-            "Use fixed_options for stable closed choices such as build_tool=Maven|Gradle; infer_default for safe defaults; inspect_workspace for current project facts; official_lookup for current versions, compatibility matrices, or official recommendations; ask_user only when execution is blocked without the user's own choice. ",
-            "For official_lookup, set requires_fresh_info=true and authority_requirement=official, but do not include raw official metadata, webpages, or large dependency lists. ",
-            "Use inline_optional for configurable defaults that the user may adjust from the plan card, blocking only for ask_user items required before execution. ",
-            "Limit configuration_decision.items to 8 and each item.options to 6. ",
-            "Plan visibility is a task decision, not a run-mode command: use user_visible only for medium/high complexity, high risk, multi-step persistent changes, or work requiring explicit acceptance. ",
-            "Use internal for tool-backed work that should proceed without a user approval plan, and none for direct answers or trivial work. ",
+            "Set needs_plan=true only when a separate planning pass is useful for the current request because of complexity, risk, multi-step persistent effects, or explicit user request for a plan. ",
+            "Set needs_plan=false for direct answers, trivial work, and ordinary read-only inspect/diagnose tasks that can proceed with progress updates. ",
+            "Set plan_reason to one short reason when needs_plan=true. ",
+            "Do not generate plan steps, approval UI, configuration choices, defaults, or clickable clarification items in requirement analysis. ",
             "Evidence must be short classification evidence only; do not include raw prompt, file content, secrets, or long excerpts.\n",
             "RequirementAnalysisInput JSON:\n{requirement_input}\n",
             "RequirementAnalysisReport schema: {{\"schema_version\":1,\"request_summary\":string|null,",
@@ -218,9 +216,8 @@ fn intent_model_request(input: &IntentCompilerInput<'_>) -> ModelRequest {
             "\"capability_gap_reason\":string|null,\"skill_draft_required\":boolean,",
             "\"tool_draft_required\":boolean,\"risk_tags\":[\"read|write|execute|network|plugin|secret|public_surface\"],",
             "\"missing_information\":[string],\"clarification\":string|null,",
-            "\"clarification_decision\":{{\"required\":boolean,\"kind\":\"none|hard_missing|contradiction|high_risk\",\"reason\":string|null}}|null,",
-            "\"planning_decision\":{{\"required\":boolean,\"visibility\":\"none|internal|user_visible\",\"complexity\":\"trivial|low|medium|high\",\"risk\":\"low|medium|high\",\"reason\":string|null}}|null,",
-            "\"configuration_decision\":{{\"required_before_execution\":boolean,\"interaction\":\"none|inline_optional|blocking\",\"items\":[{{\"key\":string,\"label\":string,\"importance\":\"hard_missing|optional_preference|compatibility_decision|safety_decision|environment_decision\",\"resolution\":\"fixed_options|infer_default|inspect_workspace|official_lookup|ask_user|model_reasoning\",\"required_before_execution\":boolean,\"options\":[string],\"default_value\":string|null,\"default_strategy\":string|null,\"requires_fresh_info\":boolean,\"authority_requirement\":\"none|official|workspace\",\"reason\":string|null}}]}}|null,",
+            "\"needs_clarification\":boolean,\"clarification_reason\":string|null,",
+            "\"needs_plan\":boolean,\"plan_reason\":string|null,",
             "\"discovery_first\":boolean,\"assumptions\":[string],\"discovery_targets\":[string],",
             "\"confidence\":number,\"evidence\":[string],\"contradictions\":[string],",
             "\"fallback_reason\":string|null}}"
@@ -298,8 +295,7 @@ fn requirement_input_json(input: &IntentCompilerInput<'_>) -> String {
         },
         "policy_hints": {
             "clarification_rule": "only hard_missing, contradiction, or high_risk can require clarification",
-            "planning_rule": "plan visibility is decided by complexity, risk, persistent effects, and acceptance needs; run mode alone does not force a visible plan",
-            "configuration_rule": "extract bounded decision items; fixed options and defaults are optional plan-card configuration, official lookup names evidence to collect later, and only ask_user required_before_execution blocks",
+            "planning_rule": "model judges needs_plan for the current request; do not generate plan steps or approval UI in requirement analysis",
             "discoverable_targets_do_not_clarify": true,
             "soft_preferences_go_to_assumptions": true
         }
@@ -328,7 +324,8 @@ fn intent_repair_model_request(
             "work_kind, depends_on_prior_context, prior_context_reference, target_kind, target_refs, artifact_kind, ",
             "freshness_requirement, authority_requirement, external_research_required, capability_requirements, ",
             "forbidden_capability_tags, capability_gap, capability_gap_reason, skill_draft_required, tool_draft_required, ",
-            "risk_tags, missing_information, clarification, clarification_decision, planning_decision, configuration_decision, ",
+            "risk_tags, missing_information, clarification, needs_clarification, ",
+            "clarification_reason, needs_plan, plan_reason, ",
             "discovery_first, assumptions, discovery_targets, confidence, evidence, contradictions, fallback_reason."
         ),
         parse_error = parse_error,
@@ -387,5 +384,10 @@ mod tests {
 
         assert!(prompt.contains("\"packet text\""));
         assert!(!prompt.contains("raw fallback should not appear"));
+        assert!(prompt.contains("\"needs_plan\":boolean"));
+        assert!(prompt.contains("\"needs_clarification\":boolean"));
+        assert!(!prompt.contains("build_tool"));
+        assert!(!prompt.contains("\"clarification_decision\""));
+        assert!(!prompt.contains("\"configuration_decision\""));
     }
 }

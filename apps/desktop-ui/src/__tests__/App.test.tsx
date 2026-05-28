@@ -4352,23 +4352,12 @@ describe("App", () => {
     );
     expect(getAppState).toHaveBeenLastCalledWith("session-1");
     expect(getSessionSnapshot).toHaveBeenLastCalledWith("session-1");
-    const progressPanel = await waitFor(() => {
-      const panel = document.querySelector(".plan-progress-panel");
-      expect(panel).toBeTruthy();
-      return panel as HTMLElement;
-    });
-    expect(within(progressPanel).getByText("Ship the v1 workbench")).toBeInTheDocument();
-    expect(within(progressPanel).getByText("Draft plan")).toBeInTheDocument();
-    expect(within(progressPanel).getByText("Awaiting approval")).toBeInTheDocument();
-    expect(within(progressPanel).queryByText("awaiting_approval")).not.toBeInTheDocument();
-    expect(
-      within(progressPanel).getByRole("button", { name: /Start execution/ }),
-    ).toBeInTheDocument();
     const planCard = await waitFor(() => {
       const card = document.querySelector(".plan-approval-card");
       expect(card).toBeTruthy();
       return card as HTMLElement;
     });
+    expect(document.querySelector(".plan-progress-panel")).toBeNull();
     expect(within(planCard).getAllByText("Ship the v1 workbench").length).toBeGreaterThan(0);
     expect(within(planCard).getByText("Draft plan")).toBeInTheDocument();
     const approveButton = within(planCard).getByRole("button", {
@@ -4742,31 +4731,23 @@ describe("App", () => {
     });
     render(<App api={api} listenRuntimeEvent={async () => () => undefined} />);
 
-    const planPanel = await waitFor(() => {
-      const panel = document.querySelector(".plan-progress-panel");
-      expect(panel).toBeTruthy();
-      return panel as HTMLElement;
-    });
-    expect(within(planPanel).getByText("same request")).toBeInTheDocument();
-    expect(within(planPanel).getByText("Second plan")).toBeInTheDocument();
-    expect(within(planPanel).queryByText("First plan")).not.toBeInTheDocument();
-    const progressApproveButton = within(planPanel).getByRole("button", {
-      name: /Start execution/,
-    });
-    expect(progressApproveButton).toBeInTheDocument();
-
     const planCards = await waitFor(() => {
       const cards = document.querySelectorAll(".plan-approval-card");
       expect(cards).toHaveLength(2);
       return [...cards] as HTMLElement[];
     });
+    expect(document.querySelector(".plan-progress-panel")).toBeNull();
     expect(within(planCards[0]).getByText("First plan")).toBeInTheDocument();
     expect(
       within(planCards[0]).queryByRole("button", { name: /Start execution/ }),
     ).not.toBeInTheDocument();
     expect(within(planCards[1]).getByText("Second plan")).toBeInTheDocument();
 
-    fireEvent.click(progressApproveButton);
+    fireEvent.click(
+      within(planCards[1]).getByRole("button", {
+        name: /Start execution/,
+      }),
+    );
 
     await waitFor(() =>
       expect(api.submitTaskRunAction).toHaveBeenCalledWith("session-1", "run-2", {
@@ -4903,7 +4884,7 @@ describe("App", () => {
     });
   });
 
-  it("shows a live task_plan_created event without waiting for a snapshot plan", async () => {
+  it("shows a live task_plan_created event as a single inline plan card", async () => {
     let listener: ((event: { payload: RuntimeEvent }) => void) | undefined;
     const api = createApi();
     render(
@@ -4940,21 +4921,15 @@ describe("App", () => {
       });
     });
 
-    const planPanel = await waitFor(() => {
-      const panel = document.querySelector(".plan-progress-panel");
-      expect(panel).toBeTruthy();
-      return panel as HTMLElement;
-    });
-    expect(within(planPanel).getByText("live plan")).toBeInTheDocument();
-    expect(
-      within(planPanel).getByRole("button", { name: /Start execution/ }),
-    ).toBeInTheDocument();
     const planCard = await waitFor(() => {
       const card = document.querySelector(".plan-approval-card");
       expect(card).toBeTruthy();
       return card as HTMLElement;
     });
-    expect(document.querySelector(".plan-progress-panel")).toBeTruthy();
+    expect(document.querySelectorAll(".plan-approval-card")).toHaveLength(1);
+    expect(document.querySelector(".plan-progress-panel")).toBeNull();
+    expect(within(planCard).getAllByText("live plan")).toHaveLength(2);
+    expect(within(planCard).getByText("Live step")).toBeInTheDocument();
     expect(
       within(planCard).getByRole("button", { name: /Start execution/ }),
     ).toBeInTheDocument();
@@ -5376,7 +5351,7 @@ describe("App", () => {
     expect(within(planCard).getByRole("button", { name: "Maven" })).toBeInTheDocument();
   });
 
-  it("updates the plan progress panel from live step events", async () => {
+  it("updates the inline plan card from live step events", async () => {
     let listener: ((event: { payload: RuntimeEvent }) => void) | undefined;
     const api = createApi();
     render(
@@ -5426,12 +5401,13 @@ describe("App", () => {
       });
     });
 
-    const panel = await waitFor(() => {
-      const element = document.querySelector(".plan-progress-panel");
+    const planCard = await waitFor(() => {
+      const element = document.querySelector(".plan-approval-card");
       expect(element).toBeTruthy();
       return element as HTMLElement;
     });
-    expect(within(panel).getByText("Inspect files").closest("li")).toHaveClass("pending");
+    expect(document.querySelector(".plan-progress-panel")).toBeNull();
+    expect(within(planCard).getByText("Inspect files").closest("li")).toHaveClass("pending");
 
     await act(async () => {
       listener?.({
@@ -5451,7 +5427,7 @@ describe("App", () => {
       });
     });
     await waitFor(() =>
-      expect(within(panel).getByText("Inspect files").closest("li")).toHaveClass("running"),
+      expect(within(planCard).getByText("Inspect files").closest("li")).toHaveClass("running"),
     );
 
     await act(async () => {
@@ -5488,8 +5464,8 @@ describe("App", () => {
     });
 
     await waitFor(() => {
-      expect(within(panel).getByText("Inspect files").closest("li")).toHaveClass("done");
-      expect(within(panel).getByText("Apply changes").closest("li")).toHaveClass("running");
+      expect(within(planCard).getByText("Inspect files").closest("li")).toHaveClass("done");
+      expect(within(planCard).getByText("Apply changes").closest("li")).toHaveClass("running");
     });
   });
 
@@ -5541,7 +5517,7 @@ describe("App", () => {
     expect(within(panel).getByText("Inspect files").closest("li")).toHaveClass("running");
   });
 
-  it("collapses the plan progress panel into a step rail", async () => {
+  it("renders active plan progress inline without a duplicate floating panel", async () => {
     const api = createApi({
       getAppState: vi.fn().mockResolvedValue({
         ...appState,
@@ -5600,42 +5576,17 @@ describe("App", () => {
     });
     render(<App api={api} listenRuntimeEvent={async () => () => undefined} />);
 
-    const expandedPanel = await waitFor(() => {
-      const panel = document.querySelector(".plan-progress-panel");
-      expect(panel).toBeTruthy();
-      return panel as HTMLElement;
+    const planCard = await waitFor(() => {
+      const card = document.querySelector(".plan-approval-card");
+      expect(card).toBeTruthy();
+      return card as HTMLElement;
     });
-    expect(within(expandedPanel).getByText("Inspect files")).toBeInTheDocument();
-
-    fireEvent.click(
-      within(expandedPanel).getByRole("button", {
-        name: /Collapse task progress/,
-      }),
-    );
-
-    const collapsedPanel = await waitFor(() => {
-      const panel = document.querySelector(".plan-progress-panel-collapsed");
-      expect(panel).toBeTruthy();
-      return panel as HTMLElement;
-    });
-    const railSteps = collapsedPanel.querySelectorAll(".plan-progress-rail-step");
-    expect(railSteps).toHaveLength(3);
-    expect(collapsedPanel.querySelectorAll(".plan-progress-rail-step.done")).toHaveLength(1);
-    expect(within(collapsedPanel).queryByText("Inspect files")).not.toBeInTheDocument();
-    expect(localStorage.getItem("opend.planProgress.collapsed")).toBe("true");
-
-    fireEvent.click(
-      within(collapsedPanel).getByRole("button", {
-        name: /Expand task progress/,
-      }),
-    );
-
-    await waitFor(() => {
-      const panel = document.querySelector(".plan-progress-panel");
-      expect(panel).toBeTruthy();
-      expect(panel).not.toHaveClass("plan-progress-panel-collapsed");
-      expect(within(panel as HTMLElement).getByText("Inspect files")).toBeInTheDocument();
-    });
+    expect(document.querySelectorAll(".plan-approval-card")).toHaveLength(1);
+    expect(document.querySelector(".plan-progress-panel")).toBeNull();
+    expect(document.querySelector(".plan-progress-panel-collapsed")).toBeNull();
+    expect(within(planCard).getByText("Inspect files").closest("li")).toHaveClass("done");
+    expect(within(planCard).getByText("Apply changes").closest("li")).toHaveClass("running");
+    expect(within(planCard).getByText("Verify result").closest("li")).toHaveClass("pending");
   });
 
   it("filters runtime events to the current session while preserving legacy events", async () => {
@@ -6067,9 +6018,13 @@ describe("App", () => {
     });
     render(<App api={api} listenRuntimeEvent={async () => () => undefined} />);
 
-    await waitFor(() => {
-      expect(document.querySelector(".plan-progress-panel")).toBeTruthy();
+    const planCard = await waitFor(() => {
+      const card = document.querySelector(".plan-approval-card");
+      expect(card).toBeTruthy();
+      return card as HTMLElement;
     });
+    expect(document.querySelector(".plan-progress-panel")).toBeNull();
+    expect(within(planCard).getByText("Inspect files").closest("li")).toHaveClass("running");
 
     fireEvent.click(await screen.findByRole("button", { name: /Stop|停止/ }));
 
@@ -6286,9 +6241,13 @@ describe("App", () => {
     });
     render(<App api={api} listenRuntimeEvent={async () => () => undefined} />);
 
-    await waitFor(() => {
-      expect(document.querySelector(".plan-progress-panel")).toBeTruthy();
+    const planCard = await waitFor(() => {
+      const card = document.querySelector(".plan-approval-card");
+      expect(card).toBeTruthy();
+      return card as HTMLElement;
     });
+    expect(document.querySelector(".plan-progress-panel")).toBeNull();
+    expect(within(planCard).getAllByText("old plan")).toHaveLength(2);
 
     const composer = await screen.findByRole("textbox", { name: /Ask DoWill/ });
     fireEvent.change(composer, { target: { value: "hi" } });
@@ -6298,6 +6257,7 @@ describe("App", () => {
       expect(api.sendMessage).toHaveBeenCalledWith("hi", [], "session-1"),
     );
     expect(document.querySelector(".plan-progress-panel")).toBeNull();
+    expect(document.querySelector(".plan-approval-card")).toBeNull();
 
     await act(async () => {
       resolveSend();

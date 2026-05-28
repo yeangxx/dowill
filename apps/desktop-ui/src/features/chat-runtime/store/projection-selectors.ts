@@ -81,6 +81,7 @@ export interface RuntimeProjectionView {
   runSummaryViewState: RunSummaryViewState;
   runTraceView: RunTraceView;
   runTraceViews: RunTraceViewEntry[];
+  runTranscriptView: RunTranscriptView;
   diagnostics?: RuntimeRunDiagnostics;
 }
 
@@ -91,6 +92,26 @@ export type RuntimeDiagnosticStatus =
   | "failed"
   | "cancelled"
   | "succeeded";
+
+export type RunTranscriptStatus =
+  | "idle"
+  | "running"
+  | "awaiting_approval"
+  | "blocked"
+  | "completed"
+  | "failed"
+  | "cancelled";
+
+export interface RunTranscriptView {
+  runId: string;
+  status: RunTranscriptStatus;
+  trace: RunTraceView;
+  planCards: PlanCardView[];
+  progressPlanCard?: PlanCardView;
+  actionablePlanCard?: PlanCardView;
+  hasPublicProgress: boolean;
+  hasFinalAnswer: boolean;
+}
 
 export interface RuntimeDiagnosticEvidence {
   eventId: string;
@@ -249,6 +270,12 @@ export function selectRuntimeProjectionView(
     planCards,
     runTraceViews,
   );
+  const runTranscriptView = selectRunTranscriptView({
+    runTraceView,
+    planCards,
+    runPlanViewState,
+    runInProgress,
+  });
 
   return {
     pendingPermission,
@@ -263,11 +290,65 @@ export function selectRuntimeProjectionView(
     runSummaryViewState,
     runTraceView,
     runTraceViews,
+    runTranscriptView,
     diagnostics: selectRunDiagnostics(state, {
       pendingPermission,
       liveRunView,
     }),
   };
+}
+
+export function selectRunTranscriptView({
+  runTraceView,
+  planCards,
+  runPlanViewState,
+  runInProgress,
+}: {
+  runTraceView: RunTraceView;
+  planCards: PlanCardView[];
+  runPlanViewState: RunPlanViewState;
+  runInProgress: boolean;
+}): RunTranscriptView {
+  return {
+    runId: runTraceView.runId,
+    status: runTranscriptStatus(runTraceView, runPlanViewState, runInProgress),
+    trace: runTraceView,
+    planCards,
+    progressPlanCard: runPlanViewState.progressPlanCard,
+    actionablePlanCard: runPlanViewState.actionablePlanCard,
+    hasPublicProgress:
+      runTraceView.steps.length > 0 ||
+      runTraceView.permissions.length > 0 ||
+      runTraceView.active,
+    hasFinalAnswer: runTraceView.finalStep?.kind === "final",
+  };
+}
+
+function runTranscriptStatus(
+  runTraceView: RunTraceView,
+  runPlanViewState: RunPlanViewState,
+  runInProgress: boolean,
+): RunTranscriptStatus {
+  const actionableStatus = runPlanViewState.actionablePlanCard?.status;
+  if (actionableStatus === "awaiting_approval") {
+    return "awaiting_approval";
+  }
+  if (runTraceView.summary.status === "blocked" || actionableStatus === "blocked") {
+    return "blocked";
+  }
+  if (runTraceView.summary.status === "failed") {
+    return "failed";
+  }
+  if (runTraceView.summary.status === "cancelled") {
+    return "cancelled";
+  }
+  if (runInProgress || runTraceView.active) {
+    return "running";
+  }
+  if (runTraceView.finalStep || runTraceView.summary.status === "done") {
+    return "completed";
+  }
+  return "idle";
 }
 
 export function selectPendingPermission(

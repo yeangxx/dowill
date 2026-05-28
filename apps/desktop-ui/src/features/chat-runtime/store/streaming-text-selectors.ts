@@ -1,3 +1,5 @@
+import type { RunTraceView } from "../domain/run-trace";
+
 export function streamingTextLooksLikeToolDraft(text: string) {
   const normalized = text.trim();
   if (!normalized) return false;
@@ -104,6 +106,36 @@ export function streamingTextLooksLikeRunProgress(text: string) {
 
 export function streamingTextLooksLikeFinalAnswer(text: string) {
   return text.trim().length > 0 && !streamingTextLooksLikeRunProgress(text);
+}
+
+export function streamingTextIsRunProgressForTrace(
+  text: string,
+  trace: RunTraceView,
+) {
+  if (!text.trim()) return false;
+  if (streamingTextLooksLikeToolDraft(text)) return true;
+  if (trace.finalStep?.status === "running") return false;
+  if (trace.active && traceHasRunningWork(trace)) return true;
+  return trace.active && streamingTextLooksLikeRunProgress(text);
+}
+
+export function streamingTextIsFinalAnswerForTrace(
+  text: string,
+  trace: RunTraceView,
+) {
+  if (!text.trim()) return false;
+  if (streamingTextLooksLikeToolDraft(text)) return false;
+  if (trace.finalStep?.status === "running") return true;
+  if (trace.active && traceHasRunningWork(trace)) return false;
+  return streamingTextLooksLikeFinalAnswer(text);
+}
+
+function traceHasRunningWork(trace: RunTraceView) {
+  return [...trace.steps, ...trace.permissions].some(
+    (step) =>
+      step.kind !== "thinking" &&
+      (step.status === "running" || step.status === "queued" || step.status === "blocked"),
+  );
 }
 
 function containsAny(haystack: string, needles: string[]) {
